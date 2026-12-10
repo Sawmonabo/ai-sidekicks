@@ -1,24 +1,81 @@
 //! The release every hold on a session's lead ends with, an undo's or a compaction's: once the
 //! session's last hold lets go, the lead's next turn is opened once, as a send would open it, and
-//! each run whose resume the holds held back is resumed; and the release of a hold whose holder
-//! went away without letting it go.
+//! each run whose resume the holds held back is resumed; the release of a hold whose holder went
+//! away without letting it go; and a driver call that opens the lead's turn by itself, run outside
+//! every such hold with the session's process up.
 
+use std::error::Error;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::ports::LeadFreeRunner;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
 use sidekicks_session::run::read::read_run_through;
+use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_std::keyed_lock::KeyHold;
 
 use crate::delivery::LeadHoldId;
 use crate::error::QueueError;
+use crate::provider_session::errors::ProviderSessionError;
 use crate::service::RunQueue;
 
+/// The queue's [`LeadFreeRunner`] for the drivers, holding the queue weakly, since the drivers'
+/// ports would otherwise keep alive the queue that holds the drivers.
+pub(super) struct QueueLeadFreeRunner(pub(super) Weak<RunQueue>);
+
+impl LeadFreeRunner for QueueLeadFreeRunner {
+    fn run_with_lead_free<'a>(
+        &'a self,
+        session_id: SessionId,
+        work: BoxFuture<'a, ()>,
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        async move {
+            let queue = self.0.upgrade().ok_or(QueueError::Stopped)?;
+            Ok(queue.run_with_lead_free(session_id, work).await?)
+        }
+        .boxed()
+    }
+}
+
 impl RunQueue {
+    /// Runs `work`, a driver call that can open the lead's turn of `session_id` on its own, under
+    /// the session's queue lock taken once no undo or compaction holds the session's lead, so it
+    /// lands neither inside an undo's cut nor beside a start of the queue's. A session that ran is
+    /// woken first where it sleeps and held up through `work`, so no process start waits at the
+    /// gate under the lock; one that never ran has no process to wake, and its provider opens one
+    /// for `work`. `work` must not call the queue for that session, whose lock it runs under.
+    /// Fails, `work` not run, as the leg's read or the wake fails.
+    pub async fn run_with_lead_free<Output>(
+        &self,
+        session_id: SessionId,
+        work: impl Future<Output = Output>,
+    ) -> Result<Output, QueueError> {
+        let has_run = read_session_leg(&self.pool, session_id)
+            .await
+            .map_err(ProviderSessionError::from)?
+            .is_some();
+        let _awake = if has_run {
+            let awake = self.awake.hold_awake(session_id).await;
+            Some(awake.map_err(QueueError::NotAwake)?)
+        } else {
+            None
+        };
+        let hold = self
+            .delivery
+            .hold_session_with_lead_free(&self.session_lock, session_id)
+            .await;
+        let output = work.await;
+        drop(hold);
+        Ok(output)
+    }
+
     /// Lets go the lead hold `hold_id` under `queue_hold`, the session's queue lock. Once the
     /// session's last hold went, the lead's next turn is opened as `open_after_hold` opens it,
     /// `resent` reserved as that run's opening where the run reads it later, the lock is let go,

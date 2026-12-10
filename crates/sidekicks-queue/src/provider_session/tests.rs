@@ -71,6 +71,7 @@ use sidekicks_store::events::log_service::{
 use sidekicks_store::events::session::appender::{SessionEventAppender, UnsequencedEventEnvelope};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use tokio_util::sync::CancellationToken;
 
 use super::test_opening::{
     OrphanedAnswersStandIn, RecordedProcessFollowing, RecordedResumedRuns,
@@ -279,10 +280,11 @@ impl Opening {
                     return async {
                         Ok(DriverResumeResult::Failed {
                             recovery_condition: RecoveryCondition::RecoveryNeeded,
+                            failure: "the provider refused the resume".to_owned(),
                             provider_failure_detail: FreeFormText::new(
                                 "the conversation could not be read".to_owned(),
                             )
-                            .expect("a failure detail"),
+                            .ok(),
                         })
                     }
                     .boxed();
@@ -402,6 +404,7 @@ impl Opening {
             orphaned_questions: Arc::new(OrphanedAnswersStandIn::<QuestionId>::default()),
             helper_sweep: Arc::new(PortRegistration::new("helper sweep")),
             read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
+            stop: CancellationToken::new(),
         }));
         execution_postures
             .set_stored_postures(Arc::downgrade(&sessions) as Weak<_>)

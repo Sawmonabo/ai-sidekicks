@@ -34,8 +34,8 @@ const DEVICE_LOGIN: &str = "login-device";
 const WAIT: Duration = Duration::from_secs(10);
 
 // Killed by the arm read from anything but the argument (Codex is sent `chatgpt`), by a completion
-// with no id or another id taken as this login's, by a device code or bound dropped from the
-// handle, and by an observe that reads anything but the status the finished login read on its own
+// with no id or another id taken as this login's, by a device code dropped from the handle, and
+// by an observe that reads anything but the status the finished login read on its own
 // connection, or reads it twice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own_completion() {
@@ -71,10 +71,6 @@ async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own
     assert_eq!(
         handle.user_code.as_ref().map(FreeFormText::as_str),
         Some("ABCD-1234")
-    );
-    assert!(
-        handle.expires_at.is_some(),
-        "the device wait bounds the attempt"
     );
     assert!(!handle.is_browser_opened_by_provider);
     let mut completion = handle.completion;

@@ -110,8 +110,8 @@ pub(crate) use self::answers::{StandInReplies, answer_as_codex_service};
 #[cfg(test)]
 pub(crate) use self::stand_in::{
     CODEX_HOME_NAME, CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, LAUNCH_ARGUMENTS_FILE,
-    ProgramPerHome, STOP_IGNORED_NAME, StandInLaunches, WRITER_LET_GO_NAME, read_tree,
-    request_record,
+    ProgramPerHome, STOP_IGNORED_NAME, StandInLaunch, StandInLaunches, WRITER_LET_GO_NAME,
+    read_tree, request_record,
 };
 pub use self::stand_in::{
     CodexServiceScript, CodexServiceStandIn, CodexServicesBeside, RESUMED_TURN_NAME,

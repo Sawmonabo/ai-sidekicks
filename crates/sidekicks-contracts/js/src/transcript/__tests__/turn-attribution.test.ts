@@ -8,6 +8,7 @@ import type { EventCategory } from "../../generated/event/envelope.js";
 import type { RunId } from "../../generated/run/id.js";
 import {
   addSupersedingCut,
+  movedMessageIdOf,
   stampedSourceOf,
   standingAfterMessageTaken,
   standingAfterRollback,
@@ -45,6 +46,7 @@ const turnAttributionCases = readCaseTable(
           source: epochPosition,
           expected: z
             .object({
+              runId: z.string().transform((runId) => runId as RunId),
               position: wholeNumber,
               epoch: wholeNumber,
               superseded: z.object({ targetPosition: wholeNumber }).strict().optional(),
@@ -90,6 +92,15 @@ const turnAttributionCases = readCaseTable(
           expected: z.string().nullable(),
         })
         .strict(),
+      z
+        .object({
+          step: z.literal("movedMessageIdOf"),
+          note: z.string(),
+          eventType: z.string(),
+          payload,
+          expected: z.string().nullable(),
+        })
+        .strict(),
     ]),
   ),
   "transcript/turn-attribution.json",
@@ -110,6 +121,8 @@ function stepAnswer(turnCase: (typeof turnAttributionCases)[number]): unknown {
       return stampedSourceOf(turnCase.payload) ?? null;
     case "transcriptToolCallIdOf":
       return transcriptToolCallIdOf(turnCase.category ?? undefined, turnCase.payload) ?? null;
+    case "movedMessageIdOf":
+      return movedMessageIdOf(turnCase.eventType, turnCase.payload) ?? null;
   }
 }
 

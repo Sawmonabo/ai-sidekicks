@@ -15,10 +15,9 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::RunFailureCategory;
+use sidekicks_contracts::run::failure_cause::{TooLongTurnCutFailure, TooLongTurnCutFailureCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::SessionRestoreFailure;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{
@@ -30,7 +29,6 @@ use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, InboundOutcome};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
-use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use strum::EnumString;
@@ -38,7 +36,7 @@ use strum::EnumString;
 use crate::delivery::dialogs::ClaudeProviderDialogs;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::delivery::stream::{ClaudeSessionStream, ClaudeSessionStreams};
-use crate::delivery::turn_end::claude_conversation_failure;
+use crate::delivery::turn_end::too_long_cut_failure;
 use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
@@ -55,11 +53,6 @@ use crate::spawn::environment::claude_config_folder;
 use self::fork::ClaudeForkRestart;
 
 pub(crate) mod fork;
-
-// Why a run whose turn a cut took before Claude Code settled it ended failed.
-const CLAUDE_SUPERSEDED_RUN_DETAIL: &str = "The turn carrying this run's words was cut from the \
-    conversation before the provider settled it, so whether those words reached the model was \
-    never established.";
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -255,7 +248,7 @@ impl ClaudeConversationCuts {
                     ClaudeCutHold::TooLongTurn { run_id },
                 )
                 .await;
-            let (conversation_failure, removed) = match answer {
+            let (cut_failure, removed) = match answer {
                 Ok((
                     ClaudeCutAnswer::Applied {
                         removed_message_ids,
@@ -267,19 +260,28 @@ impl ClaudeConversationCuts {
                 Ok((ClaudeCutAnswer::Refused(refusal), _, _)) => {
                     (read_refused_cut(&live, &target, refusal).await, Vec::new())
                 }
-                Err(error) => (
-                    Some(claude_conversation_failure(describe_error(&error))),
-                    Vec::new(),
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = %live.session_id,
+                        run_id = %run_id,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "the cut of a turn too long for the window failed"
+                    );
+                    (
+                        Some(too_long_cut_failure(
+                            TooLongTurnCutFailureCause::RequestFailed,
+                            None,
+                        )),
+                        Vec::new(),
+                    )
+                }
             };
-            let is_landed = conversation_failure.is_none();
+            let is_landed = cut_failure.is_none();
             // Every run the process served is retired, so none still needs its presses.
             if is_landed {
                 live.release_served_presses(&cuts.reviewer_denials);
             }
-            stream
-                .end_too_long_run(run_id, conversation_failure, removed)
-                .await;
+            stream.end_too_long_run(run_id, cut_failure, removed).await;
             if is_landed {
                 cuts.context_readings.request_read(&live, None);
             }
@@ -492,6 +494,12 @@ impl ClaudeConversationCuts {
         let Some(stream) = self.streams.get(live.session_id) else {
             return;
         };
+        tracing::info!(
+            session_id = %live.session_id,
+            %run_id,
+            "the run's turn was cut before Claude Code settled it, so whether its words reached \
+             the model is unknown; the run ends failed"
+        );
         let change = RunStateReport {
             failure_category: Some(RunFailureCategory::ProviderFailure),
             ..RunStateReport::new(
@@ -499,10 +507,7 @@ impl ClaudeConversationCuts {
                 RunStateEntry::Failed {
                     intended_close: None,
                     failure_cause: None,
-                    provider_failure_detail: Some(
-                        FreeFormText::new(CLAUDE_SUPERSEDED_RUN_DETAIL.to_owned())
-                            .expect("the superseded run's words fit a failure's detail"),
-                    ),
+                    provider_failure_detail: None,
                     process_exit: None,
                 },
             )
@@ -640,23 +645,36 @@ async fn cut_claude_conversation(
 }
 
 // Why the conversation still holds a turn too long for the window whose cut Claude Code refused:
-// none where Claude Code's record shows a missing target already cut away, else Claude Code's
-// reason, or the record's read failure.
+// none where Claude Code's record shows a missing target already cut away, else its refusal in
+// its own words, or a failed read of its record.
 async fn read_refused_cut(
     live: &LiveClaudeSession,
     target_message_id: &str,
     refusal: ClaudeCutRefusal,
-) -> Option<SessionRestoreFailure> {
-    let reason = refusal.reason.clone().unwrap_or_default();
+) -> Option<TooLongTurnCutFailure> {
+    let refused = || {
+        too_long_cut_failure(
+            TooLongTurnCutFailureCause::CutRefused,
+            refusal.reason.as_deref(),
+        )
+    };
     if !refusal.is_target_missing() {
-        return Some(claude_conversation_failure(reason));
+        return Some(refused());
     }
     match read_claude_rewind_target(live, target_message_id).await {
         Ok(RewindTargetPresence::CutAway) => None,
-        Ok(RewindTargetPresence::Held | RewindTargetPresence::UnconfirmedCut) => {
-            Some(claude_conversation_failure(reason))
+        Ok(RewindTargetPresence::Held | RewindTargetPresence::UnconfirmedCut) => Some(refused()),
+        Err(error) => {
+            tracing::warn!(
+                session_id = %live.session_id,
+                error = &error as &(dyn std::error::Error + 'static),
+                "Claude Code's record could not be read after it refused a too-long turn's cut"
+            );
+            Some(too_long_cut_failure(
+                TooLongTurnCutFailureCause::RequestFailed,
+                None,
+            ))
         }
-        Err(error) => Some(claude_conversation_failure(describe_error(&error))),
     }
 }
 

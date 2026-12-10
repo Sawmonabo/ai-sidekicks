@@ -1,11 +1,11 @@
 //! What each session's task shows of its record to the driver's reads that answer at once and so
 //! cannot wait their turn on the task: the service and conversation the session runs on, its
 //! account, folder, the folder Codex reported, model and one live run, for its command list, a
-//! request's answer, its name and its hooks, the tier it declared, and its open turns, which the
-//! daemon's stop interrupts. The task updates a view after each item it handles, only where it
-//! changed, and takes it away as it lets the record go. Beside the views, the instruction files
-//! and folder each session's conversation was last named, kept past the record until the
-//! session's close or purge.
+//! request's answer, its name and its hooks, the tier it declared, its open turns, which the
+//! daemon's stop interrupts, and the level Codex fell back to, which the daemon's follow reads. The
+//! task updates a view after each item it handles, only where it changed, and takes it away as it
+//! lets the record go. Beside the views, the instruction files and folder each session's
+//! conversation was last named, kept past the record until the session's close or purge.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,6 +15,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::contract::params_and_results::ProviderReportedLevel;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::commands::CodexCommandSource;
@@ -33,6 +34,7 @@ struct CodexSessionView {
     run_id: Option<RunId>,
     declared_output_speed: Option<ProviderOutputSpeedState>,
     open_turn_ids: Vec<String>,
+    reported_level: Option<ProviderReportedLevel>,
 }
 
 /// A live session's conversation as its name is drawn and told and its hooks are listed: the
@@ -80,6 +82,7 @@ impl CodexSessionView {
                 .iter()
                 .map(|(turn_id, _)| turn_id.clone())
                 .collect(),
+            reported_level: compose_reported_level(record),
         }
     }
 
@@ -96,6 +99,7 @@ impl CodexSessionView {
                 .open_turn_ids
                 .iter()
                 .eq(record.active_turns.iter().map(|(turn_id, _)| turn_id))
+            && self.reported_level == compose_reported_level(record)
     }
 }
 
@@ -137,7 +141,7 @@ impl CodexSessionViews {
             session_id,
             service: Arc::clone(&view.service),
             provider_account_id: view.provider_account_id.clone(),
-            working_directory: view.working_directory.to_string_lossy().into_owned(),
+            working_directory: Some(view.working_directory.to_string_lossy().into_owned()),
             run_id: view.run_id,
         })
     }
@@ -190,6 +194,14 @@ impl CodexSessionViews {
             .and_then(|view| view.declared_output_speed.clone())
     }
 
+    /// The level Codex fell back to for `session_id`'s conversation, in the session's mode, until
+    /// the daemon stores it or the level moves; `None` with no live record or no fallback.
+    pub(crate) fn reported_level(&self, session_id: SessionId) -> Option<ProviderReportedLevel> {
+        self.lock()
+            .get(&session_id)
+            .and_then(|view| view.reported_level)
+    }
+
     // Copies the record's paths, only where they changed.
     fn keep_thread_paths(&self, record: &CodexSessionRecord) {
         let mut kept = lock(&self.thread_paths);
@@ -201,6 +213,14 @@ impl CodexSessionViews {
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, CodexSessionView>> {
         lock(&self.views)
     }
+}
+
+// The level `record`'s conversation fell back to, reported in the mode the session runs.
+fn compose_reported_level(record: &CodexSessionRecord) -> Option<ProviderReportedLevel> {
+    record.fallback_level.map(|level| ProviderReportedLevel {
+        level: Some(level),
+        session_mode: record.session_mode,
+    })
 }
 
 #[cfg(test)]

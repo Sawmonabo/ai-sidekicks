@@ -9,11 +9,8 @@
 import libraryUrl from "overlayscrollbars/browser/overlayscrollbars.browser.es6.min.js?url";
 import type * as OverlayScrollbarLibraryModule from "overlayscrollbars";
 
-import { RealClock } from "#renderer/lib/clock.js";
-import {
-  diagnosticStampAt,
-  windowDiagnosticCapture,
-} from "#renderer/lib/diagnostic-capture/capture.js";
+import { RealClock } from "./clock.js";
+import { diagnosticStampAt, windowDiagnosticCapture } from "./diagnostic-capture/capture.js";
 
 /** The library's exports, as its browser bundle sets them on a window. */
 export type OverlayScrollbarLibrary = typeof OverlayScrollbarLibraryModule;

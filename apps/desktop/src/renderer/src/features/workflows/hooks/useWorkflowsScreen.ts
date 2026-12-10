@@ -11,7 +11,7 @@ import {
   followSessionPointer,
   type SessionPointerControl,
   type SessionPointerOutcome,
-} from "#renderer/features/workflows/open-session.js";
+} from "../open-session.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";

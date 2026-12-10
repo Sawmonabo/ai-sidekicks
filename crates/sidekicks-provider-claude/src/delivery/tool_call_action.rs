@@ -1,5 +1,6 @@
-//! What a Claude Code tool call does, read from its tool and input when it starts: a search's
-//! pattern or query, else what the call's ask would name, else the open kind over its name.
+//! What a Claude Code tool call does, read from its tool and input when it starts: a web search's
+//! query, else what the call's ask would name (a file search's pattern among them), else the open
+//! kind over its name.
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -64,11 +65,7 @@ impl ClaudeActionInput {
     }
 }
 
-// The input member a search names its pattern or its query in.
+// The input member a web search names its query in; a file search reads as its ask would name it.
 fn read_search_member(tool_name: &str) -> Option<&'static str> {
-    match tool_name {
-        "Grep" | "Glob" => Some("pattern"),
-        "WebSearch" => Some("query"),
-        _ => None,
-    }
+    (tool_name == "WebSearch").then_some("query")
 }

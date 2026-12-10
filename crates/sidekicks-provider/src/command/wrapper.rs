@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use sidekicks_platforms::{
     POSIX_SHELL, RUNS_COMMAND_WRAPPER, TerminalSignal, end_as_child_ended, end_by_stop_signal,
-    exec_command, name_program, pass_on_stop_signals, read_child_exit, read_descriptor_path,
-    run_foreground_job, signal_command_group, start_in_own_group, stop_signal_number,
-    take_in_orphans, wait_for_exit, wraps_relayed_command,
+    exec_command, handle_wrapper_signals, name_program, read_child_exit, read_descriptor_path,
+    reap_taken_in_orphans_except, run_foreground_job, signal_command_group, start_in_own_group,
+    stop_signal_number, take_in_orphans, wait_for_exit, wraps_relayed_command,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::standard_error::write_error_line;
@@ -457,10 +457,27 @@ fn end_as_command_ended(status: ExitStatus) -> ExitCode {
 }
 
 /// Hands each stop signal the wrapper receives to its command's process group from now on: before
-/// the command starts, the signal's end is told and taken as the wrapper's own.
+/// the command starts, the signal's end is told and taken as the wrapper's own. Each orphan of the
+/// command the wrapper took in is reaped as it ends, never the command, which `run_child` reaps.
 fn pass_signals_to_group(state: &SharedState, records: &SharedRecords) {
+    let (reaped_state, reaped_records) = (Arc::clone(state), Arc::clone(records));
+    let reap_orphans = move || {
+        // Held across the reap, as across the command's start and its reap, so the command is
+        // never taken for an orphan.
+        let state = lock(&reaped_state);
+        let command = match *state {
+            CommandState::Running { group } => Some(group),
+            CommandState::NotStarted | CommandState::Reaped => None,
+        };
+        if let Err(error) = reap_taken_in_orphans_except(command) {
+            note(
+                &reaped_records,
+                &format!("could not reap its command's orphans: {error}"),
+            );
+        }
+    };
     let (state, signaled_records) = (Arc::clone(state), Arc::clone(records));
-    let started = pass_on_stop_signals(move |signal| match *lock(&state) {
+    let pass_on = move |signal| match *lock(&state) {
         CommandState::NotStarted => {
             send_record(
                 &signaled_records,
@@ -483,8 +500,8 @@ fn pass_signals_to_group(state: &SharedState, records: &SharedRecords) {
             }
         }
         CommandState::Reaped => {}
-    });
-    if let Err(error) = started {
+    };
+    if let Err(error) = handle_wrapper_signals(pass_on, reap_orphans) {
         write_error_line(&format!(
             "sidekicks-command-wrapper cannot pass its signals on: {error}"
         ));

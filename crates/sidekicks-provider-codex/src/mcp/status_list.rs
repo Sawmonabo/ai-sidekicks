@@ -11,7 +11,9 @@ use crate::app_server_protocol::{
 };
 use crate::session::errors::CodexError;
 use crate::tools::normalize_codex_mcp_server_status_list;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object, unreadable_reply};
+use crate::transport::connection::{
+    CodexAppServerConnection, CodexPageCursors, read_codex_object, unreadable_reply,
+};
 
 // The most pages one list reads, far above any server count a config holds, so a cursor that
 // never ends cannot keep the read going.
@@ -55,7 +57,8 @@ pub(crate) async fn list_codex_mcp_server_statuses(
 /// Reads each page Codex lists for the conversation `thread_id` on `connection` at `detail`, or
 /// `server_name` alone where given, handing `read_rows` each page's rows in order; answers
 /// whether every page was read, `false` where the page cap stopped the read. Fails as a request
-/// fails, and with `CodexError::Transport` for a page that cannot be read.
+/// fails, and with `CodexError::Transport` for a page that cannot be read or names the cursor it
+/// was sent again.
 pub(crate) async fn list_codex_mcp_server_status_pages(
     connection: &CodexAppServerConnection,
     thread_id: &str,
@@ -64,12 +67,13 @@ pub(crate) async fn list_codex_mcp_server_status_pages(
     mut read_rows: impl FnMut(&Value),
 ) -> Result<bool, CodexError> {
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     for _page in 0..MAX_LIST_PAGES {
         let reply = connection
             .request(
                 MCP_SERVER_STATUS_LIST_METHOD,
                 &ListMcpServerStatusParams {
-                    cursor: cursor.take(),
+                    cursor: cursor.clone(),
                     thread_id: Some(thread_id.to_owned()),
                     server_name: server_name.map(str::to_owned),
                     detail: Some(detail),
@@ -80,9 +84,9 @@ pub(crate) async fn list_codex_mcp_server_status_pages(
         let page = read_codex_object::<StatusListPage>(reply.get())
             .ok_or_else(|| unreadable_reply(MCP_SERVER_STATUS_LIST_METHOD))?;
         read_rows(&page.data);
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => return Ok(true),
+        cursor = cursors.next(MCP_SERVER_STATUS_LIST_METHOD, page.next_cursor)?;
+        if cursor.is_none() {
+            return Ok(true);
         }
     }
     tracing::warn!(

@@ -111,7 +111,8 @@ pub(super) struct HeldRequest {
 }
 
 /// A reply a tool server kept for its next ask: an answer, with the person's turn as it was
-/// composed before the answer went out and the device that answered, or the form closed.
+/// composed before the answer went out and the device that answered, or the form closed and the
+/// device that closed it.
 #[derive(Clone)]
 pub(super) enum KeptAnswer {
     /// The person's answers.
@@ -122,7 +123,12 @@ pub(super) enum KeptAnswer {
         device_id: DeviceId,
     },
     /// The form closed unanswered, which settles the question canceled.
-    Close(QuestionClose),
+    Close {
+        /// How the person closed it.
+        close: QuestionClose,
+        /// The device that closed it.
+        device_id: DeviceId,
+    },
 }
 
 /// Who sends a held question's answer to whoever asked it.
@@ -638,7 +644,7 @@ impl QuestionsService {
             self.engine.wake_running_waiters(&run_id);
             return Ok(());
         }
-        self.settle_canceled(question_id, session_id, run_id, reason, Vec::new())
+        self.settle_canceled(question_id, session_id, run_id, reason, None, Vec::new())
             .await
             .map(drop)
     }
@@ -822,11 +828,13 @@ pub(crate) fn has_interrupt(reader: &Connection, run_id: &RunId) -> rusqlite::Re
         })
 }
 
-/// The `question.canceled` of `question_id` in `session_id`, for `reason`. Fails as the draft does.
+/// The `question.canceled` of `question_id` in `session_id`, for `reason`, naming the device that
+/// closed a tool server's form. Fails as the draft does.
 pub(super) fn canceled_event(
     session_id: SessionId,
     question_id: QuestionId,
     reason: QuestionCanceledReason,
+    device_id: Option<DeviceId>,
 ) -> Result<SessionEventDraft, SessionEventDraftError> {
     SessionEventDraft::of_session(
         session_id,
@@ -834,6 +842,7 @@ pub(super) fn canceled_event(
             session_id,
             question_id,
             reason,
+            device_id,
         }),
     )
 }

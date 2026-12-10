@@ -4,15 +4,21 @@
 //! and a sleeping session wakes two minutes before it. A recurring job holds the session for as
 //! long as the provider reports it, with no time of the daemon's own, since its runs are the
 //! provider's to make and a sleeping session's job makes none. The idle sleep stores a session's
-//! fires as its driver reports them, replacing its rows whole when they changed.
+//! fires as its driver reports them, replacing its rows whole when they changed. A fire with no
+//! job id is a wake-up, which a resume never brings back, so it wakes no sleeping session. A row
+//! that does not read is logged and left out, never failing the read of the others, and the rows
+//! of a session closed or deleted go at the daemon's next start.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::error::Error;
+use std::sync::LazyLock;
 
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_provider::driver::idle_sleep::KeptSchedule;
 use sidekicks_provider::port::session_schedule_store::SessionScheduleStore;
@@ -28,9 +34,32 @@ use crate::idle_sleep::{IdleSleepError, SessionIdleSleep, SleepPhase};
 /// stays held.
 pub(super) const FIRE_MARGIN: SignedDuration = SignedDuration::from_mins(2);
 
-const SELECT_KEPT_SCHEDULES_SQL: &str = "SELECT session_id, fires_at, cron, next_fire_at,
-    expires_at, job_id
-  FROM session_kept_schedules ORDER BY session_id, position";
+// The rows of each session that is neither closed nor being deleted, each session's in its order.
+static SELECT_KEPT_SCHEDULES_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT kept.session_id, kept.fires_at, kept.cron, kept.next_fire_at, kept.expires_at,
+    kept.job_id
+  FROM session_kept_schedules AS kept
+  JOIN sessions ON sessions.id = kept.session_id
+  WHERE sessions.state NOT IN ('{closed}', '{purge_requested}')
+  ORDER BY kept.session_id, kept.position",
+        closed = <&'static str>::from(SessionState::Closed),
+        purge_requested = <&'static str>::from(SessionState::PurgeRequested),
+    )
+});
+
+// Drops the rows of every session closed, being deleted or gone, which a crash before the close's
+// own delete left.
+static DELETE_CLOSED_SESSIONS_SCHEDULES_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "DELETE FROM session_kept_schedules
+  WHERE NOT EXISTS (SELECT 1 FROM sessions
+    WHERE sessions.id = session_kept_schedules.session_id
+      AND sessions.state NOT IN ('{closed}', '{purge_requested}'))",
+        closed = <&'static str>::from(SessionState::Closed),
+        purge_requested = <&'static str>::from(SessionState::PurgeRequested),
+    )
+});
 
 const SELECT_SESSION_KEPT_SCHEDULES_SQL: &str = "SELECT fires_at, cron, next_fire_at, expires_at,
     job_id
@@ -42,6 +71,16 @@ const DELETE_KEPT_SCHEDULES_SQL: &str =
 const INSERT_KEPT_SCHEDULE_SQL: &str = "INSERT INTO session_kept_schedules
     (session_id, position, job_id, fires_at, cron, next_fire_at, expires_at)
   VALUES (@sessionId, @position, @jobId, @firesAt, @cron, @nextFireAt, @expiresAt)";
+
+/// The stored kept schedules the daemon's start takes up: each open session's, in its order, and
+/// the sessions with a row that did not read, which is left out so their rows are written again.
+#[derive(Default)]
+pub(super) struct StoredSchedules {
+    /// Each open session's schedules that read, by session, in each session's order.
+    pub(super) schedules: Vec<(SessionId, KeptSchedule)>,
+    /// The sessions with a row that did not read.
+    pub(super) damaged_sessions: HashSet<SessionId>,
+}
 
 impl SessionIdleSleep {
     /// Stores each awake session's timed fires as its driver reports them, so the next start
@@ -135,6 +174,23 @@ impl SessionIdleSleep {
         is_stored
     }
 
+    // Deletes the rows of every session closed, being deleted or gone, as at the daemon's start,
+    // after a crash before a close's own delete. A delete that fails is written to the log; the
+    // next start deletes them, and the start's read leaves them out meanwhile.
+    pub(super) async fn delete_closed_sessions_schedules(&self) {
+        let deleted = self
+            .deps
+            .writer
+            .write(vec![delete_closed_sessions_schedules_statement()])
+            .await;
+        if let Err(error) = deleted {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the timed fires of closed sessions were not removed; the next start removes them"
+            );
+        }
+    }
+
     // Deletes the rows of `session_id`, which `forget` let go while a store of it ran. A delete
     // that fails is written to the log; the next start, which forgets the closed session, deletes
     // them.
@@ -189,14 +245,18 @@ pub(super) fn holds_awake(schedule: &KeptSchedule, now: Timestamp) -> bool {
 }
 
 /// The earliest instant one of `schedules` wakes its sleeping session: two minutes before its next
-/// one-shot fire after `now`; `None` when none is ahead. A recurring job books no wake: its session
-/// is resumed at once instead.
+/// one-shot job's fire after `now`; `None` when none is ahead. A recurring job books no wake: its
+/// session is resumed at once instead. A fire with no job id books none either: it is a wake-up,
+/// which a resume does not bring back, so nothing would fire.
 pub(super) fn next_wake_at(schedules: &[KeptSchedule], now: Timestamp) -> Option<Timestamp> {
     schedules
         .iter()
         .filter_map(|schedule| match schedule {
-            KeptSchedule::Once { fires_at, .. } => (*fires_at > now).then_some(*fires_at),
-            KeptSchedule::Recurring { .. } => None,
+            KeptSchedule::Once {
+                fires_at,
+                job_id: Some(_),
+            } => (*fires_at > now).then_some(*fires_at),
+            KeptSchedule::Once { job_id: None, .. } | KeptSchedule::Recurring { .. } => None,
         })
         .min()
         .map(|fire| shifted(fire, -FIRE_MARGIN))
@@ -230,30 +290,60 @@ fn shifted(instant: Timestamp, margin: SignedDuration) -> Timestamp {
         .expect("a signed duration carries no calendar unit")
 }
 
-/// Every stored kept schedule, by session, in each session's order. Fails when SQLite refuses the
-/// read or a stored id or instant does not read.
-pub fn read_stored_schedules(
-    reader: &Connection,
-) -> rusqlite::Result<Vec<(SessionId, KeptSchedule)>> {
-    reader
-        .prepare_cached(SELECT_KEPT_SCHEDULES_SQL)?
-        .query_map([], |row| {
-            let session_id = text_column(row, 0, |text| SessionId::new(&text))?;
-            Ok((session_id, stored_schedule(row, 1)?))
-        })?
-        .collect()
+/// Every stored kept schedule of a session neither closed nor being deleted, by session, in each
+/// session's order; a row whose session id or schedule does not read is logged and left out. Fails
+/// when SQLite refuses the read.
+pub(super) fn read_stored_schedules(reader: &Connection) -> rusqlite::Result<StoredSchedules> {
+    let mut statement = reader.prepare_cached(SELECT_KEPT_SCHEDULES_SQL.as_str())?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            text_column(row, 0, |text| SessionId::new(&text)),
+            stored_schedule(row, 1),
+        ))
+    })?;
+    let mut stored = StoredSchedules::default();
+    for row in rows {
+        match row? {
+            (Ok(session_id), Ok(schedule)) => stored.schedules.push((session_id, schedule)),
+            (Ok(session_id), Err(fault)) => {
+                log_unreadable_row(Some(session_id), &fault);
+                stored.damaged_sessions.insert(session_id);
+            }
+            // A row whose session id does not read names no session to write again.
+            (Err(fault), _) => log_unreadable_row(None, &fault),
+        }
+    }
+    Ok(stored)
 }
 
-/// `session_id`'s stored kept schedules, in its order, read by the table's key. Fails when SQLite
-/// refuses the read or a stored instant does not read.
+/// `session_id`'s stored kept schedules, in its order, read by the table's key; a row that does
+/// not read is logged and left out. Fails when SQLite refuses the read.
 pub fn read_session_schedules(
     reader: &Connection,
     session_id: SessionId,
 ) -> rusqlite::Result<Vec<KeptSchedule>> {
-    reader
-        .prepare_cached(SELECT_SESSION_KEPT_SCHEDULES_SQL)?
-        .query_map([session_id.text().as_str()], |row| stored_schedule(row, 0))?
-        .collect()
+    let mut statement = reader.prepare_cached(SELECT_SESSION_KEPT_SCHEDULES_SQL)?;
+    let rows = statement.query_map([session_id.text().as_str()], |row| {
+        Ok(stored_schedule(row, 0))
+    })?;
+    let mut schedules = Vec::new();
+    for row in rows {
+        match row? {
+            Ok(schedule) => schedules.push(schedule),
+            Err(fault) => log_unreadable_row(Some(session_id), &fault),
+        }
+    }
+    Ok(schedules)
+}
+
+// Logs a stored kept schedule's row whose `fault` keeps it from reading, of `session_id` where its
+// id read.
+fn log_unreadable_row(session_id: Option<SessionId>, fault: &rusqlite::Error) {
+    tracing::warn!(
+        session_id = session_id.map(tracing::field::display),
+        error = fault as &(dyn Error + 'static),
+        "a session's stored timed fire does not read and is left out"
+    );
 }
 
 // The schedule a row stores in its columns from `first` on: the one-shot fire, the cron, the
@@ -335,6 +425,15 @@ fn replace_schedules_statements(
         });
     }
     statements
+}
+
+// The statement that drops the stored schedules of every session closed, being deleted or gone.
+fn delete_closed_sessions_schedules_statement() -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(DELETE_CLOSED_SESSIONS_SCHEDULES_SQL.as_str()),
+        bindings: StatementBindings::None,
+        expected_row_count: None,
+    }
 }
 
 /// The statement that drops every stored schedule of `session_id`.

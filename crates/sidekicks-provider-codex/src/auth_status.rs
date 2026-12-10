@@ -1,6 +1,6 @@
-//! Codex's sign-in state as `account/read` reports it, read into the driver's probe answer and into
-//! the account a sign-in left, the sign-in read that tells a failed resume needing a new sign-in
-//! from one needing recovery, and the renewing read that has Codex renew a home's sign-in.
+//! Codex's sign-in state as `account/read` reports it, read into the account signed in, the
+//! sign-in read that tells a failed resume needing a new sign-in from one needing recovery, and the
+//! renewing read that has Codex renew a home's sign-in.
 
 use std::time::Duration;
 
@@ -9,9 +9,6 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
-use sidekicks_provider::driver::session_control::auth_probe::{
-    DriverAuthProbeResult, DriverAuthProbeStatus, build_auth_probe_result,
-};
 use sidekicks_provider::lenient_json::read_lenient;
 
 use crate::app_server_protocol::{ACCOUNT_READ_METHOD, GetAccountParams};
@@ -20,8 +17,9 @@ use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
-/// How long the sign-in probe waits: it reads the home's local sign-in and gates admission.
-pub(crate) const CODEX_AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an account read after a sign-in or beside a limits read waits: it reads the home's
+/// local sign-in and gates nothing.
+pub(crate) const CODEX_ACCOUNT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a failed resume's sign-in read waits; short, so it never delays the failure.
 const CODEX_RESUME_AUTH_CLASSIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -37,7 +35,6 @@ struct AccountReadReply {
         reason = "an absent account and a `null` one are two different answers"
     )]
     account: Option<Option<Box<RawValue>>>,
-    requires_openai_auth: Option<bool>,
 }
 
 /// The members of an account the readers take: its sign-in kind, a closed tag, its email and its
@@ -111,16 +108,6 @@ pub(crate) async fn read_codex_account(
     })
 }
 
-/// Asks `connection` for its sign-in, without a refresh, waiting at most `timeout`. Fails as the
-/// request does.
-pub(crate) async fn read_codex_auth_status(
-    connection: &CodexAppServerConnection,
-    timeout: Duration,
-) -> Result<DriverAuthProbeResult, CodexError> {
-    let reply = request_account(connection, false, timeout).await?;
-    Ok(classify_codex_auth_status(&reply))
-}
-
 /// Asks `connection`'s service to renew the sign-in it holds, waiting at most `timeout`: Codex
 /// renews it with its own refresh token under its own refresh lock and writes what it got to its
 /// home's `auth.json`. Its reply is not read, since Codex does not report the renewal there; the
@@ -147,13 +134,11 @@ pub(crate) async fn classify_codex_resume_recovery_condition(
     let Ok(connection) = service.connection() else {
         return RecoveryCondition::RecoveryNeeded;
     };
-    match request_account(&connection, false, CODEX_RESUME_AUTH_CLASSIFICATION_TIMEOUT).await {
-        Ok(reply) => match classify_codex_auth_status(&reply).status {
-            DriverAuthProbeStatus::Unauthenticated => RecoveryCondition::ReauthRequired,
-            DriverAuthProbeStatus::Authenticated | DriverAuthProbeStatus::Indeterminate => {
-                RecoveryCondition::RecoveryNeeded
-            }
-        },
+    match read_codex_account(&connection, CODEX_RESUME_AUTH_CLASSIFICATION_TIMEOUT).await {
+        Ok(CodexAccountReading::SignedOut) => RecoveryCondition::ReauthRequired,
+        Ok(CodexAccountReading::SignedIn { .. } | CodexAccountReading::Unreadable) => {
+            RecoveryCondition::RecoveryNeeded
+        }
         Err(error) => {
             CodexTransportDiagnostic::ResumeAuthClassificationFailed {
                 error: Box::new(error),
@@ -161,46 +146,6 @@ pub(crate) async fn classify_codex_resume_recovery_condition(
             .report();
             RecoveryCondition::RecoveryNeeded
         }
-    }
-}
-
-/// Reads an `account/read` reply into the probe's answer: an account names its sign-in kind as the
-/// detail; no account is signed out, worded by whether the service's provider needs an `OpenAI`
-/// sign-in at all; a reply that cannot be read is indeterminate, never a verdict on the sign-in.
-fn classify_codex_auth_status(reply: &RawValue) -> DriverAuthProbeResult {
-    let Some(reply) = read_codex_object::<AccountReadReply>(reply.get()) else {
-        return build_auth_probe_result(
-            DriverAuthProbeStatus::Indeterminate,
-            "the Codex app-server \"account/read\" reply was not an object",
-        );
-    };
-    match reply.account {
-        Some(Some(account)) => {
-            match read_codex_object::<AccountKind>(account.get()).and_then(|account| account.kind) {
-                Some(Value::String(kind)) if !kind.is_empty() => build_auth_probe_result(
-                    DriverAuthProbeStatus::Authenticated,
-                    &format!("sign-in: {kind}"),
-                ),
-                _ => build_auth_probe_result(
-                    DriverAuthProbeStatus::Indeterminate,
-                    "the Codex app-server \"account/read\" reply named an account of no readable \
-                     kind",
-                ),
-            }
-        }
-        Some(None) => build_auth_probe_result(
-            DriverAuthProbeStatus::Unauthenticated,
-            if reply.requires_openai_auth == Some(false) {
-                "no account is signed in; the configured provider reports it requires no OpenAI \
-                 sign-in"
-            } else {
-                "no account is signed in for this Codex home"
-            },
-        ),
-        None => build_auth_probe_result(
-            DriverAuthProbeStatus::Indeterminate,
-            "the Codex app-server \"account/read\" reply carried no account member",
-        ),
     }
 }
 

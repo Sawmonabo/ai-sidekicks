@@ -56,7 +56,7 @@ use crate::service::telemetry_switches::{
 };
 use crate::service::trust::list_codex_hooks;
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 use crate::transport::socket::CodexSocketWait;
 use crate::version::{CODEX_CLIENT_NAME, CodexInitializeReply, read_reported_version};
@@ -79,7 +79,7 @@ const LOADED_THREADS_PAGE_BOUND: usize = 20;
 
 /// A service process the daemon started or re-pinned.
 pub(crate) enum CodexServiceProcess {
-    /// The daemon's own child: the capability read's service, or a transient one.
+    /// The daemon's own child: a service of the daemon's own that no session runs on.
     Managed(ManagedCodexService),
     /// A lasting service, on the person's own Codex folder or an account home, with the file its
     /// record is kept in.
@@ -517,18 +517,20 @@ pub(super) async fn join_former_service(
 }
 
 /// Every conversation the service has loaded, read page by page. Fails as a page's request does,
-/// and with `CodexError::Transport` for a reply that is not a page or a cursor past the bound.
+/// and with `CodexError::Transport` for a reply that is not a page, that names a cursor an earlier
+/// page named, or a cursor past the bound.
 pub(crate) async fn read_codex_loaded_threads(
     connection: &CodexAppServerConnection,
 ) -> Result<Vec<String>, CodexError> {
     let mut thread_ids = Vec::new();
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     for _page in 0..LOADED_THREADS_PAGE_BOUND {
         let reply = connection
             .request(
                 THREAD_LOADED_LIST_METHOD,
                 &ThreadLoadedListParams {
-                    cursor,
+                    cursor: cursor.clone(),
                     limit: Some(LOADED_THREADS_PAGE_LIMIT),
                 },
             )
@@ -546,9 +548,9 @@ pub(crate) async fn read_codex_loaded_threads(
                 .iter()
                 .filter_map(|id| serde_json::from_str::<String>(id.get()).ok()),
         );
-        match page.next_cursor.filter(|next| !next.is_empty()) {
-            Some(next) => cursor = Some(next),
-            None => return Ok(thread_ids),
+        cursor = cursors.next(THREAD_LOADED_LIST_METHOD, page.next_cursor)?;
+        if cursor.is_none() {
+            return Ok(thread_ids);
         }
     }
     Err(CodexError::Transport {
@@ -614,8 +616,7 @@ pub(super) fn read_service_version(
 // exports to the daemon. Its home's telemetry switches come first, composed against the
 // telemetry target as registered now, with their environment pairs set past the withhold; every
 // service carries the privacy choices read now from the person's own Codex folder, last, so they
-// win over any switch before them, whichever home it runs on. Fails as the token's mint or that
-// read does.
+// win over any switch before them, whichever home it runs on. Fails as the token's mint does.
 async fn compose_launch(
     service: &Arc<CodexService>,
     executable: &ResolvedProviderExecutable,
@@ -633,7 +634,7 @@ async fn compose_launch(
             error,
         )
     })?;
-    let privacy = read_codex_privacy(&service.dependencies().personal_home).await?;
+    let privacy = read_codex_privacy(&service.dependencies().personal_home).await;
     let mut config_overrides = switches.config_overrides;
     config_overrides.extend(additional_config_overrides);
     config_overrides.extend(privacy.config_overrides());

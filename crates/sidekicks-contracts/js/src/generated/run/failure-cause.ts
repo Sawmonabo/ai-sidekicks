@@ -5,13 +5,22 @@
 
 import type { CredentialGeneration, ProviderAccountId } from "../provider/account/record.js";
 import type { ProviderUsageLimitResetBoundary } from "../provider/driver/usage-limit.js";
-import type { SessionRestoreFailure } from "../session/restore.js";
 
 /**
  * Who ended a refused turn: the provider, whose cause the driver normalized, or the app's own
  * refusal.
  */
 export type RunRefusedOrigin = "provider" | "daemon";
+/**
+ * Why the cut of a turn too long for the context window did not land, as a closed cause the
+ * window words for itself.
+ */
+export type TooLongTurnCutFailureCause =
+  | "cutRefused"
+  | "processEnded"
+  | "anotherCutUnderWay"
+  | "turnUnnamed"
+  | "requestFailed";
 /**
  * Why a run failed, on `agent.run.failed`, discriminated on `cause`: the refusal, the provider's
  * usage limit, the provider's spent retries, a setup gate's failure, a turn too long for the
@@ -97,9 +106,9 @@ export type RunFailureCause =
       returnedMessageId?: string;
       /**
        * Present exactly when the provider's conversation still holds the refused turn, the
-       * cut not having landed, with the provider's own reason where it gave one.
+       * cut not having landed: why, with the provider's own words where it gave them.
        */
-      conversationFailure?: SessionRestoreFailure;
+      cutFailure?: TooLongTurnCutFailure;
     }
   | {
       cause: "flexCapacityUnavailable";
@@ -116,4 +125,24 @@ export type RunFailureCause =
       origin: "daemon";
     };
 
-export { validateRunFailureCause, validateRunRefusedOrigin } from "../checks/run/failure-cause.js";
+/**
+ * The cut of a turn too long for the context window that did not land: its closed cause, and
+ * the provider's own words where it gave them.
+ */
+export interface TooLongTurnCutFailure {
+  /**
+   * Why the cut did not land.
+   */
+  cause: TooLongTurnCutFailureCause;
+  /**
+   * The provider's own words, where it gave them.
+   */
+  providerFailureDetail?: string;
+}
+
+export {
+  validateRunFailureCause,
+  validateRunRefusedOrigin,
+  validateTooLongTurnCutFailure,
+  validateTooLongTurnCutFailureCause,
+} from "../checks/run/failure-cause.js";

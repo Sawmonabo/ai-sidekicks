@@ -1,44 +1,44 @@
 //! The Agent SDK's one file, fetched for a Claude Code version from the npm registry on a task of
 //! its own and checked by the registry's SHA-512 before it is unpacked, and the calls the driver
 //! makes of it under bun: the fork of a Claude Code conversation its `forkSession` makes, and the
-//! delete its `deleteSession` makes.
+//! delete its `deleteSession` makes. Only the installed version's fetch is kept: a version the
+//! installed build no longer reports has its fetch ended, and its folder goes once a newer file
+//! lands, unless a call still runs on it.
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use flate2::read::GzDecoder;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use semver::Version;
-use serde::Deserialize;
-use serde_json::value::RawValue;
-use sidekicks_platforms::create_new_file;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::publish_without_replacing::publish_without_replacing;
-use sidekicks_std::file::removal_after_failure::remove_file_after_failure;
-use sidekicks_std::file::version_folders::{
-    remove_other_versions, remove_temporary_files, temporary_file_name,
-};
+use sidekicks_std::file::version_folders::{remove_temporary_files, temporary_file_name};
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::outbound_http::download::{
     CheckedDownloadError, ExpectedDigest, download_checked,
 };
 use sidekicks_std::outbound_http::{CappedBodyError, outbound_client_builder, read_capped_body};
-use sidekicks_std::retry::waits::retry_wait;
+use sidekicks_std::retry::waits::RETRY_WAITS;
 use tokio::sync::{Mutex, OnceCell, watch};
+use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
+
+use self::folder_holds::{FolderHold, FolderHolds};
+use self::release::choose_release;
+use self::tarball::{TAR_SIZE_CAP, take_sdk_file};
 
 pub(crate) mod call;
 pub(crate) mod delete;
+mod folder_holds;
 pub(crate) mod fork;
+mod release;
 pub(crate) mod session_messages;
+mod tarball;
 
 // The registry's full record of the SDK's releases, the one form that names each release's
 // Claude Code.
@@ -47,29 +47,24 @@ const AGENT_SDK_RECORD_URL: &str = "https://registry.npmjs.org/@anthropic-ai/cla
 // The folder in the tools folder that holds one folder per Claude Code version.
 const AGENT_SDK_FOLDER_NAME: &str = "claude-agent-sdk";
 
-// The SDK's one file, as it is kept and as its tarball names it.
+// The SDK's one file, as it is kept.
 const SDK_FILE_NAME: &str = "sdk.mjs";
-const SDK_ENTRY_PATH: &[u8] = b"package/sdk.mjs";
 
-// The record is about 1.1 MB, a tarball up to 30 MB and its tar up to 81 MB, and the file up to
-// 1.4 MB; each cap leaves room past that.
+// The record is about 1.1 MB and a tarball up to 30 MB; each cap leaves room past that.
 const RECORD_SIZE_CAP: usize = 32 * 1024 * 1024;
 const TARBALL_SIZE_CAP: u64 = 32 * 1024 * 1024;
-const TAR_SIZE_CAP: u64 = 128 * 1024 * 1024;
-const SDK_FILE_SIZE_CAP: u64 = 8 * 1024 * 1024;
 
 // Both reads hold one connection and stop on a read that stalls.
 const IDLE_CONNECTIONS_PER_HOST: usize = 1;
 const READ_TIMEOUT: Duration = Duration::from_mins(1);
 
-// The integrity member this check reads.
-const SHA512_MEMBER_PREFIX: &str = "sha512-";
+// How long a refused fetch stands for a call before the call asks the registry again: past the
+// minutes a paired release takes to come out after its Claude Code.
+const REFUSAL_STANDS_FOR: Duration = Duration::from_mins(10);
 
-// What an unpacking failure says it was doing.
-const UNPACKING: &str = "unpacking the Agent SDK's file";
-
-/// The Agent SDK's file for each Claude Code version asked since the daemon started, fetched on a
-/// task of its own per version and kept in `tools/claude-agent-sdk/<version>/`.
+/// The Agent SDK's file for each Claude Code version asked since the installed build last
+/// reported a new one, fetched on a task of its own per version and kept in
+/// `tools/claude-agent-sdk/<version>/`.
 pub(crate) struct ClaudeAgentSdk {
     /// `tools/claude-agent-sdk/`, which holds one folder per Claude Code version.
     sdk_folder: PathBuf,
@@ -77,9 +72,10 @@ pub(crate) struct ClaudeAgentSdk {
     client: Arc<OnceCell<Client>>,
     /// The registry's record of the SDK's releases.
     record_url: Url,
-    /// Each version asked since the daemon started, with its last fetch; the sweep holds it from
-    /// reading its keys to its last removal.
+    /// Each version asked since the installed build last reported a new one, with its last fetch.
     fetches: Arc<Mutex<HashMap<Version, AgentSdkFetch>>>,
+    /// The version folders a call runs on, which no sweep removes.
+    holds: Arc<FolderHolds>,
 }
 
 // One version's fetch: where it stands, and its task, which ends with the table.
@@ -88,36 +84,44 @@ struct AgentSdkFetch {
     task: AbortOnDropHandle<()>,
 }
 
-// Where one fetch stands: a try in flight, the file, a refusal, or a passing failure whose next try
-// waits on the retry schedule.
+// Where one fetch stands: a try in flight, the file, a refusal and when it came, a passing
+// failure whose next try waits on the retry schedule, or one past the schedule's last try, which
+// the next call or version read tries again.
 enum AgentSdkFetchState {
     Fetching,
     Fetched(AgentSdkModule),
-    Failed(Arc<AgentSdkFetchError>),
+    Refused {
+        failure: Arc<AgentSdkFetchError>,
+        at: Instant,
+    },
     Retrying(Arc<AgentSdkFetchError>),
+    Stopped(Arc<AgentSdkFetchError>),
 }
 
 // What a fetch asked for finds of a refused fetch: kept for the fetch a version's read starts,
-// which only readies the file, or fetched again for a call, which needs it.
+// which only readies the file, or, for a call, which needs it, fetched again once the refusal has
+// stood its time.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettledRefusal {
     Kept,
-    FetchedAgain,
+    FetchedAgainOnceStood,
 }
 
-/// The version folder holding `sdk.mjs`; a call runs bun in this folder and imports `sdk.mjs`
-/// from it by path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The version folder holding `sdk.mjs`, held against removal while any clone of the module
+/// lives; a call runs bun in this folder and imports `sdk.mjs` from it by path.
+#[derive(Clone, Debug)]
 pub(crate) struct AgentSdkModule {
     /// The folder `sdk.mjs` is in.
     folder: PathBuf,
+    /// The folder's hold, given back with the last clone.
+    _hold: Arc<FolderHold>,
 }
 
 #[cfg(test)]
 impl AgentSdkModule {
     /// The module at `folder`, as a test's stand-in bun runs in it.
     pub(crate) fn at(folder: PathBuf) -> Self {
-        Self { folder }
+        Arc::new(FolderHolds::default()).module_at(folder)
     }
 }
 
@@ -190,32 +194,7 @@ struct AgentSdkAttempt {
     sdk_folder: PathBuf,
     claude_code_version: Version,
     fetches: Weak<Mutex<HashMap<Version, AgentSdkFetch>>>,
-}
-
-// The release a Claude Code version pairs with: its tarball and the digest it must have.
-struct AgentSdkRelease {
-    tarball_url: Url,
-    digest: [u8; 64],
-}
-
-// The record's releases, each kept only for its Claude Code and its `dist`, which is parsed only
-// for the chosen release, so one malformed release does not fail the record.
-#[derive(Deserialize)]
-struct PackageRecord {
-    versions: HashMap<String, ReleaseRecord>,
-}
-
-#[derive(Deserialize)]
-struct ReleaseRecord {
-    #[serde(rename = "claudeCodeVersion")]
-    claude_code_version: Option<serde_json::Value>,
-    dist: Option<Box<RawValue>>,
-}
-
-#[derive(Deserialize)]
-struct ReleaseDist {
-    tarball: String,
-    integrity: Option<String>,
+    holds: Arc<FolderHolds>,
 }
 
 impl ClaudeAgentSdk {
@@ -236,31 +215,36 @@ impl ClaudeAgentSdk {
             client: Arc::new(OnceCell::new_with(client)),
             record_url,
             fetches: Arc::new(Mutex::new(HashMap::new())),
+            holds: Arc::new(FolderHolds::default()),
         }
     }
 
-    /// Starts the fetch for `claude_code_version` unless one is live, fetched it or was refused,
-    /// and answers once it is started, without waiting on it; a refusal stands for the daemon's
-    /// run, so each read of the installed version does not fetch the record again for the same
-    /// refusal.
+    /// Starts the fetch for `claude_code_version`, the version the installed build reports, unless
+    /// one is live, fetched it or was refused, and answers once it is started, without waiting on
+    /// it; every other version's fetch is ended and dropped, since no call asks for it again. A
+    /// refusal stands for the daemon's run here, so each read of the installed version does not
+    /// fetch the record again for the same refusal.
     pub(crate) async fn start_fetch(&self, claude_code_version: &Version) {
-        drop(
-            self.fetch_for(claude_code_version, SettledRefusal::Kept)
-                .await,
-        );
+        let mut fetches = self.fetches.lock().await;
+        fetches.retain(|version, _| version == claude_code_version);
+        drop(self.fetch_in(&mut fetches, claude_code_version, SettledRefusal::Kept));
     }
 
-    /// The SDK's file for `claude_code_version`, from a live fetch, a new one, or the folder
-    /// already holding it, waiting only while a try is in flight. Fails with the fetch's refusal,
-    /// at once with a passing failure while its next try waits on the retry schedule, which goes
-    /// on in the background, and with `Ended` when the fetch's task ended unanswered.
+    /// The SDK's file for `claude_code_version`, held, from a live fetch, a new one, or the folder
+    /// already holding it, waiting only while a try is in flight. A fetch whose retry schedule
+    /// ran out is started again, and a refusal older than ten minutes is asked again. Fails with
+    /// the fetch's refusal, at once with a passing failure while its next try waits on the retry
+    /// schedule, which goes on in the background, and with `Ended` when the fetch's task ended
+    /// unanswered, as a superseded version's does.
     pub(crate) async fn ensure_for(
         &self,
         claude_code_version: &Version,
     ) -> Result<AgentSdkModule, Arc<AgentSdkFetchError>> {
-        let mut state = self
-            .fetch_for(claude_code_version, SettledRefusal::FetchedAgain)
-            .await;
+        let mut state = self.fetch_in(
+            &mut *self.fetches.lock().await,
+            claude_code_version,
+            SettledRefusal::FetchedAgainOnceStood,
+        );
         let mut settled = None;
         // A closed channel with no answer leaves `settled` empty.
         drop(
@@ -274,20 +258,55 @@ impl ClaudeAgentSdk {
         settled.unwrap_or_else(|| Err(Arc::new(AgentSdkFetchError::Ended)))
     }
 
-    // The live fetch for `claude_code_version`, one that fetched it, a refused one where `refusal`
-    // keeps it, or a new one in place of a failed one.
-    async fn fetch_for(
+    /// The SDK's file in the highest version folder that holds one, held, whichever Claude Code
+    /// version asked for it, or `None` where no fetch has ever landed one; a folder named for no
+    /// version is passed over. Fails when the folder of version folders cannot be read.
+    pub(crate) async fn newest_held(&self) -> io::Result<Option<AgentSdkModule>> {
+        let Some(mut entries) = tokio::fs::read_dir(&self.sdk_folder)
+            .await
+            .none_if_missing()?
+        else {
+            return Ok(None);
+        };
+        let mut held = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if let Some(version) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| Version::parse(name).ok())
+            {
+                held.push((version, entry.path()));
+            }
+        }
+        // Highest first; a folder a stopped fetch made before its file landed holds none.
+        held.sort_unstable_by(|(left, _), (right, _)| right.cmp(left));
+        for (_version, folder) in held {
+            if let Some(module) = self.holds.hold(&folder).await? {
+                return Ok(Some(module));
+            }
+        }
+        Ok(None)
+    }
+
+    // The live fetch in `fetches` for `claude_code_version`, one that fetched it, a refused one
+    // where `refusal` keeps it, or a new one in place of a failed one.
+    fn fetch_in(
         &self,
+        fetches: &mut HashMap<Version, AgentSdkFetch>,
         claude_code_version: &Version,
         refusal: SettledRefusal,
     ) -> watch::Receiver<AgentSdkFetchState> {
-        let mut fetches = self.fetches.lock().await;
         if let Some(fetch) = fetches.get(claude_code_version)
             && (!fetch.task.is_finished()
                 || match &*fetch.state.borrow() {
                     AgentSdkFetchState::Fetched(_) => true,
-                    AgentSdkFetchState::Failed(_) => refusal == SettledRefusal::Kept,
-                    AgentSdkFetchState::Fetching | AgentSdkFetchState::Retrying(_) => false,
+                    AgentSdkFetchState::Refused { at, .. } => match refusal {
+                        SettledRefusal::Kept => true,
+                        SettledRefusal::FetchedAgainOnceStood => at.elapsed() < REFUSAL_STANDS_FOR,
+                    },
+                    AgentSdkFetchState::Fetching
+                    | AgentSdkFetchState::Retrying(_)
+                    | AgentSdkFetchState::Stopped(_) => false,
                 })
         {
             return fetch.state.clone();
@@ -299,6 +318,7 @@ impl ClaudeAgentSdk {
             sdk_folder: self.sdk_folder.clone(),
             claude_code_version: claude_code_version.clone(),
             fetches: Arc::downgrade(&self.fetches),
+            holds: Arc::clone(&self.holds),
         };
         let task = AbortOnDropHandle::new(tokio::spawn(run_fetch(attempt, sender)));
         fetches.insert(
@@ -318,7 +338,9 @@ impl AgentSdkFetchState {
         match self {
             Self::Fetching => None,
             Self::Fetched(module) => Some(Ok(module.clone())),
-            Self::Failed(failure) | Self::Retrying(failure) => Some(Err(Arc::clone(failure))),
+            Self::Refused { failure, .. } | Self::Retrying(failure) | Self::Stopped(failure) => {
+                Some(Err(Arc::clone(failure)))
+            }
         }
     }
 }
@@ -350,10 +372,11 @@ impl AgentSdkFetchError {
     }
 }
 
-// Runs tries until one answers or is refused, waiting on the retry schedule after each passing
-// failure, which a call asking meanwhile is answered with.
+// Runs tries until one answers, is refused or the bounded retry schedule runs out, waiting on the
+// schedule after each passing failure, which a call asking meanwhile is answered with; past its
+// last try the next call or version read starts the schedule again.
 async fn run_fetch(attempt: AgentSdkAttempt, state: watch::Sender<AgentSdkFetchState>) {
-    let mut failed_tries = 0;
+    let mut waits = RETRY_WAITS.iter();
     loop {
         let failure = match attempt.fetch().await {
             Ok(module) => {
@@ -368,17 +391,28 @@ async fn run_fetch(attempt: AgentSdkAttempt, state: watch::Sender<AgentSdkFetchS
                 claude_code_version = %attempt.claude_code_version,
                 "the Agent SDK's fetch was refused"
             );
-            state.send_replace(AgentSdkFetchState::Failed(Arc::new(failure)));
+            state.send_replace(AgentSdkFetchState::Refused {
+                failure: Arc::new(failure),
+                at: Instant::now(),
+            });
             return;
         }
+        let Some(wait) = waits.next() else {
+            tracing::warn!(
+                error = &failure as &(dyn Error + 'static),
+                claude_code_version = %attempt.claude_code_version,
+                "the Agent SDK's fetch failed on every try; the next call tries again"
+            );
+            state.send_replace(AgentSdkFetchState::Stopped(Arc::new(failure)));
+            return;
+        };
         tracing::warn!(
             error = &failure as &(dyn Error + 'static),
             claude_code_version = %attempt.claude_code_version,
             "the Agent SDK's fetch failed and will be tried again"
         );
         state.send_replace(AgentSdkFetchState::Retrying(Arc::new(failure)));
-        tokio::time::sleep(retry_wait(failed_tries)).await;
-        failed_tries += 1;
+        tokio::time::sleep(*wait).await;
         state.send_replace(AgentSdkFetchState::Fetching);
     }
 }
@@ -386,21 +420,31 @@ async fn run_fetch(attempt: AgentSdkAttempt, state: watch::Sender<AgentSdkFetchS
 impl AgentSdkAttempt {
     // One try: what a stopped try left goes, a file already in place answers with no request,
     // and otherwise the paired release's tarball is downloaded, checked and its file unpacked and
-    // named; then every version folder no call has asked for goes.
+    // named; the file is held, then every version folder neither asked for nor held goes.
     async fn fetch(&self) -> Result<AgentSdkModule, AgentSdkFetchError> {
         let folder = self.sdk_folder.join(self.claude_code_version.to_string());
-        let sdk_file = folder.join(SDK_FILE_NAME);
         remove_temporary_files(&folder)
             .await
             .map_err(AgentSdkFetchError::Folder)?;
-        if !tokio::fs::try_exists(&sdk_file)
-            .await
-            .map_err(AgentSdkFetchError::Folder)?
-        {
-            self.download(&folder, &sdk_file).await?;
-        }
+        let module = if let Some(module) = self.hold(&folder).await? {
+            module
+        } else {
+            self.download(&folder, &folder.join(SDK_FILE_NAME)).await?;
+            // Gone again only where a sweep took a version superseded meanwhile.
+            self.hold(&folder)
+                .await?
+                .ok_or_else(|| AgentSdkFetchError::Folder(io::ErrorKind::NotFound.into()))?
+        };
         self.remove_unasked_versions().await?;
-        Ok(AgentSdkModule { folder })
+        Ok(module)
+    }
+
+    // The file in `folder`, held, where it is there.
+    async fn hold(&self, folder: &Path) -> Result<Option<AgentSdkModule>, AgentSdkFetchError> {
+        self.holds
+            .hold(folder)
+            .await
+            .map_err(AgentSdkFetchError::Folder)
     }
 
     // Reads the record, downloads the paired release's tarball into `folder` and names its
@@ -481,133 +525,24 @@ impl AgentSdkAttempt {
         built.await.cloned()
     }
 
-    // Removes every version folder whose version no call has asked for since the daemon started,
-    // holding the table so a version asked meanwhile is either kept or fetched again after.
+    // Removes every version folder whose version is not in the table and that no call holds. The
+    // table is let go once its keys are read, so no fetch's start waits out the removals; a
+    // version asked meanwhile is held before its fetch answers, so it is kept or fetched again.
     async fn remove_unasked_versions(&self) -> Result<(), AgentSdkFetchError> {
         let Some(fetches) = self.fetches.upgrade() else {
             return Ok(());
         };
-        let fetches = fetches.lock().await;
-        let asked: Vec<String> = fetches.keys().map(Version::to_string).collect();
-        let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
-        remove_other_versions(&self.sdk_folder, &asked)
+        let asked: Vec<String> = fetches
+            .lock()
+            .await
+            .keys()
+            .map(Version::to_string)
+            .collect();
+        self.holds
+            .remove_unheld(&self.sdk_folder, &asked)
             .await
             .map_err(AgentSdkFetchError::Folder)
     }
-}
-
-// The release whose `claudeCodeVersion` is `claude_code_version`, the highest SDK version among
-// several, with its tarball's address, which must have `record_url`'s origin, and its SHA-512.
-fn choose_release(
-    record: &[u8],
-    claude_code_version: &Version,
-    record_url: &Url,
-) -> Result<AgentSdkRelease, AgentSdkFetchError> {
-    let record: PackageRecord =
-        serde_json::from_slice(record).map_err(AgentSdkFetchError::RecordParse)?;
-    let paired = record
-        .versions
-        .into_iter()
-        .filter_map(|(sdk_version, release)| {
-            let named = Version::parse(release.claude_code_version.as_ref()?.as_str()?).ok()?;
-            let sdk_version = Version::parse(&sdk_version).ok()?;
-            (named == *claude_code_version).then_some((sdk_version, release.dist))
-        })
-        .max_by(|(left, _), (right, _)| left.cmp(right));
-    let Some((_sdk_version, dist)) = paired else {
-        return Err(AgentSdkFetchError::NoPairedRelease {
-            claude_code_version: claude_code_version.clone(),
-        });
-    };
-    let dist = dist.ok_or(AgentSdkFetchError::Integrity)?;
-    let dist: ReleaseDist =
-        serde_json::from_str(dist.get()).map_err(AgentSdkFetchError::RecordParse)?;
-    let digest = dist
-        .integrity
-        .as_deref()
-        .and_then(sha512_digest)
-        .ok_or(AgentSdkFetchError::Integrity)?;
-    let tarball_url = Url::parse(&dist.tarball)
-        .ok()
-        .filter(|tarball_url| tarball_url.origin() == record_url.origin())
-        .ok_or(AgentSdkFetchError::ForeignTarball)?;
-    Ok(AgentSdkRelease {
-        tarball_url,
-        digest,
-    })
-}
-
-// The SHA-512 of a Subresource Integrity string: its first `sha512-` member, anything after a
-// `?` dropped, decoded to exactly 64 bytes.
-fn sha512_digest(integrity: &str) -> Option<[u8; 64]> {
-    let member = integrity
-        .split_whitespace()
-        .find_map(|member| member.strip_prefix(SHA512_MEMBER_PREFIX))?;
-    let encoded = member
-        .split_once('?')
-        .map_or(member, |(encoded, _)| encoded);
-    STANDARD.decode(encoded).ok()?.try_into().ok()
-}
-
-// Writes the checked `tarball`'s one regular `package/sdk.mjs` to a new file at `unpacked`, made
-// readable by its owner alone. Every entry is read, the tar held to its cap, and the file is
-// written only once the whole tarball has passed, so a refusal leaves nothing behind. Reads and
-// writes files, so it runs off the async workers.
-fn take_sdk_file(tarball: &Path, unpacked: &Path) -> Result<(), AgentSdkFetchError> {
-    let tarball = File::open(tarball).map_err(AgentSdkFetchError::Folder)?;
-    let mut archive = tar::Archive::new(GzDecoder::new(tarball).take(TAR_SIZE_CAP));
-    let read = read_sdk_entry(&mut archive);
-    // A stream that reached the cap is refused however its read ended, and a cap that falls on an
-    // entry's boundary ends the entries as the archive's end would.
-    if archive.into_inner().limit() == 0 {
-        return Err(AgentSdkFetchError::ArchiveTooLarge);
-    }
-    let sdk_bytes = read?.ok_or(AgentSdkFetchError::MissingEntry)?;
-    let mut file = create_new_file(unpacked, 0o600).map_err(|error| {
-        AgentSdkFetchError::Unpack(CleanupFailures::new(error, Vec::new(), UNPACKING))
-    })?;
-    let written = file.write_all(&sdk_bytes).and_then(|()| file.sync_all());
-    // Closed before any removal, which Windows refuses for an open file.
-    drop(file);
-    written.map_err(|error| {
-        AgentSdkFetchError::Unpack(remove_file_after_failure(error, unpacked, UNPACKING))
-    })
-}
-
-// Reads every entry of `archive` and answers the bytes of its one regular `package/sdk.mjs` held
-// to its cap, or none when it has no such entry.
-fn read_sdk_entry(
-    archive: &mut tar::Archive<impl io::Read>,
-) -> Result<Option<Vec<u8>>, AgentSdkFetchError> {
-    let mut sdk_bytes = None;
-    for entry in archive.entries().map_err(AgentSdkFetchError::Archive)? {
-        let mut entry = entry.map_err(AgentSdkFetchError::Archive)?;
-        if entry.path_bytes().as_ref() != SDK_ENTRY_PATH {
-            continue;
-        }
-        if sdk_bytes.is_some() {
-            return Err(AgentSdkFetchError::EntryRefused("it is there twice"));
-        }
-        if !entry.header().entry_type().is_file() {
-            return Err(AgentSdkFetchError::EntryRefused("it is not a regular file"));
-        }
-        let size = entry.size();
-        if size > SDK_FILE_SIZE_CAP {
-            return Err(AgentSdkFetchError::EntryRefused("it is past 8 MiB"));
-        }
-        let mut bytes = Vec::new();
-        entry
-            .read_to_end(&mut bytes)
-            .map_err(AgentSdkFetchError::Archive)?;
-        // A stream cut inside the entry reads short, with no error.
-        if bytes.len() as u64 != size {
-            return Err(AgentSdkFetchError::EntryRefused(
-                "it ends short of its size",
-            ));
-        }
-        sdk_bytes = Some(bytes);
-    }
-    Ok(sdk_bytes)
 }
 
 #[cfg(test)]

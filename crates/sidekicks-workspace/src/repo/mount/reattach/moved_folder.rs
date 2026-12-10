@@ -102,7 +102,11 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         };
         if !self
             .resolver
-            .holds_commit(&resolution.canonical_root, &root_commit)
+            .holds_commit(
+                mount.place.as_ref(),
+                &resolution.canonical_root,
+                &root_commit,
+            )
             .await?
         {
             return Err(RepoRefusal::RepositoryDiffers { repo_mount_id }.into());

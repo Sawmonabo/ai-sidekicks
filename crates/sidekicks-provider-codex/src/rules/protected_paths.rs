@@ -1,30 +1,30 @@
 //! The paths Codex's permission profiles deny on this machine, read from Codex's own merged
 //! settings: `config/read` on each home's service, for the home and for each attached project as
-//! the working folder, so Codex's merge, layer order and per-home trust decide. The profile the
-//! enabled layers select is followed through each profile it `extends`, and each deny is named by
-//! the layer Codex's `origins` give for it.
+//! the working folder, so Codex's merge, layer order and per-home trust decide. The profile Codex
+//! reports active on a throwaway conversation for the same folder is followed through each profile
+//! it `extends`, and each deny is named by the layer Codex's `origins` give for it.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the provider settings page's protected paths, which the Codex driver serves"
-    )
+#![expect(
+    dead_code,
+    reason = "the provider settings page's protected paths, which the Codex driver serves"
 )]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_contracts::provider::settings::rules::ProviderProtectedPath;
 use sidekicks_platforms::PathRules;
 
-use super::listing::{
-    CodexRuleListingSources, CodexRuleProject, HomeReplies, listable_path, listable_text, read_home,
-};
+use super::listing::{CodexRuleListingSources, CodexRuleProject, listable_path, listable_text};
 use super::{CodexRulesError, ListingSource};
-use crate::config_read::permission_profiles::{CodexPermissionConfig, resolve_selected_denies};
-use crate::config_read::{CodexConfigLayerSource, CodexConfigRead, unreadable_config_reply};
+use crate::config_read::permission_profiles::{
+    CodexFolderPermissions, read_codex_folder_permissions, resolve_active_denies,
+};
+use crate::config_read::{CodexConfigLayerSource, unreadable_config_reply};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
+use crate::service::supervisor::CodexService;
+use crate::session::errors::CodexError;
 
 // Where one deny is set: a layer's file, or an administrator's settings of `kind` in no file.
 #[derive(PartialEq, Eq)]
@@ -40,14 +40,20 @@ struct DenyEntry {
     source: DenySource,
 }
 
-/// The paths Codex's permission profiles deny, read through `config/read` on each home's service,
-/// each account's home and then the person's own Codex folder, one home at a time: the denies the
-/// home's own settings set, read for no folder, are the home's rows, `Global` where a file sets
-/// them and `Managed` where an administrator's settings in no file do, and the denies a project's
-/// read brings in beyond those are that project's rows. A row repeating across homes is listed
-/// once. Fails with `ConfigRead` where a read fails, Codex's refusal of a profile among them,
-/// `UnnamedSource` where a deny's layer is of a kind the list cannot name, and `Unlistable` where
-/// a pattern or path does not fit the list.
+// One home's replies: its own settings for no folder, then each attached project's, in order.
+struct HomeReplies {
+    home: CodexFolderPermissions,
+    projects: Vec<CodexFolderPermissions>,
+}
+
+/// The paths Codex's permission profiles deny, read through `config/read` and a throwaway
+/// conversation's start on each home's service, each account's home and then the person's own
+/// Codex folder, one home at a time: the denies the home's own settings set, read for no folder,
+/// are the home's rows, `Global` where a file sets them and `Managed` where an administrator's
+/// settings in no file do, and the denies a project's read brings in beyond those are that
+/// project's rows. A row repeating across homes is listed once. Fails with `ConfigRead` where a
+/// read fails, Codex's refusal of a profile among them, `UnnamedSource` where a deny's layer is
+/// of a kind the list cannot name, and `Unlistable` where a pattern or path does not fit the list.
 pub(crate) async fn read_codex_protected_paths(
     registry: &CodexServiceRegistry,
     sources: &CodexRuleListingSources<'_>,
@@ -56,27 +62,45 @@ pub(crate) async fn read_codex_protected_paths(
     for home in sources.account_homes {
         let replies = registry
             .read_on_account_home(&home.account_id, |service| {
-                read_home::<CodexPermissionConfig>(service, sources.projects)
+                read_home(service, sources.projects)
             })
             .await?;
         list_home_rows(&mut rows, sources, &replies)?;
     }
     let replies = registry
-        .read_on_personal_folder(PersonalFolderRead::Config, |service| {
-            read_home::<CodexPermissionConfig>(service, sources.projects)
+        .read_on_personal_folder(PersonalFolderRead::Probe, |service| {
+            read_home(service, sources.projects)
         })
         .await?;
     list_home_rows(&mut rows, sources, &replies)?;
     Ok(rows)
 }
 
-// Adds the rows `replies` give: each deny the home's own settings set, from its reply for no folder,
-// as the home's row, and each deny a project's reply brings in beyond those as that project's row,
-// each row once.
+// Codex's settings on `service`'s home for no folder, then with each project's folder as the
+// working folder. Fails as a read or a conversation's start fails.
+async fn read_home(
+    service: Arc<CodexService>,
+    projects: &[CodexRuleProject],
+) -> Result<HomeReplies, CodexError> {
+    let home = read_codex_folder_permissions(&service, None).await?;
+    let mut project_replies = Vec::with_capacity(projects.len());
+    for project in projects {
+        let folder = Some(project.project_folder.as_path());
+        project_replies.push(read_codex_folder_permissions(&service, folder).await?);
+    }
+    Ok(HomeReplies {
+        home,
+        projects: project_replies,
+    })
+}
+
+// Adds the rows `replies` give: each deny the home's own settings set, from its reply for no
+// folder, as the home's row, and each deny a project's reply brings in beyond those as that
+// project's row, each row once.
 fn list_home_rows(
     rows: &mut Vec<ProviderProtectedPath>,
     sources: &CodexRuleListingSources<'_>,
-    replies: &HomeReplies<CodexPermissionConfig>,
+    replies: &HomeReplies,
 ) -> Result<(), CodexRulesError> {
     let home_denies = read_denies(&replies.home, sources.path_rules)?;
     for deny in &home_denies {
@@ -92,15 +116,15 @@ fn list_home_rows(
     Ok(())
 }
 
-// The denies in force in `reply`, each named by the layer its origin gives; none where its enabled
-// layers leave the profiles unselected. Fails as an unreadable reply where it lists no layers or a
-// deny has no origin.
+// The denies in force in `folder`'s settings, each named by the layer its origin gives; none where
+// Codex reports no profile active. Fails as an unreadable reply where a deny has no origin.
 fn read_denies(
-    reply: &CodexConfigRead<CodexPermissionConfig>,
+    folder: &CodexFolderPermissions,
     path_rules: PathRules,
 ) -> Result<Vec<DenyEntry>, CodexRulesError> {
+    let reply = &folder.reply;
     let mut denies = Vec::new();
-    for entry in resolve_selected_denies(reply)? {
+    for entry in resolve_active_denies(folder)? {
         let origin = reply
             .origins
             .get(&entry.origin_key())

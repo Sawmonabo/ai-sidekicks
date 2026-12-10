@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::test_registry::{new_message_id, new_run_id};
 
@@ -108,7 +109,7 @@ async fn a_steer_whose_answer_never_came_keeps_its_place_among_the_turns_steers(
     let refused: Vec<(QueueItemId, Option<String>)> = steers
         .refused
         .into_iter()
-        .map(|(message_id, words)| (message_id, words.map(|words| words.as_str().to_owned())))
+        .map(|(message_id, words)| (message_id, words.map(FreeFormText::into_string)))
         .collect();
     assert_eq!(refused, [(blocked, Some("keys stay home".to_owned()))]);
     let blocked_steered_words: Vec<Option<String>> = steers

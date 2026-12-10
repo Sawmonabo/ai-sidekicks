@@ -30,6 +30,7 @@ use crate::mcp::config::plugins::CodexPluginServer;
 use crate::mcp::config::{CodexMcpConfigReading, CodexMcpRoot};
 use crate::mcp::requirements::server_name_at;
 use crate::mcp::status_list::list_codex_mcp_server_statuses;
+use crate::service::command_line::compose_own_thread_unload;
 use crate::service::supervisor::CodexService;
 use crate::session::detached_conversation::{CodexDetachedFrame, CodexDetachedFrames};
 use crate::session::errors::CodexError;
@@ -264,7 +265,7 @@ pub(crate) async fn probe_codex_mcp_servers(
     for site in sites {
         let (events, frames) = CodexDetachedFrames::new();
         let connection = service.open_detached_connection(events).await?;
-        readings.extend(probe_site(connection, frames, site).await?);
+        readings.extend(probe_site(service, connection, frames, site).await?);
     }
     Ok(readings)
 }
@@ -351,13 +352,16 @@ fn find_probe_place(
     found
 }
 
-// Starts `site`'s conversation over `connection`, waits for its servers to start, reads each, and
-// drops the connection, which unloads the conversation. Fails as a request fails.
+// Starts `site`'s conversation over `connection` to `service`, marked the driver's own there so its
+// frames reach no session, waits for its servers to start, reads each, and drops the connection,
+// which unloads the conversation at once. Fails as a request fails.
 async fn probe_site(
+    service: &CodexService,
     connection: CodexAppServerConnection,
     mut frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
     site: &CodexMcpProbeSite,
 ) -> Result<Vec<McpProbeReading>, CodexError> {
+    let claim = service.begin_thread_claim();
     let reply = connection
         .request(
             THREAD_START_METHOD,
@@ -372,6 +376,7 @@ async fn probe_site(
         )
         .await?;
     let thread_id = read_thread(&reply, THREAD_START_METHOD)?.id;
+    claim.mark_own(thread_id.clone());
     let mut started = wait_for_startups(&mut frames, &thread_id, site).await;
     let mut readings = Vec::with_capacity(site.servers.len());
     for server in &site.servers {
@@ -383,8 +388,9 @@ async fn probe_site(
 
 // The conversation's config: every server it does not read switched off, each it reads switched
 // on by name or sent whole, an entry the requirements refuse never sent, and every plugin of the
-// person's own switched off, by its key and by the default the rest take. One object under each
-// table, since a name may hold a dot.
+// person's own switched off, by its key and by the default the rest take, and the conversation
+// unloaded as soon as its connection drops. One object under each table, since a name may hold a
+// dot.
 fn compose_probe_overrides(site: &CodexMcpProbeSite) -> Map<String, Value> {
     let mut servers: Map<String, Value> = site
         .switched_off_names
@@ -412,6 +418,7 @@ fn compose_probe_overrides(site: &CodexMcpProbeSite) -> Map<String, Value> {
     Map::from_iter([
         (MCP_SERVERS_KEY.to_owned(), Value::Object(servers)),
         (PLUGINS_KEY.to_owned(), Value::Object(plugins)),
+        compose_own_thread_unload(),
     ])
 }
 

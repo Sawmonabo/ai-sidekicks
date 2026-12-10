@@ -10,11 +10,9 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::capability::probe::{CapabilityProbeExchange, read_provider_capabilities};
 use sidekicks_provider::driver::capabilities::{DriverCapabilityFlag, DriverCapabilityFlags};
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::GetCapabilitiesResult;
-use sidekicks_provider::driver::error_causes::{
-    ModelCatalogUnreadable, UNSPECIFIED_PROVIDER_FAILURE_DETAIL,
-};
+use sidekicks_provider::driver::error_causes::ModelCatalogUnreadable;
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 
@@ -255,12 +253,11 @@ fn catalog_text(text: Option<String>) -> Option<CatalogText> {
         .and_then(|text| CatalogText::new(text).ok())
 }
 
-// The whole catalog's fault, naming the row in `detail`, which is bounded since a model id is
-// the provider's own text.
+// The whole catalog's fault, naming the row in `detail`.
 fn catalog_unreadable(detail: &str) -> DriverError {
     DriverError::from(ModelCatalogUnreadable {
         provider: DESCRIPTOR.provider_id(),
         reply_name: CLAUDE_CATALOG_REPLY_NAME,
-        detail: bound_failure_detail(detail, UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone()),
+        detail: detail.to_owned(),
     })
 }

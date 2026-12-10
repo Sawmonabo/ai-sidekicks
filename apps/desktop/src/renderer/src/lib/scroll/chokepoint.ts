@@ -7,8 +7,8 @@
 // skipped, and one that rounding would undo only once the display is known to round offsets; a
 // write the frame repeats reads where the box stands from the last sample, so it reads nothing.
 
-import { type Clock } from "#renderer/lib/clock.js";
-import { prefersReducedMotion } from "#renderer/lib/reduced-motion.js";
+import { type Clock } from "../clock.js";
+import { prefersReducedMotion } from "../reduced-motion.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { OverflowMeasurementBatch } from "./overflow-measurement-batch.js";
 import { type ScrollGeometry, type GeometryChangeCause } from "./geometry/sample.js";

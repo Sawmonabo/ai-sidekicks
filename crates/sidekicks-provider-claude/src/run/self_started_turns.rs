@@ -1,15 +1,20 @@
-//! A turn Claude Code starts by itself, with a message a turn ended without taking, when a
-//! background command it ran ends or when a job it keeps comes due: no run holds the session's turn
-//! when its `system/init` arrives, so the session's own run opens for it, awaited on the session's
-//! task so no later arrival reaches the run engine before the run exists. The turn is held for that
-//! opening from its `system/init`, so a start of the daemon's waits for the run to hold it, then
+//! A turn Claude Code starts by itself, with a message a turn ended without taking or one written
+//! for the session's next turn, when a background command it ran ends or when a job it keeps comes
+//! due: no run holds the session's turn when it starts, so the session's own run opens for it,
+//! awaited on the session's task so no later arrival reaches the run engine before the run exists,
+//! and a message written for the next turn is reported taken under that run. The turn starts at
+//! the `command_lifecycle` `started` of a command the daemon did not write or wrote for the next
+//! turn, which a due job sends before its turn's `system/init`, or at that `system/init`; it is
+//! held for the opening from there, so a start of the daemon's waits for the run to hold it, then
 //! gives way to it, what it opens with going to that run. A command waiting for its own turn keeps
 //! its hold under that run, and the command's own turn opens no run. A paused lead run takes the
 //! turn itself, since its pause stops that turn again. A turn whose run cannot open, as one Claude
 //! Code starts while a lead run of the session waits on the person, is interrupted, so no turn
 //! runs with no run; a run of the daemon's that has not reached Claude Code gives way to the turn
-//! instead, so it is never the reason for the interrupt.
+//! instead, so it is never the reason for the interrupt. A turn is interrupted once: its later
+//! starting frames, as its `system/init` after a command's `started`, try no open until it ends.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -25,6 +30,8 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
 use crate::delivery::stream::ClaudeSessionStream;
+use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
+use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::intervention::send_claude_interrupt;
 use crate::run::routes::{ClaudeRunRoutes, ClaudeTurnOpener};
@@ -33,6 +40,9 @@ use crate::session::state::LiveClaudeSession;
 
 // The frame that starts each turn.
 const CLAUDE_TURN_START_FRAME_KIND: &str = "system/init";
+
+// The frame that says Claude Code started a command, before that command's turn starts.
+const CLAUDE_COMMAND_LIFECYCLE_FRAME_KIND: &str = "command_lifecycle";
 
 #[derive(Default, Deserialize)]
 struct TurnStartFrame {
@@ -51,16 +61,19 @@ pub(crate) struct ClaudeSelfStartedTurns {
 }
 
 impl ClaudeSelfStartedTurns {
-    /// Reads one frame on the session's task: a turn's `system/init` that no run held the
-    /// session's turn for, as it was read and now (a helper's aside), and that `stream` does not
-    /// read as opening the session's own `/compact`'s turn, gets its run before the frame goes on,
-    /// over the hold of a command waiting for its own turn, the turn held for it while that run
-    /// opens; only a fork's predecessor whose hold on the turn the fork already let go takes no
-    /// turn, and a run of the daemon's that took the turn first takes its frames. An open that ends
-    /// or is dropped with its run not holding the turn lets that hold go, to the command waiting
-    /// under it. A run that cannot open, as while a lead run of the session waits on the person,
-    /// is recorded, and the turn interrupted unless a run started meanwhile holds it or the process
-    /// is not the session's live one, the interrupt's failure recorded too.
+    /// Reads one frame on the session's task: the first frame of a turn that no run held the
+    /// session's turn for, as it was read and now, gets its run before the frame goes on: the
+    /// `started` of a command the daemon did not write or wrote for the next turn, or a
+    /// `system/init` that is no helper's aside and that `stream` does not read as opening the
+    /// session's own `/compact`'s turn, over the hold of a command waiting for its own turn, the
+    /// turn held for it while that run opens; only a fork's predecessor whose hold on the turn the
+    /// fork already let go takes no turn, and a run of the daemon's that took the turn first takes
+    /// its frames. An open that ends or is dropped with its run not holding the turn lets that hold
+    /// go, to the command waiting under it. A run that cannot open, as while a lead run of the
+    /// session waits on the person, is recorded, and the turn interrupted unless a run started
+    /// meanwhile holds it or the process is not the session's live one, the interrupt's failure
+    /// recorded too; a turn so interrupted opens nothing more until its `result` or its command's
+    /// end.
     pub(crate) async fn open_for_frame(
         &self,
         live: &Arc<LiveClaudeSession>,
@@ -71,18 +84,18 @@ impl ClaudeSelfStartedTurns {
     ) {
         let session_id = live.session_id;
         let routes = &self.start.routes;
-        if frame_kind != CLAUDE_TURN_START_FRAME_KIND
+        if is_claude_result_frame_kind(frame_kind) {
+            live.is_self_started_turn_interrupted
+                .store(false, Ordering::Relaxed);
+            return;
+        }
+        if !self.is_turn_start(live, stream, frame_kind, text)
+            || live
+                .is_self_started_turn_interrupted
+                .load(Ordering::Relaxed)
             || self.start.slots.is_released_predecessor(live)
             || is_run_held_at_read
             || routes.is_turn_held_by_run(session_id)
-        {
-            return;
-        }
-        let frame = serde_json::from_str::<TurnStartFrame>(text).unwrap_or_default();
-        if frame
-            .parent_tool_use_id
-            .is_some_and(|parent| !parent.is_empty())
-            || stream.is_compaction_command_init(text)
         {
             return;
         }
@@ -109,12 +122,11 @@ impl ClaudeSelfStartedTurns {
         let Err(error) = started else {
             return;
         };
-        let cause = describe_error(&error);
         report(
             live,
-            CLAUDE_TURN_START_FRAME_KIND,
+            frame_kind,
             "no run could open for it",
-            &cause,
+            &describe_error(&error),
         );
         // A run that started meanwhile holds the turn and takes its frames; a command's hold alone
         // leaves the turn running with no run, so it is interrupted. A process that is not the
@@ -122,14 +134,62 @@ impl ClaudeSelfStartedTurns {
         if routes.is_turn_held_by_run(session_id) || !self.start.is_live(live) {
             return;
         }
-        if let Err(error) = send_claude_interrupt(live, false).await {
-            let cause = describe_error(&error);
-            report(
+        match send_claude_interrupt(live, false).await {
+            Ok(_) => live
+                .is_self_started_turn_interrupted
+                .store(true, Ordering::Relaxed),
+            Err(error) => report(
                 live,
-                CLAUDE_TURN_START_FRAME_KIND,
+                frame_kind,
                 "its interrupt failed",
-                &cause,
-            );
+                &describe_error(&error),
+            ),
+        }
+    }
+
+    // Whether a lead frame starts a turn of Claude Code's: a command's `started` the daemon wrote
+    // no message for, or one written for the next turn, or a `system/init` that is no helper's
+    // aside and that `stream` does not read as opening the session's own `/compact`'s turn. A
+    // review's `started` is noted as the opening of the turn it starts, whatever run takes it, and
+    // a command's end clears the mark of a turn interrupted for want of a run.
+    fn is_turn_start(
+        &self,
+        live: &LiveClaudeSession,
+        stream: &ClaudeSessionStream,
+        frame_kind: &str,
+        text: &str,
+    ) -> bool {
+        match frame_kind {
+            CLAUDE_COMMAND_LIFECYCLE_FRAME_KIND => {
+                let members = serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default();
+                match read_claude_command_lifecycle(&members) {
+                    Some(ClaudeCommandLifecycle::Started { command_uuid }) => {
+                        let session_id = live.session_id;
+                        let mut prompts = lock(&self.start.prompts);
+                        // Whichever run takes the turn starting now, a review opens it.
+                        prompts.note_review_turn_start(session_id, command_uuid);
+                        !prompts.was_written(session_id, command_uuid)
+                            || prompts.opens_turn_of_its_own(command_uuid)
+                    }
+                    Some(
+                        ClaudeCommandLifecycle::Completed { .. }
+                        | ClaudeCommandLifecycle::Dropped { .. },
+                    ) => {
+                        live.is_self_started_turn_interrupted
+                            .store(false, Ordering::Relaxed);
+                        false
+                    }
+                    None => false,
+                }
+            }
+            CLAUDE_TURN_START_FRAME_KIND => {
+                let frame = serde_json::from_str::<TurnStartFrame>(text).unwrap_or_default();
+                frame
+                    .parent_tool_use_id
+                    .is_none_or(|parent| parent.is_empty())
+                    && !stream.is_compaction_command_init(text)
+            }
+            _ => false,
         }
     }
 }

@@ -12,7 +12,7 @@
 
 import type { VirtualItem } from "@tanstack/virtual-core";
 
-import { type ScrollController } from "#renderer/lib/scroll/chokepoint.js";
+import { type ScrollController } from "./chokepoint.js";
 
 /** What a hold reads of a window's whole layout: a virtualizer's own members. */
 export interface ReaderPlaceLayout {

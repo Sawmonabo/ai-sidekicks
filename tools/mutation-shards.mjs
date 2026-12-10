@@ -12,9 +12,9 @@
 //   merge - folds each shard's results for the files it mutated over the package's saved ones, so
 //           the next run of any shard layout reuses every result.
 //
-// `MUTATION_SHARDS` is a JSON object of shard counts per crate, whose package is its `js/` folder. A
-// CLI `--mutate` replaces the config's `mutate` list, so the plan applies that list's patterns and
-// exclusions itself.
+// `MUTATION_SHARDS` is a JSON object of shard counts per crate, whose package is its `js/` folder.
+// A CLI `--mutate` replaces the config's `mutate` list, so the plan applies that list's patterns
+// and exclusions itself.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";

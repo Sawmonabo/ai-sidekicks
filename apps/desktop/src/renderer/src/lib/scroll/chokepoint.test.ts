@@ -5,7 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AnimationFrameScheduler } from "#renderer/features/transcript/animation-frame-scheduler.js";
-import { ManualClock } from "#renderer/lib/clock.js";
+import { ManualClock } from "../clock.js";
 import { MOTION_DURATIONS_MS, settleEasingAt } from "#renderer/styles/motion.js";
 import {
   createCountingScrollContainer,

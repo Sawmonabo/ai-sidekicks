@@ -3,6 +3,7 @@
 //! `<name>@inline` source. The answer counts the plugins that failed to load but gives no words
 //! for them.
 
+use std::error::Error;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -17,7 +18,7 @@ use crate::mcp::config::ClaudePluginRoot;
 const INLINE_PLUGIN_SOURCE: &str = "@inline";
 
 /// The plugins one `reload_plugins` answer lists as loaded, in its order.
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 pub(super) struct PluginLoadReport {
     #[serde(default, deserialize_with = "read_lenient")]
     plugins: Option<LenientList<LoadedPlugin>>,
@@ -35,15 +36,29 @@ struct LoadedPlugin {
 lenient_object!(PluginLoadReport, LoadedPlugin);
 
 impl PluginLoadReport {
-    /// Reads a `reload_plugins` answer; an absent one, one that is no object, or one that lists
-    /// nothing, lists no plugin.
-    pub(super) fn read(reply: Option<&RawValue>) -> Self {
-        reply
-            .and_then(|reply| {
-                let mut deserializer = serde_json::Deserializer::from_str(reply.get());
-                <Self as Lenient>::read(&mut deserializer).ok().flatten()
-            })
-            .unwrap_or_default()
+    /// Reads a `reload_plugins` answer; `None`, with the reason logged, where it is absent, does
+    /// not parse, is no object or carries no `plugins` list, since then no plugin is known to have
+    /// loaded or failed.
+    pub(super) fn read(reply: Option<&RawValue>) -> Option<Self> {
+        let Some(reply) = reply else {
+            tracing::warn!("Claude Code's reload_plugins answer carried no response");
+            return None;
+        };
+        let mut deserializer = serde_json::Deserializer::from_str(reply.get());
+        match <Self as Lenient>::read(&mut deserializer) {
+            Ok(Some(report)) if report.plugins.is_some() => Some(report),
+            Ok(_) => {
+                tracing::warn!("Claude Code's reload_plugins answer listed no plugins");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "Claude Code's reload_plugins answer could not be read"
+                );
+                None
+            }
+        }
     }
 
     /// Whether Claude Code loaded `plugin`: a `plugins` row names its folder or the name it loads

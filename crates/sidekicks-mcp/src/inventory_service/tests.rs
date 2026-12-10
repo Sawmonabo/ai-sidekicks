@@ -289,6 +289,8 @@ fn reading_of(provider: &ProviderId, request: &McpServersReadRequest) -> Provide
         account_servers: Vec::new(),
         probe_readings,
         failed_roots: Vec::new(),
+        failed_accounts: Vec::new(),
+        refused_config_files: Vec::new(),
     }
 }
 

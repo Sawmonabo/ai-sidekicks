@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -22,9 +21,7 @@ use sidekicks_contracts::provider::account::sign_in::{
 };
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::web_address::HttpsAddress;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput, ProviderSignInObservation,
@@ -32,7 +29,6 @@ use sidekicks_provider::driver::contract::account::{
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
 
 use crate::account::login::CodexLoginAccountParams;
 use crate::account::{CodexAccountLegs, account_service_home};
@@ -41,7 +37,7 @@ use crate::app_server_protocol::{
     CancelLoginAccountParams,
 };
 use crate::auth_status::{
-    CODEX_AUTH_PROBE_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_mode,
+    CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_mode,
 };
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
@@ -49,21 +45,8 @@ use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::login_notices::{LoginNotice, LoginNotices};
 
-/// What Codex writes into a browser start's refusal when its callback port, and the fallback port
-/// beside it, are both held, as by the person's own `codex login` in a terminal.
-const CALLBACK_PORT_IN_USE: &str = "is already in use";
-
 /// The cancel's status for a login Codex no longer runs, as one that already ended.
 const LOGIN_NOT_FOUND_STATUS: &str = "notFound";
-
-/// How long Codex waits for the browser arm's callback before failing the login itself.
-const BROWSER_CEILING: Duration = Duration::from_mins(10);
-
-/// How long Codex waits for the device-code arm's code before failing the login itself.
-const DEVICE_CODE_CEILING: Duration = Duration::from_mins(15);
-
-/// How long past an arm's ceiling the sign-in waits for Codex's own end before canceling it.
-const BOUND_MARGIN: Duration = Duration::from_secs(60);
 
 /// The cancels held for the login, each answered before the next.
 const INPUT_CAPACITY: usize = 4;
@@ -140,12 +123,10 @@ struct CancelInput(oneshot::Sender<Result<SignInAttemptCancelStatus, CodexError>
 struct Login {
     connection: Arc<CodexAppServerConnection>,
     id: String,
-    started_at: Instant,
     notices: mpsc::Receiver<LoginNotice>,
     inputs: mpsc::Receiver<CancelInput>,
     end: oneshot::Sender<ProviderSignInEnd>,
     held: HeldServiceOnHome,
-    arm: ProviderSignInArm,
     finish: LoginFinish,
 }
 
@@ -157,11 +138,10 @@ struct LoginFinish {
     finished_sign_ins: Arc<FinishedSignInReads>,
 }
 
-// What a started login shows the person: its address, its device code and its bound.
+// What a started login shows the person: its address and its device code.
 struct ShownLogin {
     verification_uri: HttpsAddress<PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN>,
     user_code: Option<FreeFormText<PROVIDER_SIGN_IN_USER_CODE_MAX_LEN>>,
-    expires_at: Option<WireInstant>,
 }
 
 /// Starts Codex's own sign-in for `provider_account_id`'s `home` on a service held there until
@@ -191,7 +171,6 @@ pub(super) async fn start_codex_sign_in(
             return Err(error.into());
         }
     };
-    let started_at = Instant::now();
     let started = start_login(&connection, arm).await;
     let (login_id, shown) = match started {
         Ok(started) => started,
@@ -206,12 +185,10 @@ pub(super) async fn start_codex_sign_in(
     let login = Login {
         connection,
         id: login_id,
-        started_at,
         notices: received,
         inputs: received_inputs,
         end,
         held,
-        arm,
         finish: LoginFinish {
             provider_account_id,
             registry: Arc::clone(&legs.registry),
@@ -222,7 +199,8 @@ pub(super) async fn start_codex_sign_in(
     Ok(ProviderSignInHandle {
         verification_uri: shown.verification_uri,
         user_code: shown.user_code,
-        expires_at: shown.expires_at,
+        // Codex's reply names no bound: its own wait ends the login with its completion.
+        expires_at: None,
         is_browser_opened_by_provider: false,
         code_prompts: Box::pin(futures::stream::empty()),
         input: Box::new(CodexSignInInput { inputs }),
@@ -256,7 +234,7 @@ pub(super) fn observe_codex_sign_in(
 pub(super) async fn read_signed_in_mode(
     connection: &CodexAppServerConnection,
 ) -> Result<Option<(ProviderAuthMode, bool)>, DriverError> {
-    match read_codex_account(connection, CODEX_AUTH_PROBE_TIMEOUT).await? {
+    match read_codex_account(connection, CODEX_ACCOUNT_READ_TIMEOUT).await? {
         CodexAccountReading::SignedIn { kind, email, plan } => Ok(Some((
             read_codex_auth_mode(&kind),
             email.is_some() || plan.is_some(),
@@ -267,16 +245,13 @@ pub(super) async fn read_signed_in_mode(
 }
 
 impl Login {
-    // Waits for Codex's completion of this login, a cancel, the bound or the handle's drop; a
-    // finished login reads who signed in on its connection and keeps it. Then closes the
-    // connection and lets the service go, a transient one stopped once no other act holds it,
-    // before answering the end, so the callback port of the one browser sign-in the broker keeps
-    // per machine is free once the broker hears it and a sign-out or removal that follows a
-    // failed one finds no process of it in the home.
+    // Waits for Codex's completion of this login, a cancel or the handle's drop; Codex ends a login
+    // its own wait outlived with a completion of its own. A finished login reads who signed in on
+    // its connection and keeps it. Then closes the connection, asks the home's lasting service to
+    // read the new sign-in, and answers the end before it lets the service go, so no other act
+    // holding the service delays the end; a sign-out or removal that follows holds the home's
+    // service itself, whose stop it waits for.
     async fn run(mut self) {
-        let ceiling = login_ceiling(self.arm);
-        let bound = tokio::time::sleep(ceiling + BOUND_MARGIN);
-        tokio::pin!(bound);
         let mut is_input_open = true;
         let end = loop {
             // Codex's completion first, so a cancel racing it never reads a finished login as
@@ -295,8 +270,6 @@ impl Login {
                         }
                         break if completed.success {
                             ProviderSignInEnd::Finished
-                        } else if self.started_at.elapsed() >= ceiling {
-                            ProviderSignInEnd::Expired
                         } else {
                             // Codex's own words for why, which the person reads under the failure.
                             ProviderSignInEnd::Failed {
@@ -329,10 +302,6 @@ impl Login {
                     }
                     None => is_input_open = false,
                 },
-                () = &mut bound => {
-                    self.cancel_unasked().await;
-                    break ProviderSignInEnd::Expired;
-                }
                 // No one waits for the end: the login is canceled as a cancel cancels it.
                 () = self.end.closed() => {
                     self.cancel_unasked().await;
@@ -347,22 +316,20 @@ impl Login {
             finish,
             ..
         } = self;
-        if end == ProviderSignInEnd::Finished {
+        let is_finished = end == ProviderSignInEnd::Finished;
+        if is_finished {
             let observation = read_signed_in_account(&connection).await;
             lock(&finish.finished_sign_ins).insert(finish.provider_account_id, observation);
         }
         close(&connection).await;
-        let is_transient = held.is_transient();
-        let codex_home = held.service().home().codex_home.clone();
-        held.release().await;
         // The home's lasting service started beside the sign-in holds the sign-in it read at its
         // start, and Codex adopts another process's `auth.json` only for the account it holds, so
-        // it restarts in place to read the new one.
-        if end == ProviderSignInEnd::Finished
-            && is_transient
+        // it restarts in place to read the new one, asked before the end lets sessions onto it.
+        if is_finished
+            && held.is_transient()
             && let Some(lasting) = finish
                 .registry
-                .home_service(&codex_home)
+                .home_service(&held.service().home().codex_home)
                 .filter(|lasting| lasting.is_serving())
         {
             lasting
@@ -373,6 +340,7 @@ impl Login {
         if end_sender.send(end).is_err() {
             tracing::debug!("a Codex sign-in ended after its handle was dropped");
         }
+        held.release().await;
     }
 
     // Cancels the login where no one asked for it, logging a cancel that failed.
@@ -464,19 +432,10 @@ async fn start_login(
     }
 }
 
-// Codex's refusal of a start: its callback port held, the machine's one sign-in in use, answers
-// as such; any other, such as device code not turned on, answers `provider.unavailable` with
-// Codex's words as its failure detail, which the person reads under the failure.
+// Codex's refusal of a start, such as its callback port held or device code not turned on,
+// answers `provider.unavailable` with Codex's words as its failure detail, which the person reads
+// under the failure.
 fn read_start_refusal(error: CodexError) -> DriverError {
-    if let CodexError::ProviderRequest { message, .. } = &error
-        && message.contains(CALLBACK_PORT_IN_USE)
-    {
-        return DomainError::new(
-            "Another sign-in holds this machine's sign-in port",
-            RefusalCode::ProviderAccountSignInInFlight,
-        )
-        .into();
-    }
     error
         .refused_as(
             RefusalCode::ProviderUnavailable,
@@ -497,21 +456,10 @@ fn read_shown_login(
         .map(FreeFormText::<PROVIDER_SIGN_IN_USER_CODE_MAX_LEN>::new)
         .transpose()
         .map_err(|_unreadable| CodexAccountSignInError::UserCodeUnreadable)?;
-    // Codex's own device-code wait is the bound; the browser arm publishes none.
-    let expires_at = user_code
-        .as_ref()
-        .and_then(|_device_code| device_code_expiry());
     Ok(ShownLogin {
         verification_uri,
         user_code,
-        expires_at,
     })
-}
-
-// When the device-code arm started now reaches Codex's own wait.
-fn device_code_expiry() -> Option<WireInstant> {
-    let ceiling = jiff::SignedDuration::try_from(DEVICE_CODE_CEILING).ok()?;
-    WireInstant::from_timestamp(jiff::Timestamp::now().checked_add(ceiling).ok()?)
 }
 
 // Cancels login `login_id`, answering whether Codex still ran it; one it no longer runs has ended
@@ -539,14 +487,6 @@ async fn close(connection: &CodexAppServerConnection) {
             error = &error as &(dyn Error + 'static),
             "a Codex sign-in's connection did not close cleanly"
         );
-    }
-}
-
-// How long Codex waits on `arm` before failing the login itself.
-fn login_ceiling(arm: ProviderSignInArm) -> Duration {
-    match arm {
-        ProviderSignInArm::Browser => BROWSER_CEILING,
-        ProviderSignInArm::DeviceCode => DEVICE_CODE_CEILING,
     }
 }
 

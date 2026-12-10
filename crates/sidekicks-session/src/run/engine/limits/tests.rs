@@ -13,10 +13,12 @@ use sidekicks_store::events::log_service::test_fixture::open_log;
 use crate::questions::schema::schema_parts;
 use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::live::CutGuard;
-use crate::run::engine::test_fixture::{append, insert_run, stored_run_state, test_engine};
+use crate::run::engine::test_fixture::{
+    append, held_driver, insert_run, stored_run_state, test_engine,
+};
 use crate::run::engine::tests::{
-    DRIVER_HOLD, SETTLE_WAIT, continue_request, events, hand_limit_interrupter, held_driver,
-    hold_cut, step_stop, stored_events, token_limit, turn, turn_started_at,
+    DRIVER_HOLD, SETTLE_WAIT, continue_request, events, hand_limit_interrupter, hold_cut,
+    step_stop, stored_events, token_limit, turn, turn_started_at,
 };
 use crate::run::state_change::RunWriteCompanions;
 mod overlapping_stops;

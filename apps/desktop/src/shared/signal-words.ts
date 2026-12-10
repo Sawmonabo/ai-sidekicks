@@ -26,8 +26,17 @@ export function signalWords(signal: string): string {
  * (`Claude Code ended unexpectedly`, `killed by the system`), parted by a middle dot when drawn.
  */
 export function processEndWords(providerName: string, end: ProcessEnd): readonly [string, string] {
-  const happened = end.kind === "silence" ? "stopped answering" : "ended unexpectedly";
-  return [`${providerName} ${happened}`, processEndCause(end)];
+  const happened =
+    end.kind === "silence" ? `${providerName} stopped answering` : providerEndWords(providerName);
+  return [happened, processEndCause(end)];
+}
+
+/**
+ * A provider process's end that was not silence, by the provider's name alone (`Claude Code ended
+ * unexpectedly`), the words before the cause where one is known.
+ */
+export function providerEndWords(providerName: string): string {
+  return `${providerName} ended unexpectedly`;
 }
 
 /**

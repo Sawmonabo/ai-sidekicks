@@ -7,19 +7,18 @@ use std::io;
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::error::{
-    DriverError, bound_failure_detail, session_turn_in_flight_refusal,
+    DriverError, read_provider_words, session_turn_in_flight_refusal,
 };
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::error_causes::{
-    ProviderAxis, ProviderAxisInvalid, RequestUnanswered, UNSPECIFIED_PROVIDER_FAILURE_DETAIL,
+    ProviderAxis, ProviderAxisInvalid, ProviderFailureWords, RequestUnanswered,
     provider_failure_refusal,
 };
 use sidekicks_provider::driver::registry::provider_capability_refused;
@@ -109,12 +108,6 @@ pub(crate) enum ClaudeSessionError {
     /// Nothing of a write reached the process: its input refused the first byte.
     #[error("nothing could be written to the Claude Code process")]
     InputUnwritable(#[source] io::Error),
-    /// The account's sign-in is gone or refused.
-    #[error("{detail}")]
-    AuthenticationRequired {
-        /// What the provider reported, never a credential.
-        detail: String,
-    },
     /// A control request went out and no answer came, so the process may still act on it.
     #[error("the Claude Code process did not answer the {} request", .subtype.as_str())]
     Unanswered {
@@ -209,32 +202,23 @@ impl ClaudeSessionError {
         message: &str,
     ) -> Result<DomainError, Self> {
         match self {
-            Self::ControlRequestRefused { .. } => Ok(provider_failure_refusal(
-                &DESCRIPTOR.provider_id(),
-                message,
-                code,
-                self,
-            )),
+            Self::ControlRequestRefused {
+                ref provider_error, ..
+            } => {
+                let words = provider_error.clone();
+                Ok(provider_failure_refusal(
+                    &DESCRIPTOR.provider_id(),
+                    message,
+                    code,
+                    Some(&words),
+                    self,
+                ))
+            }
             error @ (Self::Unavailable { .. }
             | Self::InputUnwritable(_)
-            | Self::AuthenticationRequired { .. }
             | Self::Unanswered { .. }
             | Self::ModelNotOffered { .. }
             | Self::SessionAlreadyLive { .. }) => Err(error),
-        }
-    }
-
-    /// The recovery condition the failure leaves the session in: sign in again after a refused
-    /// sign-in, recover after anything else.
-    pub(crate) fn recovery_condition(&self) -> RecoveryCondition {
-        match self {
-            Self::AuthenticationRequired { .. } => RecoveryCondition::ReauthRequired,
-            Self::Unavailable { .. }
-            | Self::InputUnwritable(_)
-            | Self::Unanswered { .. }
-            | Self::ControlRequestRefused { .. }
-            | Self::ModelNotOffered { .. }
-            | Self::SessionAlreadyLive { .. } => RecoveryCondition::RecoveryNeeded,
         }
     }
 
@@ -257,14 +241,14 @@ impl ClaudeSessionError {
 impl From<ClaudeSessionError> for DriverError {
     /// A session's turn held by another turn answers the provider-neutral turn-in-flight refusal,
     /// which the run engine reads to give way; any other unavailable session and an unwritable
-    /// input answer `provider.unavailable` and a refused sign-in
-    /// `provider.account.notAuthenticated`, each with the failure's words bounded as
-    /// `providerFailureDetail`; a request with no answer is `Unanswered`, `provider.timeout` past
-    /// its deadline and `provider.unavailable` otherwise; a refused `cancel_async_message`,
-    /// `mcp_set_servers` or `rewind_conversation` means the build lacks it, answered
-    /// `provider.capability.unsupported` on the steer, tool-server or rollback flag with Claude
-    /// Code's words; a model refused at the start answers `agent.providerAxisInvalid` naming the
-    /// agent and the model; every other refusal and a held slot are internal failures.
+    /// input answer `provider.unavailable`, with no words of Claude Code's own; a request with no
+    /// answer is `Unanswered`, `provider.timeout` past its deadline and `provider.unavailable`
+    /// otherwise; a refused `cancel_async_message`, `mcp_set_servers` or `rewind_conversation`
+    /// means the build lacks it, answered `provider.capability.unsupported` on the steer,
+    /// tool-server or rollback flag with Claude Code's words; a model refused at the start answers
+    /// `agent.providerAxisInvalid` naming the agent and the model; every other refusal and a held
+    /// slot are internal failures, a refusal carrying Claude Code's words as
+    /// [`ProviderFailureWords`].
     fn from(error: ClaudeSessionError) -> Self {
         let provider = DESCRIPTOR.provider_id();
         match &error {
@@ -280,14 +264,7 @@ impl From<ClaudeSessionError> for DriverError {
                     &provider,
                     "The Claude Code process is unavailable",
                     RefusalCode::ProviderUnavailable,
-                    error,
-                ))
-            }
-            ClaudeSessionError::AuthenticationRequired { .. } => {
-                Self::from(provider_failure_refusal(
-                    &provider,
-                    "The account's Claude Code sign-in is gone or refused",
-                    RefusalCode::ProviderAccountNotAuthenticated,
+                    None,
                     error,
                 ))
             }
@@ -303,24 +280,24 @@ impl From<ClaudeSessionError> for DriverError {
                     ),
                 };
                 Self::from(RequestUnanswered {
-                    refusal: provider_failure_refusal(&provider, message, code, error),
+                    refusal: provider_failure_refusal(&provider, message, code, None, error),
                 })
             }
             ClaudeSessionError::ControlRequestRefused {
                 subtype,
                 provider_error,
-            } => match missing_capability(*subtype) {
-                Some(flag) => {
-                    let detail = bound_failure_detail(
-                        provider_error,
-                        UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-                    );
+            } => {
+                let words = provider_error.clone();
+                if let Some(flag) = missing_capability(*subtype) {
+                    let detail = read_provider_words(&words);
                     Self::from(
-                        provider_capability_refused(&provider, flag, &detail).with_source(error),
+                        provider_capability_refused(&provider, flag, detail.as_ref())
+                            .with_source(ProviderFailureWords::over(&words, error)),
                     )
+                } else {
+                    Self::Internal(ProviderFailureWords::over(&words, error))
                 }
-                None => Self::Internal(Box::new(error)),
-            },
+            }
             ClaudeSessionError::ModelNotOffered {
                 agent_id, model, ..
             } => Self::from(ProviderAxisInvalid {

@@ -104,13 +104,17 @@ async fn summarize_on_copy(
         Some(summary) if CopyTurn::is_completed(turn.as_ref()) => Ok(
             DriverHandoverBriefResult::summarized(summary, HandoverSummaryKind::Template),
         ),
-        Some(_) | None => Err(CodexError::Driver(DriverError::from(
-            provider_failure_refusal(
-                &DESCRIPTOR.provider_id(),
-                "Codex gave the hand-over summary no answer",
-                RefusalCode::ProviderUnavailable,
-                CopyTurnFailure::of(turn.and_then(|turn| turn.error).as_ref()),
-            ),
-        ))),
+        Some(_) | None => {
+            let failure = CopyTurnFailure::of(turn.and_then(|turn| turn.error).as_ref());
+            Err(CodexError::Driver(DriverError::from(
+                provider_failure_refusal(
+                    &DESCRIPTOR.provider_id(),
+                    "Codex gave the hand-over summary no answer",
+                    RefusalCode::ProviderUnavailable,
+                    failure.provider_words().as_deref(),
+                    failure,
+                ),
+            )))
+        }
     }
 }

@@ -48,7 +48,9 @@ use crate::git::worktree::kept_copy::{
     KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY, KeptCopyTools, RowWriteError,
 };
 use crate::git::worktree::naming::read_taken_branch_line;
-use crate::git::worktree::reads::{RECORD_LOCK_FILE_NAME, has_branch, read_record_named_by};
+use crate::git::worktree::reads::{
+    INITIALIZING_LOCK, RECORD_LOCK_FILE_NAME, has_branch, read_record_named_by,
+};
 use crate::git::worktree::stale_record::StaleRecordTools;
 
 pub(crate) mod branch;
@@ -59,9 +61,6 @@ pub(crate) mod undo;
 pub(crate) mod unmarked_names;
 
 const PUTTING_THE_WORKTREE_BACK: &str = "putting the worktree back";
-
-// What git writes in a lock it holds while it makes a record, its own line end included.
-const INITIALIZING_LOCK: &[u8] = b"initializing\n";
 
 /// The git runner and folder moves a put-back runs through, and what live trees and put-backs
 /// claim, which it never takes.

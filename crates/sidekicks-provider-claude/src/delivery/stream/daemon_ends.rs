@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
+use sidekicks_contracts::run::failure_cause::TooLongTurnCutFailure;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::SessionRestoreFailure;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome};
@@ -330,21 +330,21 @@ impl ClaudeSessionStream {
     }
 
     /// Has the session's task end `run_id`, whose turn did not fit the window, with the failure
-    /// kept for it, once Claude Code answered that turn's cut: `conversation_failure` says why the
+    /// kept for it, once Claude Code answered that turn's cut: `cut_failure` says why the
     /// conversation still holds the turn, `None` once the cut landed, and the messages the landed
     /// cut `removed` that Claude Code never reported taken are reported taken in the run's turn
     /// first. Answers once the task has done it, or at once where the task has ended.
     pub(crate) async fn end_too_long_run(
         &self,
         run_id: RunId,
-        conversation_failure: Option<SessionRestoreFailure>,
+        cut_failure: Option<TooLongTurnCutFailure>,
         removed: Vec<String>,
     ) {
         let (ended, is_ended) = oneshot::channel();
         let is_queued = self.arrivals().push(ClaudeSessionArrival::Deliver(
             ClaudeOwnDelivery::TooLongEnd {
                 run_id,
-                conversation_failure,
+                cut_failure,
                 removed,
                 ended,
             },
@@ -398,7 +398,7 @@ impl ClaudeSessionStream {
         drop(self.settle_on_task(run_id, ClaudeDaemonEndSettlement::Confirmed));
     }
 
-    /// A steer the run carried its turn over for was taken back or never written; settled on the
+    /// A message the run carried its turn over for was taken back or never written; settled on the
     /// session's task.
     pub(crate) fn release_carried_turn(&self, run_id: RunId) {
         self.arrivals().push(ClaudeSessionArrival::Deliver(
@@ -472,9 +472,7 @@ impl ClaudeDeliveryStream {
                 } else if settlement == ClaudeDaemonEndSettlement::Confirmed {
                     // The daemon's own end is written, and a turn end held for it is dropped
                     // undelivered, so the end is noted here.
-                    self.dependencies
-                        .routes
-                        .note_run_end_written(session.session_id);
+                    self.dependencies.routes.note_turn_freed(session.session_id);
                 }
                 // A caller that stopped waiting needs no answer.
                 settled.send(()).unwrap_or(());
@@ -484,11 +482,11 @@ impl ClaudeDeliveryStream {
             }
             ClaudeOwnDelivery::TooLongEnd {
                 run_id,
-                conversation_failure,
+                cut_failure,
                 removed,
                 ended,
             } => {
-                self.end_too_long_run(session, run_id, conversation_failure, removed)
+                self.end_too_long_run(session, run_id, cut_failure, removed)
                     .await;
                 // A caller that stopped waiting needs no answer.
                 ended.send(()).unwrap_or(());

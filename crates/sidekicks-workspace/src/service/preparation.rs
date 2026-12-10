@@ -12,27 +12,32 @@ use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 
-use super::{WorkspaceRow, WorkspaceService, WorkspaceServiceError, prelude};
+use super::{WorkspaceRow, WorkspaceService, WorkspaceServiceError, prelude, row_write_failure};
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
 use crate::event_emitter::EmitWorkspaceEventInput;
 use crate::last_error::normalize_workspace_last_error;
 use crate::row_guards::{
     BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, LAST_ERROR_METADATA_PATH,
-    assert_absolute_execution_root, assert_mode_offered, expect_single_row_changed,
+    PREPARING_WORKTREE_METADATA_PATH, assert_absolute_execution_root, assert_mode_offered,
+    expect_single_row_changed,
 };
 
 // `rootLost` is a legal predecessor so a failed preparation can be retried. The root is cleared,
 // since a lost root would keep matching approvals, and so is `lastError`, so the retried row does
-// not show the last failure; the mode is written here because completion takes none.
+// not show the last failure, and the tree an earlier preparation was making; the mode is written
+// here because completion takes none.
 static BEGIN_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE workspaces
       SET execution_mode = @execution_mode, fs_root = NULL, state = '{preparing}',
-          metadata = json_remove(metadata, '{LAST_ERROR_METADATA_PATH}'), updated_at = @now
+          metadata = json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
+                                 '{PREPARING_WORKTREE_METADATA_PATH}'),
+          updated_at = @now
     WHERE id = @workspace_id AND state IN ('{ready}', '{root_lost}')",
         preparing = <&'static str>::from(WorkspaceState::Preparing),
         ready = <&'static str>::from(WorkspaceState::Ready),
@@ -41,8 +46,8 @@ static BEGIN_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 // A bind's first preparation completes without a begin, so the mode the preparation made is
-// written here too, `lastError` cleared, the checkout rewritten, and the bound folder only when a
-// move changed it.
+// written here too, `lastError` and the tree being made cleared, the checkout rewritten, and the
+// bound folder only when a move changed it.
 static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE workspaces
@@ -51,15 +56,28 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
           state = '{ready}',
           metadata = CASE
             WHEN @bound_root IS NULL
-              THEN json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}'),
+              THEN json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
+                                        '{PREPARING_WORKTREE_METADATA_PATH}'),
                             '{CHECKOUT_ROOT_METADATA_PATH}', @checkout_root)
-            ELSE json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}'),
+            ELSE json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
+                                      '{PREPARING_WORKTREE_METADATA_PATH}'),
                           '{CHECKOUT_ROOT_METADATA_PATH}', @checkout_root,
                           '{BOUND_ROOT_METADATA_PATH}', @bound_root)
           END,
           updated_at = @now
     WHERE id = @workspace_id AND state = '{preparing}'",
         ready = <&'static str>::from(WorkspaceState::Ready),
+        preparing = <&'static str>::from(WorkspaceState::Preparing),
+    )
+});
+
+// The tree a `preparing` workspace's preparation is about to make.
+static RECORD_PREPARING_WORKTREE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE workspaces
+      SET metadata = json_set(metadata, '{PREPARING_WORKTREE_METADATA_PATH}', @worktree_id),
+          updated_at = @now
+    WHERE id = @workspace_id AND state = '{preparing}'",
         preparing = <&'static str>::from(WorkspaceState::Preparing),
     )
 });
@@ -128,6 +146,39 @@ impl WorkspaceService {
             })
             .await;
         expect_single_row_changed(appended, workspace_id, "begin preparing", "it")?;
+        Ok(())
+    }
+
+    /// Records `worktree_id` as the tree the `preparing` workspace's preparation is about to make,
+    /// before git makes it, so a stop that cuts the preparation short leaves the tree named for the
+    /// next send to adopt. A row write with no event; fails as the write fails, or with an
+    /// illegal-transition invariant when the workspace is not `preparing`.
+    pub(crate) async fn record_preparing_tree(
+        &self,
+        workspace_id: WorkspaceId,
+        worktree_id: WorktreeId,
+    ) -> Result<(), WorkspaceServiceError> {
+        let statement = WriteStatement {
+            sql: Cow::Borrowed(RECORD_PREPARING_WORKTREE_SQL.as_str()),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@workspace_id", workspace_id.text().as_str()),
+                text_binding("@worktree_id", worktree_id.text().as_str()),
+                text_binding("@now", WireInstant::now().as_str()),
+            ]),
+            expected_row_count: Some(1),
+        };
+        let written = self
+            .writer
+            .write(vec![statement])
+            .await
+            .map(drop)
+            .map_err(row_write_failure);
+        expect_single_row_changed(
+            written,
+            workspace_id,
+            "record the tree being made for",
+            "it",
+        )?;
         Ok(())
     }
 

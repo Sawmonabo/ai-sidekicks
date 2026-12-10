@@ -3,15 +3,19 @@
 //! would move it, so its next run starts there. It runs after every removal, each time the
 //! account notices show the current account able to run (a sign-in on it succeeded, or its health
 //! crossed into signed in), at each signed-in reading of it while a move of its last follow
-//! failed, and after a pasted token or key leaves the current account able to run. A removal
-//! first records the removed account's home, which it leaves on disk, as the one holding each
-//! lead's conversation there, before its marking write while the account still resolves and once
-//! more after it, so every later move or resume finds the conversation.
+//! failed, after a pasted token or key leaves the current account able to run, and after a resume
+//! failed on an account no longer registered. Each lead's
+//! binding names the home its conversation was written into from its start, so a lead moved off a
+//! removed account still finds its conversation in that account's home, which the removal leaves
+//! on disk. A session's start waits on the switch's own hold of the account it starts on, as a
+//! switch's move does, so none starts while a sign-in or a reset holds it.
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::{
     ObservedHealthState, ProviderAccount, ProviderAccountId, ProviderAccountNotification,
     ProviderSignInOutcome,
@@ -19,93 +23,46 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
-use sidekicks_provider::account::registry::removal::MarkedRemoval;
-use sidekicks_provider::account::resolver::credential_home_folders;
-use sidekicks_provider::driver::contract::account::SessionToMove;
-use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountFolders};
+use sidekicks_provider::account::sign_in::InFlightGuard;
+use sidekicks_provider::driver::CurrentProviderAccount;
+use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
-use super::{AccountSwitch, LeadsToRead};
+use super::AccountSwitch;
 
-// The home of an account being removed, with its provider.
-struct RemovedAccountHome {
-    provider: ProviderId,
-    account_id: ProviderAccountId,
-    folders: ProviderAccountFolders,
+/// The switch as each session's start reaches it, its follows made for this machine's own device;
+/// it holds the switch weakly, since the switch holds the provider sessions that hold it.
+pub(crate) struct SwitchAccountStarts {
+    switch: Weak<AccountSwitch>,
+    machine_device_id: DeviceId,
+}
+
+impl SwitchAccountStarts {
+    /// Over `switch`, following for `machine_device_id`.
+    pub(crate) fn new(switch: &Arc<AccountSwitch>, machine_device_id: DeviceId) -> Self {
+        Self {
+            switch: Arc::downgrade(switch),
+            machine_device_id,
+        }
+    }
+}
+
+// A provider's place among the follows a failed resume asked, let go as it drops.
+struct AskedFollow<'follow> {
+    switch: &'follow AccountSwitch,
+    provider: &'follow ProviderId,
+}
+
+impl Drop for AskedFollow<'_> {
+    fn drop(&mut self) {
+        lock(&self.switch.follows_asked).remove(self.provider);
+    }
 }
 
 impl AccountSwitch {
-    /// Has the driver of `account_id`'s provider record the account's home as the one holding the
-    /// conversation of each lead that follows the current account and stands on it, before its
-    /// removal, while it still resolves. Nothing is recorded where the account is not registered,
-    /// which its removal then refuses; a failed read and a lead not kept are logged, the record
-    /// after the removal's marking write covering them.
-    pub(crate) async fn keep_homes_before_removal(&self, account_id: &ProviderAccountId) {
-        let provider = match self.deps.accounts.read(account_id.clone()).await {
-            Ok(account) => account.provider,
-            Err(ProviderAccountRegistryError::NotFound) => return,
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "an account being removed could not be read, so its sessions' conversations \
-                     are recorded in its home only after its removal is marked"
-                );
-                return;
-            }
-        };
-        let folders = match self
-            .deps
-            .account_reader
-            .resolve_account_folders(account_id.clone())
-            .await
-        {
-            Ok(folders) => folders,
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the home of an account being removed could not be read, so its sessions' \
-                     conversations are recorded there only after its removal is marked"
-                );
-                return;
-            }
-        };
-        self.keep_homes(&RemovedAccountHome {
-            provider,
-            account_id: account_id.clone(),
-            folders,
-        })
-        .await;
-    }
-
-    /// Follows the current account of the provider whose account `account_id` the removal
-    /// `marked`, for `actor`, on a task of its own, first recording the removed account's home,
-    /// built from the removal's own answer, in each lead that follows the current account and
-    /// still stands on it. Answers the task, which ends as
-    /// [`AccountSwitch::follow_current_account`]'s does.
-    pub(crate) fn follow_removal(
-        self: &Arc<Self>,
-        account_id: ProviderAccountId,
-        marked: &MarkedRemoval,
-        actor: DeviceId,
-    ) -> JoinHandle<()> {
-        let home = RemovedAccountHome {
-            provider: marked.provider.clone(),
-            account_id,
-            folders: credential_home_folders(
-                self.deps.accounts.provider_descriptor(&marked.provider),
-                &marked.credential_home,
-            ),
-        };
-        let switch = Arc::clone(self);
-        tokio::spawn(async move {
-            switch.keep_homes(&home).await;
-            switch.follow_current(home.provider, actor).await;
-        })
-    }
-
     /// Moves each of `provider`'s leads that follows its current account and stands on another
     /// onto it, for `actor`, on a task of its own: once no sign-in or reset holds the current
     /// account, under the provider's lock, and only while it still holds the mark, whether or not
@@ -212,50 +169,55 @@ impl AccountSwitch {
         let first_requests = self.carry_out_once_free(provider, to, actor, true).await;
         first_requests.await;
     }
+}
 
-    // Has the driver record `home` as the one holding the conversation of each lead on its
-    // account that follows the current account, where the lead's binding names none yet, logging
-    // each lead not kept.
-    async fn keep_homes(&self, home: &RemovedAccountHome) {
-        let Some(legs) = self.deps.switch_legs.get(&home.provider) else {
+impl SessionAccountStarts for SwitchAccountStarts {
+    fn hold_account_free(
+        &self,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Option<Arc<InFlightGuard>>> {
+        let switch = self.switch.upgrade();
+        async move {
+            let switch = switch?;
+            Some(
+                switch
+                    .deps
+                    .accounts_in_flight
+                    .take_when_free(|| switch.hold_in_flight(&provider_account_id))
+                    .await,
+            )
+        }
+        .boxed()
+    }
+
+    fn follow_if_account_gone(&self, provider: ProviderId, provider_account_id: ProviderAccountId) {
+        let Some(switch) = self.switch.upgrade() else {
             return;
         };
-        let leads = match self
-            .read_leads(
-                home.provider.clone(),
-                LeadsToRead::On(home.account_id.clone()),
-            )
-            .await
-        {
-            Ok(leads) => leads,
-            Err(error) => {
-                tracing::warn!(
-                    error = &*error as &(dyn Error + 'static),
-                    "the sessions on an account being removed could not be read, so their \
-                     conversations are not recorded in its home"
-                );
+        let actor = self.machine_device_id.clone();
+        drop(tokio::spawn(async move {
+            match switch.deps.accounts.read(provider_account_id).await {
+                Err(ProviderAccountRegistryError::NotFound) => {}
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "the account a resume failed on could not be read, so its provider's \
+                         current account is not followed again"
+                    );
+                    return;
+                }
+            }
+            if !lock(&switch.follows_asked).insert(provider.clone()) {
                 return;
             }
-        };
-        if leads.is_empty() {
-            return;
-        }
-        let sessions = leads
-            .into_iter()
-            .map(|lead| SessionToMove {
-                session_id: lead.landing.session_id,
-                binding_id: lead.binding_id,
-            })
-            .collect();
-        let unkept = legs
-            .keep_conversation_homes(home.folders.clone(), sessions)
-            .await;
-        for (session_id, error) in unkept {
-            tracing::warn!(
-                %session_id,
-                error = &error as &(dyn Error + 'static),
-                "the home of a session's conversation was not recorded for its account's removal"
-            );
-        }
+            // Let go however the follow ends, an abort among them, so a later failed resume asks
+            // again.
+            let _asked = AskedFollow {
+                switch: &switch,
+                provider: &provider,
+            };
+            switch.follow_current(provider.clone(), actor).await;
+        }));
     }
 }

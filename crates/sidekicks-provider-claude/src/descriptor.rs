@@ -378,7 +378,6 @@ pub(crate) fn find_claude_descriptor(provider_id: &str) -> Option<&'static Provi
 mod tests {
     use sidekicks_policy::shell_commands::ShellLineReader;
     use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
-    use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
 
     use super::{DESCRIPTOR, read_claude_channel_version};
 
@@ -417,23 +416,5 @@ mod tests {
                 "{line}"
             );
         }
-    }
-
-    // Claude Code loads a tool up front by the `_meta` mark the daemon's tool server sets on its
-    // listing, takes the tools' shared rules on connection, and keeps a wake-up tool of its own, so
-    // the server's listing leaves out its reminder tool.
-    #[test]
-    fn claude_code_loads_the_agent_tools_by_their_mark_and_takes_their_rules_on_connection() {
-        assert_eq!(
-            DESCRIPTOR.agent_tool_loading,
-            AgentToolLoading::MarkedOnListing {
-                meta_key: "anthropic/alwaysLoad",
-            }
-        );
-        assert_eq!(
-            DESCRIPTOR.agent_tool_instructions,
-            AgentToolInstructions::OnConnection
-        );
-        assert!(DESCRIPTOR.own_wake_up_tool.is_some());
     }
 }

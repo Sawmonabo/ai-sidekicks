@@ -65,6 +65,14 @@ impl<Key: Copy + Eq + Hash + Send + 'static, Reading: Clone + Send + 'static>
         }
     }
 
+    /// `key`'s held reading, `None` where it holds none.
+    pub(crate) fn latest(&self, key: &Key) -> Option<Reading> {
+        self.lock()
+            .by_key
+            .get(key)
+            .and_then(|held_reading| held_reading.latest.clone())
+    }
+
     /// Whether `key` holds a reading now.
     pub(crate) fn is_held(&self, key: &Key) -> bool {
         self.lock()

@@ -349,10 +349,10 @@ export interface ProviderBuiltInTool {
 }
 /**
  * One provider's section as `provider.list` reads it, one per registered driver: the fixed facts
- * its driver declares, the moves to the background it can make, the rows every provider offers,
- * and the rows and session options its driver declares with their live values. `helpersAtOnce` is
- * `null` for no limit and `0` for none; the compaction bound is `null` until the provider has
- * been read.
+ * its driver declares, the moves to the background it can make, whether it can compact on the
+ * person's ask, the rows every provider offers, and the rows and session options its driver
+ * declares with their live values. `helpersAtOnce` is `null` for no limit and `0` for none; the
+ * compaction bound is `null` until the provider has been read.
  */
 export interface ProviderSection {
   /**
@@ -423,6 +423,11 @@ export interface ProviderSection {
    * recorded capabilities declare; `false` until the provider has been read.
    */
   canMoveHelperToBackground: boolean;
+  /**
+   * Whether the person can ask it to compact a session's conversation, as its recorded
+   * capabilities declare; `false` until the provider has been read.
+   */
+  canCompactContext: boolean;
   /**
    * The compaction threshold, `null` until the provider has been read.
    */

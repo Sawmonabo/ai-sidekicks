@@ -16,6 +16,7 @@ use sidekicks_recovery::projection_rebuild::{
 };
 use sidekicks_session::directory::projection::SessionDirectoryProjection;
 use sidekicks_session::directory::row::{DirectoryEvent, directory_statements_for};
+use sidekicks_session::readings::OpenSessions;
 use sidekicks_session::service::{SESSION_SERVICE_STATEMENT_CAPACITY, SessionService};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::damage::DatabaseDamageWatch;
@@ -131,7 +132,9 @@ async fn rebuild_directory_row(fixture: &PurgeFixture, session_id: SessionId) {
         Arc::clone(&fixture.log.writer),
         session_events,
         Arc::new(DatabaseDamageWatch::new()),
-        vec![Box::new(SessionDirectoryProjection)],
+        vec![Box::new(SessionDirectoryProjection {
+            open_sessions: OpenSessions::new(&fixture.log.followers),
+        })],
     )
     .rebuild_session(session_id)
     .await

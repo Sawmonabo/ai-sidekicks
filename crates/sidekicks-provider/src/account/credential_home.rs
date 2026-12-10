@@ -292,7 +292,7 @@ pub async fn reset_credential_home(
     let made = home.clone();
     run_on_blocking_thread(move || make_missing_home(&made).map(drop))
         .await
-        .map_err(ProviderAccountRegistryError::CredentialHome)?;
+        .map_err(ProviderAccountRegistryError::from)?;
     legs.sign_out_home(account_id.clone(), folders)
         .await
         .map_err(CredentialHomeResetError::SignOut)?;
@@ -304,7 +304,7 @@ pub async fn reset_credential_home(
         furnish_credential_home(&data_folder, descriptor, &home)
     })
     .await
-    .map_err(ProviderAccountRegistryError::CredentialHome)?;
+    .map_err(ProviderAccountRegistryError::from)?;
     Ok(registry
         .record_home_reset(&account_id, &WireInstant::now())
         .await?)
@@ -357,7 +357,7 @@ pub(crate) async fn make_missing_credential_home(
         Ok(())
     })
     .await
-    .map_err(ProviderAccountRegistryError::CredentialHome)?;
+    .map_err(ProviderAccountRegistryError::from)?;
     Ok(credential_home_folders(
         descriptor,
         &account.credential_home,

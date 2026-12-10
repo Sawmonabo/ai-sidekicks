@@ -50,7 +50,7 @@ pub(crate) async fn read_codex_loaded_servers(
     is_copy_fork: bool,
 ) -> Result<CodexLoadedServers, CodexError> {
     let read = read_codex_config::<Value>(connection, Some(worktree), false).await?;
-    let loaded = CodexLoadedServers::of_config(read.config);
+    let loaded = CodexLoadedServers::of_read(read);
     if is_copy_fork {
         return Ok(loaded);
     }

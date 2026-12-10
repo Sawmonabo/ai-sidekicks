@@ -464,7 +464,8 @@ export interface SessionWorkingFolderUpdateResponse {
 /**
  * The details of a `session.workingFolder.missing` refusal: the session, and on a send's refusal
  * either the mount whose own folder cannot be reached, which `repoMount.move` takes, or, while
- * that folder reads healthy, the folder itself as `session.workingFolder.update` takes it.
+ * that folder reads healthy, the folder itself as `session.workingFolder.update` takes it. A
+ * chat's own folder is named by neither, since both refuse it.
  */
 export interface SessionWorkingFolderMissingDetails {
   /**
@@ -472,7 +473,8 @@ export interface SessionWorkingFolderMissingDetails {
    */
   sessionId: SessionId;
   /**
-   * The project's mount, present only on a send's refusal whose mount reads `unreachable`.
+   * The project's mount, present only on a send's refusal whose mount reads `unreachable`, and
+   * absent for a chat's own mount, which `repoMount.move` refuses.
    */
   repoMountId?: RepoMountId;
   /**
@@ -491,9 +493,10 @@ export interface SessionWorkingFolderIdentityMismatchDetails {
    */
   sessionId: SessionId;
   /**
-   * The project's mount.
+   * The project's mount, absent for a chat's own mount, which `repoMount.reattach` and
+   * `repoMount.move` refuse.
    */
-  repoMountId: RepoMountId;
+  repoMountId?: RepoMountId;
   /**
    * Whether git still answers for the folder; a re-attach needs a repository there.
    */

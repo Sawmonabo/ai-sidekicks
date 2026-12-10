@@ -57,19 +57,21 @@ use crate::run::events::{
     AgentChildrenStoppedPayload, AgentInterventionAcceptedPayload, AgentInterventionAppliedPayload,
     AgentInterventionDegradedPayload, AgentInterventionExpiredPayload,
     AgentInterventionFailedPayload, AgentInterventionRejectedPayload,
-    AgentInterventionRequestedPayload, AgentRunCompletedPayload, AgentRunEffortReportedPayload,
-    AgentRunFailedPayload, AgentRunInterruptedPayload, AgentRunParentCorrectedPayload,
-    AgentRunPausedPayload, AgentRunPausingPayload, AgentRunProviderInitializedPayload,
-    AgentRunRunningPayload, AgentRunStartingPayload, AgentRunStoppedPayload,
-    AgentRunWaitingForApprovalPayload, AgentRunWaitingForInputPayload,
-    AgentRunWorkerShuttingDownPayload, AgentTurnCompletedPayload, AgentTurnFailedPayload,
-    AgentTurnInterruptedPayload, AgentTurnStartedPayload, AgentTurnSteeredPayload,
+    AgentInterventionRequestedPayload, AgentRunCompletedPayload,
+    AgentRunContextWindowExceededPayload, AgentRunEffortReportedPayload, AgentRunFailedPayload,
+    AgentRunInterruptedPayload, AgentRunParentCorrectedPayload, AgentRunPausedPayload,
+    AgentRunPausingPayload, AgentRunProviderInitializedPayload, AgentRunRunningPayload,
+    AgentRunStartingPayload, AgentRunStoppedPayload, AgentRunWaitingForApprovalPayload,
+    AgentRunWaitingForInputPayload, AgentRunWorkerShuttingDownPayload, AgentTurnCompletedPayload,
+    AgentTurnFailedPayload, AgentTurnInterruptedPayload, AgentTurnStartedPayload,
+    AgentTurnSteeredPayload,
 };
 use crate::run::provider_choice::{
     AgentRunRefusalChoiceRequestedPayload, AgentRunRefusalChoiceResolvedPayload,
     AgentRunUsageCreditsChoiceRequestedPayload, AgentRunUsageCreditsChoiceResolvedPayload,
 };
 use crate::run::queue::hand_back::AgentQueueItemHandedBackPayload;
+use crate::run::queue::moved::UserMessageMovedPayload;
 use crate::run::queue::{
     AgentQueueItemAdmittedPayload, AgentQueueItemCanceledPayload, AgentQueueItemCreatedPayload,
     AgentQueueItemNotDeliveredPayload, AgentQueueItemSupersededPayload, UserMessageSentPayload,
@@ -324,6 +326,10 @@ session_events! {
     /// Emitted when the provider says its worker is shutting down mid-run; never the run's end.
     AgentRunWorkerShuttingDown(AgentRunWorkerShuttingDownPayload) = "agent.run.workerShuttingDown"
         => versioned,
+    /// Emitted when the provider refuses a run's turn as too long for the context window, before
+    /// the daemon cuts it; never the run's end.
+    AgentRunContextWindowExceeded(AgentRunContextWindowExceededPayload)
+        = "agent.run.contextWindow.exceeded" => versioned,
     /// Emitted when the provider reports a coarse status for its session.
     SessionProviderStatusReported(#[garde(dive)] SessionProviderStatusReportedPayload)
         = "session.providerStatus.reported" => optional,
@@ -363,6 +369,9 @@ session_events! {
     QuestionWaitSettled(QuestionWaitSettledPayload) = "question.wait.settled",
     /// Emitted when the daemon accepts a message the person sent, or a voice call hears one.
     UserMessageSent(UserMessageSentPayload) = "user.message.sent" => optional,
+    /// Emitted when a message the person sent moves, while it waits, to another run than the one
+    /// it was sent toward.
+    UserMessageMoved(UserMessageMovedPayload) = "user.message.moved" => required,
     /// Emitted when a message the person sent is queued.
     AgentQueueItemCreated(AgentQueueItemCreatedPayload) = "agent.queueItem.created",
     /// Emitted when the agent takes a queued message.

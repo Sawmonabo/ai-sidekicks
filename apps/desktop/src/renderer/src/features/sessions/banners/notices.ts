@@ -13,7 +13,7 @@ import type {
 } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionNoticePostedPayload } from "@ai-sidekicks/contracts/session/controls/events";
 import type { FilePathRef } from "#shared/preload-api.js";
-import { processEndWords } from "#shared/signal-words.js";
+import { processEndWords, providerEndWords } from "#shared/signal-words.js";
 
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
@@ -202,7 +202,7 @@ function noticeBannerOf(
   }
 }
 
-// The one cause a crash loop's notice carries, whichever of the four it is.
+// The one cause a crash loop's notice carries, whichever of the five it is.
 function readCrashLoopCause(
   notice: Extract<SessionNoticePostedPayload, { readonly kind: "providerCrashLoop" }>,
 ): CrashLoopCause | undefined {
@@ -215,9 +215,10 @@ function readCrashLoopCause(
   if (notice.silentSeconds !== undefined) {
     return { kind: "silence", silentSeconds: notice.silentSeconds };
   }
-  return notice.startFailure === undefined
-    ? undefined
-    : { kind: "startFailure", startFailure: notice.startFailure };
+  if (notice.startFailure !== undefined) {
+    return { kind: "startFailure", startFailure: notice.startFailure };
+  }
+  return notice.isEndUnread === true ? { kind: "endUnread" } : undefined;
 }
 
 function crashLoopWords(cause: CrashLoopCause, providerName: string): readonly string[] {
@@ -233,6 +234,9 @@ function crashLoopWords(cause: CrashLoopCause, providerName: string): readonly s
         kind: "silence",
         silentFor: formatWholeDuration(cause.silentSeconds / 60, "minute"),
       });
+    case "endUnread":
+      // No cause was read, so the banner's title stands alone.
+      return [providerEndWords(providerName)];
   }
 }
 
@@ -291,12 +295,13 @@ function pathInside(
     : undefined;
 }
 
-// What a crash loop's banner names: exactly one of the four the notice carries.
+// What a crash loop's banner names: exactly one of the five the notice carries.
 type CrashLoopCause =
   | { readonly kind: "exitCode"; readonly exitCode: number }
   | { readonly kind: "signal"; readonly signal: string }
   | { readonly kind: "startFailure"; readonly startFailure: string }
-  | { readonly kind: "silence"; readonly silentSeconds: number };
+  | { readonly kind: "silence"; readonly silentSeconds: number }
+  | { readonly kind: "endUnread" };
 
 // How a lost folder is lost: gone from reach, or holding another repository.
 type LostFolderHealth = Exclude<RepoMountHealth["status"], "healthy">;

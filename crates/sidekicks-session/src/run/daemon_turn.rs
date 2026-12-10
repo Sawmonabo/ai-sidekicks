@@ -38,9 +38,9 @@ pub enum DaemonTurnQueueError {
 
 /// Writes `agent.run.queued` for a daemon turn's run under a new id, naming the session's lead
 /// `agent_id` and no parent, and returns that id. Fails with [`RunRefusal::SessionTurnHeld`],
-/// writing nothing: a turn the provider started while a lead run of the session holds its turn past
-/// `starting`, and a turn the daemon starts while a lead run of the session is queued or live, or a
-/// lead message waits for the session's interrupted lead run.
+/// writing nothing: a turn the provider started while a lead run of the session runs, pauses or
+/// rests paused, and a turn the daemon starts while a lead run of the session is queued or live,
+/// or a lead message waits for the session's interrupted lead run.
 pub(crate) async fn queue_daemon_turn_run(
     appender: &SessionEventAppender,
     request: &DaemonTurnStartRequest,

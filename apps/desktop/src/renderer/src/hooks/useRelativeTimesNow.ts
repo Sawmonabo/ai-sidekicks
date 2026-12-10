@@ -1,4 +1,4 @@
-import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
+import { useDrawnInstant } from "./useDrawnInstant.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { relativeTimeChangesAt } from "#renderer/lib/wire/figures.js";
 

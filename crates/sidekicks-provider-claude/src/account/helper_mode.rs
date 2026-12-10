@@ -39,10 +39,12 @@ impl HelperModeAccountLegs for ClaudeHelperModeLegs {
         folders: &ProviderAccountFolders,
     ) -> Result<Option<KeychainSignIn>, DriverError> {
         let claude_folders = ClaudeAccountFolders::from(folders);
-        let environment = self.sources.compose_environment_on(
+        let environment = self.sources.environment_sources().compose_on(
             ClaudeProcessHome::Account {
                 folders: &claude_folders,
             },
+            &[],
+            &[],
             &[],
         )?;
         Ok(Some(claude_keychain_sign_in(&environment, folders)))

@@ -18,7 +18,8 @@ use crate::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, resume_codex_session_in_place,
 };
 use crate::session::recovery::never_left;
-use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, fork_reply, no_turns};
+use crate::session::test_fixture::messages::{fork_reply, no_turns};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 /// The newest turn of each helper.
 const HELPER_TURN: &str = "turn-helper";

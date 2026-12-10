@@ -8,7 +8,9 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome,
@@ -21,7 +23,7 @@ use tokio::time::Instant;
 use super::edit::{ClaudeEditTarget, edit_claude_mcp_entry, refused_by_daemon};
 use super::observe::observe_claude_mcp_server;
 use super::project_key::resolve_claude_config_project_key;
-use super::{ClaudePersonConfigFiles, SERVERS_FILE};
+use super::{ClaudePersonConfigFiles, SERVERS_FILE, is_refused};
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
@@ -90,7 +92,8 @@ impl ClaudeDriver {
     }
 
     /// What Claude Code's config holds for `binding`, read from the person's own files and the
-    /// plugins in the daemon's plugin home. Fails as the config read fails.
+    /// plugins in the daemon's plugin home. Refuses `mcp.server.configUnreadable` where the system
+    /// refused access to the file that holds its entry; fails as the config read fails otherwise.
     pub(crate) async fn observe_mcp_server(
         &self,
         binding: &McpServerBindingRef,
@@ -98,7 +101,20 @@ impl ClaudeDriver {
         let (person, plugin_home) = self.resolve_mcp_entry_places().await;
         observe_claude_mcp_server(&person, &plugin_home, binding)
             .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))
+            .map_err(|error| {
+                if is_refused(&error) {
+                    DriverError::from(DomainError {
+                        source: Some(Box::new(error)),
+                        ..DomainError::new(
+                            "the Claude Code config file that holds this server was refused \
+                             access",
+                            RefusalCode::McpServerConfigUnreadable,
+                        )
+                    })
+                } else {
+                    DriverError::Internal(Box::new(error))
+                }
+            })
     }
 
     /// Writes `write` to the person's own Claude Code config against `before`, every step under

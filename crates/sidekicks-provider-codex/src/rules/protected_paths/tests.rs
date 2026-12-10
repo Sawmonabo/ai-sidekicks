@@ -4,26 +4,24 @@ use serde_json::{Value, json};
 use sidekicks_contracts::provider::settings::rules::ProviderProtectedPath;
 use sidekicks_platforms::PathRules;
 
-use super::read_codex_protected_paths;
+use super::{HomeReplies, list_home_rows};
+use crate::config_read::permission_profiles::CodexFolderPermissions;
 use crate::rules::RULE_EVALUATION_TIME_LIMIT;
 use crate::rules::listing::test_machine::{TRUSTED_MOUNT, file_path, mount, pattern};
 use crate::rules::listing::{CodexRuleListingSources, CodexRuleProject};
-use crate::service::registry::CodexServiceRegistry;
-use crate::service::supervisor::test_service::start_scripted_terminal_service;
 
 const USER_FILE: &str = "/home/person/.codex/config.toml";
 const PROJECT_FOLDER: &str = "/work/app";
 const PROJECT_DOT_CODEX: &str = "/work/app/.codex";
 
-// The person's folder selects `team`, which extends `base`, which extends Codex's own
-// `:workspace`: the list holds `base`'s scoped deny under `team`'s own scoped table and `team`'s
-// `~/.ssh`, each named by the user file, no `~/.aws`, which `team` reads again, and the project
-// layer's deny under the project, named by its own file. Killed by a built-in parent refused, by a
-// child not laid over its parent, and by a row named by another layer than its origin.
-#[tokio::test(flavor = "multi_thread")]
-async fn lists_the_selected_profiles_denies_over_its_parents_each_named_by_its_layer() {
-    let mut scripted = start_scripted_terminal_service();
-    let registry = CodexServiceRegistry::holding(&scripted);
+// Codex reports `team` active, which extends `base`, which extends Codex's own `:workspace`: the
+// list holds `base`'s scoped deny under `team`'s own scoped table and `team`'s `~/.ssh`, each
+// named by the user file, no `~/.aws`, which `team` reads again, and the project layer's deny
+// under the project, named by its own file. Killed by a built-in parent refused, by a child not
+// laid over its parent, by a row named by another layer than its origin, and by the profile Codex
+// reports active ignored.
+#[test]
+fn lists_the_active_profiles_denies_over_its_parents_each_named_by_its_layer() {
     let projects = [CodexRuleProject {
         repo_mount_id: mount(TRUSTED_MOUNT),
         project_folder: PathBuf::from(PROJECT_FOLDER),
@@ -37,20 +35,17 @@ async fn lists_the_selected_profiles_denies_over_its_parents_each_named_by_its_l
     };
     let home_reply = home_reply();
     let project_reply = project_reply(&home_reply);
+    let folder = |reply: Value| CodexFolderPermissions {
+        reply: serde_json::from_value(reply).expect("the reply reads"),
+        active_profile: Some("team".to_owned()),
+    };
+    let replies = HomeReplies {
+        home: folder(home_reply),
+        projects: vec![folder(project_reply)],
+    };
 
-    let (rows, ()) = tokio::join!(read_codex_protected_paths(&registry, &sources), async {
-        let home_read = scripted.script.next_sent().await;
-        assert_eq!(home_read["method"], "config/read", "{home_read}");
-        assert!(home_read["params"]["cwd"].is_null(), "{home_read}");
-        scripted.script.answer(&home_read, &home_reply);
-        let project_read = scripted.script.next_sent().await;
-        assert_eq!(
-            project_read["params"]["cwd"], PROJECT_FOLDER,
-            "{project_read}"
-        );
-        scripted.script.answer(&project_read, &project_reply);
-    });
-    let rows = rows.expect("the protected paths read");
+    let mut rows = Vec::new();
+    list_home_rows(&mut rows, &sources, &replies).expect("the protected paths list");
 
     let global = |text: &str| ProviderProtectedPath::Global {
         pattern: pattern(text),
@@ -113,25 +108,6 @@ fn home_reply() -> Value {
             },
         },
         "origins": origins,
-        "layers": [
-            {"name": user, "version": "sha256:user", "config": {
-                "default_permissions": "team",
-                "permissions": {
-                    "base": {"extends": ":workspace", "filesystem": {
-                        "glob_scan_max_depth": 4,
-                        ":workspace_roots": {"secrets/**": "deny"},
-                        "~/.aws": "deny",
-                    }},
-                    "team": {"extends": "base", "filesystem": {
-                        ":workspace_roots": {".": "write"},
-                        "~/.aws": "read",
-                        "~/.ssh": "deny",
-                    }},
-                },
-            }},
-            {"name": {"type": "system", "file": "/etc/codex/config.toml"},
-             "version": "sha256:system", "config": {}},
-        ],
     })
 }
 
@@ -142,13 +118,6 @@ fn project_reply(home_reply: &Value) -> Value {
     reply["config"]["permissions"]["team"]["filesystem"]["/srv/app-secrets"] = json!("deny");
     reply["origins"]["permissions.team.filesystem./srv/app-secrets"] =
         json!({"name": project, "version": "sha256:project"});
-    let project_layer = json!({"name": project, "version": "sha256:project", "config": {
-        "permissions": {"team": {"filesystem": {"/srv/app-secrets": "deny"}}},
-    }});
-    reply["layers"]
-        .as_array_mut()
-        .expect("the reply lists its layers")
-        .insert(0, project_layer);
     reply
 }
 

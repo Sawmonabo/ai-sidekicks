@@ -1,7 +1,8 @@
 //! `provider.account.credentialHome.reset`: an account's home rebuilt from empty under its home
 //! lock, after its provider's own sign-out, leaving the account to sign in again; refused while a
-//! sign-in, a switch or another reset is in flight on the account, and holding the account in
-//! flight through the reset, so a sign-in or a switch onto it waits for the reset to end.
+//! sign-in, a switch, a session's start or another reset is in flight on the account, and holding
+//! the account in flight through the reset, so a sign-in, a switch or a start on it waits for the
+//! reset to end.
 
 use std::sync::Arc;
 
@@ -31,8 +32,9 @@ struct AccountLegsMissing {
 }
 
 /// Registers `provider.account.credentialHome.reset`: refused as the registry and the reset refuse,
-/// and `provider.account.signInInFlight` while the account has a sign-in, a switch or another
-/// reset in flight; a sign-in or a switch asked meanwhile waits until the reset ends. A provider
+/// and `provider.account.signInInFlight` while the account has a sign-in, a switch, a session's
+/// start or another reset in flight; a sign-in, a switch or a start asked meanwhile waits until
+/// the reset ends. A provider
 /// the daemon runs with no account legs is the daemon's own failure. Fails the start when the
 /// method is already registered.
 pub(super) fn register_provider_account_credential_home_reset(

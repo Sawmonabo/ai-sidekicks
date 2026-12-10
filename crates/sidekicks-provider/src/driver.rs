@@ -433,11 +433,12 @@ pub trait SessionSpawnContextResolver: Send + Sync {
 
     /// The folder `session_id`'s runs work in, absolute: its prepared root, else the folder its
     /// workspace was bound to, else its repository's checkout, so it answers before the session's
-    /// first run prepares a root. Fails when the session or its folders cannot be read.
+    /// first run prepares a root; `None` where the session names no folder yet. Fails when the
+    /// session or its folders cannot be read.
     fn resolve_run_folder(
         &self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<PathBuf, Box<dyn Error + Send + Sync>>>;
+    ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>>;
 }
 
 /// Reads the accounts a provider runs on: an account's folders before any session runs on it, its

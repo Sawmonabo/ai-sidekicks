@@ -1,6 +1,7 @@
 //! Binds each attachment a message carries to the stored copy its manifest names, in the order the
 //! sender staged them. An attachment that can no longer be bound keeps its place as an unresolved
-//! marker naming why, so the list never shortens and the recipient reads which file is missing.
+//! marker naming why, so the list never shortens and the recipient reads which file is missing: a
+//! damaged row marks its own file and is logged, and never fails the read of the others.
 
 use std::error::Error;
 use std::sync::{Arc, LazyLock};
@@ -17,7 +18,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
 use sidekicks_provider::driver::attachments::{
-    AttachmentResolver, ProviderAttachment, ResolvedAttachment,
+    AttachmentReadError, AttachmentResolver, ProviderAttachment, ResolvedAttachment,
 };
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -80,41 +81,60 @@ impl ArtifactAttachmentResolver {
     }
 
     // Each id bound to its stored copy, named as it was sent or by its id where its manifest
-    // records no name, or the `deleted` marker where the session holds no payload for it.
+    // records no name; the `deleted` marker where the session holds no payload for it, and the
+    // `unreadable` marker, logged, where its row's values do not read as their types. One row per
+    // id, so a single file is a short read and a list of several, a whole queue's among them, a
+    // long one.
     async fn resolve(
         &self,
         session_id: SessionId,
         artifact_ids: Vec<ArtifactId>,
     ) -> Result<Vec<ProviderAttachment>, ArtifactError> {
         let payloads = Arc::clone(&self.payloads);
+        let length = if artifact_ids.len() > 1 {
+            ReadLength::Long
+        } else {
+            ReadLength::Short
+        };
         self.reads
-            .read(ReadLength::Short, move |connection| {
+            .read(length, move |connection| {
                 artifact_ids
                     .into_iter()
                     .map(|artifact_id| {
-                        let attachment =
-                            match read_stored_payload(connection, &session_id, &artifact_id)? {
-                                Some(stored) => ProviderAttachment::Resolved(ResolvedAttachment {
+                        let stored = match read_stored_payload(
+                            connection,
+                            &session_id,
+                            &artifact_id,
+                        ) {
+                            Ok(stored) => stored,
+                            Err(ArtifactError::Database(error)) if is_damaged_value(&error) => {
+                                tracing::warn!(
+                                    session_id = %session_id,
+                                    artifact_id = %artifact_id,
+                                    error = &error as &(dyn Error + 'static),
+                                    "a message's file is marked unreadable: its stored row does \
+                                     not read"
+                                );
+                                return Ok(unresolved(
                                     artifact_id,
-                                    path: payloads.object_path_of(&stored.content_hash),
-                                    file_name: stored.file_name.unwrap_or_else(|| {
-                                        BoundedText::new(artifact_id.text().as_str().to_owned())
-                                            .expect("an artifact id is a name that fits")
-                                    }),
-                                    media_type: stored.media_type,
-                                    size_bytes: stored.size_bytes,
+                                    UnresolvedAttachmentCause::Unreadable,
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        Ok(match stored {
+                            Some(stored) => ProviderAttachment::Resolved(ResolvedAttachment {
+                                artifact_id,
+                                path: payloads.object_path_of(&stored.content_hash),
+                                file_name: stored.file_name.unwrap_or_else(|| {
+                                    BoundedText::new(artifact_id.text().as_str().to_owned())
+                                        .expect("an artifact id is a name that fits")
                                 }),
-                                None => {
-                                    ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
-                                        artifact_id,
-                                        cause: UnresolvedAttachmentCause::Deleted,
-                                        file_name: None,
-                                        mime_type: None,
-                                        size_bytes: None,
-                                    })
-                                }
-                            };
-                        Ok(attachment)
+                                media_type: stored.media_type,
+                                size_bytes: stored.size_bytes,
+                            }),
+                            None => unresolved(artifact_id, UnresolvedAttachmentCause::Deleted),
+                        })
                     })
                     .collect()
             })
@@ -147,22 +167,41 @@ impl AttachmentResolver for ArtifactAttachmentResolver {
         &self,
         session_id: SessionId,
         artifact_ids: Vec<ArtifactId>,
-    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, AttachmentReadError>> {
         async move {
             self.resolve(session_id, artifact_ids)
                 .await
-                .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)
+                .map_err(|error| {
+                    if matches!(error, ArtifactError::Read(DatabaseReadError::Closed)) {
+                        AttachmentReadError::StoreClosed
+                    } else {
+                        AttachmentReadError::Failed(Box::new(error))
+                    }
+                })
         }
         .boxed()
     }
 }
 
-/// Whether `error`, as [`ArtifactAttachmentResolver`] failed, is its read pool closed by the
-/// daemon's stop.
-pub fn is_read_pool_closed(error: &(dyn Error + Send + Sync + 'static)) -> bool {
+// The marker in the place of `artifact_id`, which could not be bound for `cause`.
+fn unresolved(artifact_id: ArtifactId, cause: UnresolvedAttachmentCause) -> ProviderAttachment {
+    ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
+        artifact_id,
+        cause,
+        file_name: None,
+        mime_type: None,
+        size_bytes: None,
+    })
+}
+
+// Whether `error`, a read of one row, is a stored value that does not read as its type, which
+// only a damaged row holds, rather than SQLite failing the read.
+fn is_damaged_value(error: &rusqlite::Error) -> bool {
     matches!(
-        error.downcast_ref::<ArtifactError>(),
-        Some(ArtifactError::Read(DatabaseReadError::Closed))
+        error,
+        rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
     )
 }
 
@@ -222,16 +261,28 @@ mod tests {
         "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
     /// A manifest of another session never binds, so one session cannot read another's file; the
-    /// session's own binds in its place, and a missing one keeps its place as a marker.
+    /// session's own binds in its place, a missing one keeps its place as a marker, and one whose
+    /// stored row is damaged is marked unreadable without failing the read of the others.
     #[tokio::test]
     async fn binds_only_the_sessions_own_manifests_in_staging_order() {
         let store = ArtifactTestStore::open().await;
         let own = mint_artifact_id();
         let others = mint_artifact_id();
         let missing = mint_artifact_id();
+        let damaged = mint_artifact_id();
         let other_session = test_session_id();
-        let mut statements = manifest_rows(&own, store.session_id.text().as_str());
-        statements.extend(manifest_rows(&others, other_session.text().as_str()));
+        let session_text = store.session_id.text();
+        let mut statements = manifest_rows(&own, session_text.as_str(), CONTENT_HASH);
+        statements.extend(manifest_rows(
+            &others,
+            other_session.text().as_str(),
+            CONTENT_HASH,
+        ));
+        statements.extend(manifest_rows(
+            &damaged,
+            session_text.as_str(),
+            "not a content hash",
+        ));
         store
             .writer
             .write(statements)
@@ -240,7 +291,7 @@ mod tests {
         let resolver = ArtifactAttachmentResolver::new(store.reads.clone(), store.payloads.clone());
 
         let attachments = resolver
-            .resolve_attachments(store.session_id, vec![others, own, missing])
+            .resolve_attachments(store.session_id, vec![others, damaged, own, missing])
             .await
             .expect("the resolver reads the store");
 
@@ -252,6 +303,13 @@ mod tests {
                 ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
                     artifact_id: others,
                     cause: UnresolvedAttachmentCause::Deleted,
+                    file_name: None,
+                    mime_type: None,
+                    size_bytes: None,
+                }),
+                ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
+                    artifact_id: damaged,
+                    cause: UnresolvedAttachmentCause::Unreadable,
                     file_name: None,
                     mime_type: None,
                     size_bytes: None,
@@ -276,8 +334,13 @@ mod tests {
         );
     }
 
-    // A manifest of `session_id` with one payload reference, named `notes.txt`.
-    fn manifest_rows(artifact_id: &ArtifactId, session_id: &str) -> Vec<WriteStatement> {
+    // A manifest of `session_id` with one payload reference stored under `storage_path`, named
+    // `notes.txt`.
+    fn manifest_rows(
+        artifact_id: &ArtifactId,
+        session_id: &str,
+        storage_path: &str,
+    ) -> Vec<WriteStatement> {
         let artifact_text = artifact_id.text();
         vec![
             WriteStatement {
@@ -298,11 +361,11 @@ mod tests {
                 sql: Cow::Borrowed(
                     "INSERT INTO artifact_payload_refs (id, manifest_id, storage_path, media_type,
                        size_bytes, created_at)
-                     VALUES (@id, @id, @hash, 'text/plain', 5, '2026-10-18T09:00:00.000Z')",
+                     VALUES (@id, @id, @path, 'text/plain', 5, '2026-10-18T09:00:00.000Z')",
                 ),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@id", artifact_text.as_str()),
-                    text_binding("@hash", CONTENT_HASH),
+                    text_binding("@path", storage_path),
                 ]),
                 expected_row_count: Some(1),
             },

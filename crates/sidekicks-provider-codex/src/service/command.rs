@@ -1,17 +1,21 @@
 //! A short Codex command the daemon runs to its end, for what it prints or for its exit and, when
 //! it fails, Codex's words for why.
 
+use std::borrow::Cow;
 use std::io;
+use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use process_wrap::tokio::ChildWrapper;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
-use sidekicks_platforms::{Spawner, read_child_exit, wrap_child_command};
+use sidekicks_platforms::{
+    ChildTree, ChildTreeOutputError, Spawner, read_child_exit, start_child_tree,
+};
 use sidekicks_std::output_tail::{NO_OUTPUT, OutputTail, read_output_chunks};
-use tokio::io::AsyncReadExt;
-use tokio::process::{ChildStdout, Command};
+use tokio::process::Command;
 
+use crate::service::home::{CodexHomeKind, CodexServiceHome, resolve_codex_account_home};
 use crate::service::process::CodexProcessLaunch;
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::CodexService;
@@ -25,17 +29,45 @@ const CODEX_COMMAND_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// own start measured at most 119.5 ms over 20 signed-out runs.
 const CODEX_CATALOG_READ_DEADLINE: Duration = Duration::from_millis(5_120);
 
+/// How long a short command stopped past its deadline or its cap has to end before its tree is
+/// killed: it holds nothing to save, so the wait only lets it end what it started.
+const CODEX_COMMAND_STOP_GRACE: Duration = Duration::from_millis(500);
+
+/// Whose model catalog a dump is: the account the service runs on, else the home it ran on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CodexCatalogOwner {
+    /// The account whose sign-in the dump ran under.
+    Account(ProviderAccountId),
+    /// A home that runs on no account, the person's own Codex folder among them.
+    Home(PathBuf),
+}
+
+impl CodexCatalogOwner {
+    /// Whose catalog `service` reads now: the account it runs on, else its home.
+    pub(crate) fn of(service: &CodexService) -> Self {
+        service.provider_account_id().map_or_else(
+            || Self::Home(service.home().codex_home.clone()),
+            Self::Account,
+        )
+    }
+}
+
+/// One `codex debug models` dump and whose catalog it is.
+pub(crate) struct CodexCatalogDump {
+    /// Whose catalog the dump is.
+    pub(crate) owner: CodexCatalogOwner,
+    /// The dump, as Codex printed it.
+    pub(crate) text: String,
+}
+
 /// Why a short Codex command gave no output.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CodexCommandError {
     /// The command could not start.
     #[error("the Codex command could not start")]
     Start(#[source] io::Error),
-    /// Its output could not be read.
-    #[error("the Codex command's output could not be read")]
-    Read(#[source] io::Error),
-    /// The wait for its exit failed.
-    #[error("the Codex command's exit could not be waited for")]
+    /// Its output, or its exit, could not be read.
+    #[error("the Codex command's output or exit could not be read")]
     Wait(#[source] io::Error),
     /// It printed more than the cap.
     #[error("the Codex command printed more than {limit} bytes")]
@@ -52,7 +84,7 @@ pub(crate) enum CodexCommandError {
         #[source]
         elapsed: tokio::time::error::Elapsed,
     },
-    /// It could not be ended once past its deadline or its cap.
+    /// Its tree could not be ended once past its deadline or its cap, or once its read failed.
     #[error("the Codex command could not be ended")]
     End(#[source] io::Error),
     /// It exited with a failure code.
@@ -81,11 +113,11 @@ pub(crate) enum CodexCommandError {
     },
 }
 
-/// Runs a short Codex command to its end on `spawner`'s thread, prepared as every child of the
-/// daemon is, and answers its standard output; its input is closed and its error output discarded.
-/// Fails with [`CodexCommandError`] when it cannot start, prints past 16 MiB, outlives `deadline`
-/// (both of which kill it), exits with a failure code or a signal, or prints anything but UTF-8
-/// text.
+/// Runs a short Codex command to its end on `spawner`'s thread, leading a tree of its own, and
+/// answers its standard output; its input is closed and its error output discarded. Fails with
+/// [`CodexCommandError`] when it cannot start, prints past 16 MiB, outlives `deadline` (either of
+/// which stops its whole tree, within [`CODEX_COMMAND_STOP_GRACE`] more), exits with a failure
+/// code or a signal, or prints anything but UTF-8 text.
 pub(crate) async fn run_codex_command(
     spawner: &Spawner,
     launch: CodexProcessLaunch,
@@ -96,27 +128,34 @@ pub(crate) async fn run_codex_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = start_command(spawner, command).await?;
-    let standard_output = child
-        .stdout()
-        .take()
-        .expect("the command's standard output is piped");
-    let ran =
-        tokio::time::timeout(deadline, read_to_end_and_wait(&mut *child, standard_output)).await;
-    let (output, status) = match ran {
-        Ok(ended) => ended?,
-        Err(elapsed) => {
-            end_command(&mut *child).await?;
-            return Err(CodexCommandError::DeadlinePassed { deadline, elapsed });
+    let mut child = start_codex_child_tree(spawner, command)
+        .await
+        .map_err(CodexCommandError::Start)?;
+    let ran = tokio::time::timeout(
+        deadline,
+        child.wait_with_output(None, CODEX_COMMAND_MAX_OUTPUT_BYTES),
+    )
+    .await;
+    let failure = match ran {
+        Ok(Ok(output)) => {
+            read_command_exit(output.status)?;
+            return String::from_utf8(output.stdout).map_err(CodexCommandError::NotText);
         }
+        Ok(Err(ChildTreeOutputError::TooLarge { bound })) => {
+            CodexCommandError::OutputTooLarge { limit: bound }
+        }
+        Ok(Err(ChildTreeOutputError::Io(error))) => CodexCommandError::Wait(error),
+        Err(elapsed) => CodexCommandError::DeadlinePassed { deadline, elapsed },
     };
-    read_command_exit(status)?;
-    String::from_utf8(output).map_err(CodexCommandError::NotText)
+    stop_codex_child_tree(&mut child, CODEX_COMMAND_STOP_GRACE)
+        .await
+        .map_err(CodexCommandError::End)?;
+    Err(failure)
 }
 
-/// Runs a short Codex command to its end on `spawner`'s thread, prepared as every child of the
-/// daemon is, with its input and standard output closed and its error output read only for why it
-/// failed; killed when the caller drops the wait, since it has no deadline of its own. Fails with
+/// Runs a short Codex command to its end on `spawner`'s thread, leading a tree of its own, with
+/// its input and standard output closed and its error output read only for why it failed; its
+/// tree ended when the caller drops the wait, since it has no deadline of its own. Fails with
 /// [`CodexCommandError`] when it cannot start or exits with a failure code or a signal, as
 /// `Refused` in Codex's words where its error output shows any.
 pub(crate) async fn run_codex_command_to_exit(
@@ -128,10 +167,11 @@ pub(crate) async fn run_codex_command_to_exit(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = start_command(spawner, command).await?;
+    let mut child = start_codex_child_tree(spawner, command)
+        .await
+        .map_err(CodexCommandError::Start)?;
     let error_output = child
-        .stderr()
-        .take()
+        .take_stderr()
         .expect("the command's error output is piped");
     let mut tail = OutputTail::<PROVIDER_FAILURE_DETAIL_MAX_LEN>::new();
     read_output_chunks(error_output, "the Codex command's error output", |chunk| {
@@ -152,43 +192,103 @@ pub(crate) async fn run_codex_command_to_exit(
     })
 }
 
-/// The model catalog of `service`'s home as `codex debug models` prints it, run by the Codex
-/// command resolved now for that home with that home's own switches. Fails with the resolve's
-/// driver error, as the launch's composition fails, and with `CodexError::Transport` carrying the
-/// command's failure.
+/// The model catalog `service`'s account sees, as `codex debug models` prints it, run by the
+/// Codex command resolved now for the home [`resolve_command_home`] gives, with that home's own
+/// switches. Fails as that resolve fails, with the resolve's driver error, as the launch's
+/// composition fails, and with `CodexError::Transport` carrying the command's failure.
 pub(crate) async fn read_codex_model_catalog_dump(
     service: &CodexService,
-) -> Result<String, CodexError> {
+) -> Result<CodexCatalogDump, CodexError> {
     let dependencies = service.dependencies();
+    let owner = CodexCatalogOwner::of(service);
+    let provider_account_id = match &owner {
+        CodexCatalogOwner::Account(provider_account_id) => Some(provider_account_id),
+        CodexCatalogOwner::Home(_) => None,
+    };
+    let home = resolve_command_home(service, provider_account_id).await?;
     let executable = dependencies
         .program
-        .resolve(service.home())
+        .resolve(&home)
         .await
         .map_err(CodexError::Driver)?;
-    let mut arguments = home_exec_switches(&service.home().kind);
+    let mut arguments = home_exec_switches(&home.kind);
     arguments.extend(["debug".to_owned(), "models".to_owned()]);
     let launch = compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
         .await?
         .launch;
-    run_codex_command(&dependencies.spawner, launch, CODEX_CATALOG_READ_DEADLINE)
+    let text = run_codex_command(&dependencies.spawner, launch, CODEX_CATALOG_READ_DEADLINE)
         .await
         .map_err(|error| CodexError::Transport {
             detail: "Codex's model catalog could not be read.".to_owned(),
             cause: Some(Box::new(error)),
-        })
+        })?;
+    Ok(CodexCatalogDump { owner, text })
 }
 
-// Starts `command` on the spawner's thread as every child of the daemon starts.
-async fn start_command(
+/// The home a short Codex command for `service` runs on to sign in as `provider_account_id`: on
+/// the switching home, which keeps the sign-in it carries in its memory alone, that account's own
+/// home; else `service`'s home. Fails with `CodexError::Transport` on the switching home with no
+/// account, and with the driver error of the account's home's resolve.
+pub(crate) async fn resolve_command_home<'service>(
+    service: &'service CodexService,
+    provider_account_id: Option<&ProviderAccountId>,
+) -> Result<Cow<'service, CodexServiceHome>, CodexError> {
+    match &service.home().kind {
+        CodexHomeKind::Switching => {
+            let Some(provider_account_id) = provider_account_id else {
+                return Err(CodexError::Transport {
+                    detail: "The switching Codex service carries no account, so a Codex command \
+                             cannot sign in on it."
+                        .to_owned(),
+                    cause: None,
+                });
+            };
+            resolve_codex_account_home(
+                &service.dependencies().provider_accounts,
+                provider_account_id,
+            )
+            .await
+            .map(Cow::Owned)
+            .map_err(CodexError::Driver)
+        }
+        CodexHomeKind::Account(_)
+        | CodexHomeKind::ApiKeyAccount(_)
+        | CodexHomeKind::PersonalFolder
+        | CodexHomeKind::CapabilityRead
+        | CodexHomeKind::McpSignIn
+        | CodexHomeKind::TokenStatusRead => Ok(Cow::Borrowed(service.home())),
+    }
+}
+
+/// Starts `command` on `spawner`'s thread leading a tree of its own, so its stop, and its drop
+/// before it is reaped, reach everything it started. Fails with the spawn's error.
+pub(crate) async fn start_codex_child_tree(
     spawner: &Spawner,
     command: Command,
-) -> Result<Box<dyn ChildWrapper>, CodexCommandError> {
+) -> io::Result<ChildTree> {
     let daemon_pid = std::process::id();
     spawner
-        .run(move || wrap_child_command(command, daemon_pid).spawn())
+        .run(move || start_child_tree(command, daemon_pid))
         .await
         .and_then(|spawned| spawned)
-        .map_err(CodexCommandError::Start)
+}
+
+/// Asks `child` and everything it started to stop, waits up to `grace` for the child's exit, then
+/// kills what is left of its tree and reaps the child. Fails with the ask's, the wait's or the
+/// end's error; the tree is ended whatever the ask or the wait did.
+pub(crate) async fn stop_codex_child_tree(
+    child: &mut ChildTree,
+    grace: Duration,
+) -> io::Result<()> {
+    let asked = child.ask_tree_to_stop().await;
+    let waited = match asked {
+        Ok(()) => tokio::time::timeout(grace, child.wait_for_exit())
+            .await
+            .unwrap_or(Ok(())),
+        Err(error) => Err(error),
+    };
+    let ended = child.end_tree().await;
+    waited.and(ended)
 }
 
 // A clean exit, or the code or signal that ended the command.
@@ -203,33 +303,4 @@ fn read_command_exit(status: ExitStatus) -> Result<(), CodexCommandError> {
             exit_code: exit.exit_code,
         },
     })
-}
-
-// Reads the command's output to its end, killing it past the cap, then waits for its exit.
-async fn read_to_end_and_wait(
-    child: &mut dyn ChildWrapper,
-    standard_output: ChildStdout,
-) -> Result<(Vec<u8>, std::process::ExitStatus), CodexCommandError> {
-    let limit = u64::try_from(CODEX_COMMAND_MAX_OUTPUT_BYTES).expect("the output cap fits 64 bits");
-    let mut output = Vec::new();
-    standard_output
-        .take(limit + 1)
-        .read_to_end(&mut output)
-        .await
-        .map_err(CodexCommandError::Read)?;
-    if output.len() > CODEX_COMMAND_MAX_OUTPUT_BYTES {
-        end_command(child).await?;
-        return Err(CodexCommandError::OutputTooLarge {
-            limit: CODEX_COMMAND_MAX_OUTPUT_BYTES,
-        });
-    }
-    let status = child.wait().await.map_err(CodexCommandError::Wait)?;
-    Ok((output, status))
-}
-
-// Kills a command past its deadline or its cap and reaps it.
-async fn end_command(child: &mut dyn ChildWrapper) -> Result<(), CodexCommandError> {
-    child.start_kill().map_err(CodexCommandError::End)?;
-    child.wait().await.map_err(CodexCommandError::End)?;
-    Ok(())
 }

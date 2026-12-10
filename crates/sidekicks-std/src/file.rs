@@ -7,6 +7,8 @@
 use std::io;
 use std::path::Path;
 
+use tokio::task::JoinError;
+
 use crate::scheduler::budget::run_blocking;
 
 pub mod atomic_write;
@@ -21,14 +23,29 @@ pub mod time_precision;
 pub mod tree_copy;
 pub mod version_folders;
 
+/// Why a blocking file-system step answered nothing: the step's own failure, or its task ending
+/// before it answered, which is no fault of the files.
+#[derive(Debug, thiserror::Error)]
+pub enum BlockingStepError {
+    /// The step failed.
+    #[error(transparent)]
+    Step(io::Error),
+    /// The step's task ended before it answered: the step panicked, or the runtime stopped.
+    #[error("a blocking file-system step ended before it answered")]
+    Ended(#[source] JoinError),
+}
+
 /// Runs `step`, a blocking file-system step, on tokio's blocking threads and answers its result,
 /// so it must run inside a tokio runtime; the step is measured on the meter of the metered run
-/// whose task calls, if any. A step that panicked fails as an `io::Error` of kind `Other` carrying
-/// the join's failure.
+/// whose task calls, if any. Fails with [`BlockingStepError::Step`] as the step fails, and with
+/// [`BlockingStepError::Ended`] where it panicked.
 pub async fn run_on_blocking_thread<T: Send + 'static>(
     step: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    run_blocking(step).await.map_err(io::Error::other).flatten()
+) -> Result<T, BlockingStepError> {
+    run_blocking(step)
+        .await
+        .map_err(BlockingStepError::Ended)?
+        .map_err(BlockingStepError::Step)
 }
 
 /// Removes `path` and everything under it as `sidekicks_platforms::remove_tree` does, as a step
@@ -36,5 +53,18 @@ pub async fn run_on_blocking_thread<T: Send + 'static>(
 /// with an error of its own when the removal's task did not run to its end.
 pub async fn remove_tree_awaited(path: &Path) -> io::Result<()> {
     let path = path.to_path_buf();
-    run_on_blocking_thread(move || sidekicks_platforms::remove_tree(&path)).await
+    run_on_blocking_thread(move || sidekicks_platforms::remove_tree(&path))
+        .await
+        .map_err(io::Error::from)
+}
+
+impl From<BlockingStepError> for io::Error {
+    /// The step's own error as it is; an ended task as an error of kind `Other` carrying it, for a
+    /// caller whose every failure reads alike.
+    fn from(error: BlockingStepError) -> Self {
+        match error {
+            BlockingStepError::Step(error) => error,
+            ended @ BlockingStepError::Ended(_) => io::Error::other(ended),
+        }
+    }
 }

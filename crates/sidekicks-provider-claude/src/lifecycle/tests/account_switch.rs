@@ -189,6 +189,20 @@ async fn a_login_refusal_after_the_move_hands_the_previous_account_back() {
         .fixture
         .starts
         .script_session(Arc::new(ScriptedChannel::default()));
+    // Claude Code takes the run's message before the turn it opens, as it reports every one.
+    let opening = moved_channel
+        .user_frames()
+        .pop()
+        .expect("the run's message is written");
+    switch.frame(
+        &relaunched,
+        &json!({
+            "type": "command_lifecycle",
+            "command_uuid": opening["uuid"],
+            "state": "started",
+            "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+        }),
+    );
 
     switch.frame(
         &relaunched,

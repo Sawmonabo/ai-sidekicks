@@ -2,37 +2,46 @@
 //! goes to the driver at once; asked behind waiting items, or refused by the driver while a turn
 //! runs, it waits on the lead's queue as an item, and runs once it is first among the lead's items
 //! and no turn runs, its item's end written from the compaction's own answer. A held one the driver
-//! refuses with nothing sent, for a turn in flight or as `provider.unavailable` while the session's
-//! process starts or ends, stays waiting, first, to be asked again. Either way the session's lead
+//! refuses with nothing sent, for a turn in flight or while the session's process starts or ends,
+//! stays waiting, first, to be asked again once that changes. Either way the session's lead
 //! is held for the whole driver call, so no start, continue or hand of the lead reaches the
-//! provider while it compacts, and an undo's provider calls wait for the compaction's to end.
+//! provider while it compacts, but the hand of the items behind a held compaction for a queued run
+//! once its command holds the session's turn, which a provider that keeps them out of that turn
+//! runs right after it; an undo's provider calls wait for the compaction's to end.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::error::Error;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::KEYED_CALL_RESEND_WINDOW;
 use sidekicks_contracts::provider::driver::compaction::{
-    CompactionNotApplied, CompactionRefusal, SessionContextCompactResponse,
+    CompactionAnswer, CompactionNotApplied, CompactionRefusal, SessionContextCompactResponse,
 };
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason, QueueItemState};
+use sidekicks_contracts::run::queue::{
+    QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason, QueueItemState,
+};
 use sidekicks_contracts::session::controls::methods::SessionContextCompactRequest;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::CompactContextParams;
+use sidekicks_provider::driver::contract::error::{
+    is_session_process_unavailable, is_session_turn_in_flight,
+};
+use sidekicks_provider::driver::contract::params_and_results::{
+    CompactContextParams, SessionProcessState,
+};
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::idle_sleep::{IdleSleepError, SessionIdleSleep};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::stored_leg::read_lead_leg;
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
@@ -40,7 +49,7 @@ use tokio::time::Instant;
 
 use super::RunQueue;
 use crate::admission::compactions::{FirstCompaction, QueuedCompactions};
-use crate::delivery::run_end::FAILED_DELIVERY_REASON;
+use crate::delivery::run_end::failed_delivery;
 use crate::delivery::{CompactionCall, LeadHoldId};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
@@ -71,8 +80,8 @@ impl HoldSessionAwake for SessionIdleSleep {
 
 /// The compactions asked at rest, by session and key: the answer each first call is to give while
 /// it runs, then the answer it gave, kept for [`KEYED_CALL_RESEND_WINDOW`], as long as a client may
-/// send the call again, and dropped at the first look at the table past that. A first call that
-/// fails keeps nothing.
+/// send the call again, and dropped at the first look at the table past that or at the session's
+/// close. A first call that fails keeps nothing.
 #[derive(Default)]
 pub(super) struct CompactionsAtRest {
     calls: Mutex<CallsByKey>,
@@ -105,12 +114,6 @@ enum KeyedCall<'queue> {
     Answered(SessionContextCompactResponse),
 }
 
-// What a compaction's checks found: the driver to ask, or a session that never ran.
-enum CompactionReach {
-    Driver(Arc<dyn ProviderDriver>),
-    NoConversation,
-}
-
 /// One compaction's hold on a session's lead, or a refused turn's cut's, which holds it as a
 /// compaction does. Released once its call's end is written; a hold dropped unreleased, its caller
 /// gone, is let go on a task of the queue's own.
@@ -126,9 +129,10 @@ impl RunQueue {
     /// Compacts the session's conversation, holding its lead's starts for the whole driver call.
     /// With any lead item waiting, or the lead held by an undo or another compaction, the
     /// compaction is sent behind them as a waiting item and answered `held`; so it is when the
-    /// driver refuses it while a turn runs. Otherwise the driver's own answer is the answer. A call
-    /// again under the same key answers the item the first held, or what the first call at rest
-    /// answers or answered within [`KEYED_CALL_RESEND_WINDOW`]. Refuses, before the lead is held,
+    /// driver refuses it, nothing sent, while a turn runs or the session's process starts or ends.
+    /// Otherwise the driver's own answer is the answer. A call again under the same key answers
+    /// the item the first held, or what the first call at rest answers or answered within
+    /// [`KEYED_CALL_RESEND_WINDOW`]. Refuses, before the lead is held,
     /// a session the daemon does not hold, a provider no driver answers or one without compaction;
     /// refuses a process the idle sleep could not wake, and, on the held branch, as `queue_review`
     /// refuses.
@@ -164,6 +168,7 @@ impl RunQueue {
         if let Some(saved) = self.read_saved(session_id, &key).await? {
             return Ok(held_of(&saved));
         }
+        let driver = self.read_compaction_driver(session_id).await?;
         let is_lead_waiting = !self
             .read_queue(session_id, None, Some(QueueItemState::Queued))
             .await?
@@ -173,25 +178,24 @@ impl RunQueue {
             first.answer(&answer);
             return Ok(answer);
         }
-        let driver = match self.reach_compaction(session_id).await? {
-            CompactionReach::Driver(driver) => driver,
-            CompactionReach::NoConversation => {
-                let answer = no_conversation();
-                first.answer(&answer);
-                return Ok(answer);
-            }
-        };
+        if !self.has_conversation(session_id).await? {
+            let answer = no_conversation().into();
+            first.answer(&answer);
+            return Ok(answer);
+        }
         let (lead, call) = self.hold_lead_for_compaction(&hold).await;
         // Never held across the driver's call, which every send of the session would wait on.
         drop(hold);
-        let answered = self.call_compaction(session_id, driver.as_ref()).await;
+        let answered = self
+            .call_compaction(session_id, driver.as_ref(), None)
+            .await;
         drop(call);
         let queue_hold = self.session_lock.hold_session(session_id).await;
         let answered = match answered {
-            Err(QueueError::Driver(DriverError::SessionTurnInFlight { .. })) => {
+            Err(error) if is_refused_for_now(&error) => {
                 self.hold_compaction(&queue_hold, key).await
             }
-            answered => answered,
+            answered => answered.map(SessionContextCompactResponse::from),
         };
         if let Err(error) = lead.release(self, queue_hold).await {
             tracing::error!(
@@ -213,15 +217,14 @@ impl RunQueue {
     /// asked; its end is written from the answer, `admitted` into `run_id` once applied and
     /// `notDelivered {notCompacted}` once refused or failed by the provider, or
     /// `notDelivered {failed}` when the call failed otherwise. A driver that refuses it with
-    /// nothing sent while a turn runs, or as `provider.unavailable` while the session's process
-    /// starts or ends, leaves it waiting, first, or ends it `notDelivered {timedOut}` on its
-    /// `is_last_ask`. Fails, the compaction left waiting, as the open fails, which fails the run's
-    /// start as its own open would; fails as the reads or the end's write fail.
+    /// nothing sent, for a turn in flight or a process starting or ending, leaves it waiting,
+    /// first, with the driver's signal of the session's next turn change. Fails, the compaction
+    /// left waiting, as the open fails, which fails the run's start as its own open would; fails
+    /// as the reads or the end's write fail, every failure of the hold's release kept with it.
     async fn run_first_compaction(
         &self,
         session_id: SessionId,
         run_id: RunId,
-        is_last_ask: bool,
     ) -> Result<FirstCompaction, QueueError> {
         let (hold, item, mark) = loop {
             let hold = self
@@ -237,7 +240,7 @@ impl RunQueue {
             else {
                 return Ok(FirstCompaction::NothingToRun);
             };
-            if let Some(mark) = self.admission.mark_compacting(item.id) {
+            if let Some(mark) = self.admission.mark_compacting(&item) {
                 break (hold, item, mark);
             }
             // Another call runs it and holds the lead while it does, so it is waited out and the
@@ -247,24 +250,28 @@ impl RunQueue {
         };
         let (lead, call) = self.hold_lead_for_compaction(&hold).await;
         drop(hold);
-        let answered = self.compact_opened(session_id, run_id).await;
+        let answered = self.compact_opened(session_id, run_id, lead.hold_id).await;
         drop(call);
         let queue_hold = self.session_lock.hold_session(session_id).await;
-        let answered = match answered {
+        let (answered, turn_changed) = match answered {
             Ok(answered) => answered,
             Err(open_failure) => {
                 drop(mark);
-                lead.release(self, queue_hold).await?;
-                return Err(open_failure);
+                return match lead.release(self, queue_hold).await {
+                    Ok(()) => Err(open_failure),
+                    Err(release_failure) => {
+                        Err(QueueError::Unsettled(Box::new(CleanupFailures::new(
+                            open_failure,
+                            vec![release_failure],
+                            "running a held compaction",
+                        ))))
+                    }
+                };
             }
         };
         let outcome = match answered {
             Ok(answer) => Some(outcome_of(answer, run_id)),
-            Err(error) if is_refused_for_now(&error) => {
-                is_last_ask.then_some(QueueItemOutcome::NotDelivered {
-                    reason: QueueItemNotDeliveredReason::TimedOut {},
-                })
-            }
+            Err(error) if is_refused_for_now(&error) => None,
             Err(error) => {
                 tracing::warn!(
                     session_id = %session_id,
@@ -272,26 +279,39 @@ impl RunQueue {
                     error = &error as &(dyn Error + 'static),
                     "a held compaction failed before the provider answered it"
                 );
-                Some(QueueItemOutcome::NotDelivered {
-                    reason: FAILED_DELIVERY_REASON,
-                })
+                Some(failed_delivery(
+                    QueueItemDeliveryFailureCause::CompactionCallFailed,
+                    Some(&error as &(dyn Error + 'static)),
+                ))
             }
         };
         let ended = match &outcome {
-            Some(outcome) => {
-                self.recorder
-                    .record_outcome(&item, outcome.clone(), &WireInstant::now())
-                    .await
-            }
+            Some(outcome) => self
+                .recorder
+                .record_outcome(&item, outcome.clone(), &WireInstant::now())
+                .await
+                .map_err(QueueError::from),
             None => Ok(()),
         };
         drop(mark);
         let released = lead.release(self, queue_hold).await;
-        ended?;
-        released?;
+        match (ended, released) {
+            (Ok(()), Ok(())) => {}
+            (Err(failure), Ok(())) | (Ok(()), Err(failure)) => return Err(failure),
+            (Err(failure), Err(release_failure)) => {
+                return Err(QueueError::Unsettled(Box::new(CleanupFailures::new(
+                    failure,
+                    vec![release_failure],
+                    "ending a held compaction",
+                ))));
+            }
+        }
         Ok(match outcome {
             Some(_) => FirstCompaction::Ended,
-            None => FirstCompaction::RefusedForNow,
+            None => FirstCompaction::RefusedForNow {
+                compaction_id: item.id,
+                turn_changed,
+            },
         })
     }
 
@@ -318,10 +338,11 @@ impl RunQueue {
     }
 
     // A compaction's checks, refused in order for the session, then a provider no driver answers,
-    // then a driver without the flag. A session that never ran is found next, before any process
-    // starts: no provider conversation exists, and a provider may compact an empty one and report
-    // success.
-    async fn reach_compaction(&self, session_id: SessionId) -> Result<CompactionReach, QueueError> {
+    // then a driver without the flag.
+    async fn read_compaction_driver(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Arc<dyn ProviderDriver>, QueueError> {
         let (provider, _, driver) = read_session_driver::<QueueError>(
             &self.pool,
             &self.providers,
@@ -331,51 +352,130 @@ impl RunQueue {
         .await?;
         self.providers
             .check_capability(&provider, DriverCapabilityFlag::ContextCompaction)?;
-        let has_conversation = read_lead_leg(&self.pool, session_id)
+        Ok(driver)
+    }
+
+    // Whether the session ever ran, read before any process starts: a session that never did has
+    // no provider conversation, and a provider may compact an empty one and report success.
+    async fn has_conversation(&self, session_id: SessionId) -> Result<bool, QueueError> {
+        Ok(read_lead_leg(&self.pool, session_id)
             .await
             .map_err(ProviderSessionError::from)?
-            .is_some();
-        Ok(if has_conversation {
-            CompactionReach::Driver(driver)
-        } else {
-            CompactionReach::NoConversation
-        })
+            .is_some())
     }
 
     // A held compaction's checks and call, the session's process opened for `run_id` first as the
     // run's own start opens it, so one that ended is brought back; one this daemon holds open is
     // only read, and a session that never ran opens nothing, answered `noConversation`. Answers
-    // the compaction's answer or failure; fails as the open fails.
+    // the compaction's answer or failure, with the driver's signal of the session's next turn
+    // change, taken before the call so a change during it still wakes, or at once where the
+    // process the queue held open is gone, forgotten so the next ask opens it; fails as the open
+    // or the forget fails. The items behind it go under the compaction's lead hold `hold_id`, as
+    // `call_compaction_handing_behind` hands them.
     async fn compact_opened(
         &self,
         session_id: SessionId,
         run_id: RunId,
-    ) -> Result<Result<SessionContextCompactResponse, QueueError>, QueueError> {
-        let driver = match self.reach_compaction(session_id).await {
-            Ok(CompactionReach::Driver(driver)) => driver,
-            Ok(CompactionReach::NoConversation) => return Ok(Ok(no_conversation())),
-            Err(error) => return Ok(Err(error)),
+        hold_id: LeadHoldId,
+    ) -> Result<(Result<CompactionAnswer, QueueError>, BoxFuture<'static, ()>), QueueError> {
+        let never = || futures::future::pending().boxed();
+        let driver = match self.read_compaction_driver(session_id).await {
+            Ok(driver) => driver,
+            Err(error) => return Ok((Err(error), never())),
         };
+        match self.has_conversation(session_id).await {
+            Ok(true) => {}
+            Ok(false) => return Ok((Ok(no_conversation()), never())),
+            Err(error) => return Ok((Err(error), never())),
+        }
         self.provider_sessions
             .open(session_id, run_id, None)
             .await?;
-        Ok(self.call_compaction(session_id, driver.as_ref()).await)
+        // Both marks are taken before the ask, so a change while it runs still wakes the wait.
+        let turn_changed = driver.when_turn_changes(session_id);
+        let process_before = driver.session_process_state(&session_id);
+        let answered = self
+            .call_compaction_handing_behind(session_id, run_id, hold_id, &driver)
+            .await;
+        let changed = match &answered {
+            Err(QueueError::Driver(error)) if is_session_process_unavailable(error) => {
+                let is_gone = matches!(
+                    driver.session_process_state(&session_id),
+                    SessionProcessState::Down
+                );
+                if is_gone && self.provider_sessions.is_opened(session_id) {
+                    // A process that went before the queue forgot it is forgotten here, so the
+                    // next ask opens it again rather than waiting on a change already raised.
+                    self.provider_sessions
+                        .forget_gone_process(session_id)
+                        .await?;
+                    futures::future::ready(()).boxed()
+                } else {
+                    when_process_settles(driver, session_id, process_before)
+                }
+            }
+            Ok(_) | Err(_) => turn_changed,
+        };
+        Ok((answered, changed))
+    }
+
+    // The held compaction's call for the queued run `run_id`, the items waiting behind it handed
+    // under the compaction's lead hold `hold_id` once the driver's turn signal, taken before the
+    // call, answers the command's own hold of the session's turn. The chain is drained before the
+    // answer, so the run's start reads each hand settled; a hand that could not be read leaves its
+    // items to that start.
+    async fn call_compaction_handing_behind(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        hold_id: LeadHoldId,
+        driver: &Arc<dyn ProviderDriver>,
+    ) -> Result<CompactionAnswer, QueueError> {
+        let command_holds_turn = driver.when_turn_changes(session_id);
+        let mut call = pin!(self.call_compaction(session_id, driver.as_ref(), Some(run_id)));
+        let answered = tokio::select! {
+            // An answer ready beside the signal wins, so nothing is handed behind a call that
+            // already ended.
+            biased;
+            answered = &mut call => return answered,
+            () = command_holds_turn => {
+                let hold = self.session_lock.hold_session(session_id).await;
+                let handed = self
+                    .delivery
+                    .hand_behind_compaction(&hold, run_id, hold_id, driver)
+                    .await;
+                drop(hold);
+                if let Err(error) = handed {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        run_id = %run_id,
+                        error = &error as &(dyn Error + 'static),
+                        "the items behind a held compaction could not be read to hand; the run's \
+                         own start opens them"
+                    );
+                }
+                call.await
+            }
+        };
+        self.delivery.settle(session_id).await;
+        answered
     }
 
     // The driver's compaction of the session, its process held up, woken first where it sleeps;
-    // the driver's answer is data.
+    // `run_id` is the queued run it runs first for, if any. The driver's answer is data.
     async fn call_compaction(
         &self,
         session_id: SessionId,
         driver: &dyn ProviderDriver,
-    ) -> Result<SessionContextCompactResponse, QueueError> {
+        run_id: Option<RunId>,
+    ) -> Result<CompactionAnswer, QueueError> {
         let _awake = self
             .awake
             .hold_awake(session_id)
             .await
             .map_err(QueueError::NotAwake)?;
         Ok(driver
-            .compact_context(CompactContextParams { session_id })
+            .compact_context(CompactContextParams { session_id, run_id })
             .await?)
     }
 
@@ -403,17 +503,12 @@ impl QueuedCompactions for Weak<RunQueue> {
         &self,
         session_id: SessionId,
         run_id: RunId,
-        is_last_ask: bool,
     ) -> BoxFuture<'_, Result<FirstCompaction, QueueError>> {
         async move {
             match self.upgrade() {
-                Some(queue) => {
-                    queue
-                        .run_first_compaction(session_id, run_id, is_last_ask)
-                        .await
-                }
-                // A queue gone with the daemon's stop runs nothing.
-                None => Ok(FirstCompaction::NothingToRun),
+                Some(queue) => queue.run_first_compaction(session_id, run_id).await,
+                // A queue gone with the daemon's stop runs nothing, and its run stays queued.
+                None => Ok(FirstCompaction::Stopped),
             }
         }
         .boxed()
@@ -421,6 +516,13 @@ impl QueuedCompactions for Weak<RunQueue> {
 }
 
 impl CompactionsAtRest {
+    /// Forgets every answer kept for `session_id`, which closed, so no client can send its calls
+    /// again.
+    pub(super) fn forget(&self, session_id: SessionId) {
+        self.lock()
+            .retain(|(kept_session_id, _), _| *kept_session_id != session_id);
+    }
+
     // The call under `key` on `session_id`, every answer kept past its window dropped first.
     fn join(&self, session_id: SessionId, key: &ClientUuid) -> KeyedCall<'_> {
         let mut calls = self.lock();
@@ -503,23 +605,47 @@ impl Drop for CompactionHold {
     }
 }
 
-// Whether the driver refused a held compaction with nothing sent for a cause that passes: a turn
-// in flight, or the session's process out of reach while it starts or ends, which a driver answers
-// with the provider-neutral `provider.unavailable` code.
+// Whether the driver refused a compaction with nothing sent for a cause that passes: a turn in
+// flight, or the session's process out of reach while it starts or ends.
 fn is_refused_for_now(error: &QueueError) -> bool {
-    matches!(
-        error,
-        QueueError::Driver(DriverError::SessionTurnInFlight { .. })
-    ) || matches!(
-        error,
-        QueueError::Driver(DriverError::Refused(refusal))
-            if refusal.code == RefusalCode::ProviderUnavailable
-    )
+    let QueueError::Driver(error) = error else {
+        return false;
+    };
+    is_session_turn_in_flight(error) || is_session_process_unavailable(error)
+}
+
+// Answers once the session's process the driver brings back itself settles, live or down, where
+// it was restarting at the ask (`before`) or is now; a process live or down at both reads changes
+// only with a run's or the process's own end, which the admission follows, so this never answers.
+fn when_process_settles(
+    driver: Arc<dyn ProviderDriver>,
+    session_id: SessionId,
+    before: SessionProcessState,
+) -> BoxFuture<'static, ()> {
+    let now = driver.session_process_state(&session_id);
+    let state = match before {
+        SessionProcessState::Restarting => before,
+        SessionProcessState::Live | SessionProcessState::Down => now,
+    };
+    match state {
+        SessionProcessState::Restarting => async move {
+            // A process that reads down is a change too: the next ask opens it again.
+            if let Err(down) = driver.settle_session(session_id).await {
+                tracing::debug!(
+                    session_id = %session_id,
+                    error = &down as &(dyn Error + 'static),
+                    "the session's process settled down under a held compaction"
+                );
+            }
+        }
+        .boxed(),
+        SessionProcessState::Live | SessionProcessState::Down => futures::future::pending().boxed(),
+    }
 }
 
 // The answer to a compaction of a session that never ran.
-fn no_conversation() -> SessionContextCompactResponse {
-    SessionContextCompactResponse::Refused {
+fn no_conversation() -> CompactionAnswer {
+    CompactionAnswer::Refused {
         reason: CompactionRefusal::NoConversation,
     }
 }
@@ -533,21 +659,12 @@ fn held_of(item: &QueueItemRecord) -> SessionContextCompactResponse {
 
 // How a held compaction's item ends, by the compaction's own answer: admitted into `run_id` once
 // applied, else not delivered with the provider's refusal or failure as the answer carries it.
-fn outcome_of(answer: SessionContextCompactResponse, run_id: RunId) -> QueueItemOutcome {
+fn outcome_of(answer: CompactionAnswer, run_id: RunId) -> QueueItemOutcome {
     let compaction = match answer {
-        SessionContextCompactResponse::Applied {} => {
-            return QueueItemOutcome::Admitted { run_id };
-        }
-        SessionContextCompactResponse::Refused { reason } => {
-            CompactionNotApplied::Refused { reason }
-        }
-        SessionContextCompactResponse::Failed { reason, detail } => {
+        CompactionAnswer::Applied {} => return QueueItemOutcome::Admitted { run_id },
+        CompactionAnswer::Refused { reason } => CompactionNotApplied::Refused { reason },
+        CompactionAnswer::Failed { reason, detail } => {
             CompactionNotApplied::Failed { reason, detail }
-        }
-        // `held` is the queue's own answer, made only by `held_of`; `compact_opened` answers a
-        // refusal of its own or the driver's answer to a compaction it was asked to run.
-        SessionContextCompactResponse::Held { .. } => {
-            unreachable!("a driver's compaction answer is never `held`, which only the queue gives")
         }
     };
     QueueItemOutcome::NotDelivered {

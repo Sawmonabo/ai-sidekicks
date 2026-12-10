@@ -1,6 +1,7 @@
 //! The daemon's hold on what it starts, on Linux: a child subreaper that no other process of the
-//! account may read, and, where systemd delegated the daemon's own cgroup to it, a cgroup of its
-//! own for each shell inside that one, ended whole. systemd marks a delegated cgroup with the
+//! account may read and that reaps each orphan it takes in as the orphan ends, and, where systemd
+//! delegated the daemon's own cgroup to it, a cgroup of its own for each shell inside that one,
+//! ended whole. systemd marks a delegated cgroup with the
 //! `trusted.delegate` or `user.delegate` attribute and forbids making cgroups below any other it
 //! manages, so the daemon makes none without the mark; it first moves itself into the leaf `daemon`
 //! inside its cgroup, since a cgroup with processes of its own holds no cgroup a controller
@@ -17,19 +18,23 @@
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
 use nix::sys::prctl::{set_child_subreaper, set_dumpable};
 use nix::sys::signal::Signal;
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use sha2::{Digest as _, Sha256};
+use tokio::signal::unix::{SignalKind, signal};
 
-use crate::DaemonInstance;
 use crate::linux::mount_info::{MOUNT_INFO_PATH, MountEntry, mount_entries};
 use crate::linux::pinned_process::{PinnedProcess, pin_running_process};
+use crate::linux::{is_children_listed, read_thread_children};
+use crate::{DaemonInstance, Spawner};
 
 // The cgroups this process runs in, one line per hierarchy.
 const OWN_CGROUP_PATH: &str = "/proc/self/cgroup";
@@ -105,6 +110,47 @@ pub(crate) fn contain_daemon_descendants(instance: &DaemonInstance) -> io::Resul
     Ok(())
 }
 
+/// Reaps each orphan this process took in as it ends: a pass at once, then one at each `SIGCHLD`,
+/// on a task of the runtime that holds `spawner`, so the spawner's thread, whose children the
+/// kernel would hand to the main thread once it ended, lives while the reap runs. Reaps nothing,
+/// logged, where the kernel lists no thread's children. Must be called within the runtime. Fails
+/// with the system's error when the signal cannot be watched.
+pub(crate) fn reap_taken_in_orphans(spawner: Spawner) -> io::Result<()> {
+    if !is_children_listed()? {
+        tracing::warn!(
+            "the kernel lists no thread's children, so the orphans the daemon takes in are not \
+             reaped"
+        );
+        return Ok(());
+    }
+    // Watched before the first pass, so an orphan that ends during it still wakes the next one.
+    let mut child_changes = signal(SignalKind::child())?;
+    tokio::spawn(async move {
+        let _spawner = spawner;
+        loop {
+            if let Err(error) = reap_ended_orphans(None) {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the orphans the daemon took in could not be reaped"
+                );
+            }
+            if child_changes.recv().await.is_none() {
+                return;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// The orphans this process took in as a child subreaper: the children listed under its main
+/// thread, to which the kernel hands every orphan while that thread runs, and on which the daemon
+/// starts no child of its own, since each starts on the spawner's thread; the command wrapper
+/// starts its command there too. Fails with the read's error.
+pub(crate) fn list_taken_in_orphans() -> io::Result<Vec<u32>> {
+    let own_id = std::process::id();
+    Ok(read_thread_children(own_id, own_id)?.unwrap_or_default())
+}
+
 /// Makes a cgroup named for this instance and `pid` in the delegated cgroup and moves the shell
 /// into it; `None` where the daemon took no cgroup. A cgroup of that name a crash left is ended
 /// first. Fails with the system's error; a cgroup made but not joined is removed.
@@ -156,6 +202,60 @@ impl Drop for ShellCgroup {
             Err(_outside_runtime) => end_cgroup(&folder),
         }
     }
+}
+
+/// Reaps every child the main thread lists that has ended other than `command`, a child the
+/// caller waits on itself, passing again after any reap, since one `SIGCHLD` may stand for several
+/// ends; the reads are of `/proc`, which never wait on a device. Each is reaped through a
+/// descriptor pinned while the main thread still lists it, so a child the spawner started under an
+/// id a reaped orphan left never has its exit taken. Fails with the read's or the wait's error, and
+/// the next signal tries again.
+pub(crate) fn reap_ended_orphans(command: Option<u32>) -> io::Result<()> {
+    while reap_listed_ended_orphans(command)? > 0 {}
+    Ok(())
+}
+
+// Reaps each child the main thread lists that has ended, `command` aside, without waiting;
+// answers how many it reaped. Each is pinned, then reaped through its pin only while the main
+// thread still lists it after the pin, so the pin names the orphan the first listing saw.
+fn reap_listed_ended_orphans(command: Option<u32>) -> io::Result<usize> {
+    let mut pinned: Vec<PinnedProcess> = Vec::new();
+    for orphan in list_taken_in_orphans()? {
+        if Some(orphan) != command
+            && let Some(process) = pin_running_process(orphan)?
+        {
+            pinned.push(process);
+        }
+    }
+    if pinned.is_empty() {
+        return Ok(0);
+    }
+    let listed = list_taken_in_orphans()?;
+    let mut reaped = 0;
+    for orphan in pinned
+        .iter()
+        .filter(|process| listed.contains(&process.id()))
+    {
+        let status = loop {
+            match waitid(
+                Id::PIDFd(orphan.descriptor.as_fd()),
+                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG,
+            ) {
+                Ok(status) => break Some(status),
+                // Already reaped, by a wait on the group it ran in.
+                Err(Errno::ECHILD) => break None,
+                Err(Errno::EINTR) => {}
+                Err(errno) => return Err(errno.into()),
+            }
+        };
+        if matches!(
+            status,
+            Some(WaitStatus::Exited(..) | WaitStatus::Signaled(..))
+        ) {
+            reaped += 1;
+        }
+    }
+    Ok(reaped)
 }
 
 // The daemon's own cgroup, taken for the shells' cgroups: on the unified hierarchy, outside the

@@ -24,6 +24,7 @@ use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn};
 use crate::session::state::CodexSessionRecord;
+use crate::thread::settings::memories::CodexMemorySwitch;
 use crate::thread::view::read_codex_multi_agent_version;
 use crate::transport::connection::{
     CodexAppServerConnection, read_codex_given_text, read_codex_object,
@@ -40,7 +41,7 @@ pub(crate) struct CodexReopenedHelper {
 }
 
 /// Reopens the helper `thread_id` on `connection` as it stands, with no setting but the session's
-/// memory switch `auto_memory`, which a helper the service loads again starts under, and answers
+/// memory switch `memory`, which a helper the service loads again starts under, and answers
 /// its newest turn, its items as `items_view` asks, `None` where it holds none, and its model;
 /// Codex answers a resume that asks for its newest-turn page, as this one does, with the page or a
 /// refusal, so a reply with no page holds no turn. Fails as the resume does, a parent not loaded
@@ -48,10 +49,10 @@ pub(crate) struct CodexReopenedHelper {
 pub(crate) async fn reopen_codex_helper(
     connection: &CodexAppServerConnection,
     thread_id: &str,
-    auto_memory: Option<bool>,
+    memory: Option<CodexMemorySwitch<'_>>,
     items_view: TurnItemsView,
 ) -> Result<CodexReopenedHelper, CodexError> {
-    let reply = request_bare_thread_resume(connection, thread_id, auto_memory, items_view).await?;
+    let reply = request_bare_thread_resume(connection, thread_id, memory, items_view).await?;
     Ok(CodexReopenedHelper {
         newest_turn: read_codex_resumed_newest_turn(&reply),
         model: read_resumed_model(&reply),
@@ -60,7 +61,7 @@ pub(crate) async fn reopen_codex_helper(
 }
 
 /// Reopens the helper `thread_id` as [`reopen_codex_helper`] does, under the session's memory
-/// switch `auto_memory`, which a helper the service loads again starts under, registered on
+/// switch `memory`, which a helper the service loads again starts under, registered on
 /// `service` as session `session_id`'s first, since Codex sends a reopened helper's waiting asks
 /// right after its reply and the service refuses one no session names. A refused reopen lets go of
 /// the registration it made; one already there stays.
@@ -69,7 +70,7 @@ pub(crate) async fn reopen_registered_codex_helper(
     connection: &CodexAppServerConnection,
     session_id: SessionId,
     thread_id: &str,
-    auto_memory: Option<bool>,
+    memory: Option<CodexMemorySwitch<'_>>,
 ) -> Result<CodexReopenedHelper, CodexError> {
     let was_registered = service
         .threads_of(&session_id)
@@ -77,7 +78,7 @@ pub(crate) async fn reopen_registered_codex_helper(
         .any(|registered| registered == thread_id);
     service.register_thread(thread_id.to_owned(), session_id);
     let reopened =
-        reopen_codex_helper(connection, thread_id, auto_memory, TurnItemsView::NotLoaded).await;
+        reopen_codex_helper(connection, thread_id, memory, TurnItemsView::NotLoaded).await;
     if reopened.is_err() && !was_registered {
         service.release_thread(thread_id);
     }

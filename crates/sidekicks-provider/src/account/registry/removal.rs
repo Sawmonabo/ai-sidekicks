@@ -21,16 +21,15 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{WorkflowStepStatus, WorkflowWaitCause};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_std::file::{BlockingStepError, run_on_blocking_thread};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
 };
-use sidekicks_store::database::stored_column::{returned_parsed, returned_text, text_column};
+use sidekicks_store::database::stored_column::{returned_parsed, text_column};
 
 use super::record::ACCOUNT_ORDER_SQL;
 use super::{ProviderAccountRegistry, StoredValueRefused, refusal_or_failure};
-use crate::account::credential_home::CredentialHome;
 use crate::account::credential_home::marks::{clear_minted_mark, mark_removed};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
@@ -77,7 +76,7 @@ static MARK_REMOVAL_INTENT_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE provider_accounts
      SET removal_intent = 1, is_default = 0, updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0
-  RETURNING provider, credential_home_path"
+  RETURNING provider"
     )
 });
 
@@ -112,15 +111,12 @@ pub struct AccountIdsByRemovalIntent {
     pub marked: Vec<ProviderAccountId>,
 }
 
-/// What an account's removal marked: the provider whose account it removes, that account's home,
-/// which the removal leaves on disk, and the account the marking write made that provider's
-/// current one, `None` where it made none.
+/// What an account's removal marked: the provider whose account it removes and the account the
+/// marking write made that provider's current one, `None` where it made none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkedRemoval {
     /// The removed account's provider.
     pub provider: ProviderId,
-    /// The removed account's credential home.
-    pub credential_home: CredentialHome,
     /// The account made current.
     pub new_current: Option<ProviderAccountId>,
 }
@@ -159,8 +155,8 @@ impl ProviderAccountRegistry {
     /// marked with its provider's next account made current, its token in `token_custody`
     /// destroyed, a mark naming its provider written beside the homes, its row deleted with its
     /// quota readings and usage turns, and every driver in `drivers` told to forget it; its home
-    /// is left as it is. Answers what it marked: the account's provider and home and the account
-    /// made current. Fails with [`ProviderAccountRemovalError::SessionsRunning`],
+    /// is left as it is. Answers what it marked: the account's provider and the account made
+    /// current. Fails with [`ProviderAccountRemovalError::SessionsRunning`],
     /// [`ProviderAccountRemovalError::StepsWaiting`] or [`ProviderAccountRegistryError::NotFound`]
     /// with nothing written, and with [`ProviderAccountRemovalError::Unfinished`], naming what it
     /// marked, when a later step fails, the marked row kept for the sweep.
@@ -285,7 +281,10 @@ impl ProviderAccountRegistry {
             clear_minted_mark(&data_folder, &marked)
         })
         .await
-        .map_err(ProviderAccountRegistryError::RemovedMark)?;
+        .map_err(|failure| match failure {
+            BlockingStepError::Step(error) => ProviderAccountRegistryError::RemovedMark(error),
+            BlockingStepError::Ended(ended) => ProviderAccountRegistryError::TaskEnded(ended),
+        })?;
         let account_binding =
             || StatementBindings::Named(vec![text_binding("@account_id", account_id.as_str())]);
         self.write(vec![
@@ -304,8 +303,8 @@ impl ProviderAccountRegistry {
     /// Marks `account_id` for removal, the first write of its removal: refused while a workflow
     /// step waits on the account. Where the provider is left with no current account, the same
     /// write makes its first account left current, in the order the registry lists them, so a
-    /// provider with accounts always has one current; answers the account's provider and home and
-    /// that account, `None` where none was made current or no account is left. Fails with
+    /// provider with accounts always has one current; answers the account's provider and that
+    /// account, `None` where none was made current or no account is left. Fails with
     /// [`ProviderAccountRegistryError::StepWaiting`] then, and with
     /// [`ProviderAccountRegistryError::NotFound`] for an account not registered or already
     /// marked; either way nothing is marked.
@@ -342,7 +341,7 @@ impl ProviderAccountRegistry {
             .await
         {
             Ok(results) => {
-                // The marking write matched one row, which answers its provider and its home.
+                // The marking write matched one row, which answers its provider.
                 let marked = results
                     .get(1)
                     .and_then(|marked| marked.rows.first())
@@ -350,8 +349,6 @@ impl ProviderAccountRegistry {
                 let provider = returned_parsed(marked, 0, |text| {
                     ProviderId::new(text.to_owned()).ok_or(StoredValueRefused("provider id"))
                 })?;
-                let credential_home =
-                    CredentialHome::from_stored(returned_text(marked, 1)?.to_owned());
                 let new_current = results
                     .last()
                     .and_then(|made_current| made_current.rows.first())
@@ -364,7 +361,6 @@ impl ProviderAccountRegistry {
                     .transpose()?;
                 Ok(MarkedRemoval {
                     provider,
-                    credential_home,
                     new_current,
                 })
             }

@@ -75,7 +75,6 @@ export function SteerBoxHarness(props: {
       sessionId={SESSION_ID}
       childHandle={props.childHandle ?? STEERED_CHILD_HANDLE}
       agentName={STEERED_AGENT_NAME}
-      providerName={undefined}
       dispatcher={dispatchState.dispatcher}
       draftStore={draftStore}
       heldValues={heldValues}

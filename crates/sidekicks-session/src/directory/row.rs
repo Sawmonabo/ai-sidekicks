@@ -302,6 +302,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::AgentChildrenStopped
         | SessionEventType::AgentTurnFailed
         | SessionEventType::AgentRunWorkerShuttingDown
+        | SessionEventType::AgentRunContextWindowExceeded
         | SessionEventType::AgentRunStepLimitReached
         | SessionEventType::AgentRunTokenLimitReached
         | SessionEventType::AgentRunRecoveryStepsAdded
@@ -328,6 +329,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::AgentQueueItemCanceled
         | SessionEventType::AgentQueueItemNotDelivered
         | SessionEventType::AgentQueueItemHandedBack
+        | SessionEventType::UserMessageMoved
         | SessionEventType::AgentInterventionRequested
         | SessionEventType::AgentInterventionAccepted
         | SessionEventType::AgentInterventionApplied

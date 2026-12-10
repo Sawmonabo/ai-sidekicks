@@ -47,7 +47,7 @@ pub(crate) struct CodexAskReading {
 /// its server, where there is exactly one, since Codex's own ask before a tool call names no tool.
 /// No other ask reads them. A command's line is read on `reader`, the ask's own, which runs on the
 /// daemon-wide shell-line bound's blocking thread, and shown without the `-lc` wrapper of any of
-/// `line_shells`, the shells Codex starts a command's line with, as well as a system shell's.
+/// `line_shells`, the shells Codex starts a command's line with, or of a system shell.
 pub(crate) fn read_codex_ask_action(
     method: &str,
     params: &Map<String, Value>,
@@ -120,8 +120,10 @@ fn read_command_ask(
         .and_then(|network| read_non_empty_string(network, "host"));
     let (action, command_refusal) = if let Some(host) = host {
         (
+            // Codex's network approval names a host and no address.
             ProviderAskAction::Network {
                 host: host.to_owned(),
+                url: None,
             },
             None,
         )

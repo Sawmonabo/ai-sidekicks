@@ -30,12 +30,13 @@ use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
-use super::{
-    DRIVER_METHODS_STATEMENT_CAPACITY, DriverMethodSources, list_models, list_modes,
-    list_provider_commands,
-};
+use super::{DriverMethodSources, list_models, list_modes, list_provider_commands};
 use crate::daemon::schema::schema_parts;
 use crate::orchestration::session_directory::SessionDirectory;
+
+/// The statements the driver methods prepare beside the live bindings': the session's row and its
+/// lead.
+const READ_STATEMENT_CAPACITY: usize = 2;
 
 /// The instant the tests' events carry.
 const AT: &str = "2026-10-19T12:00:00.000Z";
@@ -222,7 +223,7 @@ fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
         .collect();
     let pool = Arc::new(DatabaseReadPool::new(
         database.path(),
-        DRIVER_METHODS_STATEMENT_CAPACITY + LIVE_RUN_BINDINGS_STATEMENT_CAPACITY,
+        READ_STATEMENT_CAPACITY + LIVE_RUN_BINDINGS_STATEMENT_CAPACITY,
     ));
     let providers = Arc::new(registry_of_first_providers(drivers));
     let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> = Arc::new(|_: &SessionId| None);

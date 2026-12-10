@@ -5,7 +5,6 @@
 //! then every method table registered over them; it hands back the parts the start runs next and
 //! the stop ends.
 
-use std::error::Error;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -56,7 +55,6 @@ use sidekicks_session::run::held_tool_calls::StoredHeldToolCalls;
 use sidekicks_session::search::index::live::LiveIndex;
 use sidekicks_shell::orphan::guard::OrphanGuard;
 use sidekicks_shell::table::ShellTable;
-use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
@@ -64,7 +62,7 @@ use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::machine::identity_key::MachineIdentity;
 use sidekicks_store::machine::local::LocalMachine;
-use sidekicks_workspace::clone::service::{CloneAttachedListener, CloneService, CloneServiceDeps};
+use sidekicks_workspace::clone::service::{CloneAttachedListener, CloneService};
 use sidekicks_workspace::folder::list::FolderListService;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
@@ -74,6 +72,7 @@ use sidekicks_workspace::managed::service::managed_workspaces_folder;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent_tools::executor::OfferedSessionTools;
 use crate::daemon::artifact_methods::ArtifactMethods;
@@ -87,6 +86,7 @@ use crate::daemon::machine_settings::methods::{
     MachineSettingsMethodsDeps, machine_pattern_refusal,
 };
 use crate::daemon::process::database::DatabaseFile;
+use crate::daemon::process::method_inputs::clones::{CloneServiceStart, start_clone_service};
 use crate::daemon::process::method_inputs::data::{DataMethodsStart, build_data_methods};
 use crate::daemon::process::method_inputs::error::MethodInputsError;
 use crate::daemon::process::method_inputs::mcp::{
@@ -142,6 +142,7 @@ use crate::orchestration::goal_service::SessionGoals;
 use crate::orchestration::session_directory::SessionDirectory;
 use crate::plan_verdict::hand_off::PlanHandOff;
 
+mod clones;
 mod data;
 pub(crate) mod error;
 pub(crate) mod mcp;
@@ -228,6 +229,8 @@ pub(crate) struct MethodInputsStart<'start> {
     pub(crate) stop_work: EraseStep,
     /// The erase's step that closes everything that holds a file in the data folder.
     pub(crate) close_data_folder: EraseStep,
+    /// The daemon's stop, which refuses every provider start once begun.
+    pub(crate) work_stop: CancellationToken,
 }
 
 /// What the start runs next and the stop ends, of what it built for the method tables.
@@ -325,6 +328,7 @@ pub(crate) async fn register_method_inputs(
         stop_intent,
         stop_work,
         close_data_folder,
+        work_stop,
     } = start;
     let wake_helper_spawner = spawner.clone();
     let resource_copy_spawner = spawner.clone();
@@ -480,6 +484,7 @@ pub(crate) async fn register_method_inputs(
         scheduler: Arc::clone(&scheduler),
         mcp_status: Arc::clone(&mcp.status),
         mcp_first_observations: mcp.first_observations,
+        stop: work_stop,
     })?;
     let mcp_sign_ins = build_sign_ins(&McpSignInStart {
         providers: &registry,
@@ -516,6 +521,9 @@ pub(crate) async fn register_method_inputs(
             .expect("the clock reads after year 0000"),
     })
     .await;
+    // Before the drivers' ports, the socket and the recovery pass, so every session open now is
+    // held before a driver can publish for it and no create or close races the read.
+    session.open_sessions.take_in_stored(&reads).await?;
     let mcp_client = Arc::new(McpClient::new(
         Arc::clone(&providers.ports.questions),
         version.clone(),
@@ -535,6 +543,7 @@ pub(crate) async fn register_method_inputs(
             queue_delivery: session.queue.delivery(),
             process_gone: session.queue.process_gone_listener(),
             continue_given_back: session.queue.continue_given_back_listener(),
+            lead_free_runner: session.queue.lead_free_runner(),
             permission_asks: Arc::clone(&session.approvals.asks),
             questions: Arc::clone(&session.questions),
             server_prompts: Arc::clone(&mcp_client) as _,
@@ -626,32 +635,18 @@ pub(crate) async fn register_method_inputs(
         providers,
         data_folder,
     );
-    let clones = match repo
-        .askpass
-        .take()
-        .expect("the start takes the askpass broker once")
-    {
-        Ok(askpass) => CloneService::start(CloneServiceDeps {
-            projects: Arc::clone(&projects),
-            records: Arc::clone(&port.project_records),
-            reads: Arc::clone(&reads),
-            writer: Arc::clone(&writer),
-            askpass,
-            settings: Arc::clone(&settings_reader),
-            home_folder: home_folder.to_path_buf(),
-            git: git.clone(),
-            clone_attached,
-        })
-        .await
-        .map_err(|error| {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the clone service did not start, so every clone is refused"
-            );
-            describe_error(&error)
-        }),
-        Err(unavailable) => Err(unavailable),
-    };
+    let clones = start_clone_service(CloneServiceStart {
+        repo,
+        projects: &projects,
+        records: &port.project_records,
+        reads: &reads,
+        writer: &writer,
+        settings: &settings_reader,
+        home_folder,
+        git: git.clone(),
+        clone_attached,
+    })
+    .await;
     let RecoveryServices {
         stored,
         recovery,

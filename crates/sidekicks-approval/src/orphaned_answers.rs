@@ -24,7 +24,8 @@ use sidekicks_store::database::writer::DatabaseWriter;
 
 use crate::refusals::approval_persistence_unavailable;
 use crate::service::ApprovalServiceError;
-use crate::store::{SELECT_REQUESTS_SQL, StoredApprovalRequest, stored_request_of};
+use crate::store::request_row::stored_request_of;
+use crate::store::{SELECT_REQUESTS_SQL, StoredApprovalRequest};
 
 const INSERT_ORPHANED_ANSWER_SQL: &str = "INSERT INTO approval_orphaned_answers
     (approval_request_id, session_id, run_id, recorded_at)
@@ -121,13 +122,23 @@ impl OrphanedAnswers {
     }
 
     /// Claims the card's orphaned answer for a run's continue: true for the one caller that takes
-    /// it, false once it was taken and for a card with no orphaned answer. Refuses
-    /// `approval.persistenceUnavailable` when the claim could not be recorded.
+    /// it, false once it was taken, once the call made again took it, and for a card with no
+    /// orphaned answer. Refuses `approval.persistenceUnavailable` when the claim could not be
+    /// recorded.
     pub async fn claim_continue(
         &self,
         approval_request_id: ApprovalRequestId,
     ) -> Result<bool, ApprovalServiceError> {
-        self.claim(CONTINUE_HAND, approval_request_id).await
+        // Checked in the claim's own write, so a call made again between the continue's read and
+        // its claim keeps the answer to itself.
+        CONTINUE_HAND
+            .claim_while(
+                &self.writer,
+                approval_request_id.text().as_str(),
+                "call_handed_at IS NULL",
+            )
+            .await
+            .map_err(|failure| approval_persistence_unavailable(failure).into())
     }
 
     /// Gives back a continue's claim on the card's orphaned answer, the continue having failed
@@ -149,7 +160,10 @@ impl OrphanedAnswers {
         &self,
         approval_request_id: ApprovalRequestId,
     ) -> Result<bool, ApprovalServiceError> {
-        self.claim(CALL_HAND, approval_request_id).await
+        CALL_HAND
+            .claim(&self.writer, approval_request_id.text().as_str())
+            .await
+            .map_err(|failure| approval_persistence_unavailable(failure).into())
     }
 
     /// The run's answered asks of `input_digest` whose orphaned answer no call made again took yet,
@@ -175,17 +189,6 @@ impl OrphanedAnswers {
                 )
             })
             .await
-    }
-
-    // Takes `hand` of the card's orphaned answer, a failed write refused as unkept.
-    async fn claim(
-        &self,
-        hand: HandedMark,
-        approval_request_id: ApprovalRequestId,
-    ) -> Result<bool, ApprovalServiceError> {
-        hand.claim(&self.writer, approval_request_id.text().as_str())
-            .await
-            .map_err(|failure| approval_persistence_unavailable(failure).into())
     }
 }
 

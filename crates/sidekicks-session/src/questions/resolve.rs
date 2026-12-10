@@ -119,6 +119,7 @@ impl QuestionsService {
                         &stored.holder,
                         &asked,
                         request.close,
+                        device_id,
                     )
                     .await?;
                 return Ok(QuestionResolution {
@@ -264,12 +265,13 @@ impl QuestionsService {
                 )
                 .await?;
             }
-            KeptAnswer::Close(close) => {
+            KeptAnswer::Close { close, device_id } => {
                 self.settle_canceled(
                     question_id,
                     held.session_id,
                     held.run_id,
                     canceled_reason(close),
+                    Some(device_id),
                     Vec::new(),
                 )
                 .await?;

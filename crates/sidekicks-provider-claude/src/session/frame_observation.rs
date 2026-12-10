@@ -1,13 +1,14 @@
 //! The routing facts of one stream frame Claude Code writes on its output: its kind, the helper it
 //! came from, a helper's start, move to the background and end, the tool calls a `user` frame's
 //! results answer, the `SendMessage` calls and the daemon's own tool calls an assistant frame
-//! makes, an assistant message's usage with what prices its request and a result's own usage and
-//! cost per model, the `system/init` declaration with its MCP servers' readings and memory stores
-//! and a later whole `/` list, the compaction boundary, and a start-up hook's start or end. The
-//! frame is untrusted, so it is read once into a struct naming only these members, each leniently:
-//! an absent or malformed one reads as absent, and every other member is skipped unread. A
-//! `result`'s cost per model is its `model_usage_since_last_result`, each model's counts and cost
-//! since the process's previous result; `modelUsage`, the process's running total, is never read.
+//! makes, an assistant message's usage with what prices its request, a result's own usage and cost
+//! per model and the message whose turn it ends, the `system/init` declaration with its MCP
+//! servers' readings and memory stores and a later whole `/` list, the compaction boundary, and a
+//! start-up hook's start or end. The frame is untrusted, so it is read once into a struct naming
+//! only these members, each leniently: an absent or malformed one reads as absent, and every other
+//! member is skipped unread. A `result`'s cost per model is its `model_usage_since_last_result`,
+//! each model's counts and cost since the process's previous result; `modelUsage`, the process's
+//! running total, is never read.
 
 use std::fmt;
 use std::path::Path;
@@ -24,6 +25,7 @@ use sidekicks_provider::record_readers::filter_non_empty;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_provider::{lenient_object, skip_other_shapes};
+use uuid::Uuid;
 
 use crate::capabilities::without_larger_window_mark;
 use crate::delivery::commands::CLAUDE_HELPER_TASK_TYPE;
@@ -67,6 +69,8 @@ pub(crate) struct ClaudeStreamFrameRead {
     agent_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     parent_tool_use_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    user_message_uuid: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     task_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -390,6 +394,9 @@ impl ClaudeStreamFrameRead {
             .then_some(self.model_usage_since_last_result)
             .flatten()
             .map(|usage| usage.0.into_iter().filter_map(read_model_cost).collect());
+        let result_input_uuid = is_claude_result_frame_kind(&frame_kind)
+            .then(|| Uuid::parse_str(self.user_message_uuid.as_deref()?).ok())
+            .flatten();
         ClaudeInboundFrameObservation {
             subagent_id: filter_non_empty(self.agent_id)
                 .or_else(|| filter_non_empty(self.parent_tool_use_id)),
@@ -405,6 +412,7 @@ impl ClaudeStreamFrameRead {
             handshake,
             compaction_boundary,
             model_costs,
+            result_input_uuid,
         }
     }
 

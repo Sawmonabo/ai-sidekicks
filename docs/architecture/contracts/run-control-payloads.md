@@ -103,29 +103,41 @@ interface AgentQueueItemListResponse {
   items: QueueItemSummary[];
 }
 
-// Why a message the daemon accepted was never delivered, tagged on `kind`: the run it waited for
-// waited at the memory gate past the daemon's own delivery timeout to start, or a held compaction
-// was still refused with nothing sent at its own (`timedOut`, the compaction alone, what waits
-// behind it going on), its delivery failed outright (`failed`), or, handed to the provider, the
-// person's own `UserPromptSubmit` hook blocked it (`refusedByHook`, with the hook's own answer
-// where it gave one, which the row's line reads after `Blocked by hook`, the line stopping there
-// where the hook gave none), or a held compaction was refused or failed when it ran
-// (`notCompacted`, with the compaction's own answer). Either way it can be sent again.
+// Why a message the daemon accepted was never delivered, tagged on `kind`: its run waited at the
+// memory gate past the daemon's own delivery timeout to start (`timedOut`, a message's alone), its
+// delivery failed outright (`failed`, its closed `cause` and the provider's words), the person's
+// own `UserPromptSubmit` hook blocked it once handed to the provider (`refusedByHook`, with the
+// hook's own answer where it gave one, which the row's line reads after `Blocked by hook`, the line
+// stopping there where the hook gave none), or a held compaction was refused or failed
+// (`notCompacted`, with the compaction's own answer). Each can be sent again.
 type QueueItemNotDeliveredReason =
   | { kind: "timedOut" }
-  | { kind: "failed" }
+  | { kind: "failed"; cause: QueueItemDeliveryFailureCause; providerFailureDetail?: string }
   | { kind: "refusedByHook"; words?: string }
   | { kind: "notCompacted"; compaction: CompactionNotApplied };
+
+// Why a delivery failed, as one closed word, each said in Spec-005 §Queue Events.
+type QueueItemDeliveryFailureCause =
+  | "startFailed"
+  | "continueFailed"
+  | "handFailed"
+  | "notReturned"
+  | "runStopped"
+  | "compactionCallFailed"
+  | "providerRecordUnreadable";
 
 // Why the provider refused a person's message, which went back to them as a failed send, its
 // words and attachments back in the composer, tagged on `kind`: the turn it opened or rode in did
 // not fit the context window even after compaction and was cut back out of the conversation
-// (`contextWindowExceeded`, every message of that turn handed back), or the message alone passed
-// the provider's own limit on one message at its turn's start or as a steer (`messageTooLarge`,
-// with the provider's limit and the message's length from its own refusal). A handed-back item
-// left the queue: nothing sends it again.
+// (`contextWindowExceeded`, every message of that turn handed back), a later run took it and the
+// cut of an earlier turn too long for the context window took that run's turns with it
+// (`cutWithEarlierTooLongTurn`), or the message alone passed the provider's own limit on one
+// message at its turn's start or as a steer (`messageTooLarge`, with the provider's limit and the
+// message's length from its own refusal). A handed-back item left the queue: nothing sends it
+// again.
 type QueueItemHandBackReason =
   | { kind: "contextWindowExceeded" }
+  | { kind: "cutWithEarlierTooLongTurn" }
   | { kind: "messageTooLarge"; length: { limit: number; observed: number } };
 
 // How a held compaction that did not compact ended: the `refused` and `failed` arms of
@@ -179,15 +191,18 @@ type QueueReviewSummary = QueueItemByState<{
 }>;
 
 // A compaction of the session's conversation held on the lead's queue (`session.context.compact`
-// answered `held`), with no members of its own. It is never handed into a turn: it runs when it is
-// first among the lead's waiting items and no turn runs, through the same compaction as at rest,
-// opening no run. It reads `queued` while it waits and while it runs, when no removal or reorder
-// moves it, `admitted` once applied, and `notDelivered` with `notCompacted`, `timedOut` or
-// `failed`. It carries no words, so an edit naming it is refused
-// (`agent.queueItem.changeRefused`, `compactionItem`); one not delivered is sent again as a review
-// is, queueing the same compaction, and a retry carrying `attachments`, `skills`,
+// answered `held`), never handed into a turn: it runs, opening no run, through the same compaction
+// as at rest when it is first among the lead's waiting items and no turn runs. It reads `queued`
+// while it waits and runs (`isCompacting` while the daemon asks the provider, when no removal,
+// reorder or edit moves it), `admitted` once applied, and `notDelivered` with `notCompacted` or
+// `failed`. It has no time limit: it is asked again once the provider's turn, a run or the
+// session's process, or its own place as first changes. It carries no words, so an edit naming it
+// is refused (`agent.queueItem.changeRefused`, `compactionItem`); one not delivered is sent again
+// as a review is, queueing the same compaction, and a retry carrying `attachments`, `skills`,
 // `answersQuestionId` or `outputSpeedForTurn` is refused (`retryExtras`).
-type QueueCompactionSummary = QueueItemByState<{}>;
+type QueueCompactionSummary = QueueItemByState<{
+  isCompacting: boolean;
+}>;
 
 // A message the daemon sent for a plan's verdict, on the lead's queue: the plan it carries out. It
 // carries no words to edit, so an edit naming it is refused (`agent.queueItem.changeRefused`,
@@ -506,10 +521,10 @@ interface RunStateChangeEvent {
         // person's messages that turn took (its opening, the messages its start carried, its
         // steers) goes back to the composer as a failed send (`agent.queueItem.handedBack`). The
         // run's `agent.run.rolledBack` to before the turn follows in the same write as those
-        // moves where the cut landed. Where it did not, the daemon cuts that turn once more,
-        // through the undo's own cut, before the session's next lead turn is sent, while no lead
-        // turn has completed since, writing the rollback with that cut; a cut refused again is
-        // logged and the next turn is sent as asked.
+        // moves where the cut landed. Where it did not, the queue tries the cut again, through
+        // the undo's own cut, before every lead turn's start until a lead turn completes, writing
+        // the rollback with that cut, and writes there too a landed cut's rollback a refused
+        // write left owed; a cut refused again is logged and the next turn is sent as asked.
         cause: "contextWindowExceeded";
         origin: "provider";
         // The queue item of the message the provider names the refused turn by, which the failed
@@ -517,8 +532,20 @@ interface RunStateChangeEvent {
         // provider as one, the last of them; absent where it names none.
         returnedMessageId?: string;
         // Present exactly when the provider's conversation still holds the refused turn, the cut
-        // not having landed, with the provider's own reason where it gave one, else the daemon's.
-        conversationFailure?: { reason: string };
+        // not having landed: why, as a closed cause the window words for itself (the provider
+        // refused the cut; its process ended before it answered; another cut or interrupt was
+        // under way, so none was sent; the provider named no message for the turn; the cut's
+        // request, or the read of the provider's record after a refusal, failed), with the
+        // provider's own words where it gave them.
+        cutFailure?: {
+          cause:
+            | "cutRefused"
+            | "processEnded"
+            | "anotherCutUnderWay"
+            | "turnUnnamed"
+            | "requestFailed";
+          providerFailureDetail?: string;
+        };
       }
     | {
         // A turn sent on the flex speed that the provider failed for want of flex capacity, which
@@ -532,8 +559,8 @@ interface RunStateChangeEvent {
         cause: "leadProcessEnded";
         origin: "daemon";
       };
-  // The provider's own failure prose on an `agent.run.failed` with failureCategory
-  // "providerFailure", shown as given; a typed cause is `failureCause`, never this text.
+  // The provider's own words on an `agent.run.failed`, shown as given and absent where it gave
+  // none; the daemon's own text is a typed `failureCause` or the service log, never this.
   providerFailureDetail?: string;
   // Present only on an `agent.run.failed` whose provider process ended on its own under the turn
   // and how it ended was read, or a Codex service the daemon ended for answering nothing for 2
@@ -607,6 +634,18 @@ interface AgentRunRolledBackEvent {
   runVersion: number; // the progression value after the cut, which advanced it
   // the anchor the run landed at (normalized position: the person's messages the run took)
   targetPosition: number;
+}
+
+// agent.run.contextWindow.exceeded — the provider refused the run's newest turn as too long for
+// the context window even after compaction (Spec-005 §Run Lifecycle). Written before the daemon
+// cuts that turn and never the run's end, so a run that ends any other way before its failure is
+// written (a restart's settle, a Stop's end, a lost process) still has its messages handed back at
+// its end or the next start and its turn cut before the session's next lead turn. A session event,
+// not a member of the run's state stream.
+interface AgentRunContextWindowExceededPayload {
+  sessionId: SessionId;
+  runId: RunId;
+  cutTargetId?: string; // the provider's id of the refused turn, which a retried cut goes before
 }
 
 // agent.run.safetyBuffering.updated — Codex's `model/safetyBuffering/updated`, its

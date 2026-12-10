@@ -24,9 +24,10 @@ pub fn name_program(_command: &mut Command, _name: &OsStr) -> io::Result<()> {
     Err(unwrapped())
 }
 
-/// Passes no signal on. Always fails with `Unsupported`.
-pub fn pass_on_stop_signals(
+/// Passes no signal on and reaps nothing. Always fails with `Unsupported`.
+pub fn handle_wrapper_signals(
     _pass_on: impl FnMut(TerminalSignal) + Send + 'static,
+    _reap_orphans: impl FnMut() + Send + 'static,
 ) -> io::Result<()> {
     Err(unwrapped())
 }

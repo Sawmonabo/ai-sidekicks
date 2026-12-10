@@ -177,7 +177,8 @@ interface DaemonStatusReadResponse {
         path: string;
         // Why a plain file on Linux is plain: systemd's credential service is absent, it refused
         // to seal at the first start, or it would bind each seal to the Secure Boot state. Absent
-        // on a Mac.
+        // on a Mac and where the plain file is the store the service was given, as an isolated
+        // service's is.
         reason?: "noSealService" | "sealFailed" | "bootBound";
       };
   // This computer's identity and channel keys, present while the service does not hold both:

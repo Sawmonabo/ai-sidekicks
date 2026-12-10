@@ -3,12 +3,10 @@
 // so nothing here reads one. A failed send's line reads its refusal's code as words, never the
 // service's sentence, which can name an id.
 
-import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { formatCount } from "#renderer/lib/wire/figures.js";
 
 /** Origin of every refusal the composer itself raises. */
 export const COMPOSER_REFUSAL_ORIGIN = "composer";
@@ -36,23 +34,9 @@ export function unparsableIdentifier(): Refusal {
 
 /**
  * The line a failed send leaves in the transcript: `Send failed · <cause>`, the cause as
- * `refusalCause` reads it, and for a message the provider refused as too long, its name and the
- * limit it named.
+ * `refusalCause` reads it, `Not connected` for a call that never left among them.
  */
-export function sendFailedLabel(
-  refusal: ExtendedRefusal,
-  providerName: string | undefined,
-): string {
-  if (
-    refusal.code === MESSAGE_TOO_LARGE_CODE &&
-    refusal.limit !== undefined &&
-    providerName !== undefined
-  ) {
-    const limit = formatCount(refusal.limit);
-    return `Send failed · Too long for one ${providerName} message · ${limit} characters at most`;
-  }
+export function sendFailedLabel(refusal: ExtendedRefusal): string {
   return `Send failed · ${refusalCause(refusal.code, refusal.reason, refusal.detail)}`;
 }
 
-/** The refusal a provider's limit on one message's length raises. */
-const MESSAGE_TOO_LARGE_CODE = "session.message.tooLarge" satisfies RefusalCode;

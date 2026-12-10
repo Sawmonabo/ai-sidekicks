@@ -99,11 +99,11 @@ pub trait SignedInAccountWatcher: Send + Sync {
     fn watch_signed_in(&self, account: &RegisteredAccount);
 }
 
-/// The accounts with a sign-in, a switch onto them or a home's reset in flight, each from its start
-/// until it settles, one act per account at a time: the broker, a switch and a reset each begin in
-/// the same step that finds the account free, so none of them starts in a home another is using,
-/// and the observer reads none of them. A sign-in and a switch wait for an account held to be let
-/// go; a reset is refused.
+/// The accounts with a sign-in, a switch onto them, a session's start on them or a home's reset in
+/// flight, each from its start until it settles, one act per account at a time but for switches
+/// and starts, which share one hold: each begins in the same step that finds the account free, so
+/// none of them starts in a home another is using, and the observer reads none of them. A
+/// sign-in, a switch and a start wait for an account held to be let go; a reset is refused.
 #[derive(Default)]
 pub struct AccountsInFlight {
     // The accounts held.
@@ -123,9 +123,9 @@ pub struct InFlightGuard {
 /// row and no minted home behind.
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderSignInError {
-    /// The account has a sign-in, a switch onto it or another reset in flight, which its home's
-    /// reset does not wait out.
-    #[error("a sign-in, a switch or a reset is already in flight for the provider account")]
+    /// The account has a sign-in, a switch onto it, a session's start on it or another reset in
+    /// flight, which its home's reset does not wait out.
+    #[error("a sign-in, a switch, a start or a reset is already in flight for the account")]
     InFlight,
     /// No sign-in legs are registered for the provider.
     #[error("the provider's sign-in cannot be brokered")]
@@ -427,13 +427,14 @@ impl ProviderSignInBroker {
 }
 
 impl AccountsInFlight {
-    /// Whether `account_id` has a sign-in, a switch onto it or its home's reset in flight.
+    /// Whether `account_id` has a sign-in, a switch onto it, a session's start on it or its home's
+    /// reset in flight.
     pub fn is_in_flight(&self, account_id: &ProviderAccountId) -> bool {
         lock(&self.accounts).contains(account_id)
     }
 
     /// Puts `account_id` in flight until the answered guard is dropped; `None` where it is in
-    /// flight already, by a sign-in, a switch onto it or its home's reset.
+    /// flight already, by a sign-in, a switch onto it, a session's start on it or its home's reset.
     pub fn begin(self: &Arc<Self>, account_id: ProviderAccountId) -> Option<InFlightGuard> {
         if !lock(&self.accounts).insert(account_id.clone()) {
             return None;
@@ -468,7 +469,7 @@ impl Drop for InFlightGuard {
 }
 
 impl From<ProviderSignInError> for HandlerError {
-    /// A sign-in, a switch or another reset in flight refuses a home's reset
+    /// A sign-in, a switch, a session's start or another reset in flight refuses a home's reset
     /// `provider.account.signInInFlight`; a provider with no legs, the browser arm from another
     /// device and an account with a pasted key or token refuse
     /// `provider.account.signInUnsupported`; the registry's and the driver's failures answer as
@@ -476,7 +477,8 @@ impl From<ProviderSignInError> for HandlerError {
     fn from(error: ProviderSignInError) -> Self {
         match error {
             ProviderSignInError::InFlight => Self::Refused(DomainError::new(
-                "A sign-in, a switch or a reset is already in flight for the provider account",
+                "A sign-in, a switch, a start or a reset is already in flight for the provider \
+                 account",
                 RefusalCode::ProviderAccountSignInInFlight,
             )),
             ProviderSignInError::Unsupported => Self::Refused(DomainError::new(
@@ -503,10 +505,10 @@ impl From<ProviderSignInError> for HandlerError {
 
 impl AttemptServices {
     // Lists `starting` and holds its account in flight until the attempt settles or its start
-    // fails, once nothing is in its way: each open attempt in the way is ended as replaced and
-    // waited out until it has settled, and a switch onto the account or its home's reset until it
-    // lets the account go, then the account is taken in one hold of the live attempts, again where
-    // another start took it first. `None`, the minted home removed, where the broker stops or
+    // fails, once nothing is in its way: a switch onto the account or its home's reset is waited
+    // out first, ending nothing, then each open attempt in the way is ended as replaced and waited
+    // out until it has settled, and the account is taken in one hold of the live attempts, again
+    // where another start took it first. `None`, the minted home removed, where the broker stops or
     // the caller stops waiting first.
     async fn reserve(
         &self,
@@ -550,10 +552,18 @@ impl AttemptServices {
 
     // Lists `starting` and puts its account in flight, in one hold of the live attempts, where
     // nothing is in its way, answering the account's guard; else ends each open attempt in its way
-    // as replaced, the cancel sent on a task of its own, and answers `None`, as it does while a
-    // switch onto the account or its home's reset holds it.
+    // as replaced, the cancel sent on a task of its own, and answers `None`. While a switch onto
+    // the account or its home's reset holds it, it answers `None` and ends nothing, so no attempt
+    // is ended for a start that cannot yet take its account.
     fn reserve_or_replace(&self, starting: &StartingAttempt) -> Option<InFlightGuard> {
         let mut live = lock(&self.attempts);
+        let is_held_by_attempt = live
+            .attempts
+            .values()
+            .any(|attempt| attempt.account_id == starting.account_id);
+        if !is_held_by_attempt && self.accounts_in_flight.is_in_flight(&starting.account_id) {
+            return None;
+        }
         if let Some(cancels) = live.replace_attempts_in_the_way(
             &starting.account_id,
             &starting.provider,

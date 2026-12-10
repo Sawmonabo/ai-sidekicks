@@ -51,7 +51,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::outbound::{OutboundCalls, OutboundResult};
 use super::page_host::is_page_host_claim;
-use super::writer::{Outbox, drive_subscription, encode_message, encode_response, write_pieces};
+use super::writer::{
+    MessageEncodeError, Outbox, drive_subscription, encode_message, encode_response, write_pieces,
+};
 use super::{
     CONNECTION_CLOSE_WAIT, GatewayServices, SupervisionDisconnectReason, SupervisionHooks,
 };
@@ -687,15 +689,15 @@ impl PendingCall {
             self.running = None;
         }
         match outcome {
-            Ok(Reply::Result(value)) => match encode_response(self.id, value) {
+            Ok(Reply::Result(value)) => match encode_response(self.id.clone(), value) {
                 Ok(message) => {
                     self.outbox.push_reply(message, self.permit);
                     // Queued now, the reply is written before any close this action starts.
                     self.after_reply.run();
                 }
-                Err(error) => self
-                    .close
-                    .fail(SupervisionDisconnectReason::ServerClose, &error),
+                Err(error) => {
+                    push_unwritable_reply(&self.outbox, &self.close, error, self.id, self.permit);
+                }
             },
             Ok(Reply::Subscription {
                 acknowledgment,
@@ -724,11 +726,18 @@ impl PendingCall {
                 if self.connection_calls.is_cancelled() {
                     return;
                 }
-                let message = match encode_response(self.id, acknowledgment) {
+                let message = match encode_response(self.id.clone(), acknowledgment) {
                     Ok(message) => message,
                     Err(error) => {
-                        self.close
-                            .fail(SupervisionDisconnectReason::ServerClose, &error);
+                        // Its client never learns of it, so it ends with no frame of its own.
+                        drop(subscription);
+                        push_unwritable_reply(
+                            &self.outbox,
+                            &self.close,
+                            error,
+                            self.id,
+                            self.permit,
+                        );
                         return;
                     }
                 };
@@ -816,6 +825,21 @@ fn push_error_reply(
 ) {
     match encode_message(&map_json_rpc_error(failure, id), Vec::new()) {
         Ok(message) => outbox.push_reply(message, permit),
+        Err(error) => close.fail(SupervisionDisconnectReason::ServerClose, &error),
+    }
+}
+
+/// Answers a call whose answer could not be written: one past its cap gets the error response its
+/// fault maps to under `id`, and the connection reads on; any other fault closes the connection.
+fn push_unwritable_reply(
+    outbox: &Outbox,
+    close: &ConnectionClose,
+    error: MessageEncodeError,
+    id: JsonRpcId,
+    permit: Option<OwnedSemaphorePermit>,
+) {
+    match error.into_past_cap_fault() {
+        Ok(fault) => push_error_reply(outbox, close, CallFailure::Dispatch(fault), id, permit),
         Err(error) => close.fail(SupervisionDisconnectReason::ServerClose, &error),
     }
 }

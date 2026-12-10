@@ -43,7 +43,7 @@ use crate::session::lifecycle_call::{
     CodexLifecycleCall, call_codex_lifecycle, let_go_codex_session_record,
 };
 use crate::session::purge::purge_codex_conversations;
-use crate::session::slots::CODEX_LET_GO_TIMEOUT;
+use crate::session::slots::{CODEX_LET_GO_TIMEOUT, no_live_session_refusal};
 
 /// The members of a tool call's `_meta` that name the conversation that made it and the call.
 #[derive(Deserialize)]
@@ -75,10 +75,12 @@ impl CodexDriver {
             .into());
         }
         let (handle, established) = parts.establishment.create(&params).await?;
-        let opened = parts
-            .establishment
-            .open(established, UsageAxisCounts::default())
-            .await;
+        let opened = Box::pin(
+            parts
+                .establishment
+                .open(established, UsageAxisCounts::default()),
+        )
+        .await;
         claim.install(opened.record.inbound.clone());
         self.spawn_session_task(parts, opened);
         Ok(handle)
@@ -124,7 +126,7 @@ impl CodexDriver {
             .await;
         }
         let answer_steer = established.take_answer_steer();
-        let opened = parts.establishment.open(established, prior_emitted).await;
+        let opened = Box::pin(parts.establishment.open(established, prior_emitted)).await;
         let inbound = opened.record.inbound.clone();
         claim.install(inbound.clone());
         self.spawn_session_task(parts, opened);
@@ -179,11 +181,7 @@ impl CodexDriver {
         let parts = self.parts()?;
         let claim = parts.slots.claim_establishing(params.session_id).await?;
         let Some(inbound) = claim.live() else {
-            return Err(CodexError::Transport {
-                detail: format!("No live Codex session for \"{}\".", params.session_id),
-                cause: None,
-            }
-            .into());
+            return Err(no_live_session_refusal(params.session_id).into());
         };
         let moved = call_codex_session(&inbound, |reply| CodexSessionCall::MoveToFork {
             params,

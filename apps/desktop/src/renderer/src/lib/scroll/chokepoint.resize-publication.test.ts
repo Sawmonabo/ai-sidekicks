@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ManualClock } from "#renderer/lib/clock.js";
+import { ManualClock } from "../clock.js";
 import { installFakeResizeObserver } from "#test/helpers/element/resize.js";
 import { ScrollController } from "./chokepoint.js";
 import type { ScrollGeometry } from "./geometry/sample.js";

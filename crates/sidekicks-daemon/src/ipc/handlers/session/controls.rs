@@ -269,8 +269,11 @@ mod tests {
 
     use super::follow_provider_commands;
     use crate::daemon::schema::schema_parts;
-    use crate::ipc::handlers::driver::{DRIVER_METHODS_STATEMENT_CAPACITY, DriverMethodSources};
+    use crate::ipc::handlers::driver::DriverMethodSources;
     use crate::orchestration::session_directory::SessionDirectory;
+
+    /// The statements each read connection of the tests keeps prepared.
+    const READ_STATEMENT_CAPACITY: usize = 2;
 
     // A `/` list follow on a provider that does not offer its command list is refused before the
     // driver is asked to follow anything. Killed by the capability gate moved after the subscribe.
@@ -295,7 +298,7 @@ mod tests {
             .expect("the first provider is registered");
         let pool = Arc::new(DatabaseReadPool::new(
             database.path(),
-            DRIVER_METHODS_STATEMENT_CAPACITY,
+            READ_STATEMENT_CAPACITY,
         ));
         let providers = Arc::new(providers);
         let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> =

@@ -21,7 +21,8 @@ use crate::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, CodexReleasedConversations, resume_codex_session_in_place,
 };
 use crate::session::recovery::never_left;
-use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, fork_reply, no_turns};
+use crate::session::test_fixture::messages::{fork_reply, no_turns};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::scripted_service::ScriptedService;
 

@@ -11,7 +11,7 @@ import { findRunGroup, mixedWindow } from "./groups.test-support.js";
 import { runGroupHeadingOf } from "./heading.js";
 import { generalRow, runRow } from "../event-rows.test-support.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
-import { fixtureProviderNameOf } from "#renderer/features/transcript/system-messages/provider-names.test-support.js";
+import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
 
 /** A call and its result of `runId`, the `call`th pair in the log from `sequence`. */
 function callPair(runId: string, sequence: number): readonly ProjectedTranscriptRow[] {

@@ -120,8 +120,7 @@ async fn a_refused_continue_owes_its_answer_to_the_next() {
         [SessionNotice::ProviderWarning {
             session_id: opening.session_id,
             source: ProviderWarningSource::Refusal,
-            text: FreeFormText::new("the conversation could not be read".to_owned())
-                .expect("a failure detail"),
+            text: FreeFormText::new("the conversation could not be read".to_owned()).ok(),
             details: None,
         }]
     );

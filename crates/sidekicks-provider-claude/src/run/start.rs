@@ -18,6 +18,8 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
+use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::driver::ports::LeadFreeRunner;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingError, DaemonTurnBindingResolver, DaemonTurnProcess, DriverRunRefusal,
 };
@@ -41,6 +43,7 @@ use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoute, ClaudeRunRoutes, Claude
 use crate::session::controls::claude_full_model_id;
 use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, is_unavailable_for,
+    record_unheard_claude_failure,
 };
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::restart::ClaudeSessionRestarts;
@@ -116,6 +119,8 @@ pub(crate) struct ClaudeRunStart {
     pub(crate) idle_sleep: Arc<ClaudeIdleSleep>,
     /// The daemon's wake of a sleeping session, once registered.
     pub(crate) session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
+    /// The run queue's run of a write outside every hold on the session's lead, once registered.
+    pub(crate) lead_free_runs: Arc<PortRegistration<Arc<dyn LeadFreeRunner>>>,
     /// The session's restarts, which start a move parked for the turn once a run lets the turn go
     /// with no turn's settlement after it.
     pub(crate) restarts: Arc<ClaudeSessionRestarts>,
@@ -144,8 +149,9 @@ impl ClaudeRunStart {
     /// that turn's end, and one that meets a turn Claude Code started by itself whose run is still
     /// opening waits, within that deadline, for that run to hold it. Fails with no live session, a
     /// failed wake, a run the session's process cannot carry, files that cannot be read (before
-    /// anything is held), and the failed write; nothing is resent. Words that would reset the
-    /// session refuse the run, with nothing held or written.
+    /// anything is held), and a write that never left; one that may have left starts the run, its
+    /// failure recorded, and nothing is resent. Words that would reset the session refuse the run,
+    /// with nothing held or written.
     pub(crate) async fn start_run(
         &self,
         params: &StartRunParams,
@@ -541,7 +547,8 @@ impl ClaudeRunStart {
     // before any other await, waiting only while a turn Claude Code started by itself holds the
     // turn for its opening run, so it covers the level's request, and before the write, since an
     // interrupt racing the words must find the run. Words that would reset the session refuse the
-    // run before anything is held, sent or recorded.
+    // run before anything is held, sent or recorded; words whose write may have left open the run,
+    // as Claude Code may still take them.
     #[expect(
         clippy::too_many_arguments,
         reason = "the session, the run, the opening's words, id and files, its level and its owner"
@@ -601,20 +608,32 @@ impl ClaudeRunStart {
         let frame = compose_claude_user_frame(text, message_id.clone(), attachment_blocks);
         match live.channel.write_user_frame(frame).await {
             ClaudeWriteAttempt::Written => Ok(()),
-            ClaudeWriteAttempt::Failed { delivery, cause } => {
+            // A write that never left releases the hold now, as a settled turn would, a move
+            // parked for the turn starting.
+            ClaudeWriteAttempt::Failed {
+                delivery: ClaudeWriteDelivery::Unsent,
+                cause,
+            } => {
                 self.handshakes.disarm_run_output_speed(session_id);
-                // Bytes that may have been taken can still start a turn, whose end releases the
-                // hold; a write that never left releases it now, as a settled turn would, a move
-                // parked for the turn starting. Nothing is resent.
-                Err(match delivery {
-                    ClaudeWriteDelivery::Unsent => {
-                        lock(&self.prompts).record_dropped(session_id, &message_id);
-                        self.routes.unbind_run(run_id);
-                        self.restarts.start_moves_waiting_for_turn(live);
-                        ClaudeSessionError::InputUnwritable(cause).into()
-                    }
-                    ClaudeWriteDelivery::Indeterminate => DriverError::Internal(Box::new(cause)),
-                })
+                lock(&self.prompts).record_dropped(session_id, &message_id);
+                self.routes.unbind_run(run_id);
+                self.restarts.start_moves_waiting_for_turn(live);
+                Err(ClaudeSessionError::InputUnwritable(cause).into())
+            }
+            // Bytes that may have been taken can still start the run's turn, whose end releases
+            // the hold, so the run stands as started and nothing is resent; the failure is
+            // recorded.
+            ClaudeWriteAttempt::Failed {
+                delivery: ClaudeWriteDelivery::Indeterminate,
+                cause,
+            } => {
+                record_unheard_claude_failure(
+                    DriverDiagnosticKind::ProcessReportFailed,
+                    session_id,
+                    "a run's opening words, which Claude Code may still take,",
+                    &cause,
+                );
+                Ok(())
             }
         }
     }

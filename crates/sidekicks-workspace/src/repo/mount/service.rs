@@ -423,7 +423,7 @@ impl RepoMountService {
         }
         let root_commit = self
             .resolver
-            .read_root_commit(&resolved.canonical_root)
+            .read_root_commit(place.as_ref(), &resolved.canonical_root)
             .await?;
         Ok(RepoAttachTarget {
             local_path: resolved.local_path.clone(),

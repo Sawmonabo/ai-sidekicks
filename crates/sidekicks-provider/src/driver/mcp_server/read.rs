@@ -7,7 +7,7 @@ use std::fmt;
 
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
-use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
+use sidekicks_contracts::mcp::server::requests::{McpConfigFile, McpRootReadFailureCause};
 use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
 };
@@ -91,6 +91,20 @@ pub struct ProviderMcpServersReading {
     /// driver could not place it or the system refused access to it: each root's servers the rest
     /// of its config declares are still in `declarations`.
     pub failed_roots: Vec<McpFailedRoot>,
+    /// The requested accounts whose servers did not read, each once: each is missing from
+    /// `account_servers`.
+    pub failed_accounts: Vec<McpFailedAccount>,
+    /// The provider-wide config files the system refused access to, each once: the servers each
+    /// declares are missing from `declarations`.
+    pub refused_config_files: Vec<McpConfigFile>,
+}
+
+/// A provider account whose servers, its connectors and its organization's servers, the driver
+/// could not read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpFailedAccount {
+    /// The account.
+    pub provider_account_id: ProviderAccountId,
 }
 
 /// An attached root part of whose config the provider could not read, with why where the driver

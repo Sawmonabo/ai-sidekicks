@@ -62,6 +62,17 @@ export type QueueItemState =
   | "notDelivered"
   | "handedBack";
 /**
+ * Why a waiting item's delivery failed, as a closed cause its row words for itself.
+ */
+export type QueueItemDeliveryFailureCause =
+  | "startFailed"
+  | "continueFailed"
+  | "handFailed"
+  | "notReturned"
+  | "runStopped"
+  | "compactionCallFailed"
+  | "providerRecordUnreadable";
+/**
  * Why a taken message was never delivered, tagged on `kind`: it waited past the daemon's own
  * delivery timeout, its delivery failed outright, the person's own `UserPromptSubmit` hook
  * refused it after the provider was handed it, with the hook's words, or a held compaction was
@@ -73,13 +84,21 @@ export type QueueItemNotDeliveredReason =
     }
   | {
       kind: "failed";
+      /**
+       * Why it failed.
+       */
+      cause: QueueItemDeliveryFailureCause;
+      /**
+       * The provider's own words for the failure, unchanged, where it gave any.
+       */
+      providerFailureDetail?: string;
     }
   | {
       kind: "refusedByHook";
       /**
-       * The hook's own words.
+       * The hook's own words, where it gave any.
        */
-      words: string;
+      words?: string;
     }
   | {
       kind: "notCompacted";
@@ -97,6 +116,9 @@ export type QueueItemNotDeliveredReason =
 export type QueueItemHandBackReason =
   | {
       kind: "contextWindowExceeded";
+    }
+  | {
+      kind: "cutWithEarlierTooLongTurn";
     }
   | {
       kind: "messageTooLarge";
@@ -730,6 +752,11 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
+          /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
           isSentNow: boolean;
@@ -760,6 +787,11 @@ export type QueueItemSummary =
            * Its place in its queue's order, lowest first.
            */
           position: number;
+          /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
           /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
@@ -792,6 +824,11 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
+          /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
           isSentNow: boolean;
@@ -822,6 +859,11 @@ export type QueueItemSummary =
            * Its place in its queue's order, lowest first.
            */
           position: number;
+          /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
           /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
@@ -854,6 +896,11 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
+          /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
           isSentNow: boolean;
@@ -884,6 +931,11 @@ export type QueueItemSummary =
            * Its place in its queue's order, lowest first.
            */
           position: number;
+          /**
+           * Whether the daemon is asking the provider for it now, which no removal, reorder or edit
+           * takes; `false` on every state but `queued`.
+           */
+          isCompacting: boolean;
           /**
            * Whether `Send now` marked it and no later order moved it off first place.
            */
@@ -1277,6 +1329,24 @@ export interface UserMessageSentPayload {
   planMessage?: PlanMessage;
 }
 /**
+ * The `user.message.moved` payload: a message the person sent waits now for `run_id`, not the run
+ * its `user.message.sent` names, so its row takes that run and that run's standing at the move.
+ */
+export interface UserMessageMovedPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The message's queue item, which its `user.message.sent` names.
+   */
+  queueItemId: QueueItemId;
+  /**
+   * The run that holds it now.
+   */
+  runId: RunId;
+}
+/**
  * The `agent.queueItem.created` payload: a message entered the queue. The words stay on
  * `user.message.sent`.
  */
@@ -1555,10 +1625,12 @@ export {
   validateAgentQueueItemSupersededPayload,
   validatePlanMessage,
   validatePlanMessageKind,
+  validateQueueItemDeliveryFailureCause,
   validateQueueItemHandBackReason,
   validateQueueItemId,
   validateQueueItemNotDeliveredReason,
   validateQueueItemSummary,
   validateSessionMessageTooLargeDetails,
+  validateUserMessageMovedPayload,
   validateUserMessageSentPayload,
 } from "../checks/run/queue.js";

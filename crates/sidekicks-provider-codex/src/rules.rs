@@ -22,14 +22,11 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::approval::RememberedRuleSense;
-use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::wire::text::{TextError, is_ecmascript_whitespace};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
-use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_provider::port::repository_reader::RepositoryReader;
-use sidekicks_provider::record_readers::is_digits;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, rewrite_file_in_place};
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -39,6 +36,7 @@ use sidekicks_workspace::git::exclude::{ExcludeError, add_repository_exclude};
 
 use crate::delivery::asks::CodexProjectRules;
 use crate::rules::file_holds::{CodexRuleFileHold, hold_codex_rule_files};
+use crate::rules::language::{compose_rule_lines, normalize_rule_subject};
 use crate::rules::loading::{
     CodexRuleFolder, RuleFileOrigin, RuleFileText, evaluate_rule_files, read_rule_file_texts,
 };
@@ -46,6 +44,7 @@ use crate::session::errors::CodexError;
 
 mod evaluator;
 pub(crate) mod file_holds;
+mod language;
 mod listing;
 mod loading;
 mod protected_paths;
@@ -67,9 +66,6 @@ const CODEX_PROJECT_RULE_EXCLUDE_PATTERN: &str = "/.codex/rules/sidekicks.rules"
 // A rule file the daemon makes is the person's to read, as Codex leaves such files; one already
 // there keeps its own mode.
 const CODEX_RULE_FILE_MODE: u32 = 0o644;
-
-// A host's rule covers both protocols a fetch takes.
-const CODEX_NETWORK_RULE_PROTOCOLS: [&str; 2] = ["https", "http"];
 
 /// How long one read may evaluate rule files before the file it is in reads as one that did not
 /// finish, the limit the daemon's sources carry; a person's file runs whatever it computes, a loop
@@ -539,31 +535,6 @@ async fn resolve_lock_key(file_path: &Path) -> Result<PathBuf, CodexRulesError> 
         })
 }
 
-// A rule with its subject as a rule file reads back: a command's words joined by one space, a
-// host as Codex keeps it.
-fn normalize_rule_subject(rule: &ProviderAskRule) -> Result<ProviderAskRule, CodexRulesError> {
-    let subject = match rule.action {
-        ToolCallActionKind::Command => rule
-            .subject
-            .split(is_ecmascript_whitespace)
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>()
-            .join(" "),
-        ToolCallActionKind::Network => {
-            normalize_network_rule_host(&rule.subject).map_err(CodexRulesError::RefusedHost)?
-        }
-        ToolCallActionKind::CommandInput
-        | ToolCallActionKind::FileChange
-        | ToolCallActionKind::FileRead
-        | ToolCallActionKind::Search
-        | ToolCallActionKind::Tool => {
-            return Err(CodexRulesError::UnkeptKind(rule.action.into()));
-        }
-    };
-    Ok(ProviderAskRule {
-        subject,
-        ..rule.clone()
-    })
 }
 
 fn project_rules_folder(project_folder: &Path) -> PathBuf {
@@ -581,108 +552,6 @@ fn opposite_sense(sense: RememberedRuleSense) -> RememberedRuleSense {
         RememberedRuleSense::Allow => RememberedRuleSense::Block,
         RememberedRuleSense::Block => RememberedRuleSense::Allow,
     }
-}
-
-// The lines one rule is in Codex's rule language, each word written as a JSON string, which
-// Codex's Starlark lexer reads back unchanged: a command's words as a prefix, none for one that
-// would also cover a destructive git command, and a host's for each protocol.
-fn compose_rule_lines(rule: &ProviderAskRule) -> Result<Vec<String>, CodexRulesError> {
-    match rule.action {
-        ToolCallActionKind::Command => {
-            if covers_destructive_git(rule) {
-                return Ok(Vec::new());
-            }
-            let words: Vec<String> = rule
-                .subject
-                .split(is_ecmascript_whitespace)
-                .filter(|word| !word.is_empty())
-                .map(write_rule_string)
-                .collect();
-            if words.is_empty() {
-                return Err(CodexRulesError::EmptyPattern);
-            }
-            let decision = match rule.sense {
-                RememberedRuleSense::Allow => "allow",
-                RememberedRuleSense::Block => "forbidden",
-            };
-            Ok(vec![format!(
-                "prefix_rule(pattern=[{}], decision=\"{decision}\")",
-                words.join(", ")
-            )])
-        }
-        ToolCallActionKind::Network => {
-            normalize_network_rule_host(&rule.subject).map_err(CodexRulesError::RefusedHost)?;
-            let decision = match rule.sense {
-                RememberedRuleSense::Allow => "allow",
-                RememberedRuleSense::Block => "deny",
-            };
-            let host = write_rule_string(&rule.subject);
-            Ok(CODEX_NETWORK_RULE_PROTOCOLS
-                .iter()
-                .map(|protocol| {
-                    format!(
-                        "network_rule(host={host}, \
-                         protocol=\"{protocol}\", decision=\"{decision}\")"
-                    )
-                })
-                .collect())
-        }
-        ToolCallActionKind::CommandInput
-        | ToolCallActionKind::FileChange
-        | ToolCallActionKind::FileRead
-        | ToolCallActionKind::Search
-        | ToolCallActionKind::Tool => Err(CodexRulesError::UnkeptKind(rule.action.into())),
-    }
-}
-
-fn write_rule_string(text: &str) -> String {
-    serde_json::to_string(text).expect("a string always serializes")
-}
-
-// The host as Codex keeps it, or Codex's words for why it refuses it: trimmed, a port and
-// trailing dots dropped, lower-cased, and never empty, a URL, a wildcard or holding whitespace.
-fn normalize_network_rule_host(raw: &str) -> Result<String, String> {
-    let mut host = raw.trim();
-    if host.is_empty() {
-        return Err("network_rule host cannot be empty".to_owned());
-    }
-    if host.contains("://") || host.contains(['/', '?', '#']) {
-        return Err(
-            "network_rule host must be a hostname or IP literal (without scheme or path)"
-                .to_owned(),
-        );
-    }
-    if let Some(stripped) = host.strip_prefix('[') {
-        let Some((inside, rest)) = stripped.split_once(']') else {
-            return Err("network_rule host has an invalid bracketed IPv6 literal".to_owned());
-        };
-        let has_port = rest.strip_prefix(':').is_some_and(is_digits);
-        if !rest.is_empty() && !has_port {
-            return Err(format!(
-                "network_rule host contains an unsupported suffix: {raw}"
-            ));
-        }
-        host = inside;
-    } else if host.matches(':').count() == 1
-        && let Some((candidate, port)) = host.rsplit_once(':')
-        && !candidate.is_empty()
-        && is_digits(port)
-    {
-        host = candidate;
-    }
-    let normalized = host.trim_end_matches('.').trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return Err("network_rule host cannot be empty".to_owned());
-    }
-    if normalized.contains('*') {
-        return Err(
-            "network_rule host must be a specific host; wildcards are not allowed".to_owned(),
-        );
-    }
-    if normalized.chars().any(char::is_whitespace) {
-        return Err("network_rule host cannot contain whitespace".to_owned());
-    }
-    Ok(normalized)
 }
 
 // The file's lines that hold anything, a line break's carriage return dropped.

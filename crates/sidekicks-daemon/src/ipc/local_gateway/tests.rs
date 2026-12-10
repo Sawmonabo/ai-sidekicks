@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::framing::frame::{Frame, FrameCodec, LaneId};
 use sidekicks_contracts::jsonrpc::framing::incoming::{IncomingLanes, LaneCredit};
 use sidekicks_contracts::jsonrpc::framing::outgoing::OutgoingLanes;
-use sidekicks_contracts::jsonrpc::framing::{MAX_CHUNK_BYTES, MessageBody};
+use sidekicks_contracts::jsonrpc::framing::{MAX_CHUNK_BYTES, MAX_MESSAGE_BYTES, MessageBody};
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::method::{Method, MethodDescriptor, ProcedureType};
 use sidekicks_contracts::schema::received_check;
@@ -61,7 +61,7 @@ struct OrderedWrite;
 
 /// The dispatch every test connection runs: `test.wait` and the slotless `terminal.write` hold
 /// their call until canceled, `test.big` and `test.large` answer past one chunk and a lane's
-/// first credit, respectively, and `test.subscribe`
+/// first credit, respectively, `test.oversized` answers past a message's cap, `test.subscribe`
 /// answers the next prepared feed, a registered method goes to the registry, and any other method
 /// answers its own name.
 struct Script {
@@ -449,6 +449,7 @@ impl Dispatch for Script {
             .boxed(),
             "test.big" => ready_result(&json!({ "text": "b".repeat(70_000) })),
             "test.large" => ready_result(&json!({ "text": "l".repeat(300_000) })),
+            "test.oversized" => ready_result(&json!({ "text": "o".repeat(MAX_MESSAGE_BYTES) })),
             SUBSCRIBE_METHOD => {
                 let number = self.next_subscription.fetch_add(1, Ordering::SeqCst);
                 let subscription_id = subscription_id(u128::from(number));

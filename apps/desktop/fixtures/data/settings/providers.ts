@@ -12,11 +12,12 @@
 // first one fails with the provider's reason, and every later one finishes), a checked account
 // answers its current reading, the first pasted token is one the provider does not accept, a
 // re-supplied token keeps the account it was pasted into and signs it back in, and the default
-// moves to a signed-in account while one whose sign-in is gone is refused with its own remedy. The
-// registry read reflects every answered write.
+// moves to a signed-in account while one whose sign-in or home is gone is refused with its own
+// remedy. The registry read reflects every answered write.
 
 import type { DaemonStatusReadResponse } from "@ai-sidekicks/contracts/daemon/status";
 import { CURRENT_PROTOCOL_VERSION } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
+import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import type {
   ProviderAccountNotification,
   ProviderAccount,
@@ -52,6 +53,10 @@ const PERSONAL_ACCOUNT_ID = "pa-0002" as ProviderAccountId;
 const TOKEN_ACCOUNT_ID = "pa-0003" as ProviderAccountId;
 const CLAUDE = "claude" as ProviderId;
 const CODEX = "codex" as ProviderId;
+
+/** The refusal of an account whose credential home has nothing at its path. */
+const CREDENTIAL_HOME_UNAVAILABLE_CODE =
+  "provider.account.credentialHome.unavailable" satisfies RefusalCode;
 
 /**
  * An account the daemon observed and found signed in, not the default, so it can be made one. The
@@ -301,9 +306,9 @@ function answerAccountList(
 }
 
 /**
- * The named account made its provider's current one, or the daemon's refusal where its sign-in is
- * gone, carrying that account's own remedy; nothing moves on a refusal. A request naming no
- * scripted account settles as an unscripted call does.
+ * The named account made its provider's current one, or the daemon's refusal where its sign-in or
+ * its home is gone, carrying that account's own remedy; nothing moves on a refusal. A request
+ * naming no scripted account settles as an unscripted call does.
  */
 function answerSetCurrent(
   request: unknown,
@@ -322,12 +327,20 @@ function answerSetCurrent(
     const details = {
       remedy: signInRemedyFor(account),
     } satisfies ProviderAccountRemedyDetails;
-    // A thrown wire envelope is the scenario's way to script a daemon refusal.
-    const refusal: ScenarioRefusalEnvelope = {
-      code: PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
-      message: "That account is not signed in, so it was not made the default.",
-      details,
-    };
+    // A thrown wire envelope is the scenario's way to script a daemon refusal. A home with
+    // nothing at its path is refused as unavailable before its sign-in is read.
+    const refusal: ScenarioRefusalEnvelope =
+      account.healthState === "homeMissing"
+        ? {
+            code: CREDENTIAL_HOME_UNAVAILABLE_CODE,
+            message: "The provider account's credential home is unavailable",
+            details,
+          }
+        : {
+            code: PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
+            message: "That account is not signed in, so it was not made the default.",
+            details,
+          };
     throw refusal;
   }
   return { account: { ...account, isDefault: true }, movingSessions: [] };

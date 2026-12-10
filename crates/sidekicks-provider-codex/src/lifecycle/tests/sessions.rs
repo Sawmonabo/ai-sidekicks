@@ -19,9 +19,10 @@ use crate::run::start::record::CodexTurnRequest;
 use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::session::errors::CodexError;
 use crate::session::inbound::codex_session_inbound;
-use crate::session::slots::closing_session_refusal;
+use crate::session::slots::no_live_session_refusal;
 use crate::session::state::CodexTurnMessage;
-use crate::session::test_fixture::{TEST_THREAD, turn_completed, turn_reply};
+use crate::session::test_fixture::TEST_THREAD;
+use crate::session::test_fixture::messages::{turn_completed, turn_reply};
 
 /// How long a close may take before the test counts it as stuck.
 const CLOSE_BOUND: Duration = Duration::from_secs(10);
@@ -183,7 +184,7 @@ async fn a_turn_start_after_the_close_s_interrupt_is_refused_and_starts_no_turn(
         .expect_err("the closing session refuses the start");
     assert_eq!(
         refusal.to_string(),
-        closing_session_refusal(session_id).to_string()
+        no_live_session_refusal(session_id).to_string()
     );
     assert_interrupted_before_let_go(&methods, TEST_TURN);
     assert!(

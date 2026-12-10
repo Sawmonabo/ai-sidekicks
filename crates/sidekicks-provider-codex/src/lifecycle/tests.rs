@@ -47,10 +47,10 @@ use crate::service::supervisor::test_service::{
 use crate::session::context_reading::CodexContextStart;
 use crate::session::inbound::codex_session_inbound;
 use crate::session::state::{CodexSteerContent, CodexTurnInput, CodexTurnMessage};
+use crate::session::test_fixture::messages::turn_completed;
 use crate::session::test_fixture::one_folder::OneFolder;
 use crate::session::test_fixture::{
     TEST_THREAD, TestDaemonTurnBindings, codex_test_driver_services, open_test_record,
-    turn_completed,
 };
 use crate::transport::connection::scripted_service::ScriptedService;
 

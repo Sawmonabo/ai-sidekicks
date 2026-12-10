@@ -123,8 +123,14 @@ impl DaemonProcess {
             is_isolated,
             service_log_files,
             provider_registrations,
+            taken_in_orphans,
         } = options;
         self.data_folder_lock = Some(data_folder_lock);
+        if let Some(taken_in_orphans) = taken_in_orphans {
+            taken_in_orphans
+                .reap(self.spawner.clone())
+                .map_err(DaemonStartError::OrphanReap)?;
+        }
         let (home_folder, run_folder, daemon_program) =
             (home_folder.as_path(), &run_folder, daemon_program.as_path());
         let monitor_socket_path =
@@ -520,6 +526,7 @@ impl DaemonProcess {
                 stop_intent: Arc::clone(&self.stop_intent),
                 stop_work: stop_work_step,
                 close_data_folder: close_data_folder_step,
+                work_stop: self.work_stop.clone(),
             },
         )
         .await?;
@@ -708,14 +715,16 @@ impl DaemonProcess {
         );
         // Settles what the last stop left before any other follow of the log or any folder watch
         // starts.
-        self.recovery
+        let has_recovery_run = self
+            .recovery
             .as_ref()
             .expect("the recovery pass is built with the start's inputs")
             .run(&self.work_stop)
             .await;
-        // A recovery pass the stop ended may have left a damaged session unmarked, so the
-        // capture's pass is left for the stop to cut, and the next start lists those turn ends.
-        if !self.work_stop.is_cancelled() {
+        // A recovery pass the stop ended or that failed may have left a damaged session unmarked,
+        // so the capture's pass is left for the stop to cut, and the next start lists those turn
+        // ends.
+        if has_recovery_run {
             recovery_ran.notify_one();
         }
         // Right after the recovery pass, so the sweep reads what the last stop left before the

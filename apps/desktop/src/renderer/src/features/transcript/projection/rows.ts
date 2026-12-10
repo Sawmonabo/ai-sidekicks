@@ -17,7 +17,6 @@ import type { EventCategory } from "@ai-sidekicks/contracts/event/envelope";
 import type { AgentRunRolledBackEvent } from "@ai-sidekicks/contracts/run/control";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id";
-import { transcriptRunIdOf } from "@ai-sidekicks/contracts/transcript/run-attribution";
 
 import {
   payloadOf,
@@ -155,9 +154,10 @@ export class TranscriptRowProjector {
       return undefined;
     }
 
+    // The row's run is its stamp's: a message moved while it waited keeps, in its payload, the
+    // run it was sent toward.
     const runStamp = event.runStamp;
-    const runId = runStamp === undefined ? undefined : transcriptRunIdOf(event.payload);
-    if (runStamp === undefined || runId === undefined) {
+    if (runStamp === undefined) {
       return {
         ...commonRowFields(event, category),
         kind: "general",
@@ -174,7 +174,7 @@ export class TranscriptRowProjector {
     return {
       ...commonRowFields(event, category),
       kind: "run",
-      runId: runId as RunId,
+      runId: runStamp.runId,
       ...stampFields(runStamp),
       // Present on one row per child run (see `child-run-summaries.ts`), and absent rather than
       // `undefined`: the retention table compares own keys and would read the two as different.

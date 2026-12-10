@@ -18,9 +18,9 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::MockProviderDriver;
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::run_control::{
-    ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus,
+    ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, SteerRank,
     WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::driver::test_registry::{
@@ -72,6 +72,7 @@ const HANDS_AT_ONCE: MessageHanding = MessageHanding {
     can_withdraw: true,
     kept_by_process: false,
     reads_priority_message: false,
+    hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
 };
 
 /// A provider whose messages the daemon holds to its turn's next tool boundary.
@@ -80,6 +81,7 @@ const HANDS_AT_TOOL_BOUNDARY: MessageHanding = MessageHanding {
     can_withdraw: false,
     kept_by_process: false,
     reads_priority_message: false,
+    hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
 };
 
 /// The messages that open a run being started, as the test sets them, and a step the test runs
@@ -206,13 +208,12 @@ fn applied() -> ApplyInterventionResponse {
     ApplyInterventionResponse {
         status: InterventionResultStatus::Applied,
         fallback_action: None,
-        delivered_run_id: None,
         canceled: Vec::new(),
     }
 }
 
-/// The queue item a steer hands over, and whether it goes marked priority.
-fn steered_item(params: &ApplyInterventionParams) -> (QueueItemId, bool) {
+/// The queue item a steer hands over, and where the provider reads it.
+fn steered_item(params: &ApplyInterventionParams) -> (QueueItemId, SteerRank) {
     let ApplyInterventionParams::Steer {
         client_idempotency_key,
         payload,
@@ -221,7 +222,7 @@ fn steered_item(params: &ApplyInterventionParams) -> (QueueItemId, bool) {
     else {
         panic!("the delivery only steers");
     };
-    (*client_idempotency_key, payload.is_priority)
+    (*client_idempotency_key, payload.rank)
 }
 
 /// Answers every steer as sent and counts them.

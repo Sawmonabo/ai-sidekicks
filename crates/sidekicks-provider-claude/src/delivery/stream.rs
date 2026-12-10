@@ -15,6 +15,7 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::ModelRerouteScope;
+use sidekicks_contracts::run::failure_cause::TooLongTurnCutFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::events::{
@@ -26,6 +27,7 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
 use sidekicks_provider::port::running_command_publisher::RunningCommandPublisher as _;
+use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::{
     DeliveryBinding, InboundDelivery, LateAppendableRow, RunMarker,
@@ -50,7 +52,7 @@ use crate::delivery::system::{
     read_claude_worker_shutdown_reason,
 };
 use crate::delivery::turn_end::{
-    ClaudeTerminalReason, claude_conversation_failure, is_claude_task_notification_result,
+    ClaudeTerminalReason, is_claude_task_notification_result, too_long_cut_failure,
 };
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::rate_limit_windows::read_claude_quota_windows;
@@ -272,7 +274,11 @@ impl ClaudeDeliveryStream {
         // turn the stream opened; any other frame belongs to the run that held the turn as it was
         // read, the reader being ahead of this task. The session's own `/compact`'s turn, known by
         // the uuid Claude Code names it with, is no run's.
-        let is_command_turn = session.read_compaction_command_turn(&kind, &frame.text, &members);
+        let is_command_turn = session.read_compaction_command_turn(
+            &kind,
+            &members,
+            frame.observation.result_input_uuid,
+        );
         let open_turn = is_result
             .then(|| session.lock().turn.clone())
             .flatten()
@@ -299,6 +305,11 @@ impl ClaudeDeliveryStream {
         };
         let is_compaction_summary = self.read_compaction_frame(session, compaction).await;
         let Some(lead) = lead else {
+            // A turn no run leads, the session's own `/compact`'s among them, ends as a run's does
+            // for the messages it settled.
+            if is_result && is_turn_ending {
+                session.lock_prompts().note_turn_end(session.session_id);
+            }
             // A frame of a turn no daemon run holds, such as one Claude Code started itself
             // whose run never opened; the process's own start and a compaction are still read
             // for the context.
@@ -336,7 +347,7 @@ impl ClaudeDeliveryStream {
                 &session.unlisted_result_reports,
                 frame_kind,
                 "a `result` of a subtype the census does not list, or of none, ends its turn as \
-                 a failure naming the subtype or its absence",
+                 a failure with Claude Code's own words",
             );
         }
         self.open_turn(session, &lead).await;
@@ -390,6 +401,7 @@ impl ClaudeDeliveryStream {
                         is_reviewed,
                     )
                     .await;
+                session.lock_prompts().note_turn_end(session.session_id);
                 session.note_lead_turn_end();
             }
             return after;
@@ -454,7 +466,7 @@ impl ClaudeDeliveryStream {
                         SessionNoticePostedPayload::Notice(SessionNotice::ProviderWarning {
                             session_id: session.session_id,
                             source: ProviderWarningSource::Warning,
-                            text,
+                            text: Some(text),
                             details: None,
                         });
                     self.send(
@@ -610,15 +622,16 @@ impl ClaudeDeliveryStream {
         }
     }
 
-    /// Releases what the session streamed and buffered, as its process is gone, and forgets its
-    /// readings; the exit path ends the run its turn was on, but for a run whose turn did not fit
-    /// the window, which ends here with its kept failure, saying the conversation still holds the
-    /// turn. Answers the tool-server calls the lead and its helpers still hold, an undo's stop
-    /// under way among them, each by its task, which the caller settles.
-    pub(crate) async fn end_session(&self, session: &ClaudeSessionStream) -> ClaudeExitHolds {
-        // Why the conversation still holds a turn too long for the window whose cut Claude Code
-        // never answered, its process having ended first.
-        const CLAUDE_EXIT_BEFORE_CUT: &str = "Claude Code ended before it answered the cut";
+    /// Releases what the session streamed and buffered, as its process `process` is gone, and
+    /// forgets that process's readings; the exit path ends the run its turn was on, but for a run
+    /// whose turn did not fit the window, which ends here with its kept failure, saying the
+    /// conversation still holds the turn. Answers the tool-server calls the lead and its helpers
+    /// still hold, an undo's stop under way among them, each by its task, which the caller settles.
+    pub(crate) async fn end_session(
+        &self,
+        session: &ClaudeSessionStream,
+        process: ProviderProcessIdentity,
+    ) -> ClaudeExitHolds {
         // The cut can no longer answer, so the failure is handed back now, its run then no longer
         // bound for the exit to end again.
         let too_long_run = session
@@ -627,7 +640,8 @@ impl ClaudeDeliveryStream {
             .as_ref()
             .map(|too_long| too_long.run_id);
         if let Some(run_id) = too_long_run {
-            let failure = claude_conversation_failure(CLAUDE_EXIT_BEFORE_CUT.to_owned());
+            // Claude Code never answered the cut, its process having ended first.
+            let failure = too_long_cut_failure(TooLongTurnCutFailureCause::ProcessEnded, None);
             self.end_too_long_run(session, run_id, Some(failure), Vec::new())
                 .await;
         }
@@ -669,7 +683,9 @@ impl ClaudeDeliveryStream {
         if let Some(sets) = self.dependencies.command_output.port() {
             sets.provider_exited(session.session_id);
         }
-        self.dependencies.context.forget_session(session.session_id);
+        self.dependencies
+            .context
+            .forget_process(session.session_id, process);
         held
     }
 

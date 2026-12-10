@@ -292,6 +292,8 @@ mod tests {
                 account_servers: Vec::new(),
                 probe_readings: Vec::new(),
                 failed_roots: Vec::new(),
+                failed_accounts: Vec::new(),
+                refused_config_files: Vec::new(),
             },
             McpAccountsAsked::Asked,
             table.stamp_read(),

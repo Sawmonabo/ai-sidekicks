@@ -26,18 +26,26 @@ use crate::run::turn_capture::LastRunSettled;
 
 // The turn end's row, under its checkpoint chosen in the write: the turn's latest, its start's or a
 // later steer's, where its edits and commands are kept, since no steer lands after the end. Only a
-// lead run opens a turn, and every turn start keeps a checkpoint, so a turn end finds one. A run
-// with no execution context, as a chat's own folder runs, matches none; a write that matches none
-// is refused but for a stopped capture's, an unread checkout's and an unchecked capture's, which
-// read nothing of the run. Read on the turns index, from the turn's last position.
+// lead run opens a turn, and every turn start keeps a checkpoint, so a turn end finds one; one
+// whose start the log lacks goes under the run's latest checkpoint before it, which every undo
+// that reaches the turn's work reaches. A run with no execution context, as a chat's own folder
+// runs, matches none; a write that matches none is refused but for a stopped capture's, an unread
+// checkout's and an unchecked capture's, which read nothing of the run. Read on the turns index,
+// from the turn's last position, then the run's checkpoints from the turn end back.
 const INSERT_UNCAPTURED_TURN_SQL: &str = "INSERT INTO checkpoint_uncaptured_turns
   (run_id, turn_number, checkpoint_id, cause, failed_step, ended_at)
-  SELECT run_id, turn_number, checkpoint_id, @cause, @failedStep, @endedAt
-    FROM session_checkpoints
-   WHERE run_id = @runId AND turn_number = @turnNumber
-     AND EXISTS (SELECT 1 FROM run_execution_contexts WHERE run_id = @runId)
-   ORDER BY position DESC
-   LIMIT 1";
+  SELECT @runId, @turnNumber, checkpoint_id, @cause, @failedStep, @endedAt
+    FROM (SELECT COALESCE(
+            (SELECT checkpoint_id FROM session_checkpoints
+              WHERE run_id = @runId AND turn_number = @turnNumber
+              ORDER BY position DESC
+              LIMIT 1),
+            (SELECT checkpoint_id FROM session_checkpoints
+              WHERE run_id = @runId AND message_sequence < @endSequence
+              ORDER BY message_sequence DESC
+              LIMIT 1)) AS checkpoint_id)
+   WHERE checkpoint_id IS NOT NULL
+     AND EXISTS (SELECT 1 FROM run_execution_contexts WHERE run_id = @runId)";
 
 // The row of a turn end a start could not check, recorded with the cause a later start found.
 const CONFIRM_UNCHECKED_TURN_SQL: &str = "UPDATE checkpoint_uncaptured_turns SET cause = @cause
@@ -122,18 +130,19 @@ pub struct UncapturedTurnEnd {
     pub failed_step: Option<CaptureStep>,
 }
 
-/// The row of `run_id`'s turn `turn_number`, ended at `ended_at` and not captured for `cause`,
-/// `failed_step` the step that failed exactly when `cause` is a failed step. A stopped capture, an
-/// unread checkout and an unchecked capture read nothing of the run, so for them a run with no
-/// execution context writes no row; for a failed step, read with the run's checkout, no row is
-/// refused. Refused too when the turn end is already recorded, or when the step does not match the
-/// cause.
+/// The row of `run_id`'s turn `turn_number`, ended at `ended_at` at `end_sequence` in its session's
+/// log and not captured for `cause`, `failed_step` the step that failed exactly when `cause` is a
+/// failed step. A stopped capture, an unread checkout and an unchecked capture read nothing of the
+/// run, so for them a run with no execution context writes no row; for a failed step, read with
+/// the run's checkout, no row is refused. Refused too when the turn end is already recorded, or
+/// when the step does not match the cause.
 pub fn insert_uncaptured_turn_statement(
     run_id: RunId,
     turn_number: SafeInt<1>,
     cause: UncapturedTurnCause,
     failed_step: Option<CaptureStep>,
     ended_at: &WireInstant,
+    end_sequence: u64,
 ) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(INSERT_UNCAPTURED_TURN_SQL),
@@ -142,6 +151,12 @@ pub fn insert_uncaptured_turn_statement(
             (
                 Cow::Borrowed("@turnNumber"),
                 SqlValue::Integer(i64::from(turn_number)),
+            ),
+            (
+                Cow::Borrowed("@endSequence"),
+                SqlValue::Integer(
+                    i64::try_from(end_sequence).expect("a log sequence is a safe integer"),
+                ),
             ),
             text_binding("@cause", cause.into()),
             nullable_text_binding("@failedStep", failed_step.map(<&'static str>::from)),

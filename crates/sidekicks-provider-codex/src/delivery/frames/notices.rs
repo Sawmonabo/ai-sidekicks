@@ -39,6 +39,14 @@ impl CodexFrameDelivery {
     ) {
         match method {
             WARNING_METHOD => {
+                // Codex sends each of its start's config warnings to the conversation again.
+                let is_config_warning =
+                    read_non_empty_string(members, "message").is_some_and(|message| {
+                        record.delivery.config_warning_summaries.contains(message)
+                    });
+                if is_config_warning {
+                    return;
+                }
                 match read_codex_warning(&mut record.delivery, record.session_id, members) {
                     CodexWarningReading::Reroute(reroute) => {
                         self.send_row(record, *reroute).await;
@@ -55,6 +63,12 @@ impl CodexFrameDelivery {
                 }
             }
             CONFIG_WARNING_METHOD => {
+                if let Some(summary) = read_non_empty_string(members, "summary") {
+                    record
+                        .delivery
+                        .config_warning_summaries
+                        .insert(summary.to_owned());
+                }
                 if let Some(notice) =
                     read_codex_config_warning(record.session_id, record.lead_agent_id, members)
                 {

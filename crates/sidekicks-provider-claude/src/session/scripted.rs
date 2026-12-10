@@ -4,20 +4,23 @@
 //! routing, queue, session task, stream, requests and interventions.
 
 use std::collections::BTreeMap;
-use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::FutureExt;
 use serde_json::Value;
+use sidekicks_contracts::command::ExitCode;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::control::{ProcessExit, ProcessExitWithCode};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::DriverServices;
@@ -41,7 +44,7 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
 use tempfile::TempDir;
-use tokio::sync::SetOnce;
+use tokio::sync::{Notify, SetOnce};
 use tokio_util::sync::CancellationToken;
 
 use self::channel::ScriptedChannel;
@@ -240,6 +243,7 @@ pub(crate) fn scripted_live_session(
         served_bindings: Mutex::default(),
         messaging_socket: None,
         mcp_server_readings: Mutex::default(),
+        is_self_started_turn_interrupted: AtomicBool::new(false),
     }
 }
 
@@ -468,15 +472,40 @@ pub(crate) fn hand_scripted_frame(
     listener.take_frame(frame);
 }
 
-/// Ends the process `listener` reads, as its reader would on an exit nothing asked for.
+/// Ends the process `listener` reads, as its reader would on an exit nothing asked for: code 1,
+/// its last error line its last words.
 pub(crate) fn exit_scripted_process(listener: &dyn ClaudeProcessListener) {
-    listener.take_exit(Err(Arc::new(io::Error::other("the process ended"))));
+    listener.take_exit(Ok(ProcessExit::Code(ProcessExitWithCode {
+        exit_code: ExitCode::new(1).expect("one is a safe integer"),
+        signal: None,
+        silent_seconds: None,
+        output_tail: FreeFormText::new("the process ended".to_owned()).expect("the tail fits"),
+    })));
 }
 
 /// Lets every task run until all wait: on a paused clock the runtime advances time only once
 /// nothing can run, so a short sleep returns after the session's task drained its queue.
 pub(crate) async fn settle() {
     tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// Awaits `wait` for at most `bound` of real time, `None` once that passes first. A paused clock
+/// is no bound on work outside the runtime: it jumps to its next timer while a thread outside the
+/// runtime works, the spawner's among them, where a session's start checks its command sandbox.
+pub(crate) async fn await_within_wall_clock<Answer>(
+    bound: Duration,
+    wait: impl Future<Output = Answer>,
+) -> Option<Answer> {
+    let expired = Arc::new(Notify::new());
+    let notifier = Arc::clone(&expired);
+    std::thread::spawn(move || {
+        std::thread::sleep(bound);
+        notifier.notify_one();
+    });
+    tokio::select! {
+        answer = wait => Some(answer),
+        () = expired.notified() => None,
+    }
 }
 
 // Opus 5.5's rates and `us` multiplier, beside the two models the list fixture keeps.

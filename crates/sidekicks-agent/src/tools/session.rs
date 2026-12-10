@@ -75,7 +75,7 @@ impl ToolDescription {
 }
 
 /// The words a field's description ends with for free-form text of at most `max` code points,
-/// `usize::MAX` meaning no bound, since Codex shows the model no lengths or patterns.
+/// `usize::MAX` meaning no bound, since a provider may show the model no lengths or patterns.
 pub(crate) fn text_limits(max: usize) -> String {
     if max == usize::MAX {
         return "At least one character that is not whitespace, with no NUL character.".to_owned();
@@ -83,8 +83,8 @@ pub(crate) fn text_limits(max: usize) -> String {
     format!("1 to {max} characters, not only whitespace, with no NUL character.")
 }
 
-/// The words a field's description ends with for a list of paths, since Codex shows the model no
-/// lengths or patterns.
+/// The words a field's description ends with for a list of paths, since a provider may show the
+/// model no lengths or patterns.
 pub(crate) fn path_limits() -> String {
     format!("Each 1 to {FILE_PATH_MAX_LEN} characters, with no NUL character.")
 }

@@ -1,5 +1,5 @@
-//! `session_remind`: wakes the calling session later with its own note. Codex's alone: a Claude
-//! Code session is not given it, since Claude Code's own `ScheduleWakeup` does the same.
+//! `session_remind`: wakes the calling session later with its own note. Offered only where the
+//! provider has no wake-up tool of its own; a driver whose provider has one names it instead.
 
 use std::borrow::Cow;
 use std::fmt;

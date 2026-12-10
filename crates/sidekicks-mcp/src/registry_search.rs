@@ -20,6 +20,7 @@
 use std::error::Error;
 use std::io;
 use std::iter;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
@@ -60,6 +61,21 @@ const SERVERS_PATH: &str = "/v0.1/servers";
 /// The idle connections the kept client holds to the registry.
 const IDLE_CONNECTIONS_PER_HOST: usize = 1;
 
+/// How long the route check waits for the registry's name to resolve again before it asks about
+/// any internet address instead.
+const ROUTE_CHECK_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Addresses on the internet that no network serves, one per family, from the ranges set aside for
+/// documentation (RFC 5737, RFC 3849): only a default route reaches them, so a machine with a
+/// route to neither has no route to the internet. Asking about them sends no packet.
+const INTERNET_ROUTE_PROBES: [SocketAddr; 2] = [
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443),
+    SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+        443,
+    ),
+];
+
 /// Why a search got no page from the registry.
 #[derive(Debug, thiserror::Error)]
 pub enum McpRegistrySearchError {
@@ -67,7 +83,8 @@ pub enum McpRegistrySearchError {
     #[error("the MCP Registry did not answer in time")]
     TimedOut(#[source] reqwest::Error),
     /// The search could not leave this machine: the registry's name did not resolve, or a connect
-    /// found no route and this machine has a route to none of the registry's addresses.
+    /// found no route, and this machine has a route to none of the registry's addresses or, where
+    /// they cannot be looked up, to no internet address.
     #[error("this machine has no network to reach the MCP Registry")]
     NoNetwork(#[source] reqwest::Error),
     /// The registry could not be reached for any other cause (a refused connection among them),
@@ -259,7 +276,8 @@ impl McpRegistryClient {
     /// points answers no servers and sends nothing.
     /// Fails [`McpRegistrySearchError::TimedOut`] with no whole reply in time,
     /// [`McpRegistrySearchError::NoNetwork`] when the registry's name did not resolve, or a connect
-    /// found no route and this machine has a route to none of the registry's addresses, and
+    /// found no route, and this machine has a route to none of the registry's addresses or, where
+    /// they cannot be looked up, to no internet address, and
     /// [`McpRegistrySearchError::Unavailable`] on any other failure, a doubt among them.
     pub async fn search(
         &self,
@@ -351,21 +369,23 @@ impl From<McpRegistrySearchError> for DomainError {
 }
 
 // A request's failure, its address dropped: a timeout as such; a failed name lookup, which
-// reqwest tags in the error's chain, as no network; a connect that found no route as no network
-// only once this machine has a route to none of `registry`'s addresses; anything else, a refused
-// connection and a doubt among them, as unavailable.
+// reqwest tags in the error's chain, as no network only once this machine has a route to no
+// internet address; a connect that found no route as no network only once it has a route to none
+// of `registry`'s addresses; anything else, a refused connection and a doubt among them, as
+// unavailable.
 async fn request_failure(error: reqwest::Error, registry: &Url) -> McpRegistrySearchError {
     let error = error.without_url();
     if error.is_timeout() {
         return McpRegistrySearchError::TimedOut(error);
     }
-    if error.is_dns() {
-        return McpRegistrySearchError::NoNetwork(error);
-    }
-    if !names_no_route(&error) {
+    let has_no_route = if error.is_dns() {
+        has_no_internet_route()
+    } else if names_no_route(&error) {
+        has_no_route_to(registry).await
+    } else {
         return McpRegistrySearchError::Unavailable(Box::new(error));
-    }
-    match has_no_route_to(registry).await {
+    };
+    match has_no_route {
         Ok(true) => McpRegistrySearchError::NoNetwork(error),
         Ok(false) => McpRegistrySearchError::Unavailable(Box::new(error)),
         Err(check) => {
@@ -384,21 +404,45 @@ fn names_no_route(error: &(dyn Error + 'static)) -> bool {
         .any(|error| error.downcast_ref::<io::Error>().is_some_and(is_no_route))
 }
 
-// Whether this machine has a route to none of `registry`'s addresses, its name looked up again: a
-// name that no longer resolves has none. Fails as the route check fails.
+// Whether this machine has a route to none of `registry`'s addresses, its name looked up again
+// within `ROUTE_CHECK_LOOKUP_TIMEOUT`; where the lookup fails, takes too long or finds none,
+// whether it has a route to no internet address. Fails as a route check fails.
 async fn has_no_route_to(registry: &Url) -> io::Result<bool> {
     let (Some(host), Some(port)) = (registry.host_str(), registry.port_or_known_default()) else {
         return Ok(false);
     };
-    let Ok(addresses) = tokio::net::lookup_host(format!("{host}:{port}")).await else {
-        return Ok(true);
-    };
+    let lookup = tokio::net::lookup_host(format!("{host}:{port}"));
+    let addresses: Vec<SocketAddr> =
+        match tokio::time::timeout(ROUTE_CHECK_LOOKUP_TIMEOUT, lookup).await {
+            Ok(Ok(addresses)) => addresses.collect(),
+            Ok(Err(_)) | Err(_) => Vec::new(),
+        };
+    if addresses.is_empty() {
+        return has_no_internet_route();
+    }
+    has_route_to_none(&addresses)
+}
+
+// Whether this machine has a route to no internet address. Fails as a route check fails.
+fn has_no_internet_route() -> io::Result<bool> {
+    has_route_to_none(&INTERNET_ROUTE_PROBES)
+}
+
+// Whether this machine has a route to none of `addresses`, each asked in turn: one with a route
+// answers at once, a failed check moves on to the next, and a failed check with no route found
+// fails with its error, since it leaves the answer in doubt.
+fn has_route_to_none(addresses: &[SocketAddr]) -> io::Result<bool> {
+    let mut failed_check = None;
     for address in addresses {
-        if has_network_route(address)? {
-            return Ok(false);
+        match has_network_route(*address) {
+            Ok(true) => return Ok(false),
+            Ok(false) => {}
+            Err(check) => {
+                failed_check.get_or_insert(check);
+            }
         }
     }
-    Ok(true)
+    failed_check.map_or(Ok(true), Err)
 }
 
 // The contract's server from one listed entry, or `None` when its name, description or version

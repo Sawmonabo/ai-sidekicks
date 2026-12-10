@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, MessageText, QueueItemId};
 use sidekicks_contracts::run::state::RunState;
@@ -26,6 +27,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::is_blank;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::rewind::RewindConversationParams;
 use sidekicks_session::checkpoints::store::kept::{
     CheckpointReadError, lead_message_checkpoint_before, read_checkpoint, sent_message_checkpoint,
     turn_start_checkpoint,
@@ -120,12 +122,9 @@ pub struct UndoReach {
     /// at its turn's opening, the one the start of that turn wrote, or, for a turn that reopened a
     /// prompt an earlier turn sent, as a retry turn does, that prompt's own.
     pub checkpoint: Checkpoint,
-    /// The queue item the provider's cut is asked before: the person's message at `checkpoint`,
-    /// or, where a turn no queue item opened stands there, the pressed message, which the
-    /// provider's cut takes with that turn's opening.
-    pub message_id: QueueItemId,
-    /// The queue item of the message the person pressed.
-    pub pressed_message_id: QueueItemId,
+    /// The queue item of the message the person pressed; `None` for a cut no press asked, the
+    /// retried cut of a turn too long for the context window that took no queued item.
+    pub pressed_message_id: Option<QueueItemId>,
     /// What opened the turn the undo goes back to the start of, which the ask names; `None` where
     /// the undo goes back to the pressed message itself.
     pub opening: Option<TurnOpening>,
@@ -147,7 +146,7 @@ pub enum TurnOpening {
         /// What it carried, which its transcript row shows.
         kind: QueuedOpeningKind,
     },
-    /// No queue item opened it: the provider began it, as Codex's answer to a question.
+    /// No queue item opened it: the provider began it itself, as when it answers a question.
     Unqueued,
 }
 
@@ -184,11 +183,11 @@ pub struct ReachRead {
     pub(super) later_run_ids: Vec<RunId>,
     /// The driver of the reach's run, resolved when the conversation is in scope.
     pub(super) driver: Option<Arc<dyn ProviderDriver>>,
-    /// The provider's id of the turn the reach's message opened or steered, where its start
-    /// recorded one.
-    pub(super) message_turn_id: Option<ProviderTurnId>,
-    /// The queue item that opened the turn the reach's message rode in, where it is another.
-    pub(super) message_turn_opener_id: Option<QueueItemId>,
+    /// The message the provider's cut is asked before: the person's message at the reach's
+    /// checkpoint, or, where a turn no queue item opened stands there, the pressed message, which
+    /// the provider's cut takes with that turn's opening; or the provider's own id of a refused
+    /// turn that took no queued item. Its turn's ids are read only with the conversation in scope.
+    pub(super) cut_target: AskedMessage,
     /// The pressed message and its group, which the cut reads the reach's messages from again
     /// under the hold.
     pub(super) pressed_group: PressedGroup,
@@ -200,22 +199,23 @@ pub struct ReachRead {
 pub(super) struct PressedGroup {
     // The pressed message's checkpoint.
     pressed: Checkpoint,
-    // Its queue item.
-    pressed_message_id: QueueItemId,
+    // Its queue item; `None` where no message of the person's was pressed.
+    pressed_message_id: Option<QueueItemId>,
     // The turn its landing named a group in, and where that group begins.
     group: Option<(SafeInt<1>, GroupStart)>,
     // The queue item that opened the turn the reach goes back to the start of, where one did.
     turn_opening_id: Option<QueueItemId>,
 }
 
-/// One of the person's messages the provider's read is asked about.
+/// One of the person's messages the provider's read or cut is asked about.
 #[expect(
     clippy::struct_field_names,
     reason = "each field is the id of a different thing: a message, its turn, its turn's opener"
 )]
 pub(super) struct AskedMessage {
-    /// Its queue item.
-    pub(super) message_id: QueueItemId,
+    /// The id the provider holds it under: its queue item's, or the provider's own for a refused
+    /// turn that took no queued item.
+    pub(super) message_id: String,
     /// The provider's id of the turn it opened or steered, where its start recorded one.
     pub(super) turn_id: Option<ProviderTurnId>,
     /// The queue item that opened the turn it rode in, where it is another.
@@ -234,6 +234,8 @@ enum CheckpointEvent {
 struct ReachMessages {
     // The checkpoint the reach goes back to.
     checkpoint: Checkpoint,
+    // The pressed message's queue item.
+    pressed_message_id: QueueItemId,
     // The person's messages it takes, in send order.
     cut_messages: Vec<CutMessage>,
     // What opened the turn the reach goes back to the start of, where it does.
@@ -279,10 +281,9 @@ impl UndoReach {
     /// first picked, and the turn speed of the first of them, the opening's where the person sent
     /// it.
     pub fn resend_with(&self, edited: SessionRestoreResend) -> SessionRestoreResend {
-        let is_resent_alone = self
-            .cut_messages
-            .iter()
-            .all(|message| !message.is_resent || message.queue_item_id == self.pressed_message_id);
+        let is_resent_alone = self.cut_messages.iter().all(|message| {
+            !message.is_resent || Some(message.queue_item_id) == self.pressed_message_id
+        });
         if is_resent_alone {
             return edited;
         }
@@ -292,23 +293,23 @@ impl UndoReach {
         let mut output_speed_for_turn = None;
         let mut is_first = true;
         for message in self.cut_messages.iter().filter(|message| message.is_resent) {
-            let (content, files, picks, speed) = if message.queue_item_id == self.pressed_message_id
-            {
-                (
-                    &edited.content,
-                    edited.attachments.as_ref().map(|files| files.0.as_slice()),
-                    edited.skills.as_deref(),
-                    edited.output_speed_for_turn.as_ref(),
-                )
-            } else {
-                let body = &message.body;
-                (
-                    &body.content,
-                    body.attachments.as_ref().map(|files| files.0.as_slice()),
-                    body.skill_picks.as_deref(),
-                    body.output_speed_for_turn.as_ref(),
-                )
-            };
+            let (content, files, picks, speed) =
+                if Some(message.queue_item_id) == self.pressed_message_id {
+                    (
+                        &edited.content,
+                        edited.attachments.as_ref().map(|files| files.0.as_slice()),
+                        edited.skills.as_deref(),
+                        edited.output_speed_for_turn.as_ref(),
+                    )
+                } else {
+                    let body = &message.body;
+                    (
+                        &body.content,
+                        body.attachments.as_ref().map(|files| files.0.as_slice()),
+                        body.skill_picks.as_deref(),
+                        body.output_speed_for_turn.as_ref(),
+                    )
+                };
             if !is_blank(content.as_str()) {
                 words.push(content.as_str());
             }
@@ -333,17 +334,35 @@ impl UndoReach {
     }
 }
 
+impl AskedMessage {
+    /// The provider's cut, or its read, of this message on `session_id`'s live binding
+    /// `binding_id`, the provider restarting at the message only where `is_restart_agreed`.
+    pub(super) fn rewind_params(
+        &self,
+        session_id: SessionId,
+        binding_id: &RuntimeBindingId,
+        is_restart_agreed: bool,
+    ) -> RewindConversationParams {
+        RewindConversationParams {
+            session_id,
+            binding_id: binding_id.clone(),
+            target_message_id: self.message_id.clone(),
+            target_turn_opener_id: self.turn_opener_id.map(|opener_id| opener_id.to_string()),
+            target_turn_id: self.turn_id.clone(),
+            is_restart_agreed,
+        }
+    }
+}
+
 impl QueuedOpeningKind {
-    fn of(body: &QueueItemBody) -> Self {
+    // What `body` carried as its turn's opening; `None` for a compaction, which carries nothing
+    // the ask could name and opens no turn with a message.
+    fn of(body: &QueueItemBody) -> Option<Self> {
         match body {
-            QueueItemBody::Message(message) => Self::Message(message.content.clone()),
-            QueueItemBody::Review { target } => Self::Review(*target),
-            QueueItemBody::PlanMessage { text, .. } => Self::PlanMessage(text.clone()),
-            // A turn's opening and a sent message are only ever an item a driver was handed:
-            // `DriverOpening::of` makes none of a compaction, which writes no sent message.
-            QueueItemBody::Compaction {} => {
-                unreachable!("no turn opened with a compaction and none was sent as a message")
-            }
+            QueueItemBody::Message(message) => Some(Self::Message(message.content.clone())),
+            QueueItemBody::Review { target } => Some(Self::Review(*target)),
+            QueueItemBody::PlanMessage { text, .. } => Some(Self::PlanMessage(text.clone())),
+            QueueItemBody::Compaction {} => None,
         }
     }
 }
@@ -444,6 +463,7 @@ fn read_reach(
     };
     let ReachMessages {
         checkpoint,
+        pressed_message_id,
         cut_messages,
         opening,
         is_opened_by_its_row,
@@ -457,39 +477,41 @@ fn read_reach(
         &later_run_ids,
         driver.is_some(),
     )?;
-    let pressed_message_id = pressed_group.pressed_message_id;
     // A turn whose start stands at a row of its own is cut before through the pressed message,
     // which the provider's cut takes with that turn's opening.
     let message_id = match &opening {
         Some(TurnOpening::Queued { queue_item_id, .. }) if is_opened_by_its_row => *queue_item_id,
         Some(TurnOpening::Queued { .. } | TurnOpening::Unqueued) | None => pressed_message_id,
     };
-    let (message_turn_id, message_turn_opener_id) = if driver.is_some() {
-        (
-            read_provider_turn_id(reader, read_damaged, session_id, &checkpoint)?,
-            read_turn_opener_id(
+    let cut_target = if driver.is_some() {
+        AskedMessage {
+            message_id: message_id.to_string(),
+            turn_id: read_provider_turn_id(reader, read_damaged, session_id, &checkpoint)?,
+            turn_opener_id: read_turn_opener_id(
                 reader,
                 session_id,
                 &checkpoint,
                 message_id,
                 group_turn_start.as_ref(),
             )?,
-        )
+        }
     } else {
-        (None, None)
+        AskedMessage {
+            message_id: message_id.to_string(),
+            turn_id: None,
+            turn_opener_id: None,
+        }
     };
     Ok(ReachRead {
         reach: UndoReach {
             checkpoint,
-            message_id,
-            pressed_message_id,
+            pressed_message_id: Some(pressed_message_id),
             opening,
             cut_messages,
         },
         later_run_ids,
         driver,
-        message_turn_id,
-        message_turn_opener_id,
+        cut_target,
         pressed_group,
     })
 }
@@ -621,7 +643,7 @@ fn read_reach_messages(
     let checkpoint = reach_start.map_or_else(|| pressed.clone(), |start| start.checkpoint);
     let pressed_group = PressedGroup {
         pressed,
-        pressed_message_id,
+        pressed_message_id: Some(pressed_message_id),
         group,
         turn_opening_id,
     };
@@ -636,6 +658,7 @@ fn read_reach_messages(
     )?;
     Ok(ReachMessages {
         checkpoint,
+        pressed_message_id,
         cut_messages: read.cut_messages,
         opening: read.opening,
         is_opened_by_its_row: read.is_opened_by_its_row,
@@ -744,7 +767,7 @@ fn read_message_before(
         return Ok(None);
     };
     Ok(Some(AskedMessage {
-        message_id,
+        message_id: message_id.to_string(),
         turn_id: read_provider_turn_id(reader, read_damaged, session_id, &before)?,
         turn_opener_id: read_turn_opener_id(reader, session_id, &before, message_id, None)?,
     }))

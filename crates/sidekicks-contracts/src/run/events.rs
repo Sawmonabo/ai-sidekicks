@@ -12,7 +12,7 @@ use crate::event::envelope::SourcePosition;
 use crate::orchestration::InterruptReason;
 use crate::provider::driver::capabilities::ExecutionPosture;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
-use crate::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
+use crate::provider::driver::methods::{PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN};
 use crate::provider::driver::recovery::RecoveryCondition;
 use crate::provider::id::ProviderId;
 use crate::run::children::ChildStoppedState;
@@ -485,6 +485,22 @@ run_event_payloads! {
         #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
         pub reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     }
+
+    /// The `agent.run.contextWindow.exceeded` payload: the provider refused the run's newest turn
+    /// as too long for the context window even after compaction. Written before the daemon cuts
+    /// that turn, so a run that ends any other way still has it cut and its messages handed back.
+    pub struct AgentRunContextWindowExceededPayload {
+        /// The provider's own id the cut of the refused turn is asked before, as its driver
+        /// names it: the refused message's, or the turn's where the provider cuts by turn; absent
+        /// where the provider named none.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>")]
+        pub cut_target_id: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
+    }
 }
 
 /// The `agent.run.parentCorrected` payload: the run now hangs under `parentRunId`, the run whose
@@ -682,6 +698,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentChildrenStoppedPayload>(),
         Definition::read::<AgentTurnFailedPayload>(),
         Definition::read::<AgentRunWorkerShuttingDownPayload>(),
+        Definition::read::<AgentRunContextWindowExceededPayload>(),
         Definition::read::<AgentRunParentCorrectedPayload>(),
         Definition::read::<InterventionActor>(),
         Definition::read::<AgentInterventionRequestedPayload>(),

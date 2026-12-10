@@ -36,8 +36,6 @@ export interface SteerBoxProps {
   readonly childHandle: string;
   /** The agent the box steers, as the transcript names it: `Steer <name>`. */
   readonly agentName: string;
-  /** The provider running the child, which a refusal of a steer as too long names. */
-  readonly providerName: string | undefined;
   readonly dispatcher: RunControlDispatcher;
   /** This window's unsent text, where the box's draft is kept under the child's own key. */
   readonly draftStore: DraftStore;
@@ -47,8 +45,7 @@ export interface SteerBoxProps {
 
 /** The box that sends a steer to one child. */
 export function SteerBox(props: SteerBoxProps): React.JSX.Element {
-  const { sessionId, childHandle, agentName, providerName, dispatcher, draftStore, heldValues } =
-    props;
+  const { sessionId, childHandle, agentName, dispatcher, draftStore, heldValues } = props;
   const draftKey = steerDraftKey(sessionId, childHandle);
   const { text: body } = useComposerDraftText(draftStore, draftKey);
   const forms = heldValues.valueOf(STEER_FORMS, () => new SteerForms());
@@ -70,11 +67,11 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
         .sendOrderOf(childHandle)
         .after(() => dispatcher.steer({ sessionId, childHandle, content }))
         .catch((rejection: unknown) => {
-          const refusal = steerSendFailedRefusal(rejection, providerName);
+          const refusal = steerSendFailedRefusal(rejection);
           forms.returnRefused(childHandle, { store: draftStore, key: draftKey }, content, refusal);
         });
     },
-    [draftStore, draftKey, forms, sessionId, childHandle, providerName, dispatcher],
+    [draftStore, draftKey, forms, sessionId, childHandle, dispatcher],
   );
 
   return (

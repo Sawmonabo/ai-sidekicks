@@ -15,7 +15,7 @@ import type { ReactNode } from "react";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
-import { SETTINGS_PAGE_LABELS } from "#renderer/features/settings/pages/labels.js";
+import { SETTINGS_PAGE_LABELS } from "../../labels.js";
 import { accountPlaneHandoffFor } from "../account-plane-handoff.js";
 import { ACCOUNT_PLANE_REMEDY_SENTENCES } from "#renderer/lib/provider-accounts/sentences.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";

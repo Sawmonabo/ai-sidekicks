@@ -3,6 +3,7 @@
 //! on the session raises nothing. A read behind the order mark pages through more waiting items
 //! than one frame holds, and a read over a damaged log reads only the rows the log can read.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rstest::rstest;
@@ -10,7 +11,8 @@ use rusqlite::params;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::streaming::STREAM_FRAME_MAX_CHANGES;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemSummary, QueueMessageSummary};
+use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::summary::{QueueItemSummary, QueueMessageSummary};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
@@ -305,7 +307,7 @@ async fn read_changes_after(
         max,
     )
     .expect("the test reads the queue's changes");
-    compose_queue_changes(&NothingServed, &fixture.session_id, rows)
+    compose_queue_changes(&NothingServed, &fixture.session_id, rows, &HashSet::new())
         .await
         .expect("the page asks for no file")
 }

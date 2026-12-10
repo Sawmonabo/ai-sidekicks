@@ -208,21 +208,21 @@ pub fn provider_leg_unsupported(provider: &ProviderId, leg: ProviderLeg) -> Doma
 
 /// The refusal for a call the provider itself refused for want of `flag`'s capability, beyond what
 /// the static flag shows: [`provider_capability_unsupported`]'s detail with the provider's own
-/// words as `providerFailureDetail`.
+/// words as `providerFailureDetail` where it gave any.
 pub fn provider_capability_refused(
     provider: &ProviderId,
     flag: DriverCapabilityFlag,
-    provider_failure_detail: &FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+    provider_failure_detail: Option<&FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 ) -> DomainError {
+    let mut detail = json!({ "providerId": provider.as_str(), "flag": flag });
+    if let Some(words) = provider_failure_detail {
+        detail["providerFailureDetail"] = json!(words.as_str());
+    }
     DomainError::new(
         PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
         RefusalCode::ProviderCapabilityUnsupported,
     )
-    .with_detail(json!({
-        "providerId": provider.as_str(),
-        "flag": flag,
-        "providerFailureDetail": provider_failure_detail.as_str(),
-    }))
+    .with_detail(detail)
 }
 
 /// A provider id for a test that needs any provider; no table holds it.

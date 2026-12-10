@@ -1,7 +1,8 @@
 //! The malformed entries `claude doctor` reports Claude Code skipped while the rest of their file
-//! loaded, which no `get_settings` reply names: one run at a time in the daemon, in the session's
-//! folder on its build and home, its `Invalid settings` block read from its output and kept, for
-//! each set of settings files an open session reads, for the newest content alone.
+//! loaded, which no `get_settings` reply names: one run at a time in the daemon, in the folder of
+//! the session that asked first, on its build and home, its `Invalid settings` block read from its
+//! output and kept, for each set of settings files an open session reads, for the newest content
+//! alone.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -14,6 +15,7 @@ use futures::future::{BoxFuture, Shared};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::OutputTail;
 
@@ -204,10 +206,11 @@ impl ClaudeDoctorReadings {
     }
 }
 
-/// The settings a session's Claude Code reads: each settings file `sources` names by its path,
-/// the config folder's copy of the person's file in place of theirs since the doctor reads the
-/// copy, and as content the build that reads them, then each file by its path and bytes, a file
-/// the daemon cannot read by its path alone, as Claude Code reads it as absent. A managed drop-in
+/// The settings a session's Claude Code reads: each settings file `sources` names that is there,
+/// by its path, the config folder's copy of the person's file in place of theirs since the doctor
+/// reads the copy, and as content the build that reads them, then each such file by its path and
+/// bytes, one the daemon cannot read by its path alone. A file that is not there adds nothing, so
+/// sessions whose folders hold no settings of their own share one reading. A managed drop-in
 /// folder that cannot be listed adds no file, as it adds none to Claude Code's settings.
 pub(crate) async fn hash_claude_settings_content(
     sources: &ClaudeSettingsSources<'_>,
@@ -233,11 +236,16 @@ pub(crate) async fn hash_claude_settings_content(
     content.update(build.as_os_str().as_encoded_bytes());
     content.update(&[0]);
     for file in files {
+        let bytes = match tokio::fs::read(&file).await.none_if_missing() {
+            Ok(None) => continue,
+            Ok(Some(bytes)) => Some(bytes),
+            Err(_unreadable) => None,
+        };
         for hasher in [&mut paths, &mut content] {
             hasher.update(file.as_os_str().as_encoded_bytes());
             hasher.update(&[0]);
         }
-        if let Ok(bytes) = tokio::fs::read(&file).await {
+        if let Some(bytes) = bytes {
             content.update(&bytes.len().to_le_bytes());
             content.update(&bytes);
         }

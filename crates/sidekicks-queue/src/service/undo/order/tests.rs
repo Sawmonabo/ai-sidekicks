@@ -599,8 +599,7 @@ fn reach_at_point(run_id: RunId) -> UndoReach {
                 position: SourcePosition(SafeInt::new(POINT_POSITION).expect("a position")),
             },
         },
-        message_id,
-        pressed_message_id: message_id,
+        pressed_message_id: Some(message_id),
         opening: None,
         cut_messages: Vec::new(),
     }

@@ -12,17 +12,18 @@ Each kind of `session.notice.posted`, a notice the daemon records on a session a
 // whose `details` are kept beside it; Claude Code's `system` message of subtype `informational` at
 // level `warning`, such as the one it sends when auto mode at `Reviewed` falls back to billed
 // classifier requests, its words as `text` with `source: "warning"`; a provider's refusal to
-// continue a lead the daemon's restart held once its answers were given, its words as `text`; or a
-// provider's refusal of the settings a new session's starting level is read from, which starts the
-// session at `Read-only`, its words as `text` with `source: "warning"`, recorded once in the write
-// of its `session.activated`. Recorded so the working line's warnings count and its list survive a
-// reload; it draws no flow row. `configWarning` and `guardianWarning` are not this kind, nor is the
-// `warning` right after `model/rerouted` in the same turn, which is that switch's `sentence`.
+// continue a lead the daemon's restart held once its answers were given, its words as `text` where
+// it gave any and posted without `text` where it gave none; or a provider's refusal of the settings
+// a new session's starting level is read from, which starts the session at `Read-only`, its words
+// as `text` with `source: "warning"`, recorded once in the write of its `session.activated`.
+// Recorded so the working line's warnings count and its list survive a reload; it draws no flow
+// row. `configWarning` and `guardianWarning` are not this kind, nor is the `warning` right after
+// `model/rerouted` in the same turn, which is that switch's `sentence`.
 interface SessionNoticeProviderWarning {
   sessionId: SessionId;
   kind: "providerWarning";
   source: "warning" | "deprecation" | "refusal";
-  text: string; // the provider's own words
+  text?: string; // the provider's own words; absent only on a refusal it gave none for
   details?: string; // a deprecation's details; absent on a warning
 }
 
@@ -91,16 +92,49 @@ type SessionNoticeSettingsIgnored = {
 // provider again before it writes its message, through the same restart `session.restart` takes,
 // and is refused `provider.process.ended` when that start's process ends again. It carries exactly
 // one of the exit code, the signal, the seconds the service answered nothing and the start's
-// failure the daemon observed; the first three as `agent.run.failed`'s `processExit` does.
+// failure the daemon observed, the first three as `agent.run.failed`'s `processExit` does, or
+// `isEndUnread` where no wait could read how its last process ended and no restart failed, so no
+// other cause is known; that row names the provider with no cause.
 type SessionNoticeProviderCrashLoop = {
   sessionId: SessionId;
   kind: "providerCrashLoop";
   provider: ProviderId;
 } & (
-  | { exitCode: number; signal?: never; silentSeconds?: never; startFailure?: never }
-  | { signal: string; exitCode?: never; silentSeconds?: never; startFailure?: never }
-  | { silentSeconds: number; exitCode?: never; signal?: never; startFailure?: never }
-  | { startFailure: string; exitCode?: never; signal?: never; silentSeconds?: never }
+  | {
+      exitCode: number;
+      signal?: never;
+      silentSeconds?: never;
+      startFailure?: never;
+      isEndUnread?: never;
+    }
+  | {
+      signal: string;
+      exitCode?: never;
+      silentSeconds?: never;
+      startFailure?: never;
+      isEndUnread?: never;
+    }
+  | {
+      silentSeconds: number;
+      exitCode?: never;
+      signal?: never;
+      startFailure?: never;
+      isEndUnread?: never;
+    }
+  | {
+      startFailure: string;
+      exitCode?: never;
+      signal?: never;
+      silentSeconds?: never;
+      isEndUnread?: never;
+    }
+  | {
+      isEndUnread: true;
+      exitCode?: never;
+      signal?: never;
+      silentSeconds?: never;
+      startFailure?: never;
+    }
 );
 
 // session.notice.posted of kind `providerRestarted`: a provider process a crash ended the session's

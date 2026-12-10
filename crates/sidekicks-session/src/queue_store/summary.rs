@@ -3,18 +3,20 @@
 //! longer reads.
 
 use std::collections::{HashMap, HashSet};
-use std::error::Error;
+use std::hash::BuildHasher;
 
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::run::queue::{
+use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::summary::{
     QueueCompactionSummary, QueueItemSummary, QueueMessageSummary, QueuePlanMessageSummary,
     QueueReviewSummary,
 };
 use sidekicks_contracts::session::draft::SessionAttachmentSummary;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::attachments::{
-    AttachmentResolver, ProviderAttachment, ResolvedAttachment, resolve_message_attachments,
+    AttachmentReadError, AttachmentResolver, ProviderAttachment, ResolvedAttachment,
+    resolve_message_attachments,
 };
 
 use crate::queue_store::{
@@ -25,16 +27,18 @@ use crate::queue_store::{
 /// pending rows a screen draws; the resolver's own failure is kept beneath.
 #[derive(Debug, thiserror::Error)]
 #[error("the queued messages' files could not be read")]
-pub struct QueueItemSummaryReadError(#[source] pub Box<dyn Error + Send + Sync>);
+pub struct QueueItemSummaryReadError(#[source] pub AttachmentReadError);
 
 /// The pending rows a screen draws for `records`, all of `session_id`, in their order, each
-/// message's files in its own staging order: every message's files are bound in one call to
-/// `resolver`, which nothing asks when no message carries a file. Fails with
-/// [`QueueItemSummaryReadError`] when the files cannot be read.
-pub async fn read_queue_item_summaries(
+/// message's files in its own staging order, and each waiting compaction `compacting` holds read
+/// as running now: every message's files are bound in one call to `resolver`, which nothing asks
+/// when no message carries a file. Fails with [`QueueItemSummaryReadError`] when the files cannot
+/// be read.
+pub async fn read_queue_item_summaries<Hasher: BuildHasher>(
     resolver: &dyn AttachmentResolver,
     session_id: &SessionId,
     records: Vec<QueueItemRecord>,
+    compacting: &HashSet<QueueItemId, Hasher>,
 ) -> Result<Vec<QueueItemSummary>, QueueItemSummaryReadError> {
     let mut seen = HashSet::new();
     let artifact_ids: Vec<ArtifactId> = records
@@ -52,7 +56,7 @@ pub async fn read_queue_item_summaries(
             .collect();
     Ok(records
         .into_iter()
-        .map(|record| summary_of(record, &files))
+        .map(|record| summary_of(record, &files, compacting))
         .collect())
 }
 
@@ -82,10 +86,12 @@ fn attachment_summary_of(attachment: ProviderAttachment) -> (ArtifactId, Message
     }
 }
 
-// The pending row a screen draws for `record`, its message's files taken from `files` by id.
-fn summary_of(
+// The pending row a screen draws for `record`, its message's files taken from `files` by id and
+// a waiting compaction read as running where `compacting` holds it.
+fn summary_of<Hasher: BuildHasher>(
     record: QueueItemRecord,
     files: &HashMap<ArtifactId, MessageAttachmentSummary>,
+    compacting: &HashSet<QueueItemId, Hasher>,
 ) -> QueueItemSummary {
     let QueueItemRecord {
         id,
@@ -253,12 +259,13 @@ fn summary_of(
                 handed_back_reason: reason,
             },
         }),
-        // A compaction waits only on the lead's queue, and carries nothing but its place.
+        // A compaction waits only on the lead's queue, and carries its place and whether it runs now.
         QueueItemBody::Compaction {} => QueueItemSummary::Compaction(match state {
             RecordedQueueItemState::Queued => QueueCompactionSummary::Queued {
                 id,
                 position,
                 is_sent_now,
+                is_compacting: compacting.contains(&id),
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
@@ -268,6 +275,7 @@ fn summary_of(
                 id,
                 position,
                 is_sent_now,
+                is_compacting: false,
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
@@ -277,6 +285,7 @@ fn summary_of(
                 id,
                 position,
                 is_sent_now,
+                is_compacting: false,
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
@@ -286,6 +295,7 @@ fn summary_of(
                 id,
                 position,
                 is_sent_now,
+                is_compacting: false,
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
@@ -296,6 +306,7 @@ fn summary_of(
                     id,
                     position,
                     is_sent_now,
+                    is_compacting: false,
                     created_at,
                     updated_at,
                     not_delivered_reason: reason,
@@ -306,6 +317,7 @@ fn summary_of(
                 id,
                 position,
                 is_sent_now,
+                is_compacting: false,
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
@@ -387,7 +399,7 @@ fn summary_of(
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -398,7 +410,8 @@ mod tests {
         UnresolvedAttachmentMarker,
     };
     use sidekicks_contracts::artifacts::id::ArtifactId;
-    use sidekicks_contracts::run::queue::{QueueItemId, QueueItemSummary, QueueMessageSummary};
+    use sidekicks_contracts::run::queue::QueueItemId;
+    use sidekicks_contracts::run::queue::summary::{QueueItemSummary, QueueMessageSummary};
     use sidekicks_contracts::session::draft::SessionAttachmentSummary;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -406,7 +419,7 @@ mod tests {
     use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
     use sidekicks_provider::driver::attachments::{
-        AttachmentResolver, ProviderAttachment, ResolvedAttachment,
+        AttachmentReadError, AttachmentResolver, ProviderAttachment, ResolvedAttachment,
     };
     use sidekicks_std::mutex_lock::lock;
     use sidekicks_store::database::writer::test_file::test_session_id;
@@ -428,7 +441,7 @@ mod tests {
             &self,
             _session_id: SessionId,
             artifact_ids: Vec<ArtifactId>,
-        ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, Box<dyn Error + Send + Sync>>> {
+        ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, AttachmentReadError>> {
             lock(&self.calls).push(artifact_ids.clone());
             let answers = artifact_ids
                 .into_iter()
@@ -474,7 +487,7 @@ mod tests {
             waiting(session_id, 2, with_files("second", &[stored])),
         ];
 
-        let summaries = read_queue_item_summaries(&resolver, &session_id, records)
+        let summaries = read_queue_item_summaries(&resolver, &session_id, records, &HashSet::new())
             .await
             .expect("the stub answers every file");
 
@@ -495,7 +508,7 @@ mod tests {
             0,
             QueueItemBody::Message(words("only words")),
         )];
-        read_queue_item_summaries(&resolver, &session_id, words_only)
+        read_queue_item_summaries(&resolver, &session_id, words_only, &HashSet::new())
             .await
             .expect("words alone read without the stub");
         assert_eq!(lock(&resolver.calls).len(), 1);

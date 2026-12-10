@@ -329,9 +329,7 @@ mod tests {
     #[test]
     fn the_forks_inputs_reach_bun_only_as_arguments_and_no_bun_or_node_setting_rides_along() {
         let folder = tempfile::tempdir().expect("the module folder is made");
-        let module = AgentSdkModule {
-            folder: folder.path().to_path_buf(),
-        };
+        let module = AgentSdkModule::at(folder.path().to_path_buf());
         let title = r#"x"); process.exit(9); (""#;
         let request = ClaudeForkRequest {
             environment: pairs(&[
@@ -453,9 +451,7 @@ mod tests {
         )
         .expect("the stand-in bun is written");
         let module_folder = tempfile::tempdir().expect("the module folder is made");
-        let module = AgentSdkModule {
-            folder: module_folder.path().to_path_buf(),
-        };
+        let module = AgentSdkModule::at(module_folder.path().to_path_buf());
         let spawner =
             Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts");
         let request = ClaudeForkRequest {

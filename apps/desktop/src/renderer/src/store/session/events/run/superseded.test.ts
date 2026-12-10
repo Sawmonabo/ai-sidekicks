@@ -3,6 +3,7 @@
 // re-executed turn, and a mark that lives only beside its boundary row comes undone when the
 // window lets that row go; none of them throws, so each row's mark is asserted.
 
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import { describe, expect, it } from "vitest";
 
 import { eventOfKind } from "#test/helpers/session/events.js";
@@ -28,6 +29,7 @@ function runRow(input: RunRowInput): ProjectedSessionEvent {
       runId: input.runId ?? "run-a",
     }),
     runStamp: {
+      runId: (input.runId ?? "run-a") as RunId,
       position: input.position,
       epoch: input.epoch ?? 0,
       ...(input.arrivedMarkedAt === undefined
@@ -37,16 +39,21 @@ function runRow(input: RunRowInput): ProjectedSessionEvent {
   };
 }
 
-/** The `agent.run.rolledBack` boundary that rewound `epoch` of run-a to `targetPosition`. */
-function rollback(sequence: number, epoch: number, targetPosition: number): ProjectedSessionEvent {
+/** The `agent.run.rolledBack` boundary that rewound `epoch` of `runId` to `targetPosition`. */
+function rollback(
+  sequence: number,
+  epoch: number,
+  targetPosition: number,
+  runId = "run-a",
+): ProjectedSessionEvent {
   return {
     ...eventOfKind(SESSION_ID, "agent.run.rolledBack", sequence, {
       sessionId: SESSION_ID,
-      runId: "run-a",
+      runId,
       runVersion: sequence,
       targetPosition,
     }),
-    runStamp: { position: targetPosition, epoch },
+    runStamp: { runId: runId as RunId, position: targetPosition, epoch },
   };
 }
 
@@ -201,5 +208,44 @@ describe("a rollback marks the rows it supersedes on the rows themselves", () =>
     store.applyBatch([rollback(14, 1, secondCut)]);
 
     expect(marksOf(store)).toStrictEqual(marks);
+  });
+
+  it("marks a message that moved to another run with the run that took it", () => {
+    // Sent toward run-a at its position 3, the message moves to run-b, standing at 1, and runs
+    // there: undoing run-a leaves it, undoing the run-b turn that took it folds it away.
+    const store = storeHolding([
+      runRow({ sequence: 1, position: 3 }),
+      {
+        ...eventOfKind(SESSION_ID, "user.message.sent", 2, {
+          queueItemId: "item-1",
+          runId: "run-a",
+        }),
+        runStamp: { runId: "run-a" as RunId, position: 3, epoch: 0 },
+      },
+    ]);
+    const sentStamp = () =>
+      store.snapshot().transcript.find((row) => row.kind === "user.message.sent")?.runStamp;
+
+    store.applyBatch([
+      {
+        ...eventOfKind(SESSION_ID, "user.message.moved", 3, {
+          sessionId: SESSION_ID,
+          queueItemId: "item-1",
+          runId: "run-b",
+        }),
+        runStamp: { runId: "run-b" as RunId, position: 1, epoch: 0 },
+      },
+      runRow({ sequence: 4, runId: "run-b", position: 2 }),
+    ]);
+    store.applyBatch([rollback(5, 0, 0)]);
+    expect(sentStamp()).toStrictEqual({ runId: "run-b", position: 1, epoch: 0 });
+
+    store.applyBatch([rollback(6, 0, 0, "run-b")]);
+    expect(sentStamp()).toStrictEqual({
+      runId: "run-b",
+      position: 1,
+      epoch: 0,
+      superseded: { targetPosition: 0 },
+    });
   });
 });

@@ -668,7 +668,7 @@ impl RepoMountHealthReprobe {
         let repo_mount_id = mount.id;
         let Some(root_commit) = self
             .resolver
-            .read_root_commit(&mount.canonical_root)
+            .read_root_commit(mount.place.as_ref(), &mount.canonical_root)
             .await
             .map_err(|source| MountPassFailure::RootCommitRead {
                 repo_mount_id,

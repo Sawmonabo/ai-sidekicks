@@ -8,6 +8,7 @@ import { getConfig } from "@testing-library/react";
 import { expect, vi } from "vitest";
 
 import { CONTENT_LENGTH_PAYLOAD_KEY } from "@ai-sidekicks/contracts/event/declared-variants";
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { TranscriptReadRequest } from "@ai-sidekicks/contracts/transcript/operations";
 
 import type { TextClipboardContent } from "#shared/preload-api.js";
@@ -241,7 +242,7 @@ function toolRunEventAt(index: number): ProjectedSessionEvent {
     sequence: index,
     cursor: transcriptFixtureStreamCursor(index),
     occurredAt: transcriptFixtureStampAt(index),
-    runStamp: { position, epoch: 0 },
+    runStamp: { runId: runId as RunId, position, epoch: 0 },
   };
   if (position === 0 || position === EVENTS_PER_RUN - 1) {
     return {

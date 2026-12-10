@@ -7,7 +7,7 @@
 // daemon streams and their kinds live in `services/daemon/session/event/streams.ts`.
 
 import type { DaemonWire, PreloadApi } from "#shared/preload-api.js";
-import type { TransportReconnectSignal } from "#renderer/services/transport/reconnect.js";
+import type { TransportReconnectSignal } from "../transport/reconnect.js";
 import type { ClockLocale } from "./clock-locale.js";
 import type { PendingClipboardCopies } from "./clipboard/pending-copies.js";
 

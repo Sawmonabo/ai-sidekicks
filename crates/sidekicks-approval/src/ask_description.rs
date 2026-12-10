@@ -18,6 +18,8 @@
 //!   standing allow, and no rule in force answers it: it always reaches the card. So does an ask
 //!   the provider's own safety check flagged.
 //! - A change to one file names its path, as does a read; a change to several files names none.
+//! - A search names the folder it searches, as a read of that folder, or where it names none its
+//!   tool, every use of which the rule covers.
 //! - A host names itself, a tool its name; input to a running command takes no rule.
 //!
 //! A command's line is read once per ask, on the ask's one reader, and that reading is handed to
@@ -27,7 +29,8 @@ use std::borrow::Cow;
 
 use sidekicks_contracts::approval::{ApprovalCategory, ApprovalScope, RememberedScopeKind};
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
-use sidekicks_contracts::wire::text::{NonEmptyText, TextError, is_ecmascript_whitespace};
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
+use sidekicks_contracts::wire::text::{NonEmptyText, is_ecmascript_whitespace};
 use sidekicks_policy::destructive_git::{
     git_value_letters, is_git_option_among, read_git_subcommand, runs_destructive_git,
 };
@@ -46,50 +49,38 @@ use crate::request_create::ApprovalResourceDescriptor;
 pub(crate) struct ProviderAskDescription {
     /// What the ask is about.
     pub(crate) category: ApprovalCategory,
-    /// The target as free text, or the tool's name where the action names none.
+    /// The target as free text, else the tool's name, else the action's kind.
     pub(crate) scope: ApprovalScope,
     /// What the card draws.
     pub(crate) resource_descriptor: ApprovalResourceDescriptor,
 }
 
-/// Why an ask could not be described: its tool name, which the card names and which stands as the
-/// scope of an ask with no target of its own, is empty or no scope.
-#[derive(Debug, thiserror::Error)]
-pub enum AskDescriptionError {
-    /// The provider named the tool with no text.
-    #[error("the ask names its tool with no text")]
-    EmptyToolName,
-    /// The ask has no target, and its tool name cannot stand as its scope.
-    #[error("the ask has no target, and its tool name cannot stand as its scope")]
-    ToolNameNotAScope(#[source] TextError),
-}
-
-/// Describes one ask the approval service raises for a person's answer. `reading` is the reading
-/// `reader` made of a command action's line, `None` for any other action; a command with none
-/// reads as a line not read. Fails with [`AskDescriptionError`] when the ask's tool name is empty,
-/// or must stand as its scope and cannot.
+/// Describes one ask the approval service raises for a person's answer, whatever the provider
+/// sent: an ask whose action names no target, or names it with no text, stands on its tool's
+/// name, and one whose tool is nameless too on its action's kind, so no ask the provider raised is
+/// refused for how it is worded. `reading` is the reading `reader` made of a command action's
+/// line, `None` for any other action; a command with none reads as a line not read.
 pub(crate) fn describe_provider_ask(
     reader: &mut ShellLineReader,
     reading: Option<&ShellLineReading>,
     ask: &ProviderPermissionAsk,
-) -> Result<ProviderAskDescription, AskDescriptionError> {
+) -> ProviderAskDescription {
     let action = &ask.action;
     let category = category_of(reader, reading, action);
-    let derived_subject = derive_rule_subject(reading, action);
-    let tool_name =
-        NonEmptyText::new(ask.tool_name.clone()).ok_or(AskDescriptionError::EmptyToolName)?;
-    let scope = match bounded_wire_text(&target_text_of(action)) {
-        Some(scope) => scope,
-        None => ApprovalScope::new(ask.tool_name.clone())
-            .map_err(AskDescriptionError::ToolNameNotAScope)?,
-    };
+    let derived_subject = derive_ask_rule_subject(reading, ask);
+    let scope = bounded_wire_text(&target_text_of(action))
+        .or_else(|| bounded_wire_text(&ask.tool_name))
+        .unwrap_or_else(|| {
+            let kind: &'static str = ToolCallActionKind::from(action).into();
+            ApprovalScope::new(kind.to_owned()).expect("an action kind's wire word is a scope")
+        });
     let subject = derived_subject.as_deref().and_then(bounded_wire_text);
     // A subject the wire bound had to change no longer says exactly what the rule would cover.
     let is_subject_exact =
         subject.as_ref().map(ApprovalScope::as_str) == derived_subject.as_deref();
     let standing_allow_offered =
         may_allow_stand_on(ask, category, derived_subject.as_deref()) && is_subject_exact;
-    Ok(ProviderAskDescription {
+    ProviderAskDescription {
         category,
         resource_descriptor: ApprovalResourceDescriptor {
             subject: subject.unwrap_or_else(|| scope.clone()),
@@ -98,13 +89,14 @@ pub(crate) fn describe_provider_ask(
                 && ask.rule_scopes.contains(&RememberedScopeKind::Project),
             editable: action.corrected_subject().is_some(),
             action: Some(action.clone()),
-            tool_name: Some(tool_name),
+            // A tool named with no text is no tool name.
+            tool_name: NonEmptyText::new(ask.tool_name.clone()),
             tool_server_tool: None,
             // A prompt with no text is no prompt.
             prompt: ask.prompt.clone().and_then(NonEmptyText::new),
         },
         scope,
-    })
+    }
 }
 
 /// Whether a standing allow may stand on `ask`, made on its card or answering it while in force:
@@ -116,13 +108,28 @@ pub(crate) fn may_allow_stand(
     ask: &ProviderPermissionAsk,
 ) -> bool {
     let category = category_of(reader, reading, &ask.action);
-    let subject = derive_rule_subject(reading, &ask.action);
+    let subject = derive_ask_rule_subject(reading, ask);
     may_allow_stand_on(ask, category, subject.as_deref())
 }
 
-/// The subject a standing rule on `action` names, or `None` for an action no rule may name: input
-/// to a running command, a change to several files, or a line that is not one plain command read
-/// whole. `reading` is as [`describe_provider_ask`] takes it.
+/// The subject a standing rule on `ask` names, of the kind [`ProviderAskAction::rule_kind`] gives:
+/// as [`derive_rule_subject`] derives it from the ask's action, and for a search that names no
+/// folder the tool's own name, which every use of the tool matches. `reading` is as
+/// [`describe_provider_ask`] takes it.
+pub(crate) fn derive_ask_rule_subject(
+    reading: Option<&ShellLineReading>,
+    ask: &ProviderPermissionAsk,
+) -> Option<String> {
+    if let ProviderAskAction::Search { path: None, .. } = ask.action {
+        return Some(ask.tool_name.clone());
+    }
+    derive_rule_subject(reading, &ask.action)
+}
+
+/// The subject a standing rule on `action` names, of the kind [`ProviderAskAction::rule_kind`]
+/// gives, or `None` for an action no rule may name by itself: input to a running command, a change
+/// to several files, a search that names no folder, or a line that is not one plain command read
+/// whole. A search's is the folder it names. `reading` is as [`describe_provider_ask`] takes it.
 pub(crate) fn derive_rule_subject(
     reading: Option<&ShellLineReading>,
     action: &ProviderAskAction,
@@ -141,7 +148,8 @@ pub(crate) fn derive_rule_subject(
             [] | [_, _, ..] => None,
         },
         ProviderAskAction::FileRead { path } => Some(path.clone()),
-        ProviderAskAction::Network { host } => Some(host.clone()),
+        ProviderAskAction::Search { path, .. } => path.clone(),
+        ProviderAskAction::Network { host, .. } => Some(host.clone()),
         ProviderAskAction::Tool { tool_name } => Some(tool_name.clone()),
         ProviderAskAction::CommandInput { .. } => None,
     }
@@ -190,6 +198,7 @@ pub(crate) fn category_of(
         ProviderAskAction::Network { .. } => ApprovalCategory::NetworkAccess,
         ProviderAskAction::CommandInput { .. }
         | ProviderAskAction::FileRead { .. }
+        | ProviderAskAction::Search { .. }
         | ProviderAskAction::Tool { .. } => ApprovalCategory::ToolExecution,
     }
 }
@@ -385,11 +394,11 @@ fn is_package_name_word(word: impl WordText) -> bool {
         })
 }
 
-// The target the card names in a line: the command or input whole, the files one per line, the
-// host or the tool.
+// The target the card names in a line: the command or input whole, the files one per line, a
+// search's pattern and its folder on the next line, the address reached or the tool.
 fn target_text_of(action: &ProviderAskAction) -> Cow<'_, str> {
-    match action.targets() {
-        [only] => Cow::Borrowed(only),
+    match action.targets().as_slice() {
+        [only] => Cow::Borrowed(*only),
         targets => Cow::Owned(targets.join("\n")),
     }
 }
@@ -538,6 +547,7 @@ mod tests {
             action,
             rule_scopes: vec![RememberedScopeKind::Session],
             is_provider_flagged: false,
+            is_asked_by_rule: false,
             tool_call_id: None,
             prompt: None,
             correction_of: None,
@@ -545,9 +555,8 @@ mod tests {
         let mut reader = ShellLineReader::new(LIMIT);
         let reading = reader.read(line);
 
-        let description = describe_provider_ask(&mut reader, Some(&reading), &ask)
-            .expect("an ask with a tool name and a command is described");
-        let descriptor = description.resource_descriptor;
+        let descriptor =
+            describe_provider_ask(&mut reader, Some(&reading), &ask).resource_descriptor;
         assert_eq!(
             descriptor
                 .standing_allow_offered

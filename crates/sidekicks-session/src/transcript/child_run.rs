@@ -39,7 +39,7 @@ use sidekicks_store::events::session::read::{
 };
 use sidekicks_store::transcript::rejoin::{row_condition_sql, stored_patch_part_sql};
 
-use crate::run::read::{RUN_FAILURE_CAUSE_SQL, RunStateReader};
+use crate::run::read::{FailureCauseRead, RUN_FAILURE_CAUSE_SQL, RunStateReader};
 use crate::run::refusals::RunRefusal;
 use crate::service::ProviderDriverLookup;
 use crate::transcript::block_cut::BlockParse;
@@ -112,20 +112,24 @@ pub(crate) struct ChildCount {
     pub(crate) readable: u64,
     /// Whether its events were counted; a child whose count failed holds none it can show.
     pub(crate) is_counted: bool,
+    /// Whether its stored cause, where it has one, read as a cause.
+    pub(crate) is_cause_readable: bool,
 }
 
 impl ChildCount {
-    /// Whether every event the log holds for the child was counted and can be read.
+    /// Whether every event the log holds for the child was counted and can be read, and its
+    /// stored cause with them.
     pub(crate) fn is_complete(&self) -> bool {
-        self.is_counted && self.readable == self.total
+        self.is_counted && self.is_cause_readable && self.readable == self.total
     }
 }
 
 /// Stamps every child-creation row of `rows` with its child's summary through `head`, read on
 /// `reader`: a child whose events cannot all be read, because its session
 /// skipped or cannot yet read some of them or its count failed, is marked incomplete as of
-/// `observed_at` with the count the log can read, and its row is kept. Fails when SQLite refuses
-/// the children's states as well as their count.
+/// `observed_at` with the count the log can read, and its row is kept; so is a child whose stored
+/// cause does not read as one, with no cause. Fails when SQLite refuses the children's states as
+/// well as their count.
 pub(crate) fn stamp_child_run_summaries<DamagedFrom>(
     reader: &Connection,
     read_damaged_from_sequence: &DamagedFrom,
@@ -194,9 +198,10 @@ where
 
 /// The state, failure cause and event counts through `head` of each of `run_ids` in `session_id`,
 /// by run id, read on `reader`; `read_bound` is where the session's reads stop. A run the runs
-/// table does not hold is left out. When the count fails, a stored cause that does not read as one
-/// among the reasons, it is logged and each run comes with its state alone, with no cause and not
-/// counted. Fails when SQLite refuses the states' read too.
+/// table does not hold is left out. A stored cause that does not read as one is logged and costs
+/// only its own run the cause. When SQLite refuses the count, that is logged and each run comes
+/// with its state alone, with no cause and not counted. Fails when SQLite refuses the states' read
+/// too.
 pub(crate) fn read_child_counts(
     reader: &Connection,
     session_id: &SessionId,
@@ -223,6 +228,7 @@ pub(crate) fn read_child_counts(
                             total: 0,
                             readable: 0,
                             is_counted: false,
+                            is_cause_readable: true,
                         },
                     ))
                 })?
@@ -231,26 +237,15 @@ pub(crate) fn read_child_counts(
     }
 }
 
-// Why the counts of `read_child_counts` did not answer.
-#[derive(Debug, thiserror::Error)]
-enum ChildCountError {
-    // SQLite refused the count.
-    #[error("child runs' events could not be counted")]
-    Count(#[from] rusqlite::Error),
-    // A child's newest `agent.run.failed` holds a cause that does not read as one.
-    #[error("a child run's stored failure cause does not read as one")]
-    Cause(#[from] serde_json::Error),
-}
-
-// The counts of `read_child_counts`, each stored cause read once the rows are, so a cause that does
-// not read fails with its own words.
+// The counts of `read_child_counts`, each child's stored cause read on its own once the rows are,
+// so a cause that does not read costs only its own child.
 fn count_child_events(
     reader: &Connection,
     session_id: &SessionId,
     run_ids_json: &str,
     head: i64,
     read_bound: i64,
-) -> Result<HashMap<String, ChildCount>, ChildCountError> {
+) -> rusqlite::Result<HashMap<String, ChildCount>> {
     let rows: Vec<(String, RunState, Option<String>, i64, i64)> = reader
         .prepare_cached(&CHILD_COUNTS_SQL)?
         .query_map(
@@ -271,21 +266,22 @@ fn count_child_events(
             },
         )?
         .collect::<rusqlite::Result<_>>()?;
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .map(|(run_id, state, cause, total, readable)| {
-            let failure_cause = (cause.as_deref())
-                .map(serde_json::from_str::<RunFailureCause>)
-                .transpose()?;
+            let cause =
+                FailureCauseRead::of(&run_id, cause.map(|text| serde_json::from_str(&text)));
             let count = ChildCount {
                 state,
-                failure_cause,
+                is_cause_readable: cause.is_readable,
+                failure_cause: cause.cause,
                 total: u64::try_from(total).expect("a count is not negative"),
                 readable: u64::try_from(readable).expect("a count is not negative"),
                 is_counted: true,
             };
-            Ok((run_id, count))
+            (run_id, count)
         })
-        .collect()
+        .collect())
 }
 
 fn set_child_run_summary(row: &mut TranscriptReadRow, summary: ChildRunSummary) {

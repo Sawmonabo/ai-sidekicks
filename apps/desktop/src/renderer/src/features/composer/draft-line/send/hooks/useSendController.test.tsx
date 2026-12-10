@@ -90,7 +90,6 @@ function ControllerProbe(props: {
     heldDraft: props.heldDraft,
     sessionStore: SESSION_STORE,
     clock: CLOCK,
-    readProviderName: () => undefined,
     lineCaret: NO_LINE_CARET,
     raiseRefusalBanner: () => undefined,
     recognizeConsoleCommand: (commandName) =>

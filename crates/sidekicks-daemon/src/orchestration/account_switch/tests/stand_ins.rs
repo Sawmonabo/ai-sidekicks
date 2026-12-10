@@ -16,7 +16,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::sign_in::AccountsInFlight;
-use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
     SwitchMovesAccepted,
@@ -75,14 +74,13 @@ pub(super) enum ScriptedMove {
     Refused,
 }
 
-// Switch legs recording each call, whether its target was in flight while it ran, and each home
-// kept for a removal, and answering each session as scripted once a gate the test set, if any,
-// opens; a session not scripted lands with its first request run.
+// Switch legs recording each call and whether its target was in flight while it ran, and answering
+// each session as scripted once a gate the test set, if any, opens; a session not scripted lands
+// with its first request run.
 #[derive(Default)]
 pub(super) struct RecordedSwitchLegs {
     pub(super) script: Mutex<HashMap<SessionId, ScriptedMove>>,
     pub(super) calls: Mutex<Vec<(ProviderAccountId, ProviderAccountId, Vec<SessionToMove>)>>,
-    pub(super) kept_homes: Mutex<Vec<(ProviderAccountFolders, Vec<SessionToMove>)>>,
     pub(super) accounts_in_flight: Arc<AccountsInFlight>,
     pub(super) is_target_in_flight: Mutex<Vec<bool>>,
     pub(super) gate: Mutex<Option<oneshot::Receiver<()>>>,
@@ -133,15 +131,6 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
                 .collect()
         }
         .boxed()
-    }
-
-    fn keep_conversation_homes(
-        &self,
-        folders: ProviderAccountFolders,
-        sessions: Vec<SessionToMove>,
-    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>> {
-        lock(&self.kept_homes).push((folders, sessions));
-        futures::future::ready(Vec::new()).boxed()
     }
 }
 

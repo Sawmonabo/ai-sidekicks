@@ -139,6 +139,16 @@ impl<Answer: Clone + Send + Sync + 'static> AccountHomeFlights<Answer> {
             .await
     }
 
+    /// How many askers await the act in flight on `provider_account_id`; 0 where none is.
+    #[cfg(test)]
+    pub(crate) fn askers(&self, provider_account_id: &ProviderAccountId) -> usize {
+        lock(&self.in_flight)
+            .get(provider_account_id)
+            .and_then(Shared::strong_count)
+            // The entry kept here is no asker.
+            .map_or(0, |count| count - 1)
+    }
+
     // The act in flight on the account, else one started with `wait`.
     async fn join_or_start(
         &self,

@@ -1,110 +1,125 @@
 //! The held compactions run before anything else of a run. A run's start or continue runs each
 //! compaction first among the lead's items waiting for it, one after another. One the driver
 //! refuses, sending nothing to the provider, while a newer lead run, a turn its provider started,
-//! holds the session's turn waits with no pause and no timeout: the run gives way to that run, and
-//! the compaction goes on with what waits for it, asked again at that run's end. One refused with
-//! no such run is asked again with a growing pause: the turn that ended may not yet be let go, a
-//! turn no run holds may be ending, or the session's process is out of reach while it starts or
-//! ends; one still refused at the delivery timeout ends not delivered, timed out, and what waits
-//! behind it goes on. A run that enters a wait on the person asks each compaction first once, with
-//! no pause, and one refused waits, first, for the run's next wait or its end.
+//! holds the session's turn waits: the run gives way to that run, and the compaction goes on with
+//! what waits for it, asked again at that run's end. One refused with no such run is asked again
+//! once something it waits on changes: the driver's turn (a hold let go, a run's end, a command of
+//! its own settled), a run of the session or its provider process, or the compaction's own place
+//! as first. A held compaction has no time limit of the queue's own: the person can remove it, and
+//! the daemon's stop ends the wait. A run that enters a wait on the person asks each compaction
+//! first once, and one refused waits, first, for the run's next wait or its end.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
-use tokio::time::Instant;
 use tracing::Instrument as _;
 
 use super::{QueueAdmission, log_failure};
+use crate::changes::QueueKey;
 use crate::error::QueueError;
-
-// The first pause before a compaction refused for now is asked again.
-const FIRST_PAUSE: Duration = Duration::from_millis(100);
-
-// The longest pause between two asks.
-const LONGEST_PAUSE: Duration = Duration::from_secs(2);
 
 /// Runs the held compactions of the lead's queue, which the queue's own service owns.
 pub(crate) trait QueuedCompactions: Send + Sync {
     /// Runs the compaction first among the lead's items waiting for `run_id`, if one is, once no
     /// other hold on the session's lead stands, under the hold on the session's lead, its end
-    /// written. One the driver refuses for now ends not delivered, timed out, when
-    /// `is_last_ask`, and otherwise waits, first. Never called under the session's queue lock.
-    /// Fails as the reads or the end's write fail.
+    /// written; one the driver refuses for now stays waiting, first. Never called under the
+    /// session's queue lock. Fails as the reads or the end's write fail.
     fn run_first(
         &self,
         session_id: SessionId,
         run_id: RunId,
-        is_last_ask: bool,
     ) -> BoxFuture<'_, Result<FirstCompaction, QueueError>>;
 }
 
 /// What a run of the first waiting compaction found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FirstCompaction {
     /// No compaction is first.
     NothingToRun,
-    /// The compaction ran, or timed out on its last ask, and its end is written.
+    /// The compaction ran and its end is written.
     Ended,
-    /// The driver refused it, sending nothing to the provider, for a turn in flight or a process
-    /// out of reach while it starts or ends; it waits, still first.
-    RefusedForNow,
+    /// The driver refused `compaction_id`, sending nothing to the provider, for a turn in flight
+    /// or a process down, starting or ending; it waits, still first.
+    RefusedForNow {
+        /// The compaction refused.
+        compaction_id: QueueItemId,
+        /// Answers once what refused it changes after the ask began: the driver's turn of the
+        /// session, or its process settling.
+        turn_changed: BoxFuture<'static, ()>,
+    },
+    /// The queue is gone with the daemon's stop, so nothing runs.
+    Stopped,
+}
+
+/// How a run's held compactions went.
+pub(super) enum CompactionsRun {
+    /// Each ran or waits; `has_ended` when any ended.
+    Ran { has_ended: bool },
+    /// The daemon's stop ended the run's wait, which leaves it queued.
+    Stopped,
 }
 
 impl QueueAdmission {
     /// Runs each compaction first among the lead's items waiting for `run_id`, one after another,
-    /// while the run stays in the state it was read in, and answers whether any ended. One the
-    /// driver refuses for now while a newer lead run counts as current is left first and answered
-    /// at once, for the run to give that run the turn; with none, it is asked again after a pause
-    /// that doubles up to two seconds, its last ask at the delivery timeout ending it timed out.
-    /// Each ask takes the session's queue lock, about eight database reads, a lead hold and its
-    /// release, and one driver call that sends nothing to the provider. Never called under the
-    /// session's queue lock; fails as a read or an end's write fails.
+    /// while the run stays in the state it was read in. One the driver refuses for now while a
+    /// newer lead run counts as current is left first and answered at once, for the run to give
+    /// that run the turn; with none, it is asked again once the driver's turn, a run or the
+    /// process of the session, or its own place as first changes, with no timer. Each ask takes
+    /// the session's queue lock, its reads, a lead hold and its release, and one driver call that
+    /// sends nothing to the provider. Never called under the session's queue lock; fails as a read
+    /// or an end's write fails.
     pub(super) async fn run_first_compactions(
         &self,
         session_id: SessionId,
         run_id: RunId,
-    ) -> Result<bool, QueueError> {
+    ) -> Result<CompactionsRun, QueueError> {
         let Some(state) = self.read_run_state(run_id).await? else {
-            return Ok(false);
+            return Ok(CompactionsRun::Ran { has_ended: false });
         };
-        let mut deadline = Instant::now() + self.deps.delivery_timeout;
-        let mut pause = FIRST_PAUSE;
         let mut has_ended = false;
         loop {
-            let is_last_ask = Instant::now() >= deadline;
-            match self
-                .deps
-                .compactions
-                .run_first(session_id, run_id, is_last_ask)
-                .await?
-            {
-                FirstCompaction::NothingToRun => return Ok(has_ended),
-                // Each compaction is asked over its own delivery timeout.
-                FirstCompaction::Ended => {
-                    has_ended = true;
-                    deadline = Instant::now() + self.deps.delivery_timeout;
-                    pause = FIRST_PAUSE;
-                }
-                FirstCompaction::RefusedForNow => {
+            // Followed before the ask, so a change while it runs still wakes the wait.
+            let mut run_changes = self.run_changes.follow(session_id);
+            match self.deps.compactions.run_first(session_id, run_id).await? {
+                FirstCompaction::NothingToRun => return Ok(CompactionsRun::Ran { has_ended }),
+                FirstCompaction::Stopped => return Ok(CompactionsRun::Stopped),
+                FirstCompaction::Ended => has_ended = true,
+                FirstCompaction::RefusedForNow {
+                    compaction_id,
+                    mut turn_changed,
+                } => {
                     // A turn its provider started holds the session's turn: that run's end asks
                     // again.
                     if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
-                        return Ok(has_ended);
+                        return Ok(CompactionsRun::Ran { has_ended });
                     }
-                    // The last ask lands at the deadline.
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    tokio::time::sleep(pause.min(left)).await;
-                    pause = (pause * 2).min(LONGEST_PAUSE);
+                    let mut queue_changes = self.deps.signals.change_count(&QueueKey {
+                        session_id,
+                        child_handle: None,
+                    });
+                    let mut stopping = self.stopping.subscribe();
+                    // Read after following the queue, so a change before the follow is seen here.
+                    while self.is_first_waiting(run_id, compaction_id).await? {
+                        tokio::select! {
+                            _ = stopping.wait_for(|is_stopping| *is_stopping) => {
+                                return Ok(CompactionsRun::Stopped);
+                            }
+                            () = &mut turn_changed => break,
+                            _ = run_changes.changed() => break,
+                            // A change of the queue matters only when the compaction stops being
+                            // first, which the loop reads.
+                            _ = queue_changes.changed() => {}
+                        }
+                    }
                 }
             }
             if self.read_run_state(run_id).await? != Some(state) {
-                return Ok(has_ended);
+                return Ok(CompactionsRun::Ran { has_ended });
             }
         }
     }
@@ -141,17 +156,63 @@ impl QueueAdmission {
         run_id: RunId,
     ) -> Result<(), QueueError> {
         while self.read_run_state(run_id).await? == Some(RunState::WaitingForInput) {
-            match self
-                .deps
-                .compactions
-                .run_first(session_id, run_id, false)
-                .await?
-            {
+            match self.deps.compactions.run_first(session_id, run_id).await? {
                 FirstCompaction::Ended => {}
-                FirstCompaction::NothingToRun | FirstCompaction::RefusedForNow => break,
+                FirstCompaction::NothingToRun
+                | FirstCompaction::RefusedForNow { .. }
+                | FirstCompaction::Stopped => break,
             }
         }
         Ok(())
+    }
+
+    /// Whether a held compaction is the first of the lead's items waiting for `run_id`, which
+    /// then waits at the gate with no limit, as the compaction waits for the turn. Fails as the
+    /// read fails.
+    pub(super) async fn is_held_compaction_first(&self, run_id: RunId) -> Result<bool, QueueError> {
+        Ok(self
+            .read_first_lead_waiting(run_id)
+            .await?
+            .is_some_and(|item| matches!(item.body, QueueItemBody::Compaction {})))
+    }
+
+    /// The held compactions among the lead's items waiting for `run_id`, and the rest of what
+    /// waits for it. Fails as the read fails.
+    pub(super) async fn partition_held_compactions(
+        &self,
+        run_id: RunId,
+    ) -> Result<(Vec<QueueItemRecord>, Vec<QueueItemRecord>), QueueError> {
+        Ok(self
+            .read_waiting(run_id)
+            .await?
+            .into_iter()
+            .partition(|item| {
+                item.child_handle.is_none() && matches!(item.body, QueueItemBody::Compaction {})
+            }))
+    }
+
+    // Whether `compaction_id` is still the first of the lead's items waiting for `run_id`.
+    async fn is_first_waiting(
+        &self,
+        run_id: RunId,
+        compaction_id: QueueItemId,
+    ) -> Result<bool, QueueError> {
+        Ok(self
+            .read_first_lead_waiting(run_id)
+            .await?
+            .is_some_and(|item| item.id == compaction_id))
+    }
+
+    // The first of the lead's items waiting for `run_id` that no hand holds.
+    async fn read_first_lead_waiting(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<QueueItemRecord>, QueueError> {
+        Ok(self
+            .read_waiting(run_id)
+            .await?
+            .into_iter()
+            .find(|item| item.child_handle.is_none() && !self.deps.delivery.is_handed(&item.id)))
     }
 
     async fn read_run_state(&self, run_id: RunId) -> Result<Option<RunState>, QueueError> {

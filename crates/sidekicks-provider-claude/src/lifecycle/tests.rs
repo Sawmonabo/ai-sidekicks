@@ -26,6 +26,10 @@ mod staged_reviews;
 /// Longer than every restart's wait, so a restart that would come has come.
 const RESTART_WAITS_PASSED: Duration = Duration::from_secs(5);
 
+/// Real time long enough for a relaunch the paused clock ran past to record its start, which waits
+/// on the spawner thread.
+const RESTART_START_PASSED: Duration = Duration::from_secs(1);
+
 fn start_params(session_id: SessionId, run_id: RunId) -> StartRunParams {
     StartRunParams {
         run_id,

@@ -33,14 +33,17 @@ function renderRefusal(
   readonly shown: HTMLElement;
   /** What the announcer's assertive lane says. */
   readonly announced: () => string;
+  /** The navigation the handoff's button calls. */
+  readonly openPage: ReturnType<typeof vi.fn>;
 } {
+  const openPage = vi.fn();
   const { container } = render(
     <div className="account-plane-refusal-under-test">
       <AccountPlaneRefusal
         refusal={refuse("provider-account", code, DAEMON_SENTENCE)}
         provider={"claude" as ProviderId}
         carriedRemedy={carriedRemedy}
-        openPage={vi.fn()}
+        openPage={openPage}
       />
     </div>,
     { wrapper: withAnnouncer(ServedProviderSections) },
@@ -49,7 +52,7 @@ function renderRefusal(
   if (shown === null) {
     throw new Error("the refusal was not drawn");
   }
-  return { shown, announced: () => liveRegionText(container, "assertive") };
+  return { shown, announced: () => liveRegionText(container, "assertive"), openPage };
 }
 
 describe("an account-plane refusal on a console screen", () => {
@@ -65,6 +68,14 @@ describe("an account-plane refusal on a console screen", () => {
     const drawnRemedy = shown.querySelector(".meridian-account-handoff__sentence")?.textContent;
     expect(drawnRemedy).toContain(remedy);
     expect(announced()).toBe(`${words} ${drawnRemedy ?? ""}`);
+  });
+
+  it("offers one navigation, and moving is all pressing it does", () => {
+    const { shown, openPage } = renderRefusal(PROVIDER_ACCOUNT_NOT_REGISTERED_CODE);
+    const actions = shown.querySelectorAll<HTMLButtonElement>(".meridian-account-handoff__action");
+    expect(actions).toHaveLength(1);
+    actions[0]?.click();
+    expect(openPage.mock.calls).toStrictEqual([["providers"]]);
   });
 
   it("offers a refused account move the remedy that account carries, and none without it", () => {

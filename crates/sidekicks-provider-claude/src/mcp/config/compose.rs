@@ -151,6 +151,7 @@ fn read_submitted_members(
             required,
             startup_timeout_sec,
             tool_timeout_sec,
+            ..
         } => {
             refuse_unread_members(&[
                 (McpDeclaredConfigMember::EnvVars, env_vars.is_some()),
@@ -189,6 +190,7 @@ fn read_submitted_members(
             required,
             startup_timeout_sec,
             tool_timeout_sec,
+            ..
         }
         | McpServerConfigInput::Sse {
             url,
@@ -201,6 +203,7 @@ fn read_submitted_members(
             required,
             startup_timeout_sec,
             tool_timeout_sec,
+            ..
         } => {
             refuse_unread_members(&[
                 (

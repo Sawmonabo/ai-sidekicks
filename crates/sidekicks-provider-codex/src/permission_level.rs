@@ -56,9 +56,8 @@ pub(crate) enum CodexConnectorApprovalMode {
 }
 
 /// One filesystem entry's access, as Codex's profiles spell it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum CodexFilesystemAccess {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexPathAccess {
     /// Readable only.
     Read,
     /// Readable and writable.
@@ -73,13 +72,13 @@ pub(crate) enum CodexFilesystemAccess {
 #[serde(untagged)]
 pub(crate) enum CodexFilesystemPermission {
     /// The access over the whole path.
-    Access(CodexFilesystemAccess),
+    Access(CodexPathAccess),
     /// The access for each sub-path under the path, `.` naming the path itself.
-    Scoped(BTreeMap<String, CodexFilesystemAccess>),
+    Scoped(BTreeMap<String, CodexPathAccess>),
 }
 
-/// One deny of the profile the person's own Codex settings select, as its filesystem table
-/// writes it.
+/// One deny of the profile Codex reports active under the person's own settings, as its
+/// filesystem table writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexPersonalDeny {
     /// The entry's path as the config writes it: absolute, under `~/`, or one of Codex's own names
@@ -87,6 +86,24 @@ pub(crate) struct CodexPersonalDeny {
     pub(crate) path: String,
     /// The sub-path under `path` of a scoped entry; `None` for a plain one.
     pub(crate) subpath: Option<String>,
+}
+
+impl CodexPathAccess {
+    /// Codex's word for the access, as a profile's filesystem entry and a `config/read` reply
+    /// spell it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+impl Serialize for CodexPathAccess {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 /// The built-in profile a daemon profile extends, written as Codex's id for it.
@@ -110,7 +127,7 @@ impl Serialize for CodexProfileBase {
 /// One profile as a conversation's `config.permissions` defines it. Each path appears once, the
 /// last entry written for it winning.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct CodexPermissionProfile {
+pub(crate) struct CodexDaemonProfile {
     /// The built-in profile it extends.
     pub(crate) extends: CodexProfileBase,
     /// Each entry, by its absolute path or Codex's own folder name.
@@ -160,9 +177,9 @@ pub(crate) struct CodexConnectorDefaults {
 
 /// The `config` members that define every daemon profile and select one level's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct CodexPermissionConfig {
+pub(crate) struct CodexDaemonPermissionConfig {
     /// Every daemon profile, by its id.
-    pub(crate) permissions: BTreeMap<String, CodexPermissionProfile>,
+    pub(crate) permissions: BTreeMap<String, CodexDaemonProfile>,
     /// The id of the profile the level selects.
     pub(crate) default_permissions: String,
 }
@@ -261,8 +278,8 @@ pub(crate) fn compose_codex_connector_defaults(level: PermissionLevel) -> CodexC
 pub(crate) fn compose_codex_permission_config(
     level: PermissionLevel,
     folders: &CodexProfileFolders,
-) -> CodexPermissionConfig {
-    CodexPermissionConfig {
+) -> CodexDaemonPermissionConfig {
+    CodexDaemonPermissionConfig {
         permissions: PermissionLevel::VARIANTS
             .iter()
             .filter_map(|&profile_level| {
@@ -305,12 +322,12 @@ pub(crate) fn list_codex_modes() -> Vec<ProviderMode> {
 fn compose_codex_daemon_profile(
     level: PermissionLevel,
     folders: &CodexProfileFolders,
-) -> Option<CodexPermissionProfile> {
+) -> Option<CodexDaemonProfile> {
     // `:workspace` makes both temporary folders writable by itself; they stay readable only, so
     // nothing outside the worktree is written where the daemon's own data could stand.
     let workspace_base = [
-        (":tmpdir".to_owned(), CodexFilesystemAccess::Read),
-        (":slash_tmp".to_owned(), CodexFilesystemAccess::Read),
+        (":tmpdir".to_owned(), CodexPathAccess::Read),
+        (":slash_tmp".to_owned(), CodexPathAccess::Read),
     ];
     let (extends, entries) = match level {
         PermissionLevel::Readonly => (CodexProfileBase::ReadOnly, Vec::new()),
@@ -329,17 +346,17 @@ fn compose_codex_daemon_profile(
     let channel = [
         (
             compose_path_key(&folders.command_channel_folder),
-            CodexFilesystemAccess::Write,
+            CodexPathAccess::Write,
         ),
         (
             compose_path_key(&folders.command_channel_folder.join(REQUESTS_FOLDER)),
-            CodexFilesystemAccess::Read,
+            CodexPathAccess::Read,
         ),
     ];
     let denies = folders
         .deny_paths
         .iter()
-        .map(|denied| (compose_path_key(denied), CodexFilesystemAccess::Deny));
+        .map(|denied| (compose_path_key(denied), CodexPathAccess::Deny));
     let mut filesystem = BTreeMap::new();
     for (path, access) in entries.into_iter().chain(channel).chain(denies) {
         filesystem.insert(path, CodexFilesystemPermission::Access(access));
@@ -347,7 +364,7 @@ fn compose_codex_daemon_profile(
     for deny in &folders.personal_denies {
         insert_personal_deny(&mut filesystem, deny);
     }
-    Some(CodexPermissionProfile {
+    Some(CodexDaemonProfile {
         extends,
         filesystem,
     })
@@ -366,7 +383,7 @@ fn insert_personal_deny(
     else {
         filesystem.insert(
             deny.path.clone(),
-            CodexFilesystemPermission::Access(CodexFilesystemAccess::Deny),
+            CodexFilesystemPermission::Access(CodexPathAccess::Deny),
         );
         return;
     };
@@ -375,16 +392,16 @@ fn insert_personal_deny(
         .or_insert_with(|| CodexFilesystemPermission::Scoped(BTreeMap::new()));
     match entry {
         // The whole path is denied already.
-        CodexFilesystemPermission::Access(CodexFilesystemAccess::Deny) => {}
+        CodexFilesystemPermission::Access(CodexPathAccess::Deny) => {}
         CodexFilesystemPermission::Access(access) => {
             let held = *access;
             *entry = CodexFilesystemPermission::Scoped(BTreeMap::from([
                 (SCOPED_ROOT_SUBPATH.to_owned(), held),
-                (subpath.to_owned(), CodexFilesystemAccess::Deny),
+                (subpath.to_owned(), CodexPathAccess::Deny),
             ]));
         }
         CodexFilesystemPermission::Scoped(subpaths) => {
-            subpaths.insert(subpath.to_owned(), CodexFilesystemAccess::Deny);
+            subpaths.insert(subpath.to_owned(), CodexPathAccess::Deny);
         }
     }
 }
@@ -392,30 +409,25 @@ fn insert_personal_deny(
 /// The per-repository entries at Sandboxed: the git folder is writable so a commit lands without
 /// asking, while its `hooks` and `config`, and a linked worktree's `.git` pointer, stay read-only,
 /// so no agent plants a hook or repoints the hooks path.
-fn compose_repository_entries(
-    folders: &CodexProfileFolders,
-) -> Vec<(String, CodexFilesystemAccess)> {
+fn compose_repository_entries(folders: &CodexProfileFolders) -> Vec<(String, CodexPathAccess)> {
     let Some(git_common_folder) = folders.git_common_folder.as_deref() else {
         return Vec::new();
     };
     let pointer = folders.working_directory.join(GIT_ENTRY_NAME);
     let mut entries = vec![
-        (
-            compose_path_key(git_common_folder),
-            CodexFilesystemAccess::Write,
-        ),
+        (compose_path_key(git_common_folder), CodexPathAccess::Write),
         (
             compose_path_key(&git_common_folder.join("hooks")),
-            CodexFilesystemAccess::Read,
+            CodexPathAccess::Read,
         ),
         (
             compose_path_key(&git_common_folder.join("config")),
-            CodexFilesystemAccess::Read,
+            CodexPathAccess::Read,
         ),
     ];
     // In a plain checkout the `.git` folder is the git folder itself and stays writable.
     if pointer != git_common_folder {
-        entries.push((compose_path_key(&pointer), CodexFilesystemAccess::Read));
+        entries.push((compose_path_key(&pointer), CodexPathAccess::Read));
     }
     entries
 }
@@ -433,7 +445,7 @@ mod tests {
     use sidekicks_provider::command::channel::REQUESTS_FOLDER;
 
     use super::{
-        CodexFilesystemAccess, CodexFilesystemPermission, CodexPersonalDeny, CodexProfileFolders,
+        CodexPathAccess, CodexFilesystemPermission, CodexPersonalDeny, CodexProfileFolders,
         compose_codex_permission_config, compose_codex_profile_name,
     };
 
@@ -460,7 +472,7 @@ mod tests {
         }
     }
 
-    fn plain(access: CodexFilesystemAccess) -> CodexFilesystemPermission {
+    fn plain(access: CodexPathAccess) -> CodexFilesystemPermission {
         CodexFilesystemPermission::Access(access)
     }
 
@@ -487,13 +499,14 @@ mod tests {
                 &config.permissions[&compose_codex_profile_name(level, &worktree)].filesystem;
             assert_eq!(
                 filesystem[&key(&channel_folder)],
-                plain(CodexFilesystemAccess::Write),
+        CodexFilesystemPermission, CodexPathAccess, CodexPersonalDeny, CodexProfileFolders,
+        compose_codex_permission_config, compose_codex_profile_name,
                 "{level:?} keeps the commands from the channel"
             );
             for denied in &deny_paths {
                 assert_eq!(
                     filesystem[&key(denied)],
-                    plain(CodexFilesystemAccess::Deny),
+                    plain(CodexPathAccess::Deny),
                     "{level:?} lets {} through",
                     denied.display()
                 );
@@ -507,7 +520,7 @@ mod tests {
                 &config.permissions[&compose_codex_profile_name(level, &without_denies)].filesystem;
             assert_eq!(
                 filesystem[&key(&requests_folder)],
-                plain(CodexFilesystemAccess::Read),
+                plain(CodexPathAccess::Read),
                 "{level:?} lets commands write the daemon's requests"
             );
         }
@@ -516,7 +529,7 @@ mod tests {
         let filesystem = &config.permissions[&name].filesystem;
         assert_eq!(
             filesystem[&key(&git_common_folder)],
-            plain(CodexFilesystemAccess::Write)
+            plain(CodexPathAccess::Write)
         );
         for protected in [
             git_common_folder.join("hooks"),
@@ -525,7 +538,7 @@ mod tests {
         ] {
             assert_eq!(
                 filesystem[&key(&protected)],
-                plain(CodexFilesystemAccess::Read),
+                plain(CodexPathAccess::Read),
                 "sandboxed commands can modify {}",
                 protected.display()
             );
@@ -548,7 +561,7 @@ mod tests {
                 &config.permissions[&compose_codex_profile_name(level, &worktree)].filesystem;
             assert_eq!(
                 filesystem.get("/home/person/secrets"),
-                Some(&plain(CodexFilesystemAccess::Deny)),
+                Some(&plain(CodexPathAccess::Deny)),
                 "{level:?} drops the person's deny"
             );
         }
@@ -586,7 +599,7 @@ mod tests {
                 filesystem.get(":workspace_roots"),
                 Some(&CodexFilesystemPermission::Scoped(BTreeMap::from([(
                     "**/*.env".to_owned(),
-                    CodexFilesystemAccess::Deny
+                    CodexPathAccess::Deny
                 )]))),
                 "{level:?} loses the scoped deny"
             );
@@ -596,8 +609,8 @@ mod tests {
         assert_eq!(
             ask.filesystem.get(":tmpdir"),
             Some(&CodexFilesystemPermission::Scoped(BTreeMap::from([
-                (".".to_owned(), CodexFilesystemAccess::Read),
-                ("keys".to_owned(), CodexFilesystemAccess::Deny),
+                (".".to_owned(), CodexPathAccess::Read),
+                ("keys".to_owned(), CodexPathAccess::Deny),
             ])))
         );
         let serialized = serde_json::to_value(&ask.filesystem).expect("a profile serializes");

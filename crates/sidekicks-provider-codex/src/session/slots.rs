@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
@@ -88,15 +90,6 @@ struct PendingClaim<'slots> {
     session_id: SessionId,
     claim_id: u64,
     is_taken: bool,
-}
-
-/// The refusal of run control on `session_id` once its close began: a `CodexError::Transport`
-/// saying the session is being torn down.
-pub(crate) fn closing_session_refusal(session_id: SessionId) -> CodexError {
-    CodexError::Transport {
-        detail: format!("Codex session \"{session_id}\" is being torn down."),
-        cause: None,
-    }
 }
 
 /// Lets go of `record`'s conversation on its session's task: its routes and waits first,
@@ -192,33 +185,22 @@ impl CodexSessionSlots {
     }
 
     /// The queue of `session_id`'s live record, while no transition is in flight or owed on it.
-    /// Fails with `CodexError::Transport` while it is being established again or torn down, or has
-    /// none.
+    /// Fails with the session's process unavailable while it is being torn down or established
+    /// again, or has none.
     pub(crate) fn require_live(
         &self,
         session_id: SessionId,
     ) -> Result<CodexSessionInboundSender, CodexError> {
         let slots = self.lock();
         let slot = slots.get(&session_id);
-        let detail = match slot.and_then(SessionSlot::holder) {
-            Some(CodexSessionSlotState::Closing) => {
-                return Err(closing_session_refusal(session_id));
+        match slot.and_then(SessionSlot::holder) {
+            Some(CodexSessionSlotState::Closing | CodexSessionSlotState::Establishing) => {
+                Err(no_live_session_refusal(session_id))
             }
-            Some(CodexSessionSlotState::Establishing) => format!(
-                "Codex session \"{session_id}\" is being re-established; the conversation it \
-                 runs on is about to change."
-            ),
-            Some(CodexSessionSlotState::Live) | None => {
-                match slot.and_then(|slot| slot.live.clone()) {
-                    Some(live) => return Ok(live),
-                    None => return Err(no_live_session_refusal(session_id)),
-                }
-            }
-        };
-        Err(CodexError::Transport {
-            detail,
-            cause: None,
-        })
+            Some(CodexSessionSlotState::Live) | None => slot
+                .and_then(|slot| slot.live.clone())
+                .ok_or_else(|| no_live_session_refusal(session_id)),
+        }
     }
 
     /// Waits until `session_id` is owed no resume and no establishment is in flight on it, as one
@@ -247,7 +229,7 @@ impl CodexSessionSlots {
 
     /// The queue of `session_id`'s live record once it settled, with its transition turn held, so
     /// no establishment or close begins until the caller's act on the record ends and drops it.
-    /// Fails with `CodexError::Transport` when the session holds no live record.
+    /// Fails with the session's process unavailable when the session holds no live record.
     pub(crate) async fn require_live_settled(
         &self,
         session_id: SessionId,
@@ -433,12 +415,10 @@ impl Drop for PendingClaim<'_> {
     }
 }
 
-// The refusal of a call on a session that holds no live record.
-fn no_live_session_refusal(session_id: SessionId) -> CodexError {
-    CodexError::Transport {
-        detail: format!("No live Codex session for \"{session_id}\"."),
-        cause: None,
-    }
+/// The refusal of a call on a session that holds no live record, or one whose close began: the
+/// session's process is unavailable, which a later send may clear.
+pub(crate) fn no_live_session_refusal(session_id: SessionId) -> CodexError {
+    CodexError::Driver(DriverError::from(session_process_unavailable(session_id)))
 }
 
 #[cfg(test)]

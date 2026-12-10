@@ -70,8 +70,8 @@ impl SessionSpawnContextResolver for OneFolder {
     fn resolve_run_folder(
         &self,
         _session_id: SessionId,
-    ) -> BoxFuture<'_, Result<PathBuf, Box<dyn std::error::Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn std::error::Error + Send + Sync>>> {
         let run_folder = self.0.clone();
-        async move { Ok(run_folder) }.boxed()
+        async move { Ok(Some(run_folder)) }.boxed()
     }
 }

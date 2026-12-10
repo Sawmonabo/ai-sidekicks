@@ -104,6 +104,9 @@ pub(super) struct LimitCut {
 pub(super) struct LiveRuns {
     /// The runs no driver has yet.
     pub(super) starting: HashMap<RunId, Arc<StartingRun>>,
+    /// The starts in flight of each run, from just before its `starting` write until its driver
+    /// has it or the start returns: a run its start is opening holds no binding yet.
+    pub(super) starts_in_flight: HashMap<RunId, usize>,
     /// The runs being continued: an interrupted run on its next turn, or a paused run by its
     /// resume.
     pub(super) continuing: HashMap<RunId, Arc<ContinuingRun>>,
@@ -343,6 +346,35 @@ impl Drop for StartingGuard<'_> {
             }
         }
         settle(&self.entry.settled, self.has_driver_run);
+    }
+}
+
+/// Holds a run's start in flight from just before its `starting` write until the start lets it go
+/// or returns, its future dropped included.
+pub(super) struct StartInFlightGuard<'engine> {
+    /// The engine's live runs.
+    pub(super) live: &'engine Mutex<LiveRuns>,
+    /// The run being started.
+    pub(super) run_id: RunId,
+}
+
+impl<'engine> StartInFlightGuard<'engine> {
+    /// Marks `run_id`'s start in flight in `live` until the guard drops.
+    pub(super) fn new(live: &'engine Mutex<LiveRuns>, run_id: RunId) -> Self {
+        *lock(live).starts_in_flight.entry(run_id).or_default() += 1;
+        Self { live, run_id }
+    }
+}
+
+impl Drop for StartInFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut live = lock(self.live);
+        if let Some(count) = live.starts_in_flight.get_mut(&self.run_id) {
+            *count -= 1;
+            if *count == 0 {
+                live.starts_in_flight.remove(&self.run_id);
+            }
+        }
     }
 }
 

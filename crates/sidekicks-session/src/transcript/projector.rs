@@ -165,12 +165,7 @@ fn row_of(
         .expect("an envelope's sequence is a safe integer");
     // A system event names no actor, which the row leaves out.
     let actor = event.actor.clone().flatten();
-    let Some(RunEventAttribution {
-        run_id,
-        stamp,
-        rollback,
-    }) = attributed
-    else {
+    let Some(RunEventAttribution { stamp, rollback }) = attributed else {
         return Ok(TranscriptReadRow::General(TranscriptEntry {
             id: event.id.clone(),
             session_id: event.session_id,
@@ -199,7 +194,7 @@ fn row_of(
             content,
             category: RunLifecycleCategory::Value,
             event_type: RollbackBoundaryType::Value,
-            run_id,
+            run_id: stamp.run_id,
             position: stamp.position,
             epoch: stamp.epoch,
             superseded: stamp.superseded,
@@ -217,7 +212,7 @@ fn row_of(
             content,
             category: event.category,
             event_type: event.event_type.0.clone(),
-            run_id,
+            run_id: stamp.run_id,
             position: stamp.position,
             epoch: stamp.epoch,
             superseded: stamp.superseded,

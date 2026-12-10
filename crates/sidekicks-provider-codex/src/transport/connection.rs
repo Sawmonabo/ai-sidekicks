@@ -129,7 +129,7 @@ struct ConnectionState {
 }
 
 /// A request waiting for its answer: where the answer goes, and when the request was sent, `None`
-/// until its write is done.
+/// until its write is done or is cut at its deadline.
 struct PendingRequest {
     answer_sender: oneshot::Sender<RequestAnswer>,
     sent_at: Option<Instant>,
@@ -328,12 +328,13 @@ impl CodexAppServerConnection {
             .await
     }
 
-    /// Sends a request and answers its `result` (`null` when the answer carried none), waiting at
-    /// most `timeout`. Fails with `CodexError::ProviderRequest` when the service answered with an
-    /// error, `CodexError::RequestTooLarge`, nothing sent, past the largest message the service
-    /// takes, `CodexError::Transport` when the connection was closed or the write failed, so
-    /// nothing reached the service, and `CodexError::Unanswered` once the request was written and
-    /// no answer came in time or the connection closed first.
+    /// Sends a request and answers its `result` (`null` when the answer carried none), its write
+    /// and its answer together waiting at most `timeout`. Fails with `CodexError::ProviderRequest`
+    /// when the service answered with an error, `CodexError::RequestTooLarge`, nothing sent, past
+    /// the largest message the service takes, `CodexError::Transport` when the connection was
+    /// closed or the write failed, so nothing reached the service, and `CodexError::Unanswered`
+    /// once the request may have reached the service and no answer came in time, a write that
+    /// outlived it among them, or the connection closed first.
     pub(crate) async fn request_within<Params: Serialize + Sync>(
         &self,
         method: &str,
@@ -393,9 +394,24 @@ impl CodexAppServerConnection {
             detail: format!("The \"{method}\" request could not be encoded."),
             cause: Some(Box::new(error)),
         })?;
-        self.shared.send_text(method, text).await?;
-        slot.note_sent();
-        let outcome = match tokio::time::timeout(timeout, answer).await {
+        let write_began = Instant::now();
+        let deadline = write_began + timeout;
+        // A service that stops reading holds the write, and every request behind it, past any
+        // answer's wait; a write cut at the deadline may have reached it in part or whole, and is
+        // noted as an unanswered request sent when its write began, so the silence watch counts
+        // the stall and restarts a service that stalled.
+        tokio::time::timeout_at(deadline, self.shared.send_text(method, text))
+            .await
+            .map_err(|_elapsed| {
+                slot.note_sent(write_began);
+                self.shared.note_request_timed_out();
+                CodexError::Unanswered {
+                    method: method.to_owned(),
+                    cause: CodexUnansweredCause::Deadline { timeout },
+                }
+            })??;
+        slot.note_sent(Instant::now());
+        let outcome = match tokio::time::timeout_at(deadline, answer).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(ErrorAnswer {
                 code,
@@ -478,24 +494,33 @@ pub(crate) fn unreadable_reply(method: &str) -> CodexError {
     }
 }
 
-/// The cursor of the page after one `method` answered for the cursor `sent`: `None` where the page
-/// names none, which ends the paging. Fails with `CodexError::Transport` where the page names
-/// `sent` again, which would page forever.
-pub(crate) fn read_next_cursor(
-    method: &str,
-    sent: Option<&str>,
-    next: Option<String>,
-) -> Result<Option<String>, CodexError> {
-    let next = next.filter(|next| !next.is_empty());
-    if next.is_some() && next.as_deref() == sent {
-        return Err(CodexError::Transport {
-            detail: format!(
-                "The Codex app-server \"{method}\" reply named the cursor it was sent again."
-            ),
-            cause: None,
-        });
+/// The cursors one paged read was handed, so a page naming any of them again, which would page
+/// forever, fails.
+#[derive(Default)]
+pub(crate) struct CodexPageCursors(HashSet<String>);
+
+impl CodexPageCursors {
+    /// The cursor of the page after one `method` answered: `None` where the page names none,
+    /// which ends the paging. Fails with `CodexError::Transport` where the page names a cursor an
+    /// earlier page of the read already named.
+    pub(crate) fn next(
+        &mut self,
+        method: &str,
+        next: Option<String>,
+    ) -> Result<Option<String>, CodexError> {
+        let Some(next) = next.filter(|next| !next.is_empty()) else {
+            return Ok(None);
+        };
+        if !self.0.insert(next.clone()) {
+            return Err(CodexError::Transport {
+                detail: format!(
+                    "The Codex app-server \"{method}\" reply named a cursor an earlier page named."
+                ),
+                cause: None,
+            });
+        }
+        Ok(Some(next))
     }
-    Ok(next)
 }
 
 /// Reads `member`, a raw member the service sent, as text: `None` where it is not a string or is
@@ -507,10 +532,11 @@ pub(crate) fn read_codex_given_text(member: &RawValue) -> Option<String> {
 }
 
 impl PendingRequestSlot<'_> {
-    // Marks the request sent now, which the silence of an unanswered connection counts from.
-    fn note_sent(&self) {
+    // Marks the request sent at `sent_at`, which the silence of an unanswered connection counts
+    // from: when its write ended, or when a write cut at its deadline began.
+    fn note_sent(&self, sent_at: Instant) {
         if let Some(pending) = self.shared.lock_state().pending.get_mut(&self.request_id) {
-            pending.sent_at = Some(Instant::now());
+            pending.sent_at = Some(sent_at);
         }
     }
 }

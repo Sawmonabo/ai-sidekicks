@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -235,8 +236,8 @@ pub(crate) struct LiveClaudeSession {
     /// `None` before the tool-server front registered them.
     pub(crate) tool_servers: Option<Arc<dyn SpawnInProcessToolServers>>,
     /// The exit the process ended with, set once it ended, for a rewind's predecessor whose exit
-    /// is taken up only once its fork fails.
-    pub(crate) process_exit: OnceLock<ProcessExit>,
+    /// is taken up only once its fork fails; `None` within for an end no wait read.
+    pub(crate) process_exit: OnceLock<Option<ProcessExit>>,
     /// Set once the process's task has ended: after its `Exit` arrival, by when the task has taken
     /// whole every arrival its reader queued before the exit, or on an abort or a panic.
     pub(crate) task_ended: SetOnce<()>,
@@ -248,6 +249,9 @@ pub(crate) struct LiveClaudeSession {
     pub(crate) messaging_socket: Option<PathBuf>,
     /// The last reading of each MCP server the process reported, and whether its leg ended.
     pub(crate) mcp_server_readings: Mutex<ClaudeMcpServerReadings>,
+    /// Set once a turn Claude Code started by itself was interrupted for want of a run, until that
+    /// turn's `result` or its command's end, so the turn's later starting frames interrupt no more.
+    pub(crate) is_self_started_turn_interrupted: AtomicBool,
 }
 
 /// A slot's transition in flight, set once its slot write is made or the transition ends without

@@ -1,5 +1,6 @@
-//! Whether a tool server's tool call asks before it runs, by the binding's approval mode read the
-//! way Codex, whose words the modes are, reads it against the tool's own annotations.
+//! Whether a tool server's tool call the daemon runs itself asks before it runs: the daemon's own
+//! reading of the binding's approval mode, since no provider takes part in the call, against the
+//! tool's own annotations.
 
 use sidekicks_contracts::mcp::server::McpApprovalMode;
 use sidekicks_workflow::runs::step_action::McpToolAnnotations;
@@ -21,8 +22,8 @@ pub(crate) fn requires_tool_call_approval(
     }
 }
 
-// The `auto` reading, in Codex's order: a destructive mark asks, then a read-only mark runs, then
-// a call asks unless it is marked both non-destructive and closed-world.
+// The `auto` reading: a destructive mark asks, then a read-only mark runs, then a call asks
+// unless it is marked both non-destructive and closed-world.
 fn requires_approval_unless_marked_safe(
     annotations: McpToolAnnotations,
     is_read_only: bool,

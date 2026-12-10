@@ -22,9 +22,8 @@ use crate::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, resume_codex_session_in_place,
 };
 use crate::session::recovery::never_left;
-use crate::session::test_fixture::{
-    TEST_THREAD, TestCodexSession, fork_reply, no_turns, turn_reply,
-};
+use crate::session::test_fixture::messages::{fork_reply, no_turns, turn_reply};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 // The line the person's approval of `npm publish` reads as in the continuation.
 const ANSWER_LINE: &str = "You asked to approve Bash: npm publish. The person approved it.";

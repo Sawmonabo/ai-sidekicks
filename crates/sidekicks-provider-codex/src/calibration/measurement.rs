@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sidekicks_platforms::{create_private_folder, wrap_child_command};
+use sidekicks_platforms::create_private_folder;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +23,9 @@ use crate::calibration::log_reading::{CodexTurnLimit, read_codex_turn_limit};
 use crate::calibration::stand_in::ModelEndpointStandIn;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
 use crate::model_windows::{CodexCatalogReading, read_codex_service_model_windows};
-use crate::service::command::read_codex_model_catalog_dump;
+use crate::service::command::{
+    read_codex_model_catalog_dump, start_codex_child_tree, stop_codex_child_tree,
+};
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::CodexServiceKind;
 use crate::service::registry::home_socket_path;
@@ -48,6 +50,9 @@ const SCRATCH_FOLDER_NAME: &str = "run";
 /// turn against a loopback endpoint.
 const CALIBRATION_RUN_DEADLINE: Duration = Duration::from_secs(60);
 
+/// How long the run's Codex has to stop once its limit is read before its tree is killed.
+const CALIBRATION_STOP_GRACE: Duration = Duration::from_secs(5);
+
 /// The model provider entry the run's Codex talks to, which names the stand-in.
 const STAND_IN_PROVIDER_ID: &str = "sidekicks_calibration";
 
@@ -66,6 +71,10 @@ pub(super) enum CodexCalibrationError {
     /// The catalog lists no window for the model.
     #[error("Codex's catalog lists no window for the model")]
     WindowNotListed,
+    /// The service read another account's catalog than the one the limit is for, since it moved
+    /// to another account meanwhile.
+    #[error("the Codex service runs on another account than the limit's")]
+    AccountChanged,
     /// The scratch folder, its home or its catalog file could not be made.
     #[error("the calibration's scratch folder could not be made")]
     Folder(#[source] io::Error),
@@ -145,14 +154,16 @@ pub(super) struct CodexCalibrationCatalog {
     fallback_buffer_tokens: u64,
 }
 
-/// `service`'s own catalog, as its build prints it. Fails when the catalog cannot be read.
+/// The catalog of the account `service` runs on, as its build prints it. Fails when the catalog
+/// cannot be read.
 pub(super) async fn read_codex_service_catalog(
     service: &CodexService,
 ) -> Result<CodexCatalogReading, CodexCalibrationError> {
     let dump = read_codex_model_catalog_dump(service).await?;
-    let windows = read_codex_service_model_windows(Ok(&dump), service);
+    let windows = read_codex_service_model_windows(Ok(&dump.text), service);
     Ok(CodexCatalogReading {
-        dump: Arc::from(dump),
+        owner: dump.owner,
+        dump: Arc::from(dump.text),
         windows: Arc::new(windows),
     })
 }
@@ -285,6 +296,10 @@ async fn run_calibration_turn(
     });
     let provider_entry = format!("model_providers.{STAND_IN_PROVIDER_ID}");
     arguments.extend(write_exec_overrides(vec![
+        // The throwaway home syncs no plugin catalog and snapshots no shell: neither sets the
+        // limit, and each would start processes, the plugin sync a fetch over the network.
+        ("features.plugins".to_owned(), Value::from(false)),
+        ("features.shell_snapshot".to_owned(), Value::from(false)),
         (
             "model_provider".to_owned(),
             Value::from(STAND_IN_PROVIDER_ID),
@@ -319,16 +334,12 @@ async fn run_calibration_turn(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let daemon_pid = std::process::id();
-    let mut child = dependencies
-        .spawner
-        .run(move || wrap_child_command(command, daemon_pid).spawn())
+    // A tree of its own, so its end, and its drop on an early return, reach what Codex started.
+    let mut child = start_codex_child_tree(&dependencies.spawner, command)
         .await
-        .and_then(|spawned| spawned)
         .map_err(CodexCalibrationError::Process)?;
     let standard_error = child
-        .stderr()
-        .take()
+        .take_stderr()
         .expect("the calibration process's standard error is piped");
     let (limit_logged, logged_limit) = oneshot::channel();
     // Read to the end, so Codex never blocks on a full pipe; the first limit line is handed on.
@@ -356,8 +367,9 @@ async fn run_calibration_turn(
         },
         Err(error) => Err(error),
     };
-    child.start_kill().map_err(CodexCalibrationError::Process)?;
-    child.wait().await.map_err(CodexCalibrationError::Process)?;
+    stop_codex_child_tree(&mut child, CALIBRATION_STOP_GRACE)
+        .await
+        .map_err(CodexCalibrationError::Process)?;
     reading
         .await
         .map_err(io::Error::other)

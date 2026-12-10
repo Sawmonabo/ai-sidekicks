@@ -33,10 +33,12 @@ pub enum SecretsPlace {
     OperatingSystem,
     /// The items file on Linux, each item sealed by systemd's credential service.
     SealedFile,
-    /// The items file on Linux, each item plain, and why.
+    /// The items file, each item plain: on Linux with why the seal was not used, and with no
+    /// reason where the plain file is the store the daemon was given.
     PlainFile {
-        /// Why the file is plain.
-        reason: DaemonSecretsPlainReason,
+        /// Why the file on Linux is plain; absent where the plain file is the store given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<DaemonSecretsPlainReason>,
     },
     /// The plain items file of a Mac's service running while the person is logged out, where the
     /// login keychain cannot be reached; the items move back only when that service is

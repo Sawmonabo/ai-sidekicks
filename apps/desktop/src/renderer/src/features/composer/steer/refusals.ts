@@ -9,14 +9,10 @@ import { DAEMON_REFUSAL_ORIGIN, sendFailedLabel } from "../draft-line/send/refus
 const STEER_REFUSAL_ORIGIN = "steer";
 
 /**
- * The line a steer the service refused leaves under the box, naming `providerName` where the
- * provider refused it as too long. Its code is the box's own, so the line draws its words as
- * written rather than the refusal code's words alone.
+ * The line a steer the service refused leaves under the box. Its code is the box's own, so the
+ * line draws its words as written rather than the refusal code's words alone.
  */
-export function steerSendFailedRefusal(
-  rejection: unknown,
-  providerName: string | undefined,
-): Refusal {
+export function steerSendFailedRefusal(rejection: unknown): Refusal {
   const refusal = normalizeWireRejection(DAEMON_REFUSAL_ORIGIN, rejection, CALL_REJECTED_FALLBACK);
-  return refuse(STEER_REFUSAL_ORIGIN, "send-failed", sendFailedLabel(refusal, providerName));
+  return refuse(STEER_REFUSAL_ORIGIN, "send-failed", sendFailedLabel(refusal));
 }

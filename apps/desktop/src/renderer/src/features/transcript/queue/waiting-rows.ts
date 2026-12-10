@@ -89,10 +89,11 @@ export class WaitingRowsChannel {
 }
 
 /**
- * The reason line under a waiting row whose delivery failed, the same for every kind of item: the
- * hook's own words for one the person's prompt hook blocked, where it gave any, the cause for a
- * compaction that did not compact where one is known, `Timed out` past the delivery timeout, and
- * no line for an outright failure, whose wire carries no cause.
+ * The reason line under a waiting row whose delivery failed, the same for every kind of item:
+ * `Blocked by hook` with the hook's own words, where it gave any, for one the person's prompt hook
+ * blocked, the cause for a compaction that did not compact where one is known, `Timed out` for a
+ * message past the delivery timeout, and the provider's own words for a failed delivery where it
+ * gave any.
  */
 export function notDeliveredReasonLine(reason: QueueItemNotDeliveredReason): string | undefined {
   switch (reason.kind) {
@@ -103,7 +104,7 @@ export function notDeliveredReasonLine(reason: QueueItemNotDeliveredReason): str
     case "timedOut":
       return codeWords(reason.kind);
     case "failed":
-      return undefined;
+      return reason.providerFailureDetail;
   }
 }
 
@@ -112,7 +113,8 @@ export const WaitingRowsContext: Context<WaitingRowsChannel | undefined> = creat
   WaitingRowsChannel | undefined
 >(undefined);
 
-// The line that names the words of the person's own prompt hook, which blocked a message.
+// The line that says the person's own prompt hook blocked a message, with the hook's own words
+// where it gave any.
 function blockedByHookLine(hookWords: string | undefined): string {
   return hookWords === undefined ? "Blocked by hook" : `Blocked by hook · ${hookWords}`;
 }

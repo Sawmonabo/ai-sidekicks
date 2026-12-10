@@ -2,8 +2,15 @@
 //! says its provider takes them: at once, the provider holding each to its own next step, or at
 //! the turn's next tool boundary, the daemon holding them until then. A message sent while the run
 //! waits on the person's input goes as the next turn instead, except while the provider holds a
-//! credits choice, which the message settles. A review or a plan message is never handed: it opens
-//! a run of its own; nor is a compaction, which runs between turns.
+//! credits choice, which the message settles: handed during the turn marked for after it where the
+//! driver says its provider keeps such a message out of the turn and runs it next, ahead of a turn
+//! the provider would start by itself, else held until the turn ends, as is one answering a
+//! question or setting its turn's speed or workspace, which only a turn it opens reads. A review
+//! of the working tree or the branch goes to such a provider for after the running turn, once every
+//! item ahead of it is handed, and the turn the provider starts with it is a run of its own; a
+//! review of the staged set or a plan message is never handed, as it opens a run of its own, nor is
+//! a compaction, which runs between turns, and nothing is handed for after the turn ahead of any of
+//! them.
 //!
 //! A handed message stays `queued` until the provider's record shows it took it, the run's end or
 //! a withdraw settles it. Until then no edit, removal or reorder moves it, except by a withdraw,
@@ -28,10 +35,11 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::run_control::{
-    ApplyInterventionParams, RunToolBoundary, SteerPayload,
+    ApplyInterventionParams, RunToolBoundary, SteerPayload, SteerRank,
 };
 use sidekicks_provider::process_identity::{ProviderProcessIdentity, ProviderProcessIds};
 use sidekicks_session::driver_resolution::{LiveRunDriverError, read_run_driver};
@@ -42,7 +50,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
@@ -56,6 +64,7 @@ use crate::session_lock::QueueSessionLock;
 mod chain;
 mod continued;
 mod interrupt;
+mod lead_hand;
 mod lead_hold;
 pub mod run_end;
 mod state;
@@ -64,6 +73,8 @@ pub mod test_fixture;
 mod withdraw;
 
 pub(crate) use self::interrupt::InterruptHoldRelease;
+pub(crate) use self::lead_hand::LeadHand;
+use self::lead_hand::{after_turn_hands, is_after_turn_message, now_and_reviews_behind_turn};
 pub(crate) use self::lead_hold::CompactionCall;
 pub(crate) use self::state::LeadHoldId;
 
@@ -177,9 +188,12 @@ impl QueueDelivery {
     }
 
     /// Takes `item`, just sent, into the live run `run_id`: kept for the next turn while the run
-    /// waits on input with no credits choice held, else handed as [`QueueDelivery::hand_waiting`]
-    /// does; left waiting while an undo or a compaction holds the session's lead. Called under
-    /// `hold`; fails as that does.
+    /// waits on input with no credits choice held and its provider takes a next turn's message
+    /// only at the turn's end, no hand sends `item` for after the turn, as one that sets what only
+    /// a turn it opens reads, or an earlier message waits kept for that turn, so `item` never goes
+    /// ahead of it; else handed as [`QueueDelivery::hand_waiting`] does; left
+    /// waiting while an undo or a compaction holds the session's lead. Called under `hold`; fails
+    /// as that does.
     pub(crate) async fn accept_send(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -189,23 +203,45 @@ impl QueueDelivery {
         if self.is_lead_held(*hold.key()) {
             return Ok(());
         }
-        if let Some(run) = self.read_run(run_id).await? {
+        let Some(run) = self.read_run(run_id).await? else {
+            return Ok(());
+        };
+        let driver = read_run_driver::<DeliveryError>(
+            &self.shared.deps.pool,
+            &self.shared.deps.providers,
+            run_id,
+        )
+        .await?;
+        if run.state == RunState::WaitingForInput {
+            let is_kept_for_next_turn = match driver.message_handing().hands_next_turn_at {
+                NextTurnHandMoment::AtTurnEnd => true,
+                NextTurnHandMoment::DuringTurn => {
+                    LeadHand::of(item.clone(), SteerRank::AfterTurn, is_after_turn_message)
+                        .is_none()
+                }
+            };
             let mut state = self.lock_state();
-            if run.state == RunState::WaitingForInput
+            // Sent last, so any message already kept for the run's next turn is ahead of it.
+            let is_behind_kept = state
+                .next_turn_runs
+                .values()
+                .any(|kept_run_id| *kept_run_id == run_id);
+            if (is_kept_for_next_turn || is_behind_kept)
                 && !state.credits_choice_runs.contains(&run_id)
             {
                 state.next_turn_runs.insert(item.id, run_id);
                 return Ok(());
             }
         }
-        self.hand_waiting(hold, run_id).await
+        self.hand_waiting_of(hold, &run, run_id, driver).await
     }
 
     /// Hands `run_id` every lead message waiting for it not yet handed, in the queue's order,
-    /// when its provider takes messages at once and the run takes them now; nothing while an
-    /// interrupt holds the run. A message a person sent now goes first, marked priority, so the
-    /// provider reads it ahead of what it holds. Called under `hold`, so the hands join the chain
-    /// in call order. Fails when a read fails or the run's driver is refused.
+    /// when its provider takes messages at once and the run takes them now, or, while the run
+    /// waits on the person, those for its next turn that its provider takes during the turn;
+    /// nothing while an interrupt holds the run. A message a person sent now goes first, marked
+    /// priority, so the provider reads it ahead of what it holds. Called under `hold`, so the
+    /// hands join the chain in call order. Fails when a read fails or the run's driver is refused.
     pub(crate) async fn hand_waiting(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -220,22 +256,26 @@ impl QueueDelivery {
             run_id,
         )
         .await?;
+        self.hand_waiting_of(hold, &run, run_id, driver).await
+    }
+
+    // Hands the run `run`, read with its `driver`, what `hand_waiting` hands it.
+    async fn hand_waiting_of(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        run: &RunRead,
+        run_id: RunId,
+        driver: Arc<dyn ProviderDriver>,
+    ) -> Result<(), DeliveryError> {
         let handing = driver.message_handing();
         let session_id = *hold.key();
         let process = self.shared.deps.processes.process_identity(&session_id);
-        let (lead_waiting, mut state) = self.waiting_to_hand(Some(&run), run_id, handing).await?;
-        self.push_waiting_hands(
-            &mut state,
-            session_id,
-            run_id,
-            &driver,
-            lead_waiting,
-            process,
-        );
+        let (waiting, mut state) = self.waiting_to_hand(Some(run), run_id, handing).await?;
+        self.push_waiting_hands(&mut state, session_id, run_id, &driver, waiting, process);
         Ok(())
     }
 
-    /// Hands `item`, waiting for `run_id` and taken back from the provider, to the run marked
+    /// Hands `first`, waiting for `run_id` and taken back from the provider, to the run marked
     /// priority, so the provider reads it ahead of what it holds, then every other lead message
     /// waiting for the run, in the queue's order, as [`QueueDelivery::hand_waiting`] does; nothing
     /// while an undo or a compaction holds the session's lead. Called under `hold`, so the priority
@@ -244,10 +284,10 @@ impl QueueDelivery {
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
-        item: QueueItemRecord,
+        first: LeadHand,
     ) -> Result<(), DeliveryError> {
         let session_id = *hold.key();
-        // `item` reaches no read of the waiting messages, so the lead's hold is read for it here.
+        // `first` reaches no read of the waiting messages, so the lead's hold is read for it here.
         if self.is_lead_held(session_id) {
             return Ok(());
         }
@@ -262,24 +302,17 @@ impl QueueDelivery {
         let process = self.shared.deps.processes.process_identity(&session_id);
         // Both hands join the chain under one hold of the state, so the priority hand's end, a
         // steer whose turn ended among them, cannot free the message for the rest's hand to send.
-        let (lead_waiting, mut state) = self.waiting_to_hand(run.as_ref(), run_id, handing).await?;
-        let items = vec![item];
+        let (waiting, mut state) = self.waiting_to_hand(run.as_ref(), run_id, handing).await?;
+        let items = vec![first];
         state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
         let job = ChainJob::Hand {
             run_id,
             driver: Arc::clone(&driver),
             items,
-            is_priority: true,
+            behind_hold: None,
         };
         self.push_job(&mut state, session_id, job);
-        self.push_waiting_hands(
-            &mut state,
-            session_id,
-            run_id,
-            &driver,
-            lead_waiting,
-            process,
-        );
+        self.push_waiting_hands(&mut state, session_id, run_id, &driver, waiting, process);
         Ok(())
     }
 
@@ -346,7 +379,9 @@ impl QueueDelivery {
         }
         let process = self.shared.deps.processes.process_identity(&session_id);
         let (lead_waiting, mut state) = self.lead_waiting_under_lock(run_id).await?;
-        let items = state.unhanded_of(lead_waiting, false);
+        // A tool boundary is a step of the running turn, so the reviews behind it go with them.
+        let hands = now_and_reviews_behind_turn(lead_waiting, SteerRank::NextStep, handing, &state);
+        let items = state.unhanded_of(hands, false);
         if items.is_empty() {
             return Ok(());
         }
@@ -377,6 +412,12 @@ impl QueueDelivery {
             state.forget_hand(item_id);
             state.next_turn_runs.remove(item_id);
         }
+    }
+
+    /// A receiver whose `changed` answers once the hand of `item_id` is forgotten: taken,
+    /// settled, given back or withdrawn. Its `changed` never fails while it lives.
+    pub(crate) fn follow_hand_end(&self, item_id: QueueItemId) -> watch::Receiver<()> {
+        self.lock_state().follow_hand_end(item_id)
     }
 
     /// Settles once every job pushed on the session's chain before it has settled.
@@ -592,39 +633,49 @@ impl QueueDelivery {
             .await
     }
 
-    // The lead messages waiting for `run_id` that a hand sends now, in the queue's order, beside
-    // the state locked to hand them: none when its provider takes them only at a tool boundary,
-    // the run is gone or takes none now, or an interrupt holds it.
+    // The hands of the lead items waiting for `run_id` that a hand sends now, in the queue's order,
+    // each at the rank the provider reads it, beside the state locked to hand them: none when the
+    // run is gone, takes none now or an interrupt holds it, as `hand_rank` reads it.
     async fn waiting_to_hand(
         &self,
         run: Option<&RunRead>,
         run_id: RunId,
         handing: MessageHanding,
-    ) -> Result<(Vec<QueueItemRecord>, MutexGuard<'_, DeliveryState>), DeliveryError> {
-        let takes_now = match handing.hands_at {
-            HandMoment::AtOnce => run.is_some_and(|run| {
-                let state = self.lock_state();
-                state.takes_messages_now(run.state, run_id)
-                    && !state.interrupt_holds.contains_key(&run_id)
-            }),
-            HandMoment::AtToolBoundary => false,
-        };
-        if !takes_now {
+    ) -> Result<(Vec<LeadHand>, MutexGuard<'_, DeliveryState>), DeliveryError> {
+        let rank = run.and_then(|run| self.lock_state().hand_rank(run.state, run_id, handing));
+        let Some(rank) = rank else {
             return Ok((Vec::new(), self.lock_state()));
-        }
-        self.lead_waiting_under_lock(run_id).await
+        };
+        let (lead_waiting, state) = self.lead_waiting_under_lock(run_id).await?;
+        let hands = match rank {
+            SteerRank::AfterTurn => after_turn_hands(lead_waiting, &state),
+            SteerRank::Priority | SteerRank::NextStep => {
+                now_and_reviews_behind_turn(lead_waiting, rank, handing, &state)
+            }
+        };
+        Ok((hands, state))
     }
 
-    // The lead messages waiting for `run_id`, in the queue's order, beside the state locked to
-    // hand them. A hand forgotten between the read and the lock may have settled a message the
-    // read saw waiting, which a hand would then send again, so the read goes again.
+    // The lead's messages among `waiting` that a hand sends, less the openings of runs being
+    // started: a review or a plan message opens a run of its own and a compaction runs between
+    // turns, so no hand takes one into a turn.
+    fn lead_messages(&self, waiting: Vec<QueueItemRecord>) -> Vec<QueueItemRecord> {
+        self.lead_waiting(waiting, false)
+            .into_iter()
+            .filter(is_lead_message)
+            .collect()
+    }
+
+    // The lead items waiting for `run_id`, in the queue's order, beside the state locked to hand
+    // them. A hand forgotten between the read and the lock may have settled an item the read saw
+    // waiting, which a hand would then send again, so the read goes again.
     async fn lead_waiting_under_lock(
         &self,
         run_id: RunId,
     ) -> Result<(Vec<QueueItemRecord>, MutexGuard<'_, DeliveryState>), DeliveryError> {
         loop {
             let forgotten = self.lock_state().forgotten_hands();
-            let lead_waiting = self.lead_messages(self.read_waiting(run_id).await?);
+            let lead_waiting = self.lead_waiting(self.read_waiting(run_id).await?, false);
             let state = self.lock_state();
             if state.forgotten_hands() == forgotten {
                 return Ok((lead_waiting, state));
@@ -632,23 +683,30 @@ impl QueueDelivery {
         }
     }
 
-    // Joins the chain with the hands of `lead_waiting` not yet handed: a message sent now first,
-    // marked priority, then the rest.
+    // Joins the chain with the hands of `waiting` not yet handed: a message sent now first, marked
+    // priority, then the rest at their own rank; a review sent now keeps its own rank, since a
+    // review goes only for after the turn.
     fn push_waiting_hands(
         &self,
         state: &mut DeliveryState,
         session_id: SessionId,
         run_id: RunId,
         driver: &Arc<dyn ProviderDriver>,
-        lead_waiting: Vec<QueueItemRecord>,
+        waiting: Vec<LeadHand>,
         process: Option<ProviderProcessIdentity>,
     ) {
         let handing = driver.message_handing();
-        let (sent_now, rest): (Vec<_>, Vec<_>) = state
-            .unhanded_of(lead_waiting, false)
+        let (mut sent_now, rest): (Vec<_>, Vec<_>) = state
+            .unhanded_of(waiting, false)
             .into_iter()
-            .partition(|item| item.sent_now_id.is_some());
-        for (items, is_priority) in [(sent_now, true), (rest, false)] {
+            .partition(|hand| {
+                hand.item.sent_now_id.is_some()
+                    && matches!(hand.payload.item, RunOpeningItem::Message { .. })
+            });
+        for hand in &mut sent_now {
+            hand.payload.rank = SteerRank::Priority;
+        }
+        for items in [sent_now, rest] {
             if items.is_empty() {
                 continue;
             }
@@ -657,7 +715,7 @@ impl QueueDelivery {
                 run_id,
                 driver: Arc::clone(driver),
                 items,
-                is_priority,
+                behind_hold: None,
             };
             self.push_job(state, session_id, job);
         }
@@ -676,16 +734,6 @@ impl QueueDelivery {
             .filter(|item| {
                 item.child_handle.is_none() && (keeps_openings || !openings.is_opening(item))
             })
-            .collect()
-    }
-
-    // The lead's messages among `waiting` that a hand sends, less the openings of runs being
-    // started: a review or a plan message opens a run of its own and a compaction runs between
-    // turns, so no hand takes one into a turn.
-    fn lead_messages(&self, waiting: Vec<QueueItemRecord>) -> Vec<QueueItemRecord> {
-        self.lead_waiting(waiting, false)
-            .into_iter()
-            .filter(is_lead_message)
             .collect()
     }
 
@@ -744,29 +792,19 @@ pub(crate) fn reordered_of(
     Some(ordered)
 }
 
-// The steer that hands `item` to `run_id`, at the run version `run_version` the queue read; one
-// `is_priority` the provider reads ahead of what it holds.
+// The steer that hands the message `item_id` carrying `payload` to `run_id`, at the run version
+// `run_version` the queue read.
 fn steer_of(
-    item: &QueueItemRecord,
+    item_id: QueueItemId,
+    payload: SteerPayload,
     run_id: RunId,
     run_version: i64,
-    is_priority: bool,
 ) -> ApplyInterventionParams {
-    let message = item
-        .body
-        .as_message()
-        .expect("a hand gathers only messages, so no other item is ever steered");
     ApplyInterventionParams::Steer {
         target_run_id: run_id,
         expected_run_version: safe_run_version(run_version),
-        client_idempotency_key: item.id,
-        payload: SteerPayload {
-            content: message.content.clone(),
-            attachments: message.attachment_ids(),
-            skills: message.skills.clone().unwrap_or_default(),
-            expected_turn_id: None,
-            is_priority,
-        },
+        client_idempotency_key: item_id,
+        payload,
     }
 }
 

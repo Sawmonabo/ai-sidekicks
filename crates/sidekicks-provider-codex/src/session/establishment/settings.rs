@@ -21,8 +21,7 @@ use sidekicks_provider::spawn_environment::{
 };
 
 use crate::DESCRIPTOR;
-use crate::config_read::permission_profiles::{CodexPermissionConfig, resolve_selected_denies};
-use crate::config_read::read_codex_config;
+use crate::config_read::permission_profiles::{read_codex_folder_permissions, resolve_active_denies};
 use crate::exec_relay::compose_codex_command_channel_folder;
 use crate::permission_level::{CodexPersonalDeny, CodexProfileFolders};
 use crate::service::registry::CodexServiceRegistry;
@@ -174,11 +173,11 @@ impl CodexSessionEstablishment {
     }
 }
 
-// The denies of the profile the person's Codex settings select for `working_directory`, on the
-// account's own home and then on the person's own Codex folder, as the protected-path list reads
-// them, each once, read through `config/read` at each start: Codex merges the layers, and the
-// selected profile's `extends` chain is folded here. Fails as either read fails, Codex's own
-// refusal of the profiles among them.
+// The denies of the profile Codex reports active for `working_directory`, on the account's own
+// home and then on the person's own Codex folder, as the protected-path list reads them, each
+// once, read through `config/read` and a throwaway conversation at each start: Codex merges the
+// layers and picks the profile, and its `extends` chain is folded here. Fails as either read
+// fails, Codex's own refusal of the profiles among them.
 async fn read_codex_personal_denies(
     services: &CodexServiceRegistry,
     provider_account_id: &ProviderAccountId,
@@ -190,7 +189,7 @@ async fn read_codex_personal_denies(
         })
         .await?;
     let personal_folder_denies = services
-        .read_on_personal_folder(PersonalFolderRead::Config, |service| {
+        .read_on_personal_folder(PersonalFolderRead::Probe, |service| {
             read_selected_denies_on(service, working_directory)
         })
         .await?;
@@ -202,16 +201,13 @@ async fn read_codex_personal_denies(
     Ok(denies)
 }
 
-// The denies the settings of `service`'s home select for `working_directory`.
+// The denies of the profile Codex reports active on `service`'s home for `working_directory`.
 async fn read_selected_denies_on(
     service: Arc<CodexService>,
     working_directory: &Path,
 ) -> Result<Vec<CodexPersonalDeny>, CodexError> {
-    let connection = service.connection()?;
-    let reply =
-        read_codex_config::<CodexPermissionConfig>(&connection, Some(working_directory), true)
-            .await?;
-    Ok(resolve_selected_denies(&reply)?
+    let folder = read_codex_folder_permissions(&service, Some(working_directory)).await?;
+    Ok(resolve_active_denies(&folder)?
         .into_iter()
         .map(|entry| CodexPersonalDeny {
             path: entry.path,

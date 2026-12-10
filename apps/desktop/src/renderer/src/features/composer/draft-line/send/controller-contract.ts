@@ -42,11 +42,6 @@ export interface SendControllerDependencies {
   readonly sessionStore: SessionStore;
   /** The clock a message's time and a failed send's are read from. */
   readonly clock: Clock;
-  /**
-   * The session's lead's provider's name now, which a message refused as too long names; read when
-   * a send fails rather than subscribed to.
-   */
-  readonly readProviderName: () => string | undefined;
   /** The line's caret, taken at the press and put back if the send comes back. */
   readonly lineCaret: DraftLineCaret;
   /** Hands a failed send's refusal to the frame, which raises a banner for one that takes one. */

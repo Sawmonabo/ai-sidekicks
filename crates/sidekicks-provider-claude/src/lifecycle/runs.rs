@@ -5,10 +5,15 @@
 
 use std::sync::Arc;
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandBindingGroup,
 };
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -21,6 +26,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
 };
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{DriverGoalResult, SubagentDefinition};
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
@@ -114,30 +120,53 @@ impl ClaudeDriver {
     }
 
     /// Compacts the live session's conversation with Claude Code's own `/compact`, after the
-    /// relaunch its launch-held rules owe where it is due. Fails, nothing sent, `NoLiveSession`
-    /// while the session has no live process or no stream of it, and
-    /// `DriverError::SessionTurnInFlight` while a turn of the session is held or its last
-    /// `/compact` is still outstanding; fails as the relaunch fails.
+    /// relaunch its launch-held rules owe where it is due. Fails, nothing sent, with the
+    /// provider-neutral process-unavailable refusal while the session has no live process or no
+    /// stream of it, and `DriverError::SessionTurnInFlight` while a turn of the session is held or
+    /// its last `/compact` is still outstanding; fails as the relaunch fails.
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> Result<SessionContextCompactResponse, DriverError> {
+    ) -> Result<CompactionAnswer, DriverError> {
         let parts = self.parts()?;
-        let mut live = parts.run_start.live_session(params.session_id)?;
-        if parts
-            .restarts
-            .relaunch_owed_before_turn(params.session_id)
-            .await?
-        {
-            live = parts.run_start.live_session(params.session_id)?;
+        let session_id = params.session_id;
+        let mut live = parts
+            .run_start
+            .live_session(session_id)
+            .map_err(|error| session_process_unavailable(session_id).with_source(error))?;
+        if parts.restarts.relaunch_owed_before_turn(session_id).await? {
+            live = parts
+                .run_start
+                .live_session(session_id)
+                .map_err(|error| session_process_unavailable(session_id).with_source(error))?;
         }
         compact_claude_context(
             &live,
             &parts.run_start,
             &parts.restarts,
             &self.pending_compactions,
+            params.run_id,
         )
         .await
+    }
+
+    /// Answers once the session's turn changes after this call, as the routes count it: a hold
+    /// taken or let go, a run's end written, or the session's own `/compact` settled; a session
+    /// whose turn nothing kept yet is kept from this call, so its first change answers. A driver
+    /// not running holds no turn to change, so it never answers.
+    pub(crate) fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()> {
+        let Ok(parts) = self.parts() else {
+            return futures::future::pending().boxed();
+        };
+        let routes = Arc::clone(&parts.run_start.routes);
+        let mark = routes.follow_turn_mark(session_id);
+        async move {
+            // No deadline: the change itself is the only wake.
+            routes
+                .when_turn_changed_after(session_id, mark, Duration::MAX)
+                .await;
+        }
+        .boxed()
     }
 
     /// The session's commands, as one group carrying the params' run and binding: a live session's

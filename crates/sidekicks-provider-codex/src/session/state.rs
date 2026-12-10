@@ -15,7 +15,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::controls::methods::SessionMode;
+use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::attachments::ProviderAttachment;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -28,6 +28,7 @@ use crate::delivery::frames::CodexPromptHookRun;
 use crate::delivery::memory::CodexDeliveryMemory;
 use crate::notification_routing::CodexMcpServerStartups;
 use crate::service::supervisor::CodexService;
+use crate::session::establishment::continuation::CodexOwedContinuation;
 use crate::session::inbound::CodexSessionInboundSender;
 use crate::session::recovery::in_place_resume::CodexHelperReopenWaits;
 use crate::thread::permission_profiles::CodexThreadPermissionProfiles;
@@ -162,6 +163,11 @@ pub(crate) struct CodexSessionRecord {
     pub(crate) execution_posture: ExecutionPosture,
     /// The permission profile Codex last reported for `thread_id` and those asked for since.
     pub(crate) permission_profiles: CodexThreadPermissionProfiles,
+    /// The level Codex runs the conversation at where it fell back from the profile the session's
+    /// level asked for, until the daemon stores it as the session's level or the level moves.
+    pub(crate) fallback_level: Option<PermissionLevel>,
+    /// Whether `fallback_level` still waits to be handed to the daemon's follow.
+    pub(crate) is_fallback_level_owed: bool,
     /// Build or Plan as the person last set it, sent again after every resume and move.
     pub(crate) session_mode: SessionMode,
     /// The output-speed level the carriers last asked for.
@@ -203,6 +209,11 @@ pub(crate) struct CodexSessionRecord {
     /// as the daemon's, never its run's, until a steer of the person's words reaches it. A helper
     /// held on the person at the adoption has its newest turn here where Codex lists it over.
     pub(crate) held_continuation_turn_ids: HashSet<String>,
+    /// The continuation a resume left the record owing a run while Codex may yet start it.
+    pub(crate) owed_continuation: Option<Box<CodexOwedContinuation>>,
+    /// The lead an adoption found held on the person and bound with no turn, its routes kept for
+    /// the person's continue until a turn Codex started takes the session.
+    pub(crate) held_lead_run_id: Option<RunId>,
     /// The steer of the person's answers owed each held continuation, by that turn's id: its echo
     /// lets the hold go, and the turn's end with it sent and unechoed ends the run as the turn
     /// ended, the answers given back.
@@ -308,6 +319,8 @@ impl CodexSessionRecord {
             permission_profiles: CodexThreadPermissionProfiles::established(
                 &established.thread_settings,
             ),
+            fallback_level: None,
+            is_fallback_level_owed: false,
             thread_settings: established.thread_settings,
             is_config_fork_owed: false,
             left_thread_ids_awaiting_binding: Vec::new(),
@@ -327,6 +340,8 @@ impl CodexSessionRecord {
             last_steer_send: None,
             pause_run_id_by_turn_id: HashMap::new(),
             held_continuation_turn_ids: HashSet::new(),
+            held_lead_run_id: None,
+            owed_continuation: None,
             answer_steer_by_turn_id: HashMap::new(),
             answer_turn_owed_run_ids: HashSet::new(),
             paused_run_id_by_interrupted_turn_id: HashMap::new(),

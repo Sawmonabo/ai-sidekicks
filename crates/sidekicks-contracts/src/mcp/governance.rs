@@ -168,7 +168,10 @@ pub enum McpServerSignInUnsupportedReason {
     /// The binding is a program the provider starts or a provider account's connector.
     NotReachedAtAddress,
     /// The address the binding's sign-in settings name for its authorization server's metadata
-    /// is not an `https:` address, one that does not parse included.
+    /// does not parse as an address.
+    MetadataAddressUnreadable,
+    /// The address the binding's sign-in settings name for its authorization server's metadata
+    /// is not an `https:` address.
     MetadataAddressNotHttps,
     /// The address the binding's entry declares does not read as a web address once its
     /// variables are filled.
@@ -307,7 +310,12 @@ methods! {
             mutating: false,
             params: McpServerBindingRef,
             result: McpServerReadResponse,
-            refusals: [McpServerNotFound, ProviderUnavailable, ProviderTimeout],
+            refusals: [
+                McpServerNotFound,
+                McpServerConfigUnreadable,
+                ProviderUnavailable,
+                ProviderTimeout,
+            ],
         },
         /// Searches the public MCP Registry.
         McpRegistrySearch = query "mcp.registry.search" {
@@ -325,6 +333,7 @@ methods! {
                 McpBindingStoreUnavailable,
                 McpServerBlockedByPolicy,
                 McpServerConfigInvalid,
+                McpServerConfigUnreadable,
                 McpServerConfigWriteConflict,
                 McpServerIdempotencyConflict,
                 McpServerConfigFileInvalid,
@@ -339,6 +348,7 @@ methods! {
             refusals: [
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
+                McpServerConfigUnreadable,
                 McpServerConfigWriteConflict,
                 ApprovalRuleNotKept,
                 McpServerIdempotencyConflict,
@@ -355,6 +365,7 @@ methods! {
             refusals: [
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
+                McpServerConfigUnreadable,
                 McpServerConfigWriteConflict,
                 McpServerIdempotencyConflict,
                 McpServerConfigFileInvalid,
@@ -367,14 +378,24 @@ methods! {
             mutating: true,
             params: McpToolOverrideUpdateRequest,
             result: McpToolOverrideMutationResponse,
-            refusals: [McpBindingStoreUnavailable, McpServerNotFound, McpServerConfigWriteConflict],
+            refusals: [
+                McpBindingStoreUnavailable,
+                McpServerNotFound,
+                McpServerConfigUnreadable,
+                McpServerConfigWriteConflict,
+            ],
         },
         /// Clears one facet of one tool's override.
         McpToolOverrideClear = mutation "mcp.toolOverride.clear" {
             mutating: true,
             params: McpToolOverrideClearRequest,
             result: McpToolOverrideMutationResponse,
-            refusals: [McpBindingStoreUnavailable, McpServerNotFound, McpServerConfigWriteConflict],
+            refusals: [
+                McpBindingStoreUnavailable,
+                McpServerNotFound,
+                McpServerConfigUnreadable,
+                McpServerConfigWriteConflict,
+            ],
         },
         /// Starts the daemon's sign-in to a server.
         McpServerSignIn = mutation "mcp.server.signIn" {
@@ -385,6 +406,7 @@ methods! {
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
                 McpServerBlockedByPolicy,
+                McpServerConfigUnreadable,
                 McpServerIdempotencyConflict,
                 McpServerSignInFailed,
                 McpServerSignInUnsupported,
@@ -402,6 +424,7 @@ methods! {
             refusals: [
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
+                McpServerConfigUnreadable,
                 McpServerIdempotencyConflict,
                 McpServerSignOutFailed,
                 McpServerSignInUnsupported,
@@ -421,6 +444,7 @@ methods! {
                 McpBindingStoreUnavailable,
                 McpServerNotFound,
                 McpServerBlockedByPolicy,
+                McpServerConfigUnreadable,
             ],
         },
     ];

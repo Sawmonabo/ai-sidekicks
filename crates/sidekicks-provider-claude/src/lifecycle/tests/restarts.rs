@@ -6,11 +6,11 @@ use sidekicks_provider::driver::contract::params_and_results::SessionProcessStat
 use sidekicks_provider::driver::session_control::DriverResumeResult;
 use sidekicks_provider::port::run_host::test_host::RecordedDelivery;
 
-use super::RESTART_WAITS_PASSED;
+use super::{RESTART_START_PASSED, RESTART_WAITS_PASSED};
 use crate::session::scripted::channel::ScriptedChannel;
 use crate::session::scripted::daemon_services::PortCall;
 use crate::session::scripted::driver::{ScriptedDriver, resume_params};
-use crate::session::scripted::settle;
+use crate::session::scripted::{await_within_wall_clock, settle};
 
 // Killed by restarting past a full crash window: the fifth exit inside it reports the loop and
 // starts nothing.
@@ -49,7 +49,9 @@ async fn a_full_crash_window_reports_the_loop_and_restarts_nothing() {
     .expect("the crash loop is reported");
     tokio::time::pause();
     tokio::time::sleep(RESTART_WAITS_PASSED).await;
+    let started = await_within_wall_clock(RESTART_START_PASSED, fixture.starts.wait_for_starts(1));
 
+    assert!(started.await.is_none(), "a restart started a process");
     assert!(fixture.starts.take_started().is_empty());
     assert_eq!(reported.len(), 4);
     assert!(
@@ -231,7 +233,12 @@ async fn a_restart_whose_slot_was_taken_during_its_wait_does_nothing() {
     assert_eq!(fixture.starts.take_started().len(), 1);
 
     tokio::time::sleep(RESTART_WAITS_PASSED).await;
+    let started = await_within_wall_clock(RESTART_START_PASSED, fixture.starts.wait_for_starts(1));
 
+    assert!(
+        started.await.is_none(),
+        "the waited restart started a process"
+    );
     assert!(fixture.starts.take_started().is_empty());
     assert!(matches!(
         fixture.relaunches.reported(1).await.as_slice(),

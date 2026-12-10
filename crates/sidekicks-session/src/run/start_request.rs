@@ -2,6 +2,8 @@
 //! interrupted run on the next message its queue admits. A start and a continue share how the
 //! run's turn reaches the driver.
 
+use std::error::Error;
+
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -45,6 +47,20 @@ pub struct RunStartRequest {
     /// Builds the statements that go in the run's `running` write, when it is written; a send's
     /// run carries none.
     pub running_statements: Option<Box<dyn FnOnce() -> Vec<WriteStatement> + Send>>,
+}
+
+/// A driver step refused because the daemon's stop has begun. The engine's start leaves a run
+/// whose driver step fails with it among its causes `starting`, for the settle of the runs the
+/// stop or the next start finds live, since the stop is no failure of the run.
+#[derive(Debug, thiserror::Error)]
+#[error("the background service is stopping")]
+pub struct DaemonStopRefusal;
+
+impl DaemonStopRefusal {
+    /// Whether the daemon's stop refused a driver step, wherever among `error`'s causes it sits.
+    pub fn is_among_causes(error: &(dyn Error + 'static)) -> bool {
+        std::iter::successors(Some(error), |&cause| cause.source()).any(<dyn Error>::is::<Self>)
+    }
 }
 
 /// What the engine's `continue_run` needs: the run's turn start and the item the queue admitted

@@ -2,21 +2,23 @@
 //! heard its session and past its run's mark, owed a capture, with neither a snapshot ref nor a
 //! row, is recorded as stopped, whatever ended the run, a crash or a kill among it. One the pass
 //! cannot check is recorded unchecked and stays past its run's mark, and each later pass checks it
-//! again. Then each run's mark moves past what is settled, a turn end a row records for good among
-//! it.
+//! again. A stored turn end that does not read holds its run's mark where it stands for the
+//! daemon's run, so each later start reads it again, and no other run waits on it. Then each run's
+//! mark moves past what is settled, a turn end a row records for good among it.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::sync::{Arc, LazyLock};
 
+use jiff::Timestamp;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::turn_attribution::TURN_END_EVENT_TYPES;
-use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
@@ -72,13 +74,20 @@ struct LastRunTurnEnd {
     recorded: Option<UncapturedTurnCause>,
 }
 
+// The turn ends past their runs' marks that read, and the runs holding one that did not.
+#[derive(Default)]
+struct LastRunListing {
+    ends: Vec<LastRunTurnEnd>,
+    unreadable_runs: BTreeSet<RunId>,
+}
+
 /// Why the turn ends the last run left could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum LastRunReadError {
     /// The read pool did not run the read.
     #[error("the read pool did not run the read of the turn ends the last run left")]
     Pool(#[from] DatabaseReadError),
-    /// SQLite refused the read, or a stored column does not read as its type.
+    /// SQLite refused the read; a stored turn end that does not read fails no read.
     #[error("the turn ends the last run left could not be read")]
     Read(#[from] rusqlite::Error),
 }
@@ -122,12 +131,16 @@ impl TurnCapture {
 
     // Settles each turn end of `found` the follow did not hear that a row records for good, lists
     // the others as unsettled, and answers them, each with whether a row records it unchecked;
-    // the first turn end the follow heard in each session is read here alone, so it goes.
-    fn take_last_run_ends(&self, found: Vec<LastRunTurnEnd>) -> Vec<(TurnEnding, bool)> {
+    // the first turn end the follow heard in each session is read here alone, so it goes. A run
+    // holding a turn end that did not read keeps its mark.
+    fn take_last_run_ends(&self, found: LastRunListing) -> Vec<(TurnEnding, bool)> {
         let mut turn_ends = lock(&self.turn_ends);
         let first_heard = turn_ends.first_heard.take().unwrap_or_default();
-        let mut taken = Vec::with_capacity(found.len());
-        for LastRunTurnEnd { ending, recorded } in found {
+        for run_id in found.unreadable_runs {
+            turn_ends.runs.entry(run_id).or_default().has_unreadable_end = true;
+        }
+        let mut taken = Vec::with_capacity(found.ends.len());
+        for LastRunTurnEnd { ending, recorded } in found.ends {
             if first_heard
                 .get(&ending.session_id)
                 .is_some_and(|&first| ending.sequence >= first)
@@ -329,32 +342,59 @@ impl TurnCapture {
 }
 
 // Logs that the runs' marks were not written with `error`.
-fn log_marks_unwritten(error: &WriteError) {
+pub(super) fn log_marks_unwritten(error: &WriteError) {
     tracing::warn!(
         error = error as &(dyn Error + 'static),
         "the runs' turn-end marks were not written, so the next start reads past the older ones"
     );
 }
 
-// Every turn end of a run bound to a checkout past its run's mark, with the cause its row records.
-fn read_turn_ends_past_marks(reader: &Connection) -> Result<Vec<LastRunTurnEnd>, LastRunReadError> {
+// Every turn end of a run bound to a checkout past its run's mark, with the cause its row records,
+// read row by row: a row that does not read is logged and names its run among those holding one,
+// where its run reads.
+fn read_turn_ends_past_marks(reader: &Connection) -> Result<LastRunListing, LastRunReadError> {
     let mut statement = reader.prepare_cached(&SELECT_TURN_ENDS_PAST_MARKS_SQL)?;
-    let rows = statement.query_map([], |row| {
-        let ending = TurnEnding {
-            session_id: text_column(row, 0, |text| SessionId::new(&text))?,
-            sequence: safe_int_column::<0>(row, 1)?.get(),
-            run_id: text_column(row, 2, |text| RunId::new(&text))?,
-            turn_number: safe_int_column(row, 3)?,
-            ended_at: text_column(row, 4, WireInstant::try_from)?
-                .timestamp()
-                .expect("the append path stores occurredAt in its normalized form, which parses"),
-        };
-        Ok(LastRunTurnEnd {
-            ending,
-            recorded: optional_text_column(row, 5, closed_word)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut rows = statement.query([])?;
+    let mut listing = LastRunListing::default();
+    while let Some(row) = rows.next()? {
+        match read_last_run_turn_end(row) {
+            Ok(end) => listing.ends.push(end),
+            Err(error) => {
+                let run_id = text_column(row, 2, |text| RunId::new(&text)).ok();
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    run_id = run_id.map(tracing::field::display),
+                    "a stored turn end did not read, so its run's mark stays below it"
+                );
+                listing.unreadable_runs.extend(run_id);
+            }
+        }
+    }
+    Ok(listing)
+}
+
+// One stored turn end past its run's mark, and the cause its row records, if any.
+fn read_last_run_turn_end(row: &rusqlite::Row<'_>) -> rusqlite::Result<LastRunTurnEnd> {
+    let ending = TurnEnding {
+        session_id: text_column(row, 0, |text| SessionId::new(&text))?,
+        sequence: safe_int_column::<0>(row, 1)?.get(),
+        run_id: text_column(row, 2, |text| RunId::new(&text))?,
+        turn_number: safe_int_column(row, 3)?,
+        ended_at: text_column(row, 4, stored_turn_end_instant)?,
+    };
+    Ok(LastRunTurnEnd {
+        ending,
+        recorded: optional_text_column(row, 5, closed_word)?,
+    })
+}
+
+// A stored turn end's instant, refused where it does not parse or has no stored form to record it
+// by, such as one past the last instant jiff holds or before year 0000.
+fn stored_turn_end_instant(text: String) -> Result<Timestamp, NotAnInstant> {
+    WireInstant::try_from(text)?
+        .timestamp()
+        .filter(|&instant| WireInstant::from_timestamp(instant).is_some())
+        .ok_or(NotAnInstant)
 }
 
 // The write of `run_id`'s mark at `settled_through`.

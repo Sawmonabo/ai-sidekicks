@@ -20,8 +20,9 @@ use crate::service::supervisor::events::CodexServiceRecoveryCause;
 use crate::service::supervisor::test_service::start_scripted_codex_service;
 use crate::session::errors::CodexSessionSlotState;
 use crate::session::slots::CodexSessionSlots;
+use crate::session::test_fixture::messages::{fork_reply, no_turns};
 use crate::session::test_fixture::relaunches::{RefusedRelaunchStep, TakenRelaunches};
-use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, fork_reply, no_turns};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::scripted_service::ScriptedService;
 

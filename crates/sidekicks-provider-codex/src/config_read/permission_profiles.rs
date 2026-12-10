@@ -1,18 +1,22 @@
-//! Codex's permission profiles as a `config/read` reply carries them: whether its enabled layers
-//! select the profiles over the older sandbox keys, the selected profile's name and every profile
-//! as Codex serializes it, and the filesystem entries in force for the selected profile once each
-//! profile is laid over the one it `extends`. Codex itself refuses a config whose chain does not
-//! resolve, so a reply that answered holds one Codex accepted; a name the reply defines no profile
-//! for is one of Codex's built-in profiles and ends the chain.
+//! Codex's permission profiles as a `config/read` reply carries them: every profile as Codex
+//! serializes it, and the filesystem entries in force for a profile once each profile is laid over
+//! the one it `extends`, which no answer of Codex's carries. Codex itself refuses a config whose
+//! chain does not resolve, so a reply that answered holds one Codex accepted; a name the reply
+//! defines no profile for is one of Codex's built-in profiles and ends the chain.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::config_read::{CodexConfigLayer, CodexConfigRead, unreadable_config_reply};
+use crate::config_read::{CodexConfigRead, read_codex_config, unreadable_config_reply};
+use crate::lifecycle::naming::lockdown::read_config_server_names;
+use crate::permission_level::CodexPathAccess;
+use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
+use crate::thread::permission_profiles::read_codex_settings_posture;
 
 /// The config key that selects a permission profile.
 pub(crate) const DEFAULT_PERMISSIONS_KEY: &str = "default_permissions";
@@ -34,17 +38,10 @@ const FILESYSTEM_KEY: &str = "filesystem";
 /// The sub-path of a scoped filesystem entry that names its path itself.
 pub(crate) const SCOPED_ROOT_SUBPATH: &str = ".";
 
-// The access word a filesystem entry denies with.
-const DENY_ACCESS: &str = "deny";
-
-/// The permission members of Codex's effective config, read raw from its extra members: the
-/// selected profile's name and every profile, `extends` unresolved; either absent or `null` where
-/// the config sets none.
+/// The permission members of Codex's effective config, read raw from its extra members: every
+/// profile, `extends` unresolved; absent or `null` where the config sets none.
 #[derive(Deserialize)]
 pub(crate) struct CodexPermissionConfig {
-    /// The profile `default_permissions` selects.
-    #[serde(default)]
-    pub(crate) default_permissions: Option<String>,
     /// Every profile, by name.
     #[serde(default)]
     pub(crate) permissions: Option<BTreeMap<String, CodexPermissionProfile>>,
@@ -135,21 +132,6 @@ enum FoldedAccess {
     Scoped(BTreeMap<String, (String, String)>),
 }
 
-/// Whether Codex's enabled `layers`, highest first as a reply lists them, select the permission
-/// profiles: the highest enabled layer whose own config names `sandbox_mode` or
-/// `default_permissions` decides, one naming `default_permissions` selecting them; `false` where
-/// no enabled layer names either.
-pub(crate) fn selects_permission_profiles(layers: &[CodexConfigLayer]) -> bool {
-    layers
-        .iter()
-        .filter(|layer| layer.disabled_reason.is_none())
-        .find(|layer| {
-            layer.config.get(SANDBOX_MODE_KEY).is_some()
-                || layer.config.get(DEFAULT_PERMISSIONS_KEY).is_some()
-        })
-        .is_some_and(|layer| layer.config.get(DEFAULT_PERMISSIONS_KEY).is_some())
-}
-
 /// The chain from the profile `selected` up through each profile it `extends`, `selected` first,
 /// as `profiles` defines them, and the name it stops on: the first name `profiles` defines no
 /// profile for, one of Codex's built-in profiles (`selected` itself where `profiles` does not
@@ -175,11 +157,13 @@ pub(crate) fn walk_profile_chain<'profiles>(
     })
 }
 
-/// The filesystem entries in force for the profile `selected`: the chain [`walk_profile_chain`]
-/// walks, folded from the root parent down, each child's entry replacing its parent's and two
-/// scoped entries merging sub-path by sub-path. No entry where `profiles` does not define
-/// `selected`. Fails as [`walk_profile_chain`] fails, and with [`unreadable_config_reply`]'s
-/// failure where a filesystem table of the chain does not read as Codex serializes one.
+/// The filesystem entries the config's own profiles set for the profile `selected`: the chain
+/// [`walk_profile_chain`] walks, folded from the root parent down, each child's entry replacing its
+/// parent's and two scoped entries merging sub-path by sub-path. A built-in parent's own entries
+/// are left out: `:read-only` and `:workspace`, the two a profile may extend, only read or write,
+/// so no deny in force is missed. No entry where `profiles` does not define `selected`. Fails as
+/// [`walk_profile_chain`] fails, and with [`unreadable_config_reply`]'s failure where a filesystem
+/// table of the chain does not read as Codex serializes one.
 pub(crate) fn resolve_filesystem_entries(
     selected: &str,
     profiles: Option<&BTreeMap<String, CodexPermissionProfile>>,
@@ -251,26 +235,54 @@ pub(crate) fn resolve_filesystem_entries(
     Ok(entries)
 }
 
-/// The filesystem entries that deny in the profile `reply`'s enabled layers select, as
-/// [`resolve_filesystem_entries`] resolves them; none where those layers leave the profiles
-/// unselected. Fails with [`unreadable_config_reply`]'s failure where the reply lists no layers,
-/// and as [`resolve_filesystem_entries`] fails.
-pub(crate) fn resolve_selected_denies(
-    reply: &CodexConfigRead<CodexPermissionConfig>,
+/// The permission members of a folder's settings, and the rest, whose tool servers the throwaway
+/// conversation switches off.
+#[derive(Deserialize)]
+pub(crate) struct CodexPermissionValues {
+    /// The permission members.
+    #[serde(flatten)]
+    pub(crate) permissions: CodexPermissionConfig,
+    /// Every other member.
+    #[serde(flatten)]
+    pub(crate) rest: Map<String, Value>,
+}
+
+/// One folder's settings: its `config/read` reply, and the profile Codex reports active on a
+/// conversation there, `None` where it runs Codex's older sandbox keys.
+pub(crate) struct CodexFolderPermissions {
+    /// The reply.
+    pub(crate) reply: CodexConfigRead<CodexPermissionValues>,
+    /// The profile Codex reports active.
+    pub(crate) active_profile: Option<String>,
+}
+
+/// Codex's settings on `service`'s home for `folder`, and the profile it reports active on a
+/// throwaway conversation there. Fails as the read or the conversation's start fails.
+pub(crate) async fn read_codex_folder_permissions(
+    service: &CodexService,
+    folder: Option<&Path>,
+) -> Result<CodexFolderPermissions, CodexError> {
+    let reply: CodexConfigRead<CodexPermissionValues> =
+        read_codex_config(&*service.connection()?, folder, false).await?;
+    let server_names = read_config_server_names(&reply.config.rest);
+    let posture = read_codex_settings_posture(service, folder, &server_names).await?;
+    Ok(CodexFolderPermissions {
+        reply,
+        active_profile: posture.profile,
+    })
+}
+
+/// The filesystem entries that deny in the profile Codex reports active in `folder`, as
+/// [`resolve_filesystem_entries`] resolves them; none where Codex reports no profile active.
+/// Fails as [`resolve_filesystem_entries`] fails.
+pub(crate) fn resolve_active_denies(
+    folder: &CodexFolderPermissions,
 ) -> Result<Vec<CodexFilesystemEntry>, CodexError> {
-    let layers = reply
-        .layers
-        .as_deref()
-        .ok_or_else(unreadable_config_reply)?;
-    let Some(selected) = reply
-        .config
-        .default_permissions
-        .as_deref()
-        .filter(|_| selects_permission_profiles(layers))
-    else {
+    let Some(active) = folder.active_profile.as_deref() else {
         return Ok(Vec::new());
     };
-    let mut entries = resolve_filesystem_entries(selected, reply.config.permissions.as_ref())?;
-    entries.retain(|entry| entry.access == DENY_ACCESS);
+    let profiles = folder.reply.config.permissions.permissions.as_ref();
+    let mut entries = resolve_filesystem_entries(active, profiles)?;
+    entries.retain(|entry| entry.access == CodexPathAccess::Deny.as_str());
     Ok(entries)
 }

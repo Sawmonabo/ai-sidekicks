@@ -30,6 +30,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, RuntimeBindingStoreError};
+use sidekicks_queue::error::{driver_failure_answer, wake_failure_answer};
 use sidekicks_session::agents::projection::{AgentRow, read_agent_row};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::run::agent::{RunAgentReadError, read_lead_agent_through};
@@ -173,17 +174,19 @@ impl SessionGoals {
 }
 
 impl From<SessionGoalError> for HandlerError {
-    /// A refusal answers by its code and a driver's failure as the driver's own conversion does;
-    /// a failed read or wake is a fault inside the daemon.
+    /// A refusal answers by its code, a driver's failure as `driver_failure_answer` says, and a
+    /// failed wake as the idle sleep's failure answers every caller; a failed read, or a wake
+    /// failure from elsewhere, is a fault inside the daemon.
     fn from(error: SessionGoalError) -> Self {
         match error {
             SessionGoalError::Refused(refusal) => Self::Refused(refusal),
-            SessionGoalError::Driver(error) => error.into(),
+            SessionGoalError::Driver(error) => driver_failure_answer(error),
+            SessionGoalError::Wake(cause) => wake_failure_answer(&*cause)
+                .unwrap_or_else(|| Self::Internal(Box::new(SessionGoalError::Wake(cause)))),
             fault @ (SessionGoalError::Read(_)
             | SessionGoalError::Query(_)
             | SessionGoalError::Lead(_)
-            | SessionGoalError::Leg(_)
-            | SessionGoalError::Wake(_)) => Self::Internal(Box::new(fault)),
+            | SessionGoalError::Leg(_)) => Self::Internal(Box::new(fault)),
         }
     }
 }

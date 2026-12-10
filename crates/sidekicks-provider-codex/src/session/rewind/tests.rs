@@ -20,7 +20,8 @@ use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound};
 use crate::session::state::CodexTurnMessage;
-use crate::session::test_fixture::{TestCodexSession, turn_reply};
+use crate::session::test_fixture::TestCodexSession;
+use crate::session::test_fixture::messages::turn_reply;
 
 /// How long the test waits before it counts the rewind and the start as deadlocked.
 const DEADLOCK_BOUND: Duration = Duration::from_secs(10);

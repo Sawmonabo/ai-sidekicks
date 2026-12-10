@@ -59,16 +59,19 @@ use sidekicks_session::run::session_posture::SessionPostureSource;
 use sidekicks_session::run::stored_leg::{read_agent_leg, read_session_leg};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use tokio_util::sync::CancellationToken;
 
+use crate::provider_session::account_starts::SessionAccountStarts;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{HandedContinue, OrphanedAnswerSource};
 use crate::provider_session::resumed_runs::ResumedRunsIngress;
 
+pub mod account_starts;
 mod continue_refusal;
 pub mod controls;
 mod crash_loop_restart;
@@ -177,6 +180,8 @@ pub struct ProviderSessionsDeps {
     pub helper_sweep: Arc<PortRegistration<Weak<AgentTreeSweep>>>,
     /// Where each session's damaged history starts, which bounds the helpers a move reads.
     pub read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
+    /// The daemon's stop, once begun refusing every start before any driver call.
+    pub stop: CancellationToken,
 }
 
 // A session this daemon opened, where its process stands as the driver answers, and that driver.
@@ -214,6 +219,8 @@ pub struct ProviderSessions {
     // The driver of each session's unrecorded fork whose close failed, which runs until a close
     // of it succeeds.
     unclosed_forks: Mutex<HashMap<SessionId, Arc<dyn ProviderDriver>>>,
+    // The account switch each start waits on and each resume failed on a removed account asks.
+    account_starts: PortRegistration<Arc<dyn SessionAccountStarts>>,
 }
 
 impl ProviderSessions {
@@ -224,7 +231,18 @@ impl ProviderSessions {
             opened: Mutex::new(HashMap::new()),
             handed_continues: Mutex::new(HashMap::new()),
             unclosed_forks: Mutex::new(HashMap::new()),
+            account_starts: PortRegistration::new("session account starts"),
         }
+    }
+
+    /// Registers the account switch every start waits on while a sign-in or a reset holds its
+    /// account, and that a resume failed on a removed account asks to follow its provider's
+    /// current account. Fails once one is registered.
+    pub fn register_account_starts(
+        &self,
+        starts: Arc<dyn SessionAccountStarts>,
+    ) -> Result<(), PortRegistrationError> {
+        self.account_starts.register(starts)
     }
 
     /// The epoch cursors of every session's bindings, which name the binding a session runs on now
@@ -262,23 +280,31 @@ impl ProviderSessions {
     /// does before the move commits. A process this daemon opened there answers at once; one open
     /// on another provider is moved off first: the session's live helpers are stopped, then the
     /// process is closed with its conversation kept for a switch back. Then the agent's own newest
-    /// conversation on that provider is resumed where it has one, else one is created, with the
-    /// binding `run_id` runs on, once an unrecorded fork of the session left running is closed.
-    /// Fails with [`ProviderSessionError::Closed`] or [`ProviderSessionError::BeingDeleted`] for a
-    /// closed session, with nothing spawned, with [`ProviderSessionError::UnclosedFork`] while that
-    /// fork's close fails, with [`ProviderSessionError::Sweep`] or the driver's failure, nothing
-    /// opened, when a move's helpers cannot be read or its close fails, with
-    /// [`ProviderSessionError::ResumeRefused`] for a resume the provider refused, and as the
-    /// composition, the driver or a binding's write fails, with no binding left for a create that
-    /// failed. A start whose provider no driver answers, or is not installed where the session
-    /// runs, posts the session's `providerMissing` notice before it fails, where the session takes
-    /// the notice.
+    /// conversation on that provider is resumed where it has one, the resume settling the runs
+    /// from before it but none a start is opening with no binding, so `run_id`'s own start
+    /// follows, else one is created, with the binding `run_id` runs on, once an unrecorded fork of
+    /// the session left running is closed, and once no sign-in or reset holds the account it starts
+    /// on, as a switch's move waits. Fails with [`ProviderSessionError::Closed`] or
+    /// [`ProviderSessionError::BeingDeleted`] for a closed session, with nothing spawned, with
+    /// [`ProviderSessionError::UnclosedFork`] while that fork's close fails, with
+    /// [`ProviderSessionError::Sweep`] or the driver's failure, nothing opened, when a move's
+    /// helpers cannot be read or its close fails, with [`ProviderSessionError::ResumeRefused`] for
+    /// a resume the provider refused, and as the composition, the driver or a binding's write
+    /// fails, with no binding left for a create that failed. A start whose provider no driver
+    /// answers, or is not installed where the session runs, posts the session's `providerMissing`
+    /// notice before it fails, where the session takes the notice.
     pub(crate) async fn open(
         &self,
         session_id: SessionId,
         run_id: RunId,
         target_provider: Option<ProviderId>,
     ) -> Result<(), ProviderSessionError> {
+        let _account_free = if self.is_opened(session_id) {
+            None
+        } else {
+            self.hold_start_account_free(session_id, Some(run_id))
+                .await?
+        };
         let hold = self.deps.transition_lock.acquire(session_id).await;
         // Read under the lock, so a close that ran first has written `session.closed`, and before
         // the opened entry, which that event's listener drops only later.
@@ -311,7 +337,9 @@ impl ProviderSessions {
                 self.record_opened(session_id, opened);
             }
             Some(leg) => {
-                self.resume_leg(session_id, leg, Some(run_id)).await?;
+                // A run whose start opens the session is left to that start by the resume's settle,
+                // as every run a start is opening is.
+                self.resume_leg(session_id, leg).await?;
                 // The resumed leg sits on the run it was first opened for; this run gets its own.
                 // A failed binding fails this run alone: the resumed process stays opened and
                 // recorded, so the next admission binds to it and resumes none.
@@ -572,7 +600,7 @@ impl ProviderSessions {
                 spawned_version: handle.spawned_version,
                 resume_handle: Some(handle.resume_handle),
                 spawn_config,
-                runtime_metadata: Map::new(),
+                runtime_metadata: handle.runtime_metadata,
             })
             .await;
         if let Err(unrecorded) = recorded {
@@ -752,6 +780,7 @@ impl StoredSessionPosture for ProviderSessions {
                 | ProviderSessionError::NotResumable(_)
                 | ProviderSessionError::Closed { .. }
                 | ProviderSessionError::BeingDeleted { .. }
+                | ProviderSessionError::DaemonStopping { .. }
                 | ProviderSessionError::NotOpen { .. }
                 | ProviderSessionError::HeldCallsOpen { .. }
                 | ProviderSessionError::NoConversation { .. }

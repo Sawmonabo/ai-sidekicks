@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde_json::Map;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
@@ -13,10 +14,8 @@ use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
-use sidekicks_provider::driver::error_causes::{
-    ProviderAxisInvalid, UNSPECIFIED_PROVIDER_FAILURE_DETAIL,
-};
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResumeSessionParams,
 };
@@ -28,9 +27,10 @@ use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 use sidekicks_provider::usage_delta_accountant::{ThreadBaseEstablishment, UsageAxisCounts};
+use sidekicks_std::error_description::describe_error;
 use sidekicks_std::port_registration::PortRegistration;
 
-use crate::app_server_protocol::{THREAD_RESUME_METHOD, THREAD_START_METHOD, TurnItemsView};
+use crate::app_server_protocol::{THREAD_START_METHOD, TurnItemsView};
 use crate::auth_status::classify_codex_resume_recovery_condition;
 use crate::capabilities::{find_codex_model_row, read_codex_service_model_catalog};
 use crate::commands::CodexProviderCommandCache;
@@ -52,7 +52,7 @@ use crate::service::supervisor::CodexService;
 use crate::service::threads::ThreadClaim;
 use crate::service::trust::confirm_codex_daemon_hook_rows;
 use crate::session::context_reading::CodexContextStart;
-use crate::session::errors::CodexError;
+use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::establishment::adoption::CodexRestoredHelper;
 use crate::session::establishment::answer_steer::CodexAnswerSteer;
 use crate::session::establishment::mcp_read::{
@@ -64,6 +64,7 @@ use crate::session::establishment::settings::{
 };
 use crate::session::history::{CodexListedTurn, compose_codex_newest_turn_page};
 use crate::session::inbound::{CodexSessionInboundReceiver, codex_session_inbound};
+use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
 use crate::session::owed_turn_ends::{end_owed_codex_helper_turn, end_owed_codex_turns};
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
@@ -74,8 +75,7 @@ use crate::thread::settings::{
     compose_codex_thread_start_params,
 };
 use crate::thread::view::{
-    CodexThreadStatus, assert_codex_thread_profile, read_thread, read_thread_paths,
-    read_thread_reasoning_effort,
+    CodexThreadStatus, read_thread, read_thread_paths, read_thread_reasoning_effort,
 };
 use crate::transport::connection::CodexAppServerConnection;
 pub(crate) mod adoption;
@@ -288,7 +288,7 @@ impl CodexSessionEstablishment {
             },
         )
         .await?;
-        let claim = service.begin_thread_claim();
+        let claim = service.begin_thread_start_claim(params.session_id);
         let service_tier =
             compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
         // Opened once, so a start sent again carries the same secret.
@@ -299,11 +299,12 @@ impl CodexSessionEstablishment {
         )?;
         let route = tool_servers.as_ref().map(CodexDaemonToolServers::route);
         let services = &*self.dependencies.services;
-        let (start_settings, start_connection, start_service, start_environment) = (
+        let (start_settings, start_connection, start_service, start_environment, start_claim) = (
             &settings,
             &*connection,
             &*service,
             environment.environment_id.as_str(),
+            &claim,
         );
         let reply = send_with_stale_name_resend(
             start_connection,
@@ -320,20 +321,31 @@ impl CodexSessionEstablishment {
                         &loaded,
                     )
                     .await?;
-                    let mut start =
-                        compose_codex_thread_start_params(start_settings, table, start_environment);
+                    let mut start = compose_codex_thread_start_params(
+                        start_settings,
+                        table,
+                        start_environment,
+                        loaded.is_legacy_memories_key_set(),
+                    );
                     start.service_tier = service_tier;
-                    start_connection.request(THREAD_START_METHOD, &start).await
+                    // The servers' read answered first, after every warning of `initialize`.
+                    start_claim
+                        .send_start(start_connection.request(THREAD_START_METHOD, &start))
+                        .await
                 }
             },
         )
         .await?;
         let thread = read_thread(&reply, THREAD_START_METHOD)?;
-        // A conversation that started under the wrong level is let go before the fault surfaces.
-        if let Err(error) = assert_codex_thread_profile(&reply, &settings, THREAD_START_METHOD) {
-            let_go_codex_thread(&service, &thread.id).await;
-            return Err(error);
-        }
+        // A conversation whose running profile cannot be read is let go before the fault surfaces.
+        let profile_fallback =
+            match read_codex_profile_fallback(&connection, &reply, &settings).await {
+                Ok(fallback) => fallback,
+                Err(error) => {
+                    let_go_codex_thread(&service, &thread.id).await;
+                    return Err(error);
+                }
+            };
         // A conversation whose hook rows would not run is let go before its first turn.
         if sends_codex_daemon_hook_rows(route)
             && let Err(error) = confirm_codex_daemon_hook_rows(&connection, &thread.id).await
@@ -351,7 +363,7 @@ impl CodexSessionEstablishment {
         };
         environment.keep();
         let (inbound, receiver) = codex_session_inbound(params.session_id);
-        let record = CodexSessionRecord::new(CodexEstablishedConversation {
+        let mut record = CodexSessionRecord::new(CodexEstablishedConversation {
             session_id: params.session_id,
             lead_agent_id: params.agent_id,
             service,
@@ -375,11 +387,13 @@ impl CodexSessionEstablishment {
             on_mcp_server_status: params.on_mcp_server_status.clone(),
             daemon_tool_servers: tool_servers,
         });
+        record.note_running_profile(profile_fallback);
         // `id` is the resume key; `sessionId` groups a thread tree, so the two differ.
         let handle = ProviderSessionHandle {
             provider_session_id: thread.session_id,
             resume_handle: thread.id,
             spawned_version: to_binding_version_carriers(&version),
+            runtime_metadata: Map::new(),
         };
         Ok((
             handle,
@@ -512,11 +526,12 @@ impl CodexSessionEstablishment {
 
     // `thread/resume` of the record's conversation on `service` with every setting the record
     // holds, its output speed rebuilt from the record and its tool servers against the resume's own
-    // read, the daemon's on the entries `tool_servers` opened for the resume, and the reply. Fails
-    // as the reads or the request do, when the reply names another conversation or runs it under
-    // another profile, and when the conversation does not list the daemon's hook rows trusted,
-    // which lets go of the conversation unless the session `was_held` it before this resume, read
-    // by the caller before it registered anything.
+    // read, the daemon's on the entries `tool_servers` opened for the resume, and the reply with
+    // the profile Codex fell back to, if it did. Fails as the profile's read fails,
+    // as the reads or the request do, when the reply names another conversation, and when the
+    // conversation does not list the daemon's hook rows trusted, which lets go of the conversation
+    // unless the session `was_held` it before this resume, read by the caller before it registered
+    // anything.
     async fn request_resume_with_settings(
         &self,
         record: &CodexSessionRecord,
@@ -524,7 +539,7 @@ impl CodexSessionEstablishment {
         connection: &CodexAppServerConnection,
         tool_servers: Option<&CodexDaemonToolServers>,
         was_held: bool,
-    ) -> Result<Box<RawValue>, CodexError> {
+    ) -> Result<(Box<RawValue>, Option<CodexProfileFallback>), CodexError> {
         let settings = &record.thread_settings;
         // The level rebuilt from the record; one the model no longer lists resumes at standard.
         let output_speed = resolve_codex_output_speed_level(
@@ -549,8 +564,12 @@ impl CodexSessionEstablishment {
                     let table =
                         compose_codex_call_table(services, service, settings, route, &loaded)
                             .await?;
-                    let mut resume =
-                        compose_codex_thread_resume_params(settings, table, thread_id.to_owned());
+                    let mut resume = compose_codex_thread_resume_params(
+                        settings,
+                        table,
+                        loaded.is_legacy_memories_key_set(),
+                        thread_id.to_owned(),
+                    );
                     // The history is paged afterwards instead of arriving on one reply.
                     resume.exclude_turns = Some(true);
                     resume.initial_turns_page =
@@ -561,7 +580,7 @@ impl CodexSessionEstablishment {
             },
         )
         .await?;
-        assert_codex_thread_profile(&reply, settings, THREAD_RESUME_METHOD)?;
+        let profile_fallback = read_codex_profile_fallback(connection, &reply, settings).await?;
         if sends_codex_daemon_hook_rows(route)
             && let Err(error) = confirm_codex_daemon_hook_rows(connection, thread_id).await
         {
@@ -572,7 +591,7 @@ impl CodexSessionEstablishment {
             }
             return Err(error);
         }
-        Ok(reply)
+        Ok((reply, profile_fallback))
     }
 
     // The service of `home`, the switching home or `provider_account_id`'s own, started or joined;
@@ -651,10 +670,8 @@ pub(crate) async fn compose_failed_resume(
     };
     DriverResumeResult::Failed {
         recovery_condition,
-        provider_failure_detail: bound_failure_detail(
-            &error.to_string(),
-            UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-        ),
+        failure: describe_error(error),
+        provider_failure_detail: read_codex_failure_words(error),
     }
 }
 
@@ -667,7 +684,7 @@ async fn confirm_larger_window(
     larger_window: u64,
 ) -> Result<(), CodexError> {
     let dump = read_codex_model_catalog_dump(service).await?;
-    let offered = read_codex_larger_window(&dump, model)
+    let offered = read_codex_larger_window(&dump.text, model)
         .map_err(|unreadable| CodexError::Driver(DriverError::from(unreadable)))?;
     if offered == Some(larger_window) {
         return Ok(());

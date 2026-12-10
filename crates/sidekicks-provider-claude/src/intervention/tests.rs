@@ -5,11 +5,13 @@ use serde_json::{Value, json};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
+use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterruptPayload, InterruptPendingChoice,
-    InterventionResultStatus, SteerPayload,
+    InterventionResultStatus, SteerPayload, SteerRank,
 };
 use sidekicks_provider::driver::test_registry::new_message_id;
 use sidekicks_provider::port::run_host::test_host::EngineCall;
@@ -18,24 +20,27 @@ use sidekicks_provider::run::state_entry::RunStateEntry;
 use crate::session::scripted::channel::{ScriptedAnswer, ScriptedWrite};
 use crate::session::scripted::held_calls::init;
 use crate::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle};
+use crate::session::transport::declarations::ClaudeHandshakeDeclaration;
 use crate::session::transport::user_message::ClaudeWriteDelivery;
 fn steer(
     run_id: RunId,
     message_id: &QueueItemId,
     text: &str,
     attachments: Vec<ArtifactId>,
-    is_priority: bool,
+    rank: SteerRank,
 ) -> ApplyInterventionParams {
     ApplyInterventionParams::Steer {
         target_run_id: run_id,
         expected_run_version: SafeInt::new(0).expect("zero is a run version"),
         client_idempotency_key: *message_id,
         payload: SteerPayload {
-            content: MessageText::new(text.to_owned()).expect("a test message fits"),
-            attachments,
-            skills: Vec::new(),
+            item: RunOpeningItem::Message {
+                content: MessageText::new(text.to_owned()).expect("a test message fits"),
+                attachments,
+                skills: Vec::new(),
+            },
             expected_turn_id: None,
-            is_priority,
+            rank,
         },
     }
 }
@@ -135,7 +140,7 @@ async fn a_steer_taken_before_its_write_returns_is_reported_under_its_run() {
 
     let steering = tokio::spawn({
         let session = Arc::clone(&session);
-        let params = steer(run_id, &steered, "steer", Vec::new(), false);
+        let params = steer(run_id, &steered, "steer", Vec::new(), SteerRank::NextStep);
         async move { session.interventions.apply_intervention(params).await }
     });
     settle().await;
@@ -159,8 +164,204 @@ async fn a_steer_taken_before_its_write_returns_is_reported_under_its_run() {
             .prompts
             .lock()
             .expect("the prompts' lock holds")
-            .has_untaken_steer(run_id)
+            .has_untaken_message(run_id)
     );
+}
+
+// A message for the next turn is written at `later` and becomes a run of its own: the lead's turn
+// ends without it, the turn Claude Code starts with it, read straight after that `result` as
+// Claude Code sends it, gets a run that takes it by its uuid, and the turn a job that came due
+// meanwhile starts after it gets another. Killed by writing it at any other rank, by carrying the
+// lead run into its turn, by reporting it under the lead run or the job's run, and by opening no
+// run for its turn.
+#[tokio::test(start_paused = true)]
+async fn a_message_for_the_next_turn_takes_a_run_of_its_own_ahead_of_a_due_job() {
+    let session = Arc::new(ScriptedSession::new().await);
+    let run_id = session.hold_lead_turn("lead");
+    let opening = mint_uuid_v7().to_string();
+    session
+        .start
+        .prompts
+        .lock()
+        .expect("the prompts' lock holds")
+        .record_written(session.session_id, run_id, &opening, false);
+    session.frame(&command_lifecycle(&opening, "started"));
+    session.frame(&init());
+    settle().await;
+    let message = new_message_id();
+
+    let params = steer(run_id, &message, "after", Vec::new(), SteerRank::AfterTurn);
+    apply(&session, params).await;
+    let frames = session.channel.user_frames();
+    assert_eq!(
+        frames.last().map(|frame| &frame["priority"]),
+        Some(&json!("later"))
+    );
+    let job = mint_uuid_v7().to_string();
+    for frame in [
+        turn_result(&opening),
+        command_lifecycle(&message.to_string(), "started"),
+        init_naming(&[message.to_string()]),
+        turn_result(&message.to_string()),
+        command_lifecycle(&job, "started"),
+        init_naming(&[]),
+        turn_result(&job),
+    ] {
+        session.frame(&frame);
+    }
+    settle().await;
+
+    let turn_runs: Vec<RunId> = session
+        .engine
+        .calls()
+        .into_iter()
+        .filter_map(|call| {
+            let EngineCall::StartDaemonTurn(started) = call else {
+                return None;
+            };
+            Some(started)
+        })
+        .collect();
+    assert_eq!(
+        turn_runs.len(),
+        2,
+        "each turn Claude Code starts opens a run"
+    );
+    assert_ne!(turn_runs[0], run_id);
+    assert_eq!(
+        session.ports.taken(),
+        [
+            (opening, run_id),
+            (message.to_string(), turn_runs[0]),
+            (job, turn_runs[1]),
+        ]
+    );
+}
+
+// A message and then a review are handed behind the lead's running turn. Claude Code runs them as
+// two turns of their own, the message's first, as it does. Killed by the message's turn opening
+// at the review, its words then landing as the daemon's own, by the review's turn opening at
+// anything else, and by beginning or finishing the review at any frame but its own turn's
+// `started` and `result`.
+#[tokio::test(start_paused = true)]
+async fn a_review_behind_a_message_opens_and_runs_only_its_own_turn() {
+    let session = Arc::new(ScriptedSession::new().await);
+    let run_id = session.hold_lead_turn("lead");
+    let opening = mint_uuid_v7().to_string();
+    session
+        .start
+        .prompts
+        .lock()
+        .expect("the prompts' lock holds")
+        .record_written(session.session_id, run_id, &opening, false);
+    session.frame(&command_lifecycle(&opening, "started"));
+    session.frame(&init());
+    settle().await;
+    session.start.handshakes.observe_handshake_declaration(
+        session.session_id,
+        &session.live.provider_session_id,
+        ClaudeHandshakeDeclaration {
+            skills: vec!["code-review".to_owned()],
+            ..ClaudeHandshakeDeclaration::default()
+        },
+    );
+    let message = new_message_id();
+    let review = new_message_id();
+    apply(
+        &session,
+        steer(run_id, &message, "after", Vec::new(), SteerRank::AfterTurn),
+    )
+    .await;
+    apply(
+        &session,
+        ApplyInterventionParams::Steer {
+            target_run_id: run_id,
+            expected_run_version: SafeInt::new(0).expect("zero is a run version"),
+            client_idempotency_key: review,
+            payload: SteerPayload {
+                item: RunOpeningItem::Review {
+                    target: SessionReviewTarget::Branch,
+                },
+                expected_turn_id: None,
+                rank: SteerRank::AfterTurn,
+            },
+        },
+    )
+    .await;
+    let review_notices = || -> Vec<String> {
+        session
+            .engine
+            .deliveries()
+            .into_iter()
+            .filter(|delivery| delivery.kind == "sessionNotice")
+            .filter_map(|delivery| delivery.payload?["kind"].as_str().map(str::to_owned))
+            .filter(|kind| kind.starts_with("review"))
+            .collect()
+    };
+
+    for frame in [
+        turn_result(&opening),
+        command_lifecycle(&message.to_string(), "started"),
+        init_naming(&[message.to_string()]),
+        turn_result(&message.to_string()),
+    ] {
+        session.frame(&frame);
+        settle().await;
+        assert_eq!(review_notices(), Vec::<String>::new());
+    }
+    session.frame(&command_lifecycle(&review.to_string(), "started"));
+    settle().await;
+    assert_eq!(review_notices(), ["reviewStarted"]);
+    session.frame(&init_naming(&[review.to_string()]));
+    session.frame(&turn_result(&review.to_string()));
+    settle().await;
+    assert_eq!(review_notices(), ["reviewStarted", "reviewFinished"]);
+
+    let turn_starts: Vec<(RunId, Option<QueueItemId>)> = session
+        .engine
+        .calls()
+        .into_iter()
+        .filter_map(|call| {
+            let EngineCall::StartTurn(run_id, opened_at) = call else {
+                return None;
+            };
+            Some((run_id, opened_at))
+        })
+        .collect();
+    assert!(
+        turn_starts.len() >= 2,
+        "the message's and the review's turns each start"
+    );
+    let (message_run, message_opening) = turn_starts[turn_starts.len() - 2];
+    let (review_run, review_opening) = turn_starts[turn_starts.len() - 1];
+    assert_ne!(message_run, review_run);
+    assert_ne!(message_opening, Some(review));
+    assert_eq!(review_opening, Some(review));
+}
+
+// Claude Code's `system/init` of a turn whose messages are `user_message_uuids`.
+fn init_naming(user_message_uuids: &[String]) -> Value {
+    json!({
+        "type": "system",
+        "subtype": "init",
+        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+        "model": "opus",
+        "user_message_uuids": user_message_uuids,
+    })
+}
+
+// Claude Code's `result` of the turn `user_message_uuid` opened.
+fn turn_result(user_message_uuid: &str) -> Value {
+    json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "terminal_reason": "completed",
+        "result": "done",
+        "num_turns": 1,
+        "user_message_uuid": user_message_uuid,
+        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+    })
 }
 
 // Killed by an interrupt whose refusal cancel was never written that leaves the run's turn end

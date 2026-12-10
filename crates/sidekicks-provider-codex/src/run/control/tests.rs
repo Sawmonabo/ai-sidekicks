@@ -14,7 +14,8 @@ use sidekicks_std::mutex_lock::lock;
 use super::CodexRunControl;
 use crate::intervention::CodexSteerRunRequest;
 use crate::run::routes::CodexRunBinding;
-use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, turn_completed};
+use crate::session::test_fixture::messages::turn_completed;
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 mod helper_move;
 mod owed_continuation;

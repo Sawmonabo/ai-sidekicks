@@ -265,7 +265,7 @@ async fn a_restart_keeps_the_terminal_service_and_the_next_start_joins_it_first(
     ) else {
         return;
     };
-    let home = home.with_provider_environment(stand_in.provider_environment());
+    let home = home.with_codex_in(stand_in.provider_environment());
 
     let mut first = home
         .start(CancellationToken::new())
@@ -332,7 +332,7 @@ async fn a_restart_keeps_a_resumed_runs_account_service_and_the_next_pass_resume
         return;
     };
     let seeded = SeededCodexRun::seed(&home).await;
-    let home = home.with_provider_environment(SeededCodexRun::provider_environment(
+    let home = home.with_codex_in(SeededCodexRun::provider_environment(
         &stand_in,
         "inProgress",
     ));
@@ -417,8 +417,7 @@ async fn a_run_the_recovery_pass_ends_has_its_binding_cursors_dropped_at_the_nex
         return;
     };
     let seeded = SeededCodexRun::seed(&home).await;
-    let home = home
-        .with_provider_environment(SeededCodexRun::provider_environment(&stand_in, "completed"));
+    let home = home.with_codex_in(SeededCodexRun::provider_environment(&stand_in, "completed"));
 
     let daemon = home
         .start(CancellationToken::new())

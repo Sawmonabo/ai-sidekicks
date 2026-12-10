@@ -50,8 +50,7 @@ use crate::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeSettingsReadback, bring_up_claude_process,
 };
 use crate::spawn::launch::control_only::{
-    CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess, probe_claude_sign_in,
-    read_claude_model_catalog,
+    CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess, read_claude_model_catalog,
 };
 use crate::spawn::launch::conversation_rename::rename_claude_conversation;
 use crate::spawn::launch::figures::{read_claude_creation_figures, read_claude_reply_reserve};
@@ -119,14 +118,6 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
         &'a self,
         request: ClaudeOneTurnRequest<'a>,
     ) -> BoxFuture<'a, ClaudeOneTurnOutcome>;
-
-    /// Asks a process that keeps nothing, started in `environment` on `provider_account_id`'s
-    /// account, how it is signed in.
-    fn probe_sign_in(
-        &self,
-        environment: Vec<(String, String)>,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<String, ClaudeLaunchError>>;
 
     /// Reads the commands and agents a session at rest lists from a process that keeps nothing,
     /// started in `environment` in `working_directory` on `provider_account_id`'s account and
@@ -391,21 +382,6 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         .boxed()
     }
 
-    fn probe_sign_in(
-        &self,
-        environment: Vec<(String, String)>,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<String, ClaudeLaunchError>> {
-        async move {
-            let executable =
-                resolve_claude_build(&self.command_search, &self.home_folder, environment).await?;
-            probe_claude_sign_in(&self.launcher, &executable, Some(provider_account_id), None)
-                .await?
-                .into_signed_in_detail()
-        }
-        .boxed()
-    }
-
     fn read_session_listing(
         &self,
         environment: Vec<(String, String)>,
@@ -623,9 +599,11 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     }
 }
 
-// The version text a process's `get_binary_version` reply carries: the canonical version alone,
-// else the reply's text.
-async fn read_version_text(channel: &dyn ClaudeProcessChannel) -> Result<String, DriverError> {
+/// The version text a process's `get_binary_version` reply carries: the canonical version alone,
+/// else the reply's text. Fails as the request does.
+pub(crate) async fn read_version_text(
+    channel: &dyn ClaudeProcessChannel,
+) -> Result<String, DriverError> {
     let answer = channel
         .send_control_request(ClaudeControlRequest::GetBinaryVersion {})
         .await

@@ -22,7 +22,8 @@ use crate::delivery::system::{
 
 impl ClaudeDeliveryStream {
     // A message Claude Code took off its input reports taken under the run it was written for; one
-    // it dropped settles with no report.
+    // it dropped settles with no report, and a run carried over for it alone ends as its last turn
+    // did.
     pub(super) async fn read_command_lifecycle(
         &self,
         session: &ClaudeSessionStream,
@@ -37,7 +38,7 @@ impl ClaudeDeliveryStream {
                 state,
             }) => {
                 session.unmark_now_steer(command_uuid);
-                session
+                let written_run_id = session
                     .lock_prompts()
                     .record_dropped(session.session_id, command_uuid);
                 // `refused` also names a peer message the receiver's policy declined.
@@ -50,8 +51,11 @@ impl ClaudeDeliveryStream {
                         drop_reason: None,
                     });
                 }
+                if let Some(run_id) = written_run_id {
+                    self.release_carried_turn(session, run_id).await;
+                }
             }
-            None => {}
+            Some(ClaudeCommandLifecycle::Completed { .. }) | None => {}
         }
     }
 

@@ -1,5 +1,6 @@
 //! Reading and editing Claude Code's settings files. A read the daemon only consults takes a file
-//! that is absent, not the daemon's to read, or not a settings object as setting nothing. The
+//! that is absent, not the daemon's to read, a folder, or not a settings object as setting nothing,
+//! as Claude Code itself starts past each and reads the files below it. The
 //! managed settings, which Claude Code ranks above every other file, are read the one way Claude
 //! Code merges them, and one key is read across every file in Claude Code's own precedence. An
 //! edit holds the file's lock across its read and write, changes the file in place with every
@@ -90,9 +91,9 @@ pub(crate) enum ClaudeSettingsFileError {
 }
 
 /// A Claude Code settings or config file, or a folder, the daemon could not read, with the system's
-/// failure. A read the daemon only consults takes a file that is absent or refused it access as
-/// setting nothing and raises none for it; a project root's key carries any failure here, a
-/// refused access included.
+/// failure. A read the daemon only consults takes a file that is absent, refused it access or is a
+/// folder as setting nothing and raises none for it; a project root's key carries any failure
+/// here, a refused access included.
 #[derive(Debug, thiserror::Error)]
 #[error("reading the Claude Code settings at {} failed", .path.display())]
 pub(crate) struct ClaudeSettingsReadError {
@@ -179,21 +180,24 @@ pub(crate) fn is_unreadable_path(error: &io::Error) -> bool {
     is_gone(error) || error.kind() == ErrorKind::PermissionDenied
 }
 
-/// One settings file as read: `None` when the daemon cannot read it, else its text parsed as
-/// strict JSON, the parse failure where it is not; each caller decides what a file that is not a
-/// settings object means. Returns any other read failure.
+/// One settings file as read: `None` when the daemon cannot read it or a folder stands at its
+/// path, else its text parsed as strict JSON, the parse failure where it is not; each caller
+/// decides what a file that is not a settings object means. Returns any other read failure.
 pub(crate) async fn read_claude_settings_json(
     file_path: &Path,
 ) -> io::Result<Option<serde_json::Result<Value>>> {
     match tokio::fs::read(file_path).await {
         Ok(bytes) => Ok(Some(serde_json::from_str(&decode_inbound_json(&bytes)))),
-        Err(error) if is_unreadable_path(&error) => Ok(None),
+        // Claude Code starts past a folder at a settings file's path and applies the files below.
+        Err(error) if is_unreadable_path(&error) || error.kind() == ErrorKind::IsADirectory => {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
 
-/// One settings file as its JSON object, or `None` when the daemon cannot read it or it holds no
-/// settings object. Returns any other read failure.
+/// One settings file as its JSON object, or `None` when the daemon cannot read it, a folder stands
+/// at its path or it holds no settings object. Returns any other read failure.
 pub(crate) async fn read_claude_settings_file(
     file_path: &Path,
 ) -> io::Result<Option<Map<String, Value>>> {
@@ -247,8 +251,9 @@ impl ClaudeSettingsFiles {
     }
 }
 
-/// Reads each of `files` once, in order. A file the daemon cannot read, or one holding no settings
-/// object, sets nothing; any other read failure is kept beside the files read.
+/// Reads each of `files` once, in order. A file the daemon cannot read, a folder at a file's path,
+/// or a file holding no settings object, sets nothing; any other read failure is kept beside the
+/// files read.
 pub(crate) async fn read_claude_settings_files(files: Vec<PathBuf>) -> ClaudeSettingsFiles {
     let mut read = ClaudeSettingsFiles::default();
     for file in files {

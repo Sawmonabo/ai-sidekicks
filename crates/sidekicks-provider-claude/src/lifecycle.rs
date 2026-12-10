@@ -537,6 +537,7 @@ impl ClaudeDriver {
                 bindings,
                 idle_sleep: Arc::clone(&idle_sleep),
                 session_wakes: Arc::clone(&ports.session_wakes),
+                lead_free_runs: Arc::clone(&ports.lead_free_runs),
                 restarts: Arc::clone(&restarts),
             };
             let interventions = Arc::new(ClaudeInterventions::new(

@@ -1,13 +1,15 @@
-//! A turn too long for the context window whose cut did not land, cut once more before its
-//! session's next lead turn is sent, through the undo's own cut: asked of the provider before the
-//! queue item that opened the turn, or as an undo to the first it took where none opened it, a
-//! refusal for a message the provider no longer holds read as an undo reads it, and the run's
+//! A turn too long for the context window whose cut did not land or is not known, cut once more
+//! before its session's next lead turn is sent, through the undo's own cut, and the rollback a
+//! landed cut still owes written then too. The cut is asked of the provider before the
+//! queue item that opened the turn, or as an undo to the first it took where none opened it, or,
+//! for a turn that took none, before the provider's own id of it that its refusal carries; a
+//! refusal for a message the provider no longer holds is read as an undo reads it, and the run's
 //! rollback to before the turn, or that item, written with the cut, every later lead run rolled
-//! back whole and each message of the person's the cut takes that still reads taken handed back in
-//! the same write. The session's lead is held for the cut as a compaction holds it, so an undo's
-//! cut and a compaction's never overlap it, and a session whose process is not running is opened
-//! first, as an undo opens it. A cut that is refused again or cannot be made changes nothing and
-//! the turn goes on.
+//! back whole, a run a continue goes on with among them, and each message of the person's the cut
+//! takes that still reads taken handed back in the same write. The session's lead is held for the
+//! cut as a compaction holds it, so an undo's cut and a compaction's never overlap it, and a
+//! session whose process is not running is opened first, as an undo opens it. A cut that is
+//! refused again or cannot be made changes nothing and the turn goes on.
 
 use std::error::Error;
 use std::sync::{Arc, Weak};
@@ -30,7 +32,7 @@ use super::{ConversationCut, ConversationCutError};
 use crate::admission::refused_turn_cut::RefusedTurnCuts;
 use crate::error::QueueError;
 use crate::run_lifecycle::hand_back::companions_of;
-use crate::run_lifecycle::hand_back::refused_runs::read_refused_runs;
+use crate::run_lifecycle::hand_back::refused_runs::{RefusedRun, read_refused_runs};
 use crate::service::RunQueue;
 
 // The refused turn a cut is owed for: its run, the reach a cut of the whole turn goes back to
@@ -43,31 +45,49 @@ struct OwedCut {
 }
 
 impl RunQueue {
-    /// Before the next lead turn of `session_id` is sent: cuts once more the oldest turn its
-    /// provider refused as too long for the context window since the session's last completed
-    /// lead turn whose cut did not land and that no rollback follows, from the turn's start, the
-    /// run's rollback and the hand-back of the messages it takes written with the cut. Where
-    /// `continued_run_id`, the run a continue goes on with, is among the later runs the cut
-    /// would roll back, nothing is cut, so the continue never runs on a run rolled back. A cut the
-    /// provider refuses again, one that cannot be made or recorded, and a turn that names nothing
-    /// to the provider are written to the service log, and nothing else changes.
+    /// Before the next lead turn of `session_id` is sent: writes the rollback a landed cut of a
+    /// turn its provider refused as too long for the context window still owes, with the hand-back
+    /// of its messages that still read taken, and cuts once more the oldest such turn since the
+    /// session's last completed lead turn whose cut did not land or is not known and that no
+    /// rollback follows, from the turn's start, the run's rollback and the hand-back of the
+    /// messages it takes written with the cut. Answers whether that cut rolled `continued_run_id`,
+    /// the run a continue goes on with, back whole as a later run, so the continue does not go on.
+    /// A write or a cut that fails or that the provider refuses again, and a turn that names
+    /// nothing to the provider, are written to the service log, and nothing else changes.
     pub(crate) async fn cut_refused_turn(
         &self,
         session_id: SessionId,
         continued_run_id: Option<RunId>,
-    ) {
-        // Read first with no hold, so a start that owes no cut holds nothing.
-        let cut = match self.is_cut_owed(session_id).await {
-            Ok(false) => return,
-            Ok(true) => self.cut_held(session_id, continued_run_id).await,
-            Err(error) => Err(error),
+    ) -> bool {
+        // Read first with no hold, so a start that owes nothing holds nothing.
+        let refused = match self.read_owed_refusals(session_id).await {
+            Ok(refused) => refused,
+            Err(error) => {
+                log_uncut(session_id, &error);
+                return false;
+            }
         };
-        if let Err(error) = cut {
-            tracing::error!(
-                session_id = %session_id,
-                error = &error as &(dyn Error + 'static),
-                "a turn too long for the context window was not cut before the next turn"
-            );
+        for owed in refused.iter().filter(|refused| refused.is_cut) {
+            let hold = self.session_lock.hold_session(session_id).await;
+            if let Err(error) = self.lifecycle.hand_back(&hold, owed.run_id).await {
+                tracing::error!(
+                    session_id = %session_id,
+                    run_id = %owed.run_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the rollback a landed cut of a turn too long for the context window owes \
+                     was not written before the next turn"
+                );
+            }
+        }
+        if !refused.iter().any(|refused| !refused.is_cut) {
+            return false;
+        }
+        match self.cut_held(session_id, continued_run_id).await {
+            Ok(is_continued_cut) => is_continued_cut,
+            Err(error) => {
+                log_uncut(session_id, &error);
+                false
+            }
         }
     }
 
@@ -78,7 +98,7 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         continued_run_id: Option<RunId>,
-    ) -> Result<(), ConversationCutError> {
+    ) -> Result<bool, ConversationCutError> {
         let hold = self
             .delivery
             .hold_session_with_lead_free(&self.session_lock, session_id)
@@ -101,46 +121,37 @@ impl RunQueue {
     }
 
     // Cuts the turn `cut_refused_turn` names, read again under the lead's hold so an undo that
-    // cut it meanwhile is not cut over, answering why a cut it owed was not made.
+    // cut it meanwhile is not cut over, answering whether the cut rolled `continued_run_id` back
+    // whole, or why a cut it owed was not made.
     async fn cut_owed_turn(
         &self,
         session_id: SessionId,
         continued_run_id: Option<RunId>,
-    ) -> Result<(), ConversationCutError> {
+    ) -> Result<bool, ConversationCutError> {
         let Some(owed) = self.read_owed_cut(session_id).await? else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(reach) = owed.reach else {
             tracing::error!(
                 session_id = %session_id,
                 run_id = %owed.run_id,
-                "a turn too long for the context window took no queue item a cut could go back \
-                 before, so the provider still holds it"
+                "a turn too long for the context window names nothing its provider's cut could go \
+                 back before, so the provider still holds it"
             );
-            return Ok(());
+            return Ok(false);
         };
-        if let Some(continued_run_id) = continued_run_id
-            && reach.later_run_ids.contains(&continued_run_id)
-        {
-            tracing::warn!(
-                session_id = %session_id,
-                run_id = %owed.run_id,
-                continued_run_id = %continued_run_id,
-                "a continued run follows a turn too long for the context window, so the turn is \
-                 cut before the session's next send instead"
-            );
-            return Ok(());
-        }
+        let is_continued_later = continued_run_id
+            .is_some_and(|continued_run_id| reach.later_run_ids.contains(&continued_run_id));
         // The cut reaches the provider through the session's live process, as an undo's does, on
-        // the refused run, whose binding the cut fences.
-        if !self.provider_sessions.is_opened(session_id) {
-            self.provider_sessions
-                .open(session_id, owed.run_id, None)
-                .await
-                .map_err(QueueError::from)?;
-        }
+        // the refused run, whose binding the cut fences. The open reads whether a process runs
+        // under the session's transition lock, so a process whose exit is being settled is opened
+        // again once that settle ends rather than cut on its way out.
+        self.provider_sessions
+            .open(session_id, owed.run_id, None)
+            .await
+            .map_err(QueueError::from)?;
         let companions = RollbackCompanions {
-            write: companions_of(&owed.taken)?,
+            write: companions_of(&owed.taken, owed.run_id)?,
             check: taken_check(owed.taken.iter().map(|item| item.id).collect()),
         };
         let provider_cut = self.read_provider_cut(session_id, &reach).await?;
@@ -156,28 +167,38 @@ impl RunQueue {
             )
             .await?
         {
-            ConversationCut::Applied { .. } => self.recorder.raise_committed(&owed.taken, false),
-            ConversationCut::Degraded { fallback_action } => tracing::error!(
-                session_id = %session_id,
-                run_id = %owed.run_id,
-                queue_item_id = %reach.reach.message_id,
-                fallback_action = fallback_action.as_deref(),
-                "the provider refused again to cut a turn too long for the context window"
-            ),
+            ConversationCut::Applied { .. } => {
+                self.recorder.raise_committed(&owed.taken, false);
+                Ok(is_continued_later)
+            }
+            ConversationCut::Degraded { fallback_action } => {
+                tracing::error!(
+                    session_id = %session_id,
+                    run_id = %owed.run_id,
+                    cut_target = reach.cut_target.message_id.as_str(),
+                    fallback_action = fallback_action.as_deref(),
+                    "the provider refused again to cut a turn too long for the context window"
+                );
+                Ok(false)
+            }
         }
-        Ok(())
     }
 
-    // Whether `session_id` owes a cut of a turn too long for the context window.
-    async fn is_cut_owed(&self, session_id: SessionId) -> Result<bool, ConversationCutError> {
+    // The refused runs of `session_id` that no rollback follows: each owes its rollback where its
+    // cut landed, and a cut where it did not or is not known.
+    async fn read_owed_refusals(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<RefusedRun>, ConversationCutError> {
         let read_damaged = Arc::clone(&self.read_damaged_from_sequence);
         self.pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, ConversationCutError>(
                     read_refused_runs(reader, &*read_damaged, session_id)
                         .map_err(QueueError::from)?
-                        .iter()
-                        .any(|refused| !refused.is_cut && !refused.is_rolled_back),
+                        .into_iter()
+                        .filter(|refused| !refused.is_rolled_back)
+                        .collect(),
                 )
             })
             .await
@@ -213,6 +234,8 @@ impl RunQueue {
                         taken.push(item);
                     }
                 }
+                // The refused run's own first, in the order the cut's companions hand them back.
+                taken.sort_by_key(|item| item.target_run_id != Some(run_id));
                 Ok(Some(OwedCut {
                     run_id,
                     reach,
@@ -221,6 +244,15 @@ impl RunQueue {
             })
             .await
     }
+}
+
+// Writes why a cut owed before `session_id`'s next turn was not made.
+fn log_uncut(session_id: SessionId, error: &ConversationCutError) {
+    tracing::error!(
+        session_id = %session_id,
+        error = error as &(dyn Error + 'static),
+        "a turn too long for the context window was not cut before the next turn"
+    );
 }
 
 // Refuses the cut's write where a message it hands back no longer reads taken, at that message's
@@ -245,11 +277,12 @@ impl RefusedTurnCuts for Weak<RunQueue> {
         &self,
         session_id: SessionId,
         continued_run_id: Option<RunId>,
-    ) -> BoxFuture<'_, ()> {
+    ) -> BoxFuture<'_, bool> {
         async move {
             // A queue gone with the daemon's stop cuts nothing.
-            if let Some(queue) = self.upgrade() {
-                queue.cut_refused_turn(session_id, continued_run_id).await;
+            match self.upgrade() {
+                Some(queue) => queue.cut_refused_turn(session_id, continued_run_id).await,
+                None => false,
             }
         }
         .boxed()

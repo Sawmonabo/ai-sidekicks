@@ -137,6 +137,9 @@ pub enum ExecutionRootError {
     /// A deleted worktree could not be made again.
     #[error(transparent)]
     Rebuild(TreeRebuildError),
+    /// A rebuilt worktree's uncommitted work was not put back.
+    #[error("the rebuilt worktree's uncommitted work was not put back")]
+    WorkPutBack(#[source] Box<dyn Error + Send + Sync>),
     /// A stored row or git's answer broke what a preparation holds.
     #[error(transparent)]
     Invariant(#[from] WorkspaceServiceInvariantError),
@@ -724,6 +727,7 @@ impl ExecutionRootError {
             Self::Workspace(_)
             | Self::Creation(_)
             | Self::Rebuild(_)
+            | Self::WorkPutBack(_)
             | Self::Invariant(_)
             | Self::Read(_)
             | Self::Row(_)
@@ -776,6 +780,7 @@ impl From<WorktreeCreationError> for ExecutionRootError {
             | WorktreeCreationError::TreeFolder(_)
             | WorktreeCreationError::FolderText(_)
             | WorktreeCreationError::Record(_)
+            | WorktreeCreationError::RowWrite(_)
             | WorktreeCreationError::RowMoved(_)
             | WorktreeCreationError::Ready(_)
             | WorktreeCreationError::Setup(_)

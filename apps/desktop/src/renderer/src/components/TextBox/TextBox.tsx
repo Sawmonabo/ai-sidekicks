@@ -16,7 +16,7 @@ import {
   HOVER_LABEL_SIDE_ATTRIBUTE,
   HOVER_LABEL_TEXT_ATTRIBUTE,
   type HoverLabelTriggerProps,
-} from "#renderer/components/HoverLabel/HoverLabel.js";
+} from "../HoverLabel/HoverLabel.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 
 /** Props for `TextBox`: the box's classes and height, and everything a text area takes. */

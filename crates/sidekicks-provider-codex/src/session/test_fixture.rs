@@ -9,9 +9,12 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::artifacts::attachment_reference::{
+    UnresolvedAttachmentCause, UnresolvedAttachmentMarker,
+};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -23,7 +26,9 @@ use sidekicks_contracts::wire::record::Record;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::DriverServices;
-use sidekicks_provider::driver::attachments::{AttachmentResolver, ProviderAttachment};
+use sidekicks_provider::driver::attachments::{
+    AttachmentReadError, AttachmentResolver, ProviderAttachment,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::{
     DriverPorts, ProcessGoneListener, SessionRelaunchListener,
@@ -64,7 +69,7 @@ use crate::lifecycle::account_move::CodexBindingMove;
 use crate::lifecycle::intake::observe_codex_session_frame;
 use crate::lifecycle::intake::routed_frames::{CodexRoutedFramesIntake, apply_codex_routed_frames};
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
-use crate::permission_level::{CodexProfileFolders, compose_codex_profile_name};
+use crate::permission_level::CodexProfileFolders;
 use crate::pricing::compose_codex_live_pricing;
 use crate::rate_limits::CodexRateLimitFiling;
 use crate::run::control::{CodexRunControl, CodexRunControlDependencies};
@@ -109,9 +114,9 @@ use crate::telemetry::exported_response::CodexExportedResponse;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::view::CodexThreadPaths;
 use crate::transport::connection::CodexForgottenRequest;
-use crate::transport::connection::scripted_service::ScriptedService;
 
 mod daemon_turns;
+pub(crate) mod messages;
 pub(crate) mod one_folder;
 pub(crate) mod relaunches;
 pub(crate) mod status_sink;
@@ -179,7 +184,7 @@ pub(crate) struct TestCodexTask {
 /// A disposal the tests read none of.
 struct NoDisposal;
 
-/// Binds no file: the tests' messages carry none.
+/// Holds no stored copy, so each file a message names reads deleted, one marker per id in order.
 struct NoAttachments;
 
 /// Hands each item of the session's queue to the test.
@@ -674,16 +679,6 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
     }
 }
 
-/// A `thread/fork` reply naming `thread_id` under the profile `settings` asks for.
-pub(crate) fn fork_reply(thread_id: &str, settings: &CodexThreadSettings) -> Value {
-    json!({
-        "thread": {"id": thread_id, "sessionId": "codex-session"},
-        "activePermissionProfile": {
-            "id": compose_codex_profile_name(settings.level, &settings.profile_folders),
-        },
-    })
-}
-
 /// A create of `session_id` on `gpt-5` at Ask over the whole disk, in Build, on the person's own
 /// sign-in.
 pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParams {
@@ -713,90 +708,6 @@ pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParam
     }
 }
 
-/// Answers, as the service, the two `config/read`s a start, resume or fork sends first, of its
-/// folder and of no folder, each with an empty config.
-pub(crate) async fn answer_loaded_servers_reads(script: &mut ScriptedService) {
-    answer_config_reads(script, 2).await;
-}
-
-/// Answers, as the service, the two `config/read`s of the person's Codex settings a start or
-/// resume sends before its servers' reads, on the account's home and on the person's own folder,
-/// each with an empty config.
-pub(crate) async fn answer_personal_denies_reads(script: &mut ScriptedService) {
-    answer_config_reads(script, 2).await;
-}
-
-// Answers the next `count` sent messages, each a `config/read`, with an empty config and layers.
-async fn answer_config_reads(script: &mut ScriptedService, count: usize) {
-    for _ in 0..count {
-        let read = script.next_sent().await;
-        assert_eq!(read["method"], "config/read");
-        script.answer(&read, &json!({"config": {}, "origins": {}, "layers": []}));
-    }
-}
-
-/// Answers, as the service, a fork of [`TEST_THREAD`] onto `fork_thread_id` under `settings`
-/// and the let-go of the conversation left, answering the fork's model to the caller.
-pub(crate) async fn answer_fork(
-    script: &mut ScriptedService,
-    fork_thread_id: &str,
-    settings: &CodexThreadSettings,
-) -> Value {
-    answer_loaded_servers_reads(script).await;
-    let forked = script.next_sent().await;
-    assert_eq!(forked["method"], "thread/fork");
-    assert_eq!(forked["params"]["threadId"], TEST_THREAD);
-    script.answer(&forked, &fork_reply(fork_thread_id, settings));
-    let mode = script.next_sent().await;
-    assert_eq!(mode["method"], "thread/settings/update");
-    script.answer(&mode, &json!({}));
-    let turns = script.next_sent().await;
-    assert_eq!(turns["method"], "thread/turns/list");
-    script.answer(&turns, &no_turns());
-    let listed = script.next_sent().await;
-    assert_eq!(listed["method"], "thread/backgroundTerminals/list");
-    script.answer(&listed, &json!({"data": []}));
-    let unsubscribed = script.next_sent().await;
-    assert_eq!(unsubscribed["method"], "thread/unsubscribe");
-    assert_eq!(unsubscribed["params"]["threadId"], TEST_THREAD);
-    script.answer(&unsubscribed, &json!({"status": "unsubscribed"}));
-    forked["params"]["model"].clone()
-}
-
-/// A `thread/turns/list` page with no turns on it.
-pub(crate) fn no_turns() -> Value {
-    json!({"data": [], "nextCursor": null})
-}
-
-/// A `turn/started` of `turn_id` on [`TEST_THREAD`], as the service sends it.
-pub(crate) fn turn_started(turn_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "turn/started",
-        "params": {
-            "threadId": TEST_THREAD,
-            "turn": {"id": turn_id, "items": [], "status": "inProgress"},
-        },
-    })
-}
-
-/// A `turn/completed` of `turn_id` on `thread_id` ending `status`, as the service sends it.
-pub(crate) fn turn_completed(thread_id: &str, turn_id: &str, status: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "turn/completed",
-        "params": {
-            "threadId": thread_id,
-            "turn": {"id": turn_id, "items": [], "status": status},
-        },
-    })
-}
-
-/// A `turn/start` reply naming `turn_id`.
-pub(crate) fn turn_reply(turn_id: &str) -> Value {
-    json!({"turn": {"id": turn_id, "items": [], "status": "inProgress"}})
-}
-
 impl CodexSessionDisposal for NoDisposal {
     fn dispose(&self, _session_id: SessionId) {}
 }
@@ -805,10 +716,21 @@ impl AttachmentResolver for NoAttachments {
     fn resolve_attachments(
         &self,
         _session_id: SessionId,
-        _artifact_ids: Vec<ArtifactId>,
-    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, Box<dyn std::error::Error + Send + Sync>>>
-    {
-        async { Ok(Vec::new()) }.boxed()
+        artifact_ids: Vec<ArtifactId>,
+    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, AttachmentReadError>> {
+        let deleted = artifact_ids
+            .into_iter()
+            .map(|artifact_id| {
+                ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {
+                    artifact_id,
+                    cause: UnresolvedAttachmentCause::Deleted,
+                    file_name: None,
+                    mime_type: None,
+                    size_bytes: None,
+                })
+            })
+            .collect();
+        async move { Ok(deleted) }.boxed()
     }
 }
 

@@ -68,7 +68,6 @@ impl ClaudeSessionEstablishment {
                     },
                     error @ (ClaudeSessionError::Unavailable { .. }
                     | ClaudeSessionError::InputUnwritable(_)
-                    | ClaudeSessionError::AuthenticationRequired { .. }
                     | ClaudeSessionError::Unanswered { .. }
                     | ClaudeSessionError::ControlRequestRefused { .. }
                     | ClaudeSessionError::ModelNotOffered { .. }

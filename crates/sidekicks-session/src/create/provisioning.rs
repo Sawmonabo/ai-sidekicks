@@ -362,7 +362,7 @@ impl SessionCreation {
             let notice = SessionNotice::ProviderWarning {
                 session_id,
                 source: ProviderWarningSource::Warning,
-                text,
+                text: Some(text),
                 details: None,
             };
             appends.push((

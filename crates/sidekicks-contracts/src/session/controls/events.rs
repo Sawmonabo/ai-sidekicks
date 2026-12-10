@@ -273,14 +273,20 @@ pub enum SessionNotice {
         agent_id: AgentId,
     },
     /// A warning, a deprecation notice or a refusal to continue the conversation from the
-    /// provider, in its own words.
+    /// provider, in its own words where it gave any.
     ProviderWarning {
         /// The session.
         session_id: SessionId,
         /// Which kind of notice it came from.
         source: ProviderWarningSource,
-        /// The provider's words.
-        text: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// The provider's words, absent only on a refusal it gave none for.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+        text: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
         /// The provider's details, where it sent any.
         #[serde(
             default,
@@ -334,12 +340,14 @@ pub enum SessionNotice {
     /// The provider process ended too many times in a short window and the daemon stopped
     /// restarting it, with the exit code or the signal it ended on, the seconds it answered
     /// nothing before the daemon ended it, or, where the daemon read no ending, the failure its
-    /// last restart gave, exactly one of them; drawn as a row, and the next send starts it again.
+    /// last restart gave, else that its last end could not be read, exactly one of them; drawn
+    /// as a row, and the next send starts it again.
     #[schemars(extend("oneOf" = [
         { "required": ["exitCode"], "properties": { "exitCode": true } },
         { "required": ["signal"], "properties": { "signal": true } },
         { "required": ["silentSeconds"], "properties": { "silentSeconds": true } },
         { "required": ["startFailure"], "properties": { "startFailure": true } },
+        { "required": ["isEndUnread"], "properties": { "isEndUnread": { "const": true } } },
     ]))]
     ProviderCrashLoop {
         /// The session.
@@ -379,6 +387,15 @@ pub enum SessionNotice {
         )]
         #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
         start_failure: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+        /// `true` where no wait could read how its last process ended and no restart failed, so
+        /// no other cause is known; absent otherwise.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "bool")]
+        is_end_unread: Option<bool>,
     },
     /// The provider says fast output is not on for the run that asked for it, with its own reason
     /// when it sent one.
@@ -481,8 +498,8 @@ pub enum SessionNotice {
 
 impl SessionNotice {
     /// Holds a crash loop to exactly one cause: the exit code or the signal its process ended on,
-    /// the silence the daemon ended it for, or its last restart's failure; every other kind names
-    /// none.
+    /// the silence the daemon ended it for, its last restart's failure, or its last end unread,
+    /// which only `true` names; every other kind names none.
     fn names_one_crash_loop_cause(&self) -> garde::Result {
         match self {
             Self::ProviderCrashLoop {
@@ -490,6 +507,7 @@ impl SessionNotice {
                 signal,
                 silent_seconds,
                 start_failure,
+                is_end_unread,
                 ..
             } => {
                 let named = [
@@ -497,13 +515,18 @@ impl SessionNotice {
                     signal.is_some(),
                     silent_seconds.is_some(),
                     start_failure.is_some(),
+                    is_end_unread.is_some(),
                 ];
-                if named.iter().filter(|is_named| **is_named).count() == 1 {
+                if *is_end_unread == Some(false) {
+                    Err(garde::Error::new(
+                        "a crash loop's isEndUnread is only ever true",
+                    ))
+                } else if named.iter().filter(|is_named| **is_named).count() == 1 {
                     Ok(())
                 } else {
                     Err(garde::Error::new(concat!(
-                        "a crash loop names exactly one of exitCode, signal, silentSeconds and ",
-                        "startFailure"
+                        "a crash loop names exactly one of exitCode, signal, silentSeconds, ",
+                        "startFailure and isEndUnread"
                     )))
                 }
             }

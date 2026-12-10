@@ -11,11 +11,9 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::error_description::describe_error;
 
-use crate::driver::contract::error::bound_failure_detail;
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use crate::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::run::delivery::{InboundDelivery, InboundOutcome, SessionScopedRow};
 
@@ -82,16 +80,13 @@ pub fn dispatch_delivery<'d>(
         match dispatched.await {
             Ok(outcome) => Some(outcome),
             Err(error) => {
-                let disposition_reason = bound_failure_detail(
-                    &describe_error(&*error),
-                    UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-                );
+                let disposition_reason = describe_error(&*error);
                 emit_driver_diagnostic(&DriverDiagnosticRecord {
                     provider,
                     provider_account_id,
                     kind: DriverDiagnosticKind::DeliveryDispatchFailed,
                     raw_wire_type,
-                    disposition_reason: disposition_reason.into_string(),
+                    disposition_reason,
                     details,
                 });
                 None

@@ -11,10 +11,13 @@ use crate::config_read::permission_profiles::{CODEX_READ_ONLY_PROFILE, DEFAULT_P
 use crate::service::command_line::write_config_override;
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
-use crate::thread::settings::memories::CODEX_MEMORIES_FEATURE_KEY;
+use crate::thread::settings::memories::{
+    CODEX_GENERATE_MEMORIES_KEY, CODEX_MEMORIES_FEATURE_KEY, CODEX_USE_MEMORIES_KEY,
+};
 
-/// The switches a throwaway conversation turns off.
-const SWITCHES_OFF: [&str; 26] = [
+/// The switches a throwaway conversation turns off. Both memory keys go off beside the feature,
+/// since a person's legacy `features.memory_tool` sorts after `features.memories` and outranks it.
+const SWITCHES_OFF: [&str; 28] = [
     "features.apps",
     "features.code_mode",
     "features.code_mode_only",
@@ -26,6 +29,8 @@ const SWITCHES_OFF: [&str; 26] = [
     "features.hooks",
     "features.image_generation",
     CODEX_MEMORIES_FEATURE_KEY,
+    CODEX_USE_MEMORIES_KEY,
+    CODEX_GENERATE_MEMORIES_KEY,
     "features.multi_agent",
     "features.multi_agent_v2",
     "features.plugins",
@@ -55,22 +60,36 @@ struct ListedServer {
     name: String,
 }
 
-/// The config overrides of a throwaway conversation, each a dotted key and its value, with each of
-/// `server_names` disabled under the server table, where a name may hold a dot.
+/// The config overrides of a throwaway conversation, each a dotted key and its value: those of
+/// [`compose_quiet_overrides`] and the built-in read-only profile.
 pub(crate) fn compose_lockdown_overrides(server_names: &[String]) -> Vec<(String, Value)> {
+    let mut overrides = compose_quiet_overrides(server_names);
+    let (key, value) = READ_ONLY_PERMISSIONS;
+    overrides.push((key.to_owned(), Value::String(value.to_owned())));
+    overrides
+}
+
+/// The overrides that keep a throwaway conversation from starting anything, each a dotted key and
+/// its value, and that name no permission, so the conversation keeps the settings' own: every
+/// feature and tool switch off, web search off, and each of `server_names` disabled under the
+/// server table, where a name may hold a dot.
+pub(crate) fn compose_quiet_overrides(server_names: &[String]) -> Vec<(String, Value)> {
     let switches = SWITCHES_OFF
         .iter()
         .map(|key| ((*key).to_owned(), Value::Bool(false)));
-    let choices = [WEB_SEARCH_OFF, READ_ONLY_PERMISSIONS]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())));
+    let (web_search_key, web_search_off) = WEB_SEARCH_OFF;
     let servers: Map<String, Value> = server_names
         .iter()
         .map(|name| (name.clone(), json!({ "enabled": false })))
         .collect();
     switches
-        .chain(choices)
-        .chain([(MCP_SERVERS_KEY.to_owned(), Value::Object(servers))])
+        .chain([
+            (
+                web_search_key.to_owned(),
+                Value::String(web_search_off.to_owned()),
+            ),
+            (MCP_SERVERS_KEY.to_owned(), Value::Object(servers)),
+        ])
         .collect()
 }
 
@@ -95,7 +114,7 @@ pub(super) fn read_listed_server_names(listing: &str) -> Result<Vec<String>, Cod
 }
 
 /// The MCP servers the effective config `config` names, its TOML keys at the top.
-pub(super) fn read_config_server_names(config: &Map<String, Value>) -> Vec<String> {
+pub(crate) fn read_config_server_names(config: &Map<String, Value>) -> Vec<String> {
     config
         .get(MCP_SERVERS_KEY)
         .and_then(Value::as_object)

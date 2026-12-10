@@ -4,6 +4,7 @@
 //! with the signal each one's release sends, and each session's chain; with the rules that read
 //! it.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 
 use sidekicks_contracts::run::id::RunId;
@@ -11,8 +12,10 @@ use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::message_handing::MessageHanding;
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::run_control::{InterruptPendingChoice, SteerRank};
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
+use sidekicks_session::interventions::interrupt_queue::InterruptChoice;
 use sidekicks_session::queue_store::QueueItemRecord;
 
 use tokio::sync::watch;
@@ -78,13 +81,18 @@ pub(super) struct DeliveryState {
     // Moves on with every hand forgotten, so a reader of the waiting messages that read them
     // before taking this state's lock learns that one it read as waiting may have settled since.
     forgotten_hands: u64,
+    // The signal each followed item's hand sends as it is forgotten, so a start waiting out its
+    // handed opening wakes for that item alone; an entry no receiver follows is dropped at the
+    // next follow or forget.
+    hand_ends: HashMap<QueueItemId, watch::Sender<()>>,
     /// Messages sent while their run waited on input, which go as its next turn, by item.
     pub(super) next_turn_runs: HashMap<QueueItemId, RunId>,
     /// Runs whose provider holds a credits choice that a message settles.
     pub(super) credits_choice_runs: HashSet<RunId>,
-    /// Runs an interrupt is under way on, with each interrupt holding it; a run is handed nothing
-    /// until every one of them settles.
-    pub(super) interrupt_holds: HashMap<RunId, HashSet<InterventionId>>,
+    /// Runs an interrupt is under way on, with each interrupt holding it and the person's choice
+    /// for the waiting messages; a run is handed nothing until every one of them settles, but for
+    /// its next turn where every choice leaves what the provider holds to run next.
+    pub(super) interrupt_holds: HashMap<RunId, HashMap<InterventionId, InterruptChoice>>,
     /// Sessions whose lead an undo or a compaction holds, with each hold and the signal that closes
     /// once the last of them lets go; nothing of the session is handed until then.
     pub(super) lead_holds: HashMap<SessionId, LeadHolders>,
@@ -114,15 +122,25 @@ impl DeliveryState {
     pub(super) fn forget_hand(&mut self, item_id: &QueueItemId) {
         if self.handed.remove(item_id).is_some() {
             self.forgotten_hands += 1;
+            self.tell_hand_end(item_id);
         }
     }
 
     /// Forgets every hand `keep` refuses.
     pub(super) fn retain_hands(&mut self, mut keep: impl FnMut(&HandedMessage) -> bool) {
-        let held = self.handed.len();
-        self.handed.retain(|_, handed| keep(handed));
-        if self.handed.len() < held {
+        let mut forgotten = Vec::new();
+        self.handed.retain(|item_id, handed| {
+            let is_kept = keep(handed);
+            if !is_kept {
+                forgotten.push(*item_id);
+            }
+            is_kept
+        });
+        if !forgotten.is_empty() {
             self.forgotten_hands += 1;
+            for item_id in &forgotten {
+                self.tell_hand_end(item_id);
+            }
         }
     }
 
@@ -132,11 +150,32 @@ impl DeliveryState {
         self.forgotten_hands
     }
 
+    /// A receiver whose `changed` answers once the hand of `item_id` is forgotten; its sender
+    /// stays while the receiver lives, so `changed` never fails.
+    pub(super) fn follow_hand_end(&mut self, item_id: QueueItemId) -> watch::Receiver<()> {
+        self.hand_ends
+            .retain(|_, hand_end| hand_end.receiver_count() > 0);
+        self.hand_ends
+            .entry(item_id)
+            .or_insert_with(|| watch::Sender::new(()))
+            .subscribe()
+    }
+
+    // Wakes whoever follows the hand of `item_id`, and drops its signal once none follows it.
+    fn tell_hand_end(&mut self, item_id: &QueueItemId) {
+        if let Some(hand_end) = self.hand_ends.get(item_id) {
+            hand_end.send_replace(());
+            if hand_end.receiver_count() == 0 {
+                self.hand_ends.remove(item_id);
+            }
+        }
+    }
+
     /// Marks each of `items` handed for `run_id` by `route` to the process `process`, each under a
     /// fresh hand number.
-    pub(super) fn mark_handed(
+    pub(super) fn mark_handed<Item: Borrow<QueueItemRecord>>(
         &mut self,
-        items: &[QueueItemRecord],
+        items: &[Item],
         run_id: RunId,
         route: HandRoute,
         process: Option<ProviderProcessIdentity>,
@@ -144,7 +183,7 @@ impl DeliveryState {
         for item in items {
             self.next_hand_number += 1;
             self.handed.insert(
-                item.id,
+                Borrow::<QueueItemRecord>::borrow(item).id,
                 HandedMessage {
                     run_id,
                     route,
@@ -167,6 +206,18 @@ impl DeliveryState {
         true
     }
 
+    /// Whether a hold on `session_id`'s lead stands other than `own`, a compaction's own hold that
+    /// the items handed behind it go under.
+    pub(super) fn is_lead_held_beyond(
+        &self,
+        session_id: SessionId,
+        own: Option<LeadHoldId>,
+    ) -> bool {
+        self.lead_holds
+            .get(&session_id)
+            .is_some_and(|holders| holders.holds.iter().any(|hold| Some(*hold) != own))
+    }
+
     /// A fresh lead hold's id, no other hold's.
     pub(super) fn mint_lead_hold_id(&mut self) -> LeadHoldId {
         self.next_lead_hold_id += 1;
@@ -176,14 +227,15 @@ impl DeliveryState {
     /// The messages of `lead_waiting` that go now: not handed, except by a continue no resume
     /// keeps when `rereads_continue` (a continue that did not go delivered nothing), not kept for
     /// a next turn, and none of a session whose lead an undo or a compaction holds.
-    pub(super) fn unhanded_of(
+    pub(super) fn unhanded_of<Item: Borrow<QueueItemRecord>>(
         &self,
-        lead_waiting: Vec<QueueItemRecord>,
+        lead_waiting: Vec<Item>,
         rereads_continue: bool,
-    ) -> Vec<QueueItemRecord> {
+    ) -> Vec<Item> {
         lead_waiting
             .into_iter()
             .filter(|item| {
+                let item = Borrow::<QueueItemRecord>::borrow(item);
                 let is_free = match self.handed.get(&item.id) {
                     None => true,
                     Some(handed) => match handed.route {
@@ -214,10 +266,52 @@ impl DeliveryState {
             .collect()
     }
 
+    /// Where a hand puts a message for `run_id`, in `state`, its provider taking messages as
+    /// `handing` says: at the turn's next step while the run takes messages at once; for its next
+    /// turn while it waits on the person and its provider takes such a message during the turn,
+    /// or while its turn runs held by interrupts that each send the waiting messages on as the next
+    /// turn with no message put first, which leave what the provider holds to run right after the
+    /// stopped turn; `None` while it takes neither or another interrupt holds it.
+    pub(super) fn hand_rank(
+        &self,
+        state: RunState,
+        run_id: RunId,
+        handing: MessageHanding,
+    ) -> Option<SteerRank> {
+        let takes_next_turn_now = match handing.hands_next_turn_at {
+            NextTurnHandMoment::DuringTurn => true,
+            NextTurnHandMoment::AtTurnEnd => false,
+        };
+        if let Some(holders) = self.interrupt_holds.get(&run_id) {
+            let is_turn_live = matches!(
+                state,
+                RunState::Running | RunState::WaitingForApproval | RunState::WaitingForInput
+            );
+            return (takes_next_turn_now && keeps_provider_queue(holders) && is_turn_live)
+                .then_some(SteerRank::AfterTurn);
+        }
+        let takes_at_once = match handing.hands_at {
+            HandMoment::AtOnce => true,
+            HandMoment::AtToolBoundary => false,
+        };
+        if takes_at_once && self.takes_messages_now(state, run_id) {
+            return Some(SteerRank::NextStep);
+        }
+        (takes_next_turn_now && state == RunState::WaitingForInput).then_some(SteerRank::AfterTurn)
+    }
+
+    /// Whether an interrupt holding `run_id` stops a hand at `rank`: every hand but one for after
+    /// the turn under holds that each leave what the provider holds to run next.
+    pub(super) fn is_hand_stopped_by_interrupt(&self, run_id: RunId, rank: SteerRank) -> bool {
+        self.interrupt_holds
+            .get(&run_id)
+            .is_some_and(|holders| rank != SteerRank::AfterTurn || !keeps_provider_queue(holders))
+    }
+
     /// Whether a run in `state` takes a message at once: while a turn runs or waits on an
     /// approval, and while it waits on input only when its provider holds a credits choice, which
     /// the message settles.
-    pub(super) fn takes_messages_now(&self, state: RunState, run_id: RunId) -> bool {
+    fn takes_messages_now(&self, state: RunState, run_id: RunId) -> bool {
         match state {
             RunState::Running | RunState::WaitingForApproval => true,
             RunState::WaitingForInput => self.credits_choice_runs.contains(&run_id),
@@ -231,6 +325,14 @@ impl DeliveryState {
             | RunState::Failed => false,
         }
     }
+}
+
+// Whether every interrupt in `holders` sends the waiting messages on as the next turn with none put
+// first, which leaves what the provider holds to run right after the stopped turn.
+fn keeps_provider_queue(holders: &HashMap<InterventionId, InterruptChoice>) -> bool {
+    holders.values().all(|choice| {
+        choice.pending == InterruptPendingChoice::NextTurn && choice.deliver_first.is_none()
+    })
 }
 
 /// Whether `handed` is kept by the provider process it went to, which is still the session's

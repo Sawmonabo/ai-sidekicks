@@ -30,10 +30,8 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::BoundedInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
-use sidekicks_provider::driver::error_causes::{
-    RequestUnanswered, UNSPECIFIED_PROVIDER_FAILURE_DETAIL, provider_failure_refusal,
-};
+use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
+use sidekicks_provider::driver::error_causes::{RequestUnanswered, provider_failure_refusal};
 use sidekicks_provider::driver::run_control::{
     AnswerProviderChoiceParams, AnswerProviderChoiceResult, ProviderChoiceAnswer,
 };
@@ -233,10 +231,7 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
             sentence: payload
                 .guidance_text
                 .as_deref()
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| {
-                    bound_failure_detail(text, UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone())
-                }),
+                .and_then(bound_provider_words),
             safety_category: payload
                 .api_refusal_category
                 .as_deref()
@@ -765,6 +760,7 @@ fn unanswered_write(cause: io::Error) -> DriverError {
             &DESCRIPTOR.provider_id(),
             "The Claude Code process may not have read the answer",
             RefusalCode::ProviderUnavailable,
+            None,
             cause,
         ),
     })

@@ -36,7 +36,9 @@ use sidekicks_provider::callback_tools::host::{
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
-use sidekicks_provider::driver::attachments::{AttachmentResolver, ProviderAttachment};
+use sidekicks_provider::driver::attachments::{
+    AttachmentReadError, AttachmentResolver, ProviderAttachment,
+};
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::ports::{DriverPorts, MessageTakenListener, ProcessGoneListener};
 use sidekicks_provider::driver::run_control::{
@@ -400,7 +402,7 @@ impl AttachmentResolver for ScriptedAttachments {
         &self,
         _session_id: SessionId,
         artifact_ids: Vec<ArtifactId>,
-    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, AttachmentReadError>> {
         let delay = artifact_ids
             .iter()
             .filter_map(|artifact_id| lock(&self.delays).get(artifact_id).copied())

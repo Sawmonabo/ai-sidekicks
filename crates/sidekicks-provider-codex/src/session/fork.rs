@@ -51,18 +51,16 @@ use crate::session::establishment::mcp_read::{
     compose_codex_call_table, send_with_stale_name_resend,
 };
 use crate::session::history::read_codex_turns;
+use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::CodexSessionRecord;
-use crate::thread::permission_profiles::CodexThreadPermissionProfiles;
 use crate::thread::settings::hook_rows::sends_codex_daemon_hook_rows;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, choose_codex_mode_effort,
     compose_codex_thread_fork_params,
 };
-use crate::thread::view::{
-    assert_codex_thread_profile, read_thread, read_thread_paths, read_thread_reasoning_effort,
-};
+use crate::thread::view::{read_thread, read_thread_paths, read_thread_reasoning_effort};
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
@@ -199,7 +197,7 @@ pub(crate) async fn move_codex_session_to_fork(
         if task.routing.is_metered_thread(&forked.thread_id) {
             return Ok(Err(degraded(REWIND_TARGET_ALREADY_REGISTERED)));
         }
-        let turn_ids = read_codex_fork_or_let_go(
+        let (turn_ids, profile_fallback) = read_codex_fork_or_let_go(
             &task.record.thread_settings,
             task.record.session_mode,
             &service,
@@ -211,6 +209,7 @@ pub(crate) async fn move_codex_session_to_fork(
             task,
             dependencies,
             &forked,
+            profile_fallback,
             Some(params.binding_id.clone()),
             &mut tool_servers,
         )
@@ -324,8 +323,12 @@ pub(crate) async fn request_codex_fork(
             async move {
                 let table =
                     compose_codex_call_table(services, service, settings, route, &loaded).await?;
-                let mut fork =
-                    compose_codex_thread_fork_params(settings, table, thread_id.to_owned());
+                let mut fork = compose_codex_thread_fork_params(
+                    settings,
+                    table,
+                    loaded.is_legacy_memories_key_set(),
+                    thread_id.to_owned(),
+                );
                 fork.exclude_turns = Some(true);
                 fork.service_tier = service_tier;
                 match boundary {
@@ -353,18 +356,19 @@ pub(crate) async fn request_codex_fork(
     Ok(CodexForkReply { reply, thread_id })
 }
 
-/// Checks a new fork runs under the profile `settings` asks for, starts it in `session_mode` and
-/// reads its turn ids, oldest first; a fork that fails any of these is let go on `service` before
-/// the failure is returned.
+/// Reads the profile a new fork runs under against the one `settings` asks for, starts it in
+/// `session_mode` and reads its turn ids, oldest first, with the profile Codex fell back to, if it
+/// did; a fork that fails any of these is let go on `service` before the failure is returned.
 pub(crate) async fn read_codex_fork_or_let_go(
     settings: &CodexThreadSettings,
     session_mode: SessionMode,
     service: &CodexService,
     connection: &CodexAppServerConnection,
     forked: &CodexForkReply,
-) -> Result<Vec<String>, CodexError> {
+) -> Result<(Vec<String>, Option<CodexProfileFallback>), CodexError> {
     let read = async {
-        assert_codex_thread_profile(&forked.reply, settings, THREAD_FORK_METHOD)?;
+        let profile_fallback =
+            read_codex_profile_fallback(connection, &forked.reply, settings).await?;
         // A fork starts in the session's mode before the session moves onto it.
         update_codex_session_mode(
             connection,
@@ -378,13 +382,16 @@ pub(crate) async fn read_codex_fork_or_let_go(
         )
         .await?;
         let turns = read_codex_turns(connection, &forked.thread_id).await?;
-        Ok(turns.into_iter().map(|listed| listed.id).collect())
+        Ok((
+            turns.into_iter().map(|listed| listed.id).collect(),
+            profile_fallback,
+        ))
     };
-    let turn_ids = read.await;
-    if turn_ids.is_err() {
+    let read = read.await;
+    if read.is_err() {
         let_go_codex_thread(service, &forked.thread_id).await;
     }
-    turn_ids
+    read
 }
 
 async fn fork_onto_settings(
@@ -417,7 +424,7 @@ async fn fork_onto_settings(
                 cause: None,
             });
         }
-        let turn_ids = read_codex_fork_or_let_go(
+        let (turn_ids, profile_fallback) = read_codex_fork_or_let_go(
             &task.record.thread_settings,
             task.record.session_mode,
             &service,
@@ -425,8 +432,15 @@ async fn fork_onto_settings(
             &forked,
         )
         .await?;
-        let routed =
-            move_record_to_fork(task, dependencies, &forked, binding_id, &mut tool_servers).await?;
+        let routed = move_record_to_fork(
+            task,
+            dependencies,
+            &forked,
+            profile_fallback,
+            binding_id,
+            &mut tool_servers,
+        )
+        .await?;
         task.record.turn_boundaries = turn_ids;
         Ok::<_, CodexError>(routed)
     }
@@ -445,7 +459,8 @@ fn record_fork_source(record: &CodexSessionRecord) -> CodexForkSource<'_> {
 }
 
 // Moves the record onto its fork: the binding first, durable before anything lets go of the
-// conversation the session leaves, then the record's own view of the fork, the routing band and
+// conversation the session leaves, then the record's own view of the fork, under
+// `profile_fallback` where Codex fell back from the profile asked for, the routing band and
 // the service bound to it, the left conversation's helpers released, and that conversation let go
 // once no command of it runs. The message-to-turn map is dropped: the fork keeps the source's ids
 // for the turns it copies and none past its point, and a retry sends its messages again on a new
@@ -457,6 +472,7 @@ async fn move_record_to_fork(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexForkDependencies,
     forked: &CodexForkReply,
+    profile_fallback: Option<CodexProfileFallback>,
     binding_id: Option<RuntimeBindingId>,
     tool_servers: &mut Option<CodexDaemonToolServers>,
 ) -> Result<CodexRoutedFrames, CodexError> {
@@ -495,8 +511,7 @@ async fn move_record_to_fork(
     }
     record.thread_id.clone_from(&forked.thread_id);
     record.daemon_tool_servers = tool_servers.take();
-    record.permission_profiles =
-        CodexThreadPermissionProfiles::established(&record.thread_settings);
+    record.note_running_profile(profile_fallback);
     record.declared_output_speed = read_codex_declared_tier(session_id, &forked.reply);
     record.reasoning_effort = read_thread_reasoning_effort(&forked.reply);
     record.thread_paths = read_thread_paths(&forked.reply);

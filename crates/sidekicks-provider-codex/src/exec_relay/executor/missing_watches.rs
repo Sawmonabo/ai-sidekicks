@@ -16,7 +16,7 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::{CodexExecutor, RelayConnectionId};
 use crate::exec_relay::executor_end::compose_executor_ended_answer;
-use crate::exec_relay::message::RoutedParams;
+use crate::exec_relay::message::ClientParams;
 use crate::exec_relay::methods::{FS_MISSING_CHANGED_METHOD, FS_WATCH_MISSING_METHOD};
 
 /// Every connection's observation and the union the executor watches for them.
@@ -95,9 +95,9 @@ struct MissingObservation {
 
 impl MissingObservation {
     // The watch `params` asks for; `None` for one with no watch id or no list of paths.
-    fn read(params: &RoutedParams<'_>) -> Option<Self> {
+    fn read(params: &ClientParams<'_>) -> Option<Self> {
         Some(Self {
-            own_watch_id: params.watch_id?,
+            own_watch_id: serde_json::from_str(params.watch_id?.get()).ok()?,
             missing: serde_json::from_str(params.missing?.get()).ok()?,
             present: params
                 .present
@@ -131,7 +131,7 @@ impl CodexExecutor {
         self: &Arc<Self>,
         connection: RelayConnectionId,
         id: &RawValue,
-        params: Option<&RoutedParams<'_>>,
+        params: Option<&ClientParams<'_>>,
     ) -> impl Future<Output = ()> + Send + 'static {
         let executor = Arc::clone(self);
         let id = id.to_owned();

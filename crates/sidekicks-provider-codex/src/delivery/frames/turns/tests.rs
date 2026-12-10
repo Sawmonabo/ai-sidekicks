@@ -16,9 +16,8 @@ use crate::run::start::CODEX_TURN_START_TIMEOUT;
 use crate::run::start::record::CodexTurnRequest;
 use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::session::state::CodexTurnMessage;
-use crate::session::test_fixture::{
-    TEST_THREAD, TestCodexSession, turn_completed, turn_reply, turn_started,
-};
+use crate::session::test_fixture::messages::{turn_completed, turn_reply, turn_started};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 /// How long a test waits before it counts a hold on the session's task as a deadlock.
 const DEADLOCK_BOUND: Duration = Duration::from_secs(10);
@@ -209,7 +208,7 @@ async fn a_turn_too_long_for_the_window_is_reverted_before_its_failure() {
             returned_message_id: Some(
                 FreeFormText::new(opening.to_string()).expect("a queue item id is a handle")
             ),
-            conversation_failure: None,
+            cut_failure: None,
         })]
     );
 }

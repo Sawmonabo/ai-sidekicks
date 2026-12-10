@@ -102,10 +102,11 @@ pub(crate) struct SessionUsageFiling {
     pub(crate) pricing: CodexRecorderPricing,
 }
 
-/// Codex's own words for a copy's turn that ended with no answer.
+/// A copy's turn that ended with no answer, with Codex's own words for it where it gave any, any
+/// credential they quote masked.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct CopyTurnFailure(String);
+#[error("{}", .0.as_deref().unwrap_or(NO_ANSWER_DETAIL))]
+pub(crate) struct CopyTurnFailure(Option<String>);
 
 impl CopyTurn {
     /// Whether `turn` completed.
@@ -248,14 +249,18 @@ impl SessionUsageFiling {
 }
 
 impl CopyTurnFailure {
-    /// The words of Codex's `error` for the turn with any credential they quote masked, else the
-    /// copy's own.
+    /// The failure of a turn Codex ended with `error`, holding that error's words.
     pub(crate) fn of(error: Option<&Value>) -> Self {
         let words = error
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .filter(|words| !words.trim().is_empty());
-        Self(words.map_or_else(|| NO_ANSWER_DETAIL.to_owned(), scrub_credentials))
+        Self(words.map(scrub_credentials))
+    }
+
+    /// Codex's own words for the failure, `None` where it gave none.
+    pub(crate) fn provider_words(&self) -> Option<String> {
+        self.0.clone()
     }
 }
 

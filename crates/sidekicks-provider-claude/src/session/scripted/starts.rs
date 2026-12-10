@@ -416,14 +416,6 @@ impl ClaudeProcessStarts for ScriptedStarts {
         .boxed()
     }
 
-    fn probe_sign_in(
-        &self,
-        _environment: Vec<(String, String)>,
-        _provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<String, ClaudeLaunchError>> {
-        async { Err(spawn_failure("no sign-in scripted")) }.boxed()
-    }
-
     fn read_session_listing(
         &self,
         _environment: Vec<(String, String)>,

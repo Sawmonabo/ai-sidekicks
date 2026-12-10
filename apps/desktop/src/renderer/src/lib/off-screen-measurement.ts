@@ -7,9 +7,9 @@
 // stay inside a slice.
 
 import type { Unsubscribe } from "#shared/preload-api.js";
-import { observeElementResize } from "#renderer/lib/element-resize.js";
-import { queueTaskIn } from "#renderer/lib/queued-task.js";
-import { SLICE_MS } from "#renderer/lib/work-slices.js";
+import { observeElementResize } from "./element-resize.js";
+import { queueTaskIn } from "./queued-task.js";
+import { SLICE_MS } from "./work-slices.js";
 
 /** One item of a window, by its index. */
 export interface OffScreenItem<Item> {

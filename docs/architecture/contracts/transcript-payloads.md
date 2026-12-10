@@ -4,7 +4,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 
 ## Plan-010 — Transcript And Reasoning
 
-Every paged transcript reply is bounded by the frame it becomes (Plan-010 Phase 1). A JSON-RPC reply leaves the daemon as one message of the frame codec, its JSON capped at `MAX_MESSAGE_BYTES`, and a message over the cap is not a failed request: the framer refuses to emit it and the **connection closes** ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)). A row-count ceiling does not bound that — a `TranscriptEventRow` carries free-form fields at `EVENT_FIELD_MAX_LEN`, and JSON encoding expands a control character to a six-byte escape, so 256 contract-valid rows exceed the cap several times over before `payload`, which this contract does not bound at all. So each of the paged members — `TranscriptReadResponse.entries`, `TranscriptChildRunExpandResponse.entries`, and `TranscriptReasoningReadResponse.reasoningEntries` — carries a byte budget (`PAGE_MAX_BYTES` in `crates/sidekicks-contracts/src/jsonrpc/page.rs`, the budget every paged reply shares — one reply's size less room for the envelope, the echoed id and a continuation cursor — declared apart from `MAX_MESSAGE_BYTES` ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)) and under it, because it bounds what one reply costs the desktop to decode and draw and one message's time on the relay, so a page never grows with the transport; its figure is set from its first measurement against those two costs). `TranscriptReadResponse.runs` rides in the same frame as its `entries`, so the rows are held to the budget left beside the facts the reply carries, and the daemon counts a page against the budget left beside the facts of every run its stretch names, which the kept rows' facts never exceed. A producer stops at whichever of the row limit and the byte budget trips first, and all these replies discriminate on `hasMore` so a caller can always continue. **The row limit that binds is the CALLER'S** (Plan-010 Phase 1): `TranscriptReadRequest.limit` is optional and a response schema never sees the request, so `entries` is schema-bounded only at the global `TRANSCRIPT_READ_LIMIT_MAX` and a read for ten rows answering with two hundred and fifty-six parses — a client sizing a viewport, a budget, or a render pass from the window it asked for is handed a larger one with nothing on the reply saying the request was not honored. The effective ceiling is therefore resolved per request — the caller's `limit` where it supplied one, the same global constant where it did not, which stays the default and the schema bound — and enforced at the daemon binder beside the request-scope checks, the only layer holding both numbers. `TranscriptChildRunExpandRequest` declares no `limit`, so its ceiling is that constant, stated on the same binder so one rule covers both paged reads. **The budget bounds aggregation and never bounds a page below one entry** (Plan-010 Phase 1): a continuing arm requires at least one entry — a page promising more and delivering none re-offers the same cursor forever while reading like progress — so where the first candidate alone exceeds the budget the producer pages that single entry and the reply is refused **for its size** at the response boundary, naming the member and its measured bytes on an error frame the substrate can deliver, rather than the page-fill helper returning a bare zero whose only representable answer is the empty continuing page the schema refuses. A **terminal** arm carries no such floor: an empty final page is the honest answer to a continuation whose cursor already sat at the end and to a filtered read that matched nothing. A `session.event.subscribe` frame is cut by the same budget, each change charged with its event and its piece's body, never below one change, and the stream reads the next frame at once; an event that blows a frame by itself is an oversized event payload, and bounding it is an event-envelope and framer decision rather than one a Plan-010 page budget may make on their behalf.
+Every paged transcript reply is bounded by the frame it becomes (Plan-010 Phase 1). A JSON-RPC reply leaves the daemon as one message of the frame codec, its JSON capped at `MAX_MESSAGE_BYTES`, and a reply over the cap is never sent: its call is answered `-32603` under its id, the connection staying open, and a subscription value over it ends that subscription with a `refused` `$/subscription/end` ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)). A row-count ceiling does not bound that — a `TranscriptEventRow` carries free-form fields at `EVENT_FIELD_MAX_LEN`, and JSON encoding expands a control character to a six-byte escape, so 256 contract-valid rows exceed the cap several times over before `payload`, which this contract does not bound at all. So each of the paged members — `TranscriptReadResponse.entries`, `TranscriptChildRunExpandResponse.entries`, and `TranscriptReasoningReadResponse.reasoningEntries` — carries a byte budget (`PAGE_MAX_BYTES` in `crates/sidekicks-contracts/src/jsonrpc/page.rs`, the budget every paged reply shares — one reply's size less room for the envelope, the echoed id and a continuation cursor — declared apart from `MAX_MESSAGE_BYTES` ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)) and under it, because it bounds what one reply costs the desktop to decode and draw and one message's time on the relay, so a page never grows with the transport; its figure is set from its first measurement against those two costs). `TranscriptReadResponse.runs` rides in the same frame as its `entries`, so the rows are held to the budget left beside the facts the reply carries, and the daemon counts a page against the budget left beside the facts of every run its stretch names, which the kept rows' facts never exceed. A producer stops at whichever of the row limit and the byte budget trips first, and all these replies discriminate on `hasMore` so a caller can always continue. **The row limit that binds is the CALLER'S** (Plan-010 Phase 1): `TranscriptReadRequest.limit` is optional and a response schema never sees the request, so `entries` is schema-bounded only at the global `TRANSCRIPT_READ_LIMIT_MAX` and a read for ten rows answering with two hundred and fifty-six parses — a client sizing a viewport, a budget, or a render pass from the window it asked for is handed a larger one with nothing on the reply saying the request was not honored. The effective ceiling is therefore resolved per request — the caller's `limit` where it supplied one, the same global constant where it did not, which stays the default and the schema bound — and enforced at the daemon binder beside the request-scope checks, the only layer holding both numbers. `TranscriptChildRunExpandRequest` declares no `limit`, so its ceiling is that constant, stated on the same binder so one rule covers both paged reads. **The budget bounds aggregation and never bounds a page below one entry** (Plan-010 Phase 1): a continuing arm requires at least one entry — a page promising more and delivering none re-offers the same cursor forever while reading like progress — so where the first candidate alone exceeds the budget the producer pages that single entry and the reply is refused **for its size** at the response boundary, naming the member and its measured bytes on an error frame the substrate can deliver, rather than the page-fill helper returning a bare zero whose only representable answer is the empty continuing page the schema refuses. A **terminal** arm carries no such floor: an empty final page is the honest answer to a continuation whose cursor already sat at the end and to a filtered read that matched nothing. A `session.event.subscribe` frame is cut by the same budget, each change charged with its event and its piece's body, never below one change, and the stream reads the next frame at once; an event that blows a frame by itself is an oversized event payload, and bounding it is an event-envelope and framer decision rather than one a Plan-010 page budget may make on their behalf.
 
 ```ts
 // `transcript.read`. A cursor is a position in the log, and the cursor an event carries is the
@@ -73,8 +73,9 @@ type TranscriptReadResponse =
 // billed to, the state it last entered and whether a rewind came after that state, folded over the
 // run's own events through foldedThroughSequence. The daemon folds the whole log, and a client
 // folds what its stream delivers onto what it was served, so a run whose naming row lies outside
-// the window still reads whole. A run's own events are those whose payload names it as runId; an
-// intervention's targetRunId and a person's message steering it are not.
+// the window still reads whole. A run's own events are those whose payload names it as runId, or
+// as the runId of an ask's holder; an intervention's targetRunId and a person's message steering
+// it are not.
 interface TranscriptRunFacts {
   runId: RunId;
   // who the run's first event naming anyone names, wire-verbatim, at EVENT_FIELD_MAX_LEN
@@ -144,16 +145,21 @@ interface TranscriptOmittedPatch {
 // category: "runLifecycle" (Plan-010 Phase 1): all-or-none attribution is enforced by arm
 // SELECTION, so a row whose kind was stamped wrong never reaches the run arm and its missing triple
 // is never checked — it would arrive as a legitimately attribution-free general row. Every Spec-005
-// §Run Lifecycle type is run-scoped (the state transitions share a payload shape carrying a
-// required runId; the non-state rows each re-list it), so the refusal costs no correct projection.
+// §Run Lifecycle type but one is run-scoped (the state transitions share a payload shape carrying a
+// required runId; the non-state rows each re-list it), so the refusal costs no correct projection;
+// the one, `agent.children.stopped`, the stop of every agent the session dispatched, names no run,
+// and the general arm takes it with category runLifecycle.
 // The refusal is THREE-LEGGED, not category alone (Plan-010 Phase 1): category is decisive only for
-// runLifecycle, so the arm also refuses a canonical type in the census of Spec-005 types whose
+// runLifecycle, that one type aside, so the arm also refuses a canonical type in the census of Spec-005 types whose
 // registered payload names a run unconditionally, and — for the types whose run identity is
 // registered OPTIONAL (every artifactPublication and agentOutput type, the agentOutput run
 // being absent on a voice call's spoken answer, the usageTelemetry and approvalFlow types not
-// listed by name below, approval.rule.revoked among them, the agent.queueItem types,
+// listed by name below, approval.rule.revoked among them and the asks, answers and cancels
+// (`approval.requested`, `.approved`, `.rejected`, `.canceled`), since a workflow wait's ask names
+// no run, the agent.queueItem types,
 // user.message.sent and question.asked), which no type-level test can decide — a payload naming a
-// run under either registered spelling, runId or the intervention family's targetRunId. The census
+// run at any registered path: runId, an ask holder's runId, or the intervention family's
+// targetRunId. The census
 // takes the runLifecycle, toolActivity and interactiveRequest members from Plan-004's per-category
 // arrays rather than transcribing them, so a type added to those categories joins it without an
 // edit here; the usageTelemetry and approvalFlow types whose payload requires a run are listed by
@@ -199,12 +205,16 @@ type RunScopedTranscriptEntry = TranscriptEventRowBase & {
   unseen?: { fromSequence: number };
   // Where a projection echoes canonical keys into payload, they must AGREE with the outer triple
   // (Plan-010 Phase 1 — I-010-3's no-second-source rule reaching the payload): payload run identity
-  // under either spelling (runId, targetRunId) must equal this row's runId, and payload sourceEpoch
+  // at any registered path (runId, holder.runId, targetRunId) must equal this row's runId, and payload sourceEpoch
   // / sourcePosition must equal this row's epoch / position. Echoing stays OPTIONAL and absence
   // passes; only disagreement is refused, because consumers filter and mark superseded on the outer
   // triple while the row's detail and provenance read the payload, so a row stating two
   // attributions is filed under one turn and sourced from another. The run-identity half binds
-  // every arm carrying an outer runId.
+  // every arm carrying an outer runId, with one exception: a user.message.sent row's payload runId
+  // names the run the message was sent toward and is not held to the row's runId. A message moved
+  // while it waited (user.message.moved) is filed under the run that took it, which is its row's
+  // runId, while its payload keeps the run it was sent toward. So a reader takes a row's run from
+  // the row's runId (or the stream's runStamp.runId), never from the payload.
 };
 
 type TranscriptRollbackBoundary = Omit<TranscriptEventRowBase, "category" | "type" | "payload"> & {
@@ -250,7 +260,7 @@ type TranscriptEventRow = TranscriptRollbackBoundary | RunScopedTranscriptEntry 
 type TranscriptReadRow = TranscriptEventRow & { content: TranscriptRowContent };
 
 // The run stamp a session.event.subscribe change carries for an event of a run (Plan-010 T2.4): the
-// same position, epoch, superseded marker and unseen marker the event's transcript.read row
+// same run, position, epoch, superseded marker and unseen marker the event's transcript.read row
 // carries, because the daemon computes both from one projection fold. A client marks the rows it
 // already holds when a agent.run.rolledBack boundary arrives: a held row of that run at the
 // rollback's epoch or an earlier one is superseded above the lowest cut of every rollback of the
@@ -258,6 +268,9 @@ type TranscriptReadRow = TranscriptEventRow & { content: TranscriptRowContent };
 // `crates/sidekicks-contracts/js/src/transcript/turn-attribution.ts`, hand-written TypeScript held to the
 // daemon's Rust fold by one shared case table).
 type TranscriptRunStamp = {
+  // The run the row belongs to: the one its payload names, or for a message that moved while it
+  // waited (user.message.moved), the run that took it, stamped at that run's standing at the move.
+  runId: RunId;
   position: number;
   epoch: number;
   superseded?: { targetPosition: number };
@@ -655,6 +668,9 @@ interface QuestionCanceledPayload {
   // from its end state, never from which report arrived first: every `interrupted` end (the
   // person's, an undo, a spend limit) is `interrupted`.
   reason: "interrupted" | "withdrawn" | "runEnded" | "declined" | "canceled";
+  // The device that closed a tool server's form; absent where the turn, the provider or the run's
+  // end canceled it.
+  deviceId?: DeviceId;
 }
 
 // question.wait.settled — the write that ended a workflow form or reply wait settled the question

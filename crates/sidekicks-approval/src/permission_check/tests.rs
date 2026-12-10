@@ -10,7 +10,6 @@ use sidekicks_contracts::approval::{
     ApprovalCategory, ApprovalDecision, ApprovalRequestId, ApprovalResolveRequest,
     RememberedRuleSense, RememberedScopeKind,
 };
-use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -112,6 +111,7 @@ impl CheckFixture {
             action,
             rule_scopes: vec![RememberedScopeKind::Session, RememberedScopeKind::Project],
             is_provider_flagged: false,
+            is_asked_by_rule: false,
             tool_call_id: None,
             prompt: None,
             correction_of: None,
@@ -173,7 +173,7 @@ impl CheckFixture {
             rule: ProviderAskRule {
                 kind: RememberedScopeKind::Session,
                 sense,
-                action: ToolCallActionKind::from(&action),
+                action: action.rule_kind(),
                 subject: subject.to_owned(),
             },
             project_folders: Vec::new(),
@@ -341,6 +341,7 @@ async fn a_provider_ask_is_answered_by_the_first_step_that_settles_it(
         AskCase::BlockedHost => {
             let host = ProviderAskAction::Network {
                 host: "example.com".to_owned(),
+                url: None,
             };
             fixture
                 .remember(

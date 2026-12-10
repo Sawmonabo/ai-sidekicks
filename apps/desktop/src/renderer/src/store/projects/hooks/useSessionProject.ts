@@ -4,11 +4,8 @@
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 
-import {
-  listedSessionOf,
-  type SessionDirectoryFeed,
-} from "#renderer/store/session/directory/state.js";
-import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
+import { listedSessionOf, type SessionDirectoryFeed } from "../../session/directory/state.js";
+import { useSessionDirectory } from "../../session/directory/useSessionDirectory.js";
 import type { ProjectListFeed } from "../list.js";
 import { useProjectList } from "./useProjectList.js";
 

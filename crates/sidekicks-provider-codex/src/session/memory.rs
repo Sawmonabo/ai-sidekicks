@@ -121,7 +121,8 @@ fn read_uses_memories(
 
 // The value of `key` the switch `auto_memory` sends in each conversation's own `config`.
 fn sent_memory_key(auto_memory: Option<bool>, key: &str) -> Option<bool> {
-    compose_codex_memory_config(auto_memory)
+    // The legacy name never decides the keys read here, so it is left out.
+    compose_codex_memory_config(auto_memory, false)
         .get(key)
         .and_then(Value::as_bool)
 }

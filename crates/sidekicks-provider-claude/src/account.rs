@@ -12,7 +12,6 @@ use sidekicks_contracts::provider::account::record::{ProviderAccountId, Provider
 use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::driver::contract::account::{
@@ -27,15 +26,12 @@ use sidekicks_provider::driver::{
     DriverServices, HelperModeServices, ProviderAccountFolders, helper_mode_services_over,
 };
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
-use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use crate::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::spawn::environment::{
-    ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
-    compose_claude_process_environment,
+    ClaudeAccountFolders, ClaudeEnvironmentSources, ClaudeProcessHome,
 };
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::installed_build::resolve_claude_build;
@@ -63,8 +59,8 @@ struct ClaudeAccountProcessSources(HelperModeServices);
 /// process on an account's home starts from, and the driver's launcher, which every Claude Code
 /// process the driver keeps starts through; the person's own setup, handed to each home at the
 /// daemon's start; the driver's models each account's limits read names, which its sessions'
-/// events read their windows by; and what a switch moves: the driver's sessions, their bindings,
-/// the stored bindings it reads and the accounts they read.
+/// events read their windows by; and what a switch moves: the driver's sessions and their
+/// bindings, and the ports a resupplied token's relaunch reports to.
 pub(crate) struct ClaudeAccountLegs {
     sources: ClaudeAccountProcessSources,
     launcher: Arc<ClaudeProcessLauncher>,
@@ -72,7 +68,6 @@ pub(crate) struct ClaudeAccountLegs {
     usage_probe_models: Arc<ClaudeUsageProbeModels>,
     sessions: OnceLock<Weak<ClaudeSessionEstablishment>>,
     bindings: Arc<dyn RuntimeBindingWriter>,
-    pool: Arc<DatabaseReadPool>,
     ports: Arc<DriverPorts>,
 }
 
@@ -94,7 +89,6 @@ impl ClaudeAccountLegs {
             usage_probe_models,
             sessions: OnceLock::new(),
             bindings: Arc::clone(&services.runtime_bindings),
-            pool: Arc::clone(&services.pool),
             ports: Arc::clone(&services.ports),
         }
     }
@@ -236,14 +230,6 @@ impl ProviderSwitchLegs for ClaudeAccountLegs {
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
         switch::move_claude_sessions(self, from, to, sessions, accepted).boxed()
     }
-
-    fn keep_conversation_homes(
-        &self,
-        folders: ProviderAccountFolders,
-        sessions: Vec<SessionToMove>,
-    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>> {
-        switch::keep_claude_conversation_homes(self, folders, sessions).boxed()
-    }
 }
 
 impl ClaudeAccountProcessSources {
@@ -254,7 +240,9 @@ impl ClaudeAccountProcessSources {
         home: ClaudeProcessHome<'_>,
         deny_env_vars: &[&str],
     ) -> Result<ResolvedProviderExecutable, DriverError> {
-        let environment = self.compose_environment_on(home, deny_env_vars)?;
+        let environment = self
+            .environment_sources()
+            .compose_on(home, &[], &[], deny_env_vars)?;
         resolve_claude_build(&self.0.command_search, &self.0.home_folder, environment).await
     }
 
@@ -276,29 +264,14 @@ impl ClaudeAccountProcessSources {
         .await
     }
 
-    // The environment a process on `home` starts with over the base environment, with no
-    // environment row, `deny_env_vars` removed. Fails as it cannot be composed.
-    fn compose_environment_on(
-        &self,
-        home: ClaudeProcessHome<'_>,
-        deny_env_vars: &[&str],
-    ) -> Result<Vec<(String, String)>, DriverError> {
-        compose_claude_process_environment(
-            ClaudeProcessEnvironmentRequest {
-                session: SessionEnvironment {
-                    base: &self.0.base_environment,
-                    every_project_rows: &[],
-                    project_rows: &[],
-                    reserved_names: &self.0.reserved_names,
-                    rules: PathRules::NATIVE,
-                },
-                deny_env_vars,
-                home,
-                provider_scratch_folder: &self.0.provider_scratch_folder,
-            },
-            &[],
-        )
-        .map_err(|error| DriverError::Internal(Box::new(error)))
+    // What a process on an account's home has its environment composed over, with no
+    // environment row.
+    fn environment_sources(&self) -> ClaudeEnvironmentSources<'_> {
+        ClaudeEnvironmentSources {
+            base_environment: &self.0.base_environment,
+            reserved_names: &self.0.reserved_names,
+            provider_scratch_folder: &self.0.provider_scratch_folder,
+        }
     }
 }
 

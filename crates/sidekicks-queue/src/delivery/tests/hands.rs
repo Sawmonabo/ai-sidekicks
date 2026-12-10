@@ -1,6 +1,7 @@
 //! Hands: each takes its place on the chain before its call returns, none sends again a message
-//! settled after its read, a tool boundary never makes the provider's reader wait, and an
-//! interrupt's hold stops every hand queued behind it and waits out one in flight.
+//! settled after its read, a tool boundary never makes the provider's reader wait, an interrupt's
+//! hold stops every hand queued behind it and waits out one in flight, a message sent while the
+//! run waits on the person goes as its next turn, and a review goes behind the running turn.
 
 use std::pin::pin;
 use std::sync::atomic::Ordering;
@@ -11,15 +12,20 @@ use futures::FutureExt as _;
 use rstest::rstest;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::MockProviderDriver;
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::ports::{
     MessageGivenBackListener as _, MessageRefusedListener as _, MessageTakenListener as _,
 };
-use sidekicks_provider::driver::run_control::RunToolBoundary;
+use sidekicks_provider::driver::run_control::{InterruptPendingChoice, RunToolBoundary, SteerRank};
+use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_session::driver_resolution::read_run_driver;
-use sidekicks_session::queue_store::RecordedQueueItemState;
+use sidekicks_session::interventions::interrupt_queue::InterruptChoice;
+use sidekicks_session::queue_store::test_items::{self, words};
+use sidekicks_session::queue_store::{QueueItemBody, RecordedQueueItemState};
+use sidekicks_session::run::engine::test_fixture::insert_run;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -29,6 +35,20 @@ use super::{
     set_run_state, settle, steered_item, stored_item,
 };
 use crate::delivery::{DeliveryError, InterruptHoldRelease};
+
+/// An interrupt's choice that leaves the waiting messages waiting.
+const KEEP_WAITING: InterruptChoice = InterruptChoice {
+    pending: InterruptPendingChoice::KeepWaiting,
+    deliver_first: None,
+};
+
+/// The person's choice an interrupt holds the run with.
+#[derive(Clone, Copy, Debug)]
+enum HeldChoice {
+    NextTurn,
+    NextTurnWithAMessageFirst,
+    ReturnToDraft,
+}
 
 /// What the provider reports of a message it was handed, through the queue's listener ports.
 #[derive(Clone, Copy, Debug)]
@@ -170,7 +190,7 @@ async fn a_hand_takes_its_place_on_the_chain_before_its_call_returns() {
     release_chain(release, holder).await;
     let steered_before_the_gate = timeout(WAIT, gate).await.expect("the gate gets its turn");
 
-    assert_eq!(steered_before_the_gate, [(item.id, false)]);
+    assert_eq!(steered_before_the_gate, [(item.id, SteerRank::NextStep)]);
 }
 
 // A provider's event reader asking for a tool boundary's hand is answered while the session lock
@@ -218,9 +238,12 @@ async fn a_second_interrupt_failing_keeps_the_first_ones_hold() {
         for intervention_id in [first, second] {
             timeout(
                 WAIT,
-                fixture
-                    .delivery
-                    .hold_for_interrupt(&hold, fixture.run_id, intervention_id),
+                fixture.delivery.hold_for_interrupt(
+                    &hold,
+                    fixture.run_id,
+                    intervention_id,
+                    KEEP_WAITING,
+                ),
             )
             .await
             .expect("no hand is inside its driver call");
@@ -274,7 +297,8 @@ async fn an_interrupt_hold_waits_out_a_hand_inside_its_driver_call(
     let mut holding = pin!(fixture.delivery.hold_for_interrupt(
         &hold,
         fixture.run_id,
-        intervention_id()
+        intervention_id(),
+        KEEP_WAITING
     ));
     let early = timeout(Duration::from_millis(100), &mut holding).await;
     release_steer
@@ -343,11 +367,144 @@ async fn a_message_settled_after_the_hands_read_is_not_handed_again() {
     hand(&fixture).await;
     settle(&fixture).await;
 
-    assert_eq!(steers_of(&steers), [(item_id, false)]);
+    assert_eq!(steers_of(&steers), [(item_id, SteerRank::NextStep)]);
 }
 
-/// Answers every steer as sent and records each one's message and whether it went priority.
-fn record_steers(driver: &mut MockProviderDriver) -> Arc<Mutex<Vec<(QueueItemId, bool)>>> {
+// A message sent while the run waits on the person goes as its next turn: on a provider that
+// takes such a message during the turn it is handed at once, marked for after the turn, the
+// messages queued ahead of it and a review of the working tree behind it with it, in the queue's
+// order, and one behind a compaction waits, since the compaction runs first; the provider's
+// process keeps it past the run's end, so that end queues no run for it, and the turn the provider
+// starts with it takes it. On a provider that takes it only at the turn's end it waits. Killed by
+// holding it on the first provider, where a job that came due would take the next turn, by handing
+// it or the review into the running turn, by handing a message ahead of the compaction it waits
+// behind, by letting it go at the run's end, or by refusing it to the run of the provider's own
+// turn.
+#[rstest]
+#[case::during_the_turn(NextTurnHandMoment::DuringTurn)]
+#[case::at_the_turns_end(NextTurnHandMoment::AtTurnEnd)]
+#[tokio::test]
+async fn a_message_sent_while_the_run_waits_on_the_person_goes_as_its_next_turn(
+    #[case] moment: NextTurnHandMoment,
+) {
+    let is_handed_during_the_turn = matches!(moment, NextTurnHandMoment::DuringTurn);
+    let mut driver = driver_handing(MessageHanding {
+        hands_next_turn_at: moment,
+        kept_by_process: is_handed_during_the_turn,
+        ..HANDS_AT_ONCE
+    });
+    let steers = record_steers(&mut driver);
+    let fixture = fixture(driver).await;
+    set_run_state(&fixture, RunState::WaitingForInput);
+    let earlier = insert_item(&fixture).await;
+    let sent = insert_item(&fixture).await;
+    let review = insert_body(&fixture, review_of(SessionReviewTarget::WorkingTree)).await;
+    let writer = &fixture.log.writer;
+    let (session_id, run_id) = (fixture.session_id, fixture.run_id);
+    test_items::insert_item(writer, session_id, run_id, QueueItemBody::Compaction {}).await;
+    let behind = test_items::insert_item(
+        writer,
+        session_id,
+        run_id,
+        QueueItemBody::Message(words("After the compaction")),
+    )
+    .await;
+
+    let hold = fixture.session_lock.hold_session(session_id).await;
+    fixture
+        .delivery
+        .accept_send(&hold, &sent, run_id)
+        .await
+        .expect("the send is taken");
+    drop(hold);
+    settle(&fixture).await;
+
+    let expected = match moment {
+        NextTurnHandMoment::DuringTurn => vec![
+            (earlier.id, SteerRank::AfterTurn),
+            (sent.id, SteerRank::AfterTurn),
+            (review, SteerRank::AfterTurn),
+        ],
+        NextTurnHandMoment::AtTurnEnd => Vec::new(),
+    };
+    assert_eq!(steers_of(&steers), expected);
+    assert!(!fixture.delivery.is_handed(&behind));
+    if !is_handed_during_the_turn {
+        return;
+    }
+    set_run_state(&fixture, RunState::Completed);
+    fixture.delivery.end_run(session_id, run_id);
+    assert!(fixture.delivery.is_handed(&sent.id));
+    let turn_run_id = new_run_id();
+    insert_run(&fixture.database, session_id, turn_run_id, "running");
+    fixture
+        .delivery
+        .message_taken(session_id, sent.id.text().as_str(), turn_run_id);
+    settle(&fixture).await;
+    assert_eq!(
+        stored_item(&fixture, sent.id).state,
+        RecordedQueueItemState::Admitted
+    );
+}
+
+// While an interrupt holds a running run, a message is handed for its next turn on a provider that
+// takes one during the turn only where the person sends the waiting messages on as the next turn
+// with none put first: the provider then runs what it holds right after the stopped turn, while
+// any other choice has it drop what it holds. Killed by handing under every hold, or under none.
+#[rstest]
+#[case::next_turn(HeldChoice::NextTurn)]
+#[case::next_turn_with_a_message_first(HeldChoice::NextTurnWithAMessageFirst)]
+#[case::return_to_draft(HeldChoice::ReturnToDraft)]
+#[tokio::test]
+async fn an_interrupt_hold_hands_for_the_next_turn_only_under_a_plain_next_turn_choice(
+    #[case] held: HeldChoice,
+) {
+    let mut driver = driver_handing(MessageHanding {
+        hands_next_turn_at: NextTurnHandMoment::DuringTurn,
+        kept_by_process: true,
+        ..HANDS_AT_TOOL_BOUNDARY
+    });
+    let steers = record_steers(&mut driver);
+    let fixture = fixture(driver).await;
+    let item = insert_item(&fixture).await;
+    let choice = match held {
+        HeldChoice::NextTurn => InterruptChoice {
+            pending: InterruptPendingChoice::NextTurn,
+            deliver_first: None,
+        },
+        HeldChoice::NextTurnWithAMessageFirst => InterruptChoice {
+            pending: InterruptPendingChoice::NextTurn,
+            deliver_first: Some(item.id),
+        },
+        HeldChoice::ReturnToDraft => InterruptChoice {
+            pending: InterruptPendingChoice::ReturnToDraft,
+            deliver_first: None,
+        },
+    };
+    {
+        let hold = fixture.session_lock.hold_session(fixture.session_id).await;
+        timeout(
+            WAIT,
+            fixture
+                .delivery
+                .hold_for_interrupt(&hold, fixture.run_id, intervention_id(), choice),
+        )
+        .await
+        .expect("no hand is inside its driver call");
+    }
+
+    hand(&fixture).await;
+    settle(&fixture).await;
+
+    let expected = match held {
+        HeldChoice::NextTurn => vec![(item.id, SteerRank::AfterTurn)],
+        HeldChoice::NextTurnWithAMessageFirst | HeldChoice::ReturnToDraft => Vec::new(),
+    };
+    assert_eq!(steers_of(&steers), expected);
+}
+
+/// Answers every steer as sent and records each one's message and where the provider reads it.
+fn record_steers(driver: &mut MockProviderDriver) -> Arc<Mutex<Vec<(QueueItemId, SteerRank)>>> {
     let steers = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&steers);
     driver.expect_apply_intervention().returning(move |params| {
@@ -360,7 +517,7 @@ fn record_steers(driver: &mut MockProviderDriver) -> Arc<Mutex<Vec<(QueueItemId,
     steers
 }
 
-fn steers_of(steers: &Mutex<Vec<(QueueItemId, bool)>>) -> Vec<(QueueItemId, bool)> {
+fn steers_of(steers: &Mutex<Vec<(QueueItemId, SteerRank)>>) -> Vec<(QueueItemId, SteerRank)> {
     steers.lock().expect("the steers are readable").clone()
 }
 
@@ -394,4 +551,56 @@ pub(super) fn driver_holding_first_steer(
         .boxed()
     });
     (driver, steered, release_steer)
+}
+
+// A review of the working tree or the branch goes behind the running turn, for after it, on a
+// provider that keeps an item out of the turn for after it, in the queue's order: after the
+// messages handed into the turn, and never past a review of the staged set, which opens a run of
+// its own. Killed by handing a review into the turn, to a provider that keeps nothing for after
+// the turn, or past an item still waiting ahead of it.
+#[rstest]
+#[case::keeps_for_after_turn(NextTurnHandMoment::DuringTurn)]
+#[case::keeps_nothing(NextTurnHandMoment::AtTurnEnd)]
+#[tokio::test]
+async fn a_review_goes_behind_the_running_turn_in_the_queues_order(
+    #[case] hands_next_turn_at: NextTurnHandMoment,
+) {
+    let mut driver = driver_handing(MessageHanding {
+        hands_next_turn_at,
+        kept_by_process: true,
+        ..HANDS_AT_ONCE
+    });
+    let steers = record_steers(&mut driver);
+    let fixture = fixture(driver).await;
+    let message = insert_item(&fixture).await;
+    let review = insert_body(&fixture, review_of(SessionReviewTarget::WorkingTree)).await;
+    insert_body(&fixture, review_of(SessionReviewTarget::Staged)).await;
+    insert_body(&fixture, review_of(SessionReviewTarget::Branch)).await;
+
+    hand(&fixture).await;
+    settle(&fixture).await;
+
+    let expected = match hands_next_turn_at {
+        NextTurnHandMoment::DuringTurn => vec![
+            (message.id, SteerRank::NextStep),
+            (review, SteerRank::AfterTurn),
+        ],
+        NextTurnHandMoment::AtTurnEnd => vec![(message.id, SteerRank::NextStep)],
+    };
+    assert_eq!(steers_of(&steers), expected);
+}
+
+fn review_of(target: SessionReviewTarget) -> QueueItemBody {
+    QueueItemBody::Review { target }
+}
+
+/// Stores a lead item of `body` waiting for the fixture's run, after those stored before it.
+async fn insert_body(fixture: &super::Fixture, body: QueueItemBody) -> QueueItemId {
+    test_items::insert_item(
+        &fixture.log.writer,
+        fixture.session_id,
+        fixture.run_id,
+        body,
+    )
+    .await
 }

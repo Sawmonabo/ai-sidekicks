@@ -22,7 +22,8 @@ use crate::hooks::server::{
 use crate::run::routes::CodexRunBinding;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::inbound::CodexSessionInbound;
-use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, turn_completed};
+use crate::session::test_fixture::messages::turn_completed;
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 /// A helper's own conversation, which is its id.
 const HELPER_THREAD: &str = "helper-thread";

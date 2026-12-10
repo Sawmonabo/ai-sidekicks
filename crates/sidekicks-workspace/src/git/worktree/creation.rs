@@ -4,7 +4,10 @@
 //! the daemon's start, the settling of the trees a stop cut off before they were ready.
 //!
 //! - Git decides a name: its branch-name rule, then `worktree add -b` against the branches that
-//!   exist. A refusal of the name carries the line refusing it and writes nothing.
+//!   exist. A refusal of the name carries the line refusing it. The tree's `creating` row and
+//!   `worktree.created` are written before git first runs, and the row is moved to each next name
+//!   before git tries it, so a stop never leaves a tree no row names; a refusal before that first
+//!   write writes nothing, and one after it marks the row `failed`.
 //! - The main checkout is never changed: in it git runs only reads, `worktree add -b` and, to undo
 //!   a tree this call made, `worktree remove` and `branch -D`; a failed tree's own record is the
 //!   one record removed from the repository's git folder. A rebuild of a deleted tree runs
@@ -21,13 +24,11 @@ use std::sync::{Arc, LazyLock};
 use futures::future::BoxFuture;
 use notify::{RecommendedWatcher, Watcher};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{LifecycleActor, RepoMountId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_contracts::worktree::lifecycle::{
@@ -37,14 +38,15 @@ use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
-use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventEmitError, SessionEventLinkage,
 };
 
+use self::creating_row::CreatingRow;
 use self::free_name::NameWalk;
-use self::undo::undo_unrecorded_tree;
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitCall, GitRunner, in_folder};
 use crate::git::worktree::carry::{
@@ -58,8 +60,8 @@ use crate::git::worktree::naming::{
 };
 use crate::git::worktree::reads::{read_current_branch, read_linked_tree_record};
 use crate::git::worktree::rows::{
-    AttachedMountRow, MARK_READY_SQL, NewWorktreeRow, WorktreeRowChange, WorktreeRowRefusal,
-    insert_worktree_statement, transition_statement,
+    AttachedMountRow, MARK_READY_SQL, WorktreeRowChange, WorktreeRowRefusal,
+    stamp_git_worktree_id_statement, transition_statement,
 };
 use crate::git::worktree::service::{WorktreeService, WorktreeServiceError};
 use crate::git::worktree::setup::{MadeWorktree, WorktreeSetupError, WorktreeSetupRunner};
@@ -67,6 +69,7 @@ use crate::git::worktree::status::NewWorktreeSuggestionSource;
 use crate::git::worktree::tree_records::read_tree_git_id;
 use crate::trust_envelope::is_contained_within;
 
+mod creating_row;
 mod free_name;
 pub mod interrupted;
 pub mod rebuild;
@@ -74,8 +77,8 @@ pub mod rebuild;
 pub mod test_sources;
 mod undo;
 
-// `creating -> failed`, for a recorded tree that could not reach `ready`. It appends no event: the
-// caller's failed preparation records the failure on the workspace.
+// `creating -> failed`, for a creation whose row was written that could not reach `ready`. It
+// appends no event: the caller's failed preparation records the failure on the workspace.
 static MARK_FAILED_SQL: LazyLock<String> = LazyLock::new(|| {
     let failed = <&'static str>::from(WorktreeState::Failed);
     let creating = <&'static str>::from(WorktreeState::Creating);
@@ -143,6 +146,9 @@ pub enum NameCollision {
 /// What [`WorktreeCreator::create`] makes.
 #[derive(Clone, Debug)]
 pub struct CreateWorktreeInput {
+    /// The tree's id, minted by the caller before git runs, so a workspace can name the tree it is
+    /// making before it exists.
+    pub worktree_id: WorktreeId,
     /// The mount to check out from; it must be attached.
     pub repo_mount_id: RepoMountId,
     /// The session making the tree, recorded on its row and in its folder's short id.
@@ -238,6 +244,9 @@ pub enum WorktreeCreationError {
     /// The row and `worktree.created` were not written.
     #[error("the new worktree's record was not written")]
     Record(#[source] SessionEventEmitError),
+    /// The row's move to the next name, its git id or its `failed` mark was not written.
+    #[error("the new worktree's row was not written")]
+    RowWrite(#[source] WriteError),
     /// The row left `creating` before its move to `ready` committed.
     #[error(transparent)]
     RowMoved(#[from] WorktreeRowRefusal),
@@ -275,11 +284,13 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
     }
 
     /// Makes a worktree: resolves the base, names the branch and folder through the name plan,
-    /// lets git judge the name and make the tree, carries uncommitted work when asked, records the
-    /// row with `worktree.created` and `ready` with `worktree.bound`, and runs the setup card,
-    /// answering once it ends, a failed step included. A refusal of the name writes nothing; a
-    /// failure after the row exists marks it `failed` and stands on the card. Fails as
-    /// [`WorktreeCreationError`] says; a carry's stash is kept and answered, never dropped here.
+    /// records the row with `worktree.created` before git runs at a name, lets git judge the name
+    /// and make the tree, carries uncommitted work when asked, stamps git's id for the tree on the
+    /// row, records `ready` with `worktree.bound`, and runs the setup card, answering once it ends,
+    /// a failed step included. A refusal before the row is written writes nothing; any failure
+    /// after it marks the row `failed`, undoing what git made, and one after the tree is recorded
+    /// stands on the card. Fails as [`WorktreeCreationError`] says; a carry's stash is kept and
+    /// answered, never dropped here.
     pub async fn create(
         &self,
         input: CreateWorktreeInput,
@@ -305,16 +316,23 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 .await?;
         }
 
-        // Minted before git runs, so the card the tree's `worktree.created` names is already open.
-        let worktree_id =
-            WorktreeId::try_from(mint_uuid_v7()).expect("a minted UUID is a worktree id");
+        // Opened before git runs, so the card the tree's `worktree.created` names is already open.
+        let worktree_id = input.worktree_id;
         self.deps.setup.begin(worktree_id);
-        // A tree no row records was never named to anyone, so its card goes.
-        let tree = match self.make_tree(&input, &mount, &base_ref).await {
+        let mut row = CreatingRow::new(&self.deps.writer, &self.deps.events, &input, &base_ref);
+        // The walk undid what git left, so the row is marked `failed` and the card goes.
+        let tree = match self.make_tree(&input, &mount, &base_ref, &mut row).await {
             Ok(tree) => tree,
             Err(failure) => {
                 self.deps.setup.forget(&worktree_id);
-                return Err(failure);
+                let mark_failures: Vec<Box<dyn Error + Send + Sync>> = row
+                    .mark_failed()
+                    .await
+                    .err()
+                    .into_iter()
+                    .map(|mark_failure| Box::new(mark_failure) as Box<dyn Error + Send + Sync>)
+                    .collect();
+                return Err(with_undo_failures(failure, mark_failures));
             }
         };
         let carried = match &input.carry_uncommitted_from {
@@ -326,18 +344,21 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 {
                     Ok(carried) => carried,
                     Err(failure) => {
-                        let undo_failures =
-                            undo_unrecorded_tree(&self.deps.git, &mount, &tree.name, true).await;
+                        let undo_failures = self
+                            .record_create_failure(
+                                &mount,
+                                &tree.name.folder_path,
+                                &tree.name.branch_name,
+                                &worktree_id,
+                            )
+                            .await;
                         self.deps.setup.forget(&worktree_id);
                         return Err(with_undo_failures(failure, undo_failures));
                     }
                 }
             }
         };
-        if let Err(failure) = self
-            .record_created_row(&input, &mount, &tree, &base_ref, worktree_id)
-            .await
-        {
+        if let Err(failure) = self.stamp_git_id(&mount, &tree, &worktree_id).await {
             self.deps.setup.forget(&worktree_id);
             return Err(keep_stash_named(carried.as_ref(), failure));
         }
@@ -456,12 +477,14 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         Ok(())
     }
 
-    // The tree at the first free name of the plan the input asks for.
+    // The tree at the first free name of the plan the input asks for, `row` naming each name
+    // before git runs there.
     async fn make_tree(
         &self,
         input: &CreateWorktreeInput,
         mount: &AttachedMountRow,
         base_ref: &GitRefName,
+        row: &mut CreatingRow<'_>,
     ) -> Result<MadeTree, WorktreeCreationError> {
         let base = self
             .deps
@@ -475,7 +498,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             }
         };
         self.name_walk(mount)
-            .make_tree_at_first_free_name(&plan, input.on_collision, base_ref)
+            .make_tree_at_first_free_name(&plan, input.on_collision, base_ref, row)
             .await
     }
 
@@ -506,83 +529,45 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         .await?)
     }
 
-    // Writes the `creating` row, with git's id for the tree, and `worktree.created` in one write;
-    // undoes the tree on failure. A row the active-branch index refuses is the typed collision;
-    // any other refusal, a CHECK's among them, stays the write's failure.
-    async fn record_created_row(
+    // Stamps git's id for the made tree on its `creating` row; marks the row `failed` and undoes
+    // the tree on failure.
+    async fn stamp_git_id(
         &self,
-        input: &CreateWorktreeInput,
         mount: &AttachedMountRow,
         tree: &MadeTree,
-        base_ref: &GitRefName,
-        worktree_id: WorktreeId,
+        worktree_id: &WorktreeId,
     ) -> Result<(), WorktreeCreationError> {
-        let fs_root =
-            match FilesystemPath::new(tree.name.folder_path.to_string_lossy().into_owned()) {
-                Ok(fs_root) => fs_root,
-                Err(refusal) => {
-                    let undo_failures =
-                        undo_unrecorded_tree(&self.deps.git, mount, &tree.name, true).await;
-                    return Err(with_undo_failures(
-                        WorktreeCreationError::FolderText(refusal),
-                        undo_failures,
-                    ));
-                }
-            };
-        let git_worktree_id =
+        let stamped =
             match read_tree_git_id(&self.deps.git, mount.place.as_ref(), &tree.name.folder_path)
                 .await
             {
-                Ok(git_worktree_id) => git_worktree_id,
-                Err(failure) => {
-                    let undo_failures =
-                        undo_unrecorded_tree(&self.deps.git, mount, &tree.name, true).await;
-                    return Err(with_undo_failures(
-                        create_failed(WorktreeCreateFailureReason::GitInvocationFailed, failure),
-                        undo_failures,
-                    ));
-                }
+                Ok(git_worktree_id) => self
+                    .deps
+                    .writer
+                    .write(vec![stamp_git_worktree_id_statement(
+                        worktree_id,
+                        git_worktree_id.as_deref(),
+                    )])
+                    .await
+                    .map(drop)
+                    .map_err(WorktreeCreationError::RowWrite),
+                Err(failure) => Err(create_failed(
+                    WorktreeCreateFailureReason::GitInvocationFailed,
+                    failure,
+                )),
             };
-        let now = WireInstant::now();
-        let row = NewWorktreeRow {
-            id: worktree_id,
-            repo_mount_id: input.repo_mount_id,
-            created_by_session_id: input.session_id,
-            created_by_run_id: input.run_id,
-            branch_name: branch_ref_name(&tree.name),
-            base_ref: base_ref.clone(),
-            fs_root,
-            git_worktree_id,
-            now: now.clone(),
-        };
-        let recorded = self
-            .deps
-            .events
-            .emit_worktree_created(
-                event_input(input, worktree_id),
-                None,
-                SessionEventLinkage {
-                    occurred_at: Some(now),
-                    correlation_id: input.correlation_id.clone(),
-                    transactional_prelude: vec![insert_worktree_statement(&row)],
-                    ..SessionEventLinkage::default()
-                },
-            )
-            .await;
-        let Err(failure) = recorded else {
+        let Err(failure) = stamped else {
             return Ok(());
         };
-        let original = if is_active_branch_refusal(&failure) {
-            WorktreeRefusal::BranchCollision {
-                repo_mount_id: input.repo_mount_id,
-                branch_name: row.branch_name,
-            }
-            .into()
-        } else {
-            WorktreeCreationError::Record(failure)
-        };
-        let undo_failures = undo_unrecorded_tree(&self.deps.git, mount, &tree.name, true).await;
-        Err(with_undo_failures(original, undo_failures))
+        let undo_failures = self
+            .record_create_failure(
+                mount,
+                &tree.name.folder_path,
+                &tree.name.branch_name,
+                worktree_id,
+            )
+            .await;
+        Err(with_undo_failures(failure, undo_failures))
     }
 
     // Records `creating -> ready` with `worktree.bound`. A failure marks the row `failed` and
@@ -641,13 +626,12 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
     ) -> Vec<Box<dyn Error + Send + Sync>> {
         let mut failures: Vec<Box<dyn Error + Send + Sync>> = Vec::new();
         let place = mount.place.as_ref();
-        let mark = transition_statement(
-            MARK_FAILED_SQL.as_str(),
-            worktree_id,
-            &WireInstant::now(),
-            None,
-        );
-        if let Err(mark_failure) = self.deps.writer.write(vec![mark]).await {
+        if let Err(mark_failure) = self
+            .deps
+            .writer
+            .write(vec![mark_failed_statement(worktree_id)])
+            .await
+        {
             failures.push(mark_failure.into());
         }
         // Read while the folder exists: git names the record only from inside the tree.
@@ -744,6 +728,17 @@ fn with_undo_failures(
     )))
 }
 
+// `worktree_id`'s `creating -> failed`. No row count is required of it: the creation's failure is
+// the one to report.
+fn mark_failed_statement(worktree_id: &WorktreeId) -> WriteStatement {
+    transition_statement(
+        MARK_FAILED_SQL.as_str(),
+        worktree_id,
+        &WireInstant::now(),
+        None,
+    )
+}
+
 /// `worktree.createFailed` for `reason`, with nothing underneath.
 fn refused(reason: WorktreeCreateFailureReason) -> WorktreeCreationError {
     WorktreeRefusal::CreateFailed {
@@ -775,17 +770,6 @@ fn keep_stash_named(
         Some(carried) => kept_stash_failure(KeptStash::Commit(&carried.commit), failure).into(),
         None => failure,
     }
-}
-
-// Whether the record's write failed at its insert because the active-branch index refused it: a
-// live tree on the branch landed between the walk's read and the write.
-fn is_active_branch_refusal(failure: &SessionEventEmitError) -> bool {
-    let Some(write) = failure.write_error() else {
-        return false;
-    };
-    write.failed_statement().is_some_and(|(_index, error)| {
-        error.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
-    })
 }
 
 // The move to `ready`'s failure: the row-moved refusal when the writer refused it, else the

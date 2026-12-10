@@ -1,13 +1,11 @@
 //! A Codex session's context reading: the usable window, the last request's totals against it and
 //! the compaction stops. A usage report of the session's own conversation gives the window and
-//! the totals; before the first report, and again whenever the session's model or window changes,
-//! the reading carries no usage and its window comes from Codex's catalog. The top stop is where
+//! the totals; as the session opens, and again whenever its model, window or calibrated limit
+//! changes, a settings reading with no usage is published, its window from Codex's catalog, which
+//! the daemon's intake gives the usage it holds or kept on the same window. The top stop is where
 //! Codex compacts, the limit the calibration measured, else Codex's own default point; the bottom
 //! stop is the session's fixed start, its conversation's first request's input, plus a tenth of
-//! the window. The fixed start and the model and window the last reading was composed for are kept
-//! on the session's binding, so a resume reads them back: a resumed conversation on the same model
-//! and window publishes nothing until Codex reports its usage, and the reading the daemon kept
-//! stands meanwhile.
+//! the window. The fixed start is kept on the session's binding, so a resume reads it back.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -21,7 +19,6 @@ use sidekicks_contracts::session::inspector::{
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::number::Percent;
 use sidekicks_provider::driver::context_window::{BOTTOM_STOP_HEADROOM_PERCENT, share_percent};
-use sidekicks_provider::port::context_reading_publisher::ContextReadingPublisher;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::usage_delta_accountant::WindowTelemetry;
 use sidekicks_std::mutex_lock::lock;
@@ -37,13 +34,6 @@ use crate::session::state::CodexSessionRecord;
 /// The key of a binding's recovery data that keeps its conversation's fixed start, in tokens.
 const FIXED_START_TOKENS_KEY: &str = "contextFixedStartTokens";
 
-/// The key of a binding's recovery data that keeps the model the last reading was composed for.
-const READING_MODEL_KEY: &str = "contextReadingModel";
-
-/// The key of a binding's recovery data that keeps the window, in tokens, the last reading was
-/// composed for; absent for the model's default window.
-const READING_WINDOW_KEY: &str = "contextReadingWindow";
-
 /// What a context reading is composed from beyond its window and usage, in tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CodexContextStops {
@@ -54,11 +44,14 @@ struct CodexContextStops {
     fixed_start_tokens: Option<u64>,
 }
 
-/// The model and chosen window a reading is composed for.
+/// The model, chosen window and calibrated compaction limit a reading is composed for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CodexReadingSettings {
     model: String,
     requested_window: Option<u64>,
+    /// The limit the calibration measured for the session's build, model and window, in tokens,
+    /// `None` while it is unknown.
+    calibrated_limit_tokens: Option<u64>,
 }
 
 /// What a conversation's binding keeps of its context reading, which a resume reads back.
@@ -66,8 +59,6 @@ struct CodexReadingSettings {
 pub(crate) struct CodexKeptContext {
     /// The conversation's fixed start, in tokens, `None` while it is unknown.
     fixed_start_tokens: Option<u64>,
-    /// The model and window the session's last reading was composed for, `None` before one.
-    reading_settings: Option<CodexReadingSettings>,
 }
 
 /// A binding and the context kept on it or being written to it.
@@ -84,7 +75,7 @@ pub(crate) enum CodexContextStart {
 }
 
 /// One session's context readings, published on its task: from each usage report, and with no
-/// usage at its start and on each change of its model or window.
+/// usage as it opens and on each change of its model, window or calibrated limit.
 pub(crate) struct CodexSessionContextReadings {
     session_id: SessionId,
     // Whether the first request's report may set the fixed start: only on a new conversation.
@@ -97,9 +88,8 @@ pub(crate) struct CodexSessionContextReadings {
     // Held across each write of the binding's recovery data, so an older write never lands after
     // a newer one.
     binding_writes: Arc<tokio::sync::Mutex<()>>,
-    // The model and window the last reading was composed for, or is being composed for off the
-    // session's task; on a resumed conversation, the ones its binding kept, so a resume on them
-    // publishes nothing over the reading the daemon kept.
+    // The settings the last reading was composed for, or is being composed for off the session's
+    // task; `None` before the first, so the opening publishes one.
     published_for: Option<CodexReadingSettings>,
     // What was published, so a reading composed off the session's task is dropped once another
     // was published after it began, or a later settings change began, and what the binding keeps,
@@ -117,9 +107,6 @@ struct PublishedReadings {
     count: u64,
     /// How many settings changes began, the newest one's number.
     settings_generation: u64,
-    /// The model and window the last published reading was composed for; on a resumed
-    /// conversation, before any, the ones its binding kept.
-    settings: Option<CodexReadingSettings>,
     /// The conversation's fixed start, in tokens, `None` while it is unknown; once known it stays.
     fixed_start_tokens: Option<u64>,
     /// The binding the session runs under and its conversation's home, `None` before its first
@@ -128,12 +115,10 @@ struct PublishedReadings {
 }
 
 impl PublishedReadings {
-    // What is known of the session's context reading: its fixed start, and the settings of the
-    // last reading published, never of one only begun.
+    // What is known of the session's context reading: its fixed start.
     fn kept_context(&self) -> CodexKeptContext {
         CodexKeptContext {
             fixed_start_tokens: self.fixed_start_tokens,
-            reading_settings: self.settings.clone(),
         }
     }
 }
@@ -153,15 +138,6 @@ pub(crate) fn read_codex_kept_context(runtime_metadata: &Map<String, Value>) -> 
         fixed_start_tokens: runtime_metadata
             .get(FIXED_START_TOKENS_KEY)
             .and_then(Value::as_u64),
-        reading_settings: runtime_metadata
-            .get(READING_MODEL_KEY)
-            .and_then(Value::as_str)
-            .map(|model| CodexReadingSettings {
-                model: model.to_owned(),
-                requested_window: runtime_metadata
-                    .get(READING_WINDOW_KEY)
-                    .and_then(Value::as_u64),
-            }),
     }
 }
 
@@ -174,15 +150,6 @@ fn compose_recovery_data(
     let mut runtime_metadata = Map::new();
     if let Some(tokens) = kept.fixed_start_tokens {
         runtime_metadata.insert(FIXED_START_TOKENS_KEY.to_owned(), Value::from(tokens));
-    }
-    if let Some(settings) = &kept.reading_settings {
-        runtime_metadata.insert(
-            READING_MODEL_KEY.to_owned(),
-            Value::from(settings.model.clone()),
-        );
-        if let Some(window) = settings.requested_window {
-            runtime_metadata.insert(READING_WINDOW_KEY.to_owned(), Value::from(window));
-        }
     }
     home.keep_in(&mut runtime_metadata);
     runtime_metadata
@@ -201,9 +168,8 @@ impl CodexSessionContextReadings {
             resumed_with,
             kept_on: Arc::default(),
             binding_writes: Arc::default(),
-            published_for: kept.reading_settings.clone(),
+            published_for: None,
             published: Arc::new(Mutex::new(PublishedReadings {
-                settings: kept.reading_settings,
                 fixed_start_tokens: kept.fixed_start_tokens,
                 ..PublishedReadings::default()
             })),
@@ -269,30 +235,21 @@ impl CodexSessionContextReadings {
         reading: &CodexContextWindowReading,
     ) {
         self.note_fixed_start(reading);
-        let settings = CodexReadingSettings::of(record);
-        self.published_for = Some(settings.clone());
+        let settings = CodexReadingSettings::of(parts, record);
         // Before the reading's owner registers there is no one to tell.
         if let Some(publisher) = parts.ports.context_readings.port().map(Arc::clone) {
             let windows = parts.model_windows.cached(&record.service);
             let stops = CodexContextStops {
-                compaction_limit_tokens: read_compaction_limit(
-                    parts,
-                    record,
-                    &settings,
-                    windows.as_deref(),
-                ),
+                compaction_limit_tokens: read_compaction_limit(&settings, windows.as_deref()),
                 fixed_start_tokens: self.fixed_start_tokens(),
             };
             if let Some(composed) = compose_report_reading(self.session_id, reading, stops) {
-                publish_counted(
-                    &self.published,
-                    None,
-                    publisher.as_ref(),
-                    composed,
-                    settings,
-                );
+                publish_counted(&self.published, None, || {
+                    publisher.publish_context_reading(composed);
+                });
             }
         }
+        self.published_for = Some(settings);
         self.keep_context(parts, record);
     }
 
@@ -310,10 +267,9 @@ impl CodexSessionContextReadings {
         self.is_compacting = is_compacting;
     }
 
-    /// Publishes a reading with no usage when the session's model or window is not the one its
-    /// last reading was composed for, on a resumed conversation the one its binding kept, its
-    /// window read from the service's catalog off the session's task where none is cached yet,
-    /// and keeps the settings of the reading it published on the session's binding.
+    /// Publishes a settings reading, with no usage, as the session opens and when its model,
+    /// window or calibrated limit is not the one its last reading was composed for, its window
+    /// read from the service's catalog off the session's task where none is cached yet.
     pub(crate) fn publish_settings_change(
         &mut self,
         parts: &CodexDriverParts,
@@ -323,7 +279,7 @@ impl CodexSessionContextReadings {
         if self.note_binding(record) {
             self.keep_marked_context(parts);
         }
-        let settings = CodexReadingSettings::of(record);
+        let settings = CodexReadingSettings::of(parts, record);
         if self.published_for.as_ref() == Some(&settings) {
             return;
         }
@@ -336,32 +292,16 @@ impl CodexSessionContextReadings {
         let Some(publisher) = parts.ports.context_readings.port().map(Arc::clone) else {
             return;
         };
-        let calibrated = parts.compaction_limits.limit(
-            &record.service,
-            &settings.model,
-            settings.requested_window,
-        );
         let session_id = self.session_id;
         let compose = move |windows: &CodexModelWindows, fixed_start_tokens: Option<u64>| {
-            compose_settings_reading(
-                session_id,
-                windows,
-                &settings,
-                calibrated,
-                fixed_start_tokens,
-            )
-            .map(|composed| (composed, settings.clone()))
+            compose_settings_reading(session_id, windows, &settings, fixed_start_tokens)
         };
         if let Some(windows) = parts.model_windows.cached(&record.service) {
             let fixed_start_tokens = self.fixed_start_tokens();
-            if let Some((composed, settings)) = compose(&windows, fixed_start_tokens) {
-                publish_counted(
-                    &self.published,
-                    None,
-                    publisher.as_ref(),
-                    composed,
-                    settings,
-                );
+            if let Some(composed) = compose(&windows, fixed_start_tokens) {
+                publish_counted(&self.published, None, || {
+                    publisher.publish_settings_reading(composed);
+                });
                 self.keep_context(parts, record);
             }
             return;
@@ -380,14 +320,10 @@ impl CodexSessionContextReadings {
             let windows = model_windows.read(&service).await;
             // Read as the session's task left it, since a report may have set it meanwhile.
             let fixed_start_tokens = lock(&published).fixed_start_tokens;
-            if let Some((composed, settings)) = compose(&windows, fixed_start_tokens)
-                && publish_counted(
-                    &published,
-                    Some(late),
-                    publisher.as_ref(),
-                    composed,
-                    settings,
-                )
+            if let Some(composed) = compose(&windows, fixed_start_tokens)
+                && publish_counted(&published, Some(late), || {
+                    publisher.publish_settings_reading(composed);
+                })
                 && let Some((marked, home)) = mark_kept_context(&published, &kept_on)
             {
                 let runtime_metadata = compose_recovery_data(&marked.1, home);
@@ -544,10 +480,18 @@ async fn write_kept_context(
 }
 
 impl CodexReadingSettings {
-    fn of(record: &CodexSessionRecord) -> Self {
+    // The settings `record` runs under, with the limit `parts`' calibration measured for them.
+    fn of(parts: &CodexDriverParts, record: &CodexSessionRecord) -> Self {
+        let model = record.thread_settings.model.clone();
+        let requested_window = record.thread_settings.model_context_window;
         Self {
-            model: record.thread_settings.model.clone(),
-            requested_window: record.thread_settings.model_context_window,
+            calibrated_limit_tokens: parts.compaction_limits.limit(
+                &record.service,
+                &model,
+                requested_window,
+            ),
+            model,
+            requested_window,
         }
     }
 }
@@ -555,30 +499,23 @@ impl CodexReadingSettings {
 // Where Codex compacts the session: the limit calibrated for its build, model and window, else
 // the catalog's default point.
 fn read_compaction_limit(
-    parts: &CodexDriverParts,
-    record: &CodexSessionRecord,
     settings: &CodexReadingSettings,
     windows: Option<&CodexModelWindows>,
 ) -> Option<u64> {
-    parts
-        .compaction_limits
-        .limit(&record.service, &settings.model, settings.requested_window)
-        .or_else(|| {
-            windows?
-                .get(&settings.model)?
-                .default_compaction_limit(settings.requested_window)
-        })
+    settings.calibrated_limit_tokens.or_else(|| {
+        windows?
+            .get(&settings.model)?
+            .default_compaction_limit(settings.requested_window)
+    })
 }
 
-// Publishes `reading`, composed for `settings`, and counts it and records its settings, unless it
-// is `late` and a reading was published since, which it would otherwise replace with an older
-// view, or a later settings change began; answers whether it published.
+// Publishes a reading through `publish` and counts it, unless it is `late` and a reading was
+// published since, which it would otherwise replace with an older view, or a later settings change
+// began; answers whether it published.
 fn publish_counted(
     published: &Mutex<PublishedReadings>,
     late: Option<LateReading>,
-    publisher: &dyn ContextReadingPublisher,
-    reading: SessionContextReading,
-    settings: CodexReadingSettings,
+    publish: impl FnOnce(),
 ) -> bool {
     let mut published = lock(published);
     if late.is_some_and(|late| {
@@ -588,8 +525,7 @@ fn publish_counted(
         return false;
     }
     published.count += 1;
-    published.settings = Some(settings);
-    publisher.publish_context_reading(reading);
+    publish();
     true
 }
 
@@ -623,20 +559,19 @@ fn compose_report_reading(
     compose_context_reading(session_id, window_max_tokens, stops, Some(usage))
 }
 
-// The reading with no usage of a session on `settings`' model and window, its usable window and
-// default point from `windows`; `None` for a model the catalog gives no window.
+// The reading with no usage of a session on `settings`, its usable window and default point from
+// `windows`; `None` for a model the catalog gives no window.
 fn compose_settings_reading(
     session_id: SessionId,
     windows: &CodexModelWindows,
     settings: &CodexReadingSettings,
-    calibrated_limit_tokens: Option<u64>,
     fixed_start_tokens: Option<u64>,
 ) -> Option<SessionContextReading> {
-    let window = windows.get(&settings.model)?;
-    let usable_window = window.usable_window(settings.requested_window)?;
+    let usable_window = windows
+        .get(&settings.model)?
+        .usable_window(settings.requested_window)?;
     let stops = CodexContextStops {
-        compaction_limit_tokens: calibrated_limit_tokens
-            .or_else(|| window.default_compaction_limit(settings.requested_window)),
+        compaction_limit_tokens: read_compaction_limit(settings, Some(windows)),
         fixed_start_tokens,
     };
     compose_context_reading(session_id, usable_window, stops, None)

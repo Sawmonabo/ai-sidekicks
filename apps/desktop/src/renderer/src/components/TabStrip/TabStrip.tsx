@@ -14,7 +14,7 @@ import "./TabStrip.css";
 
 import { useMemo, useRef, useState } from "react";
 
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { Glyph } from "../Glyph/Glyph.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useReorderDrag } from "#renderer/hooks/useReorderDrag.js";

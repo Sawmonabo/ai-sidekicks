@@ -743,7 +743,9 @@ fn a_terminal_command_s_exit_wakes_the_output_copier_past_a_background_holder() 
     let folder = tempfile::tempdir().expect("a folder");
     let stand_in = write_stand_in(folder.path(), true);
     // A shell without job control gives a background command `/dev/null` for its input, so the
-    // holder opens the terminal itself.
+    // holder is handed the terminal the shell opened, and the hangup the shell ignores, before it
+    // starts: a holder left to open `/dev/tty` or set its own trap loses the race with the shell's
+    // exit, which takes the terminal from its session and hangs its group up.
     let mut child = wrapper(
         &[
             "--conversation",
@@ -754,7 +756,7 @@ fn a_terminal_command_s_exit_wakes_the_output_copier_past_a_background_holder() 
             "--",
             POSIX_SHELL,
             "-c",
-            "(trap '' HUP; exec sleep 5) </dev/tty & echo \"done $!\" >/dev/tty",
+            "exec 3<>/dev/tty; trap '' HUP; sleep 5 <&3 & echo \"done $!\" >&3",
         ],
         Some(&stand_in),
     )
@@ -830,4 +832,22 @@ fn an_agent_line_runs_with_the_shell_the_provider_named() {
     let (is_success, output, errors) = run_to_end(command);
     assert!(is_success, "{errors}");
     assert!(output.lines().any(|line| line == "carried"), "{output}");
+}
+
+// Fails when an orphan of a running command stays a zombie under the wrapper until the command
+// ends, or when that reap takes the command's own exit, which the wrapper then loses. Mutation:
+// drop the reap in `pass_signals_to_group`.
+#[test]
+fn a_command_s_ended_orphan_is_reaped_while_it_runs_and_its_own_exit_is_kept() {
+    // A system with no child subreaper hands the wrapper no orphan.
+    if !CAN_TAKE_IN_ORPHANS {
+        return;
+    }
+    // The inner shell ends at once, so its `sleep` is handed to the wrapper, the command's parent.
+    let line = agent_line(
+        "sh -c 'sleep 0.1 &'; sleep 1; echo \"zombies $(ps -o stat= --ppid $PPID | grep -c '^Z')\"",
+    );
+    let (is_success, output, errors) = run_to_end(line_wrapper(&line));
+    assert!(is_success, "{errors}");
+    assert!(output.lines().any(|line| line == "zombies 0"), "{output}");
 }

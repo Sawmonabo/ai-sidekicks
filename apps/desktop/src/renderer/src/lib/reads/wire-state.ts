@@ -6,7 +6,7 @@
 // `store/reads/triggers.ts` which moments): it holds no bridge, opens no stream and publishes
 // nothing.
 
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import type { ExtendedRefusal } from "../refusal/extensions.js";
 
 /** How a wire read has gone; none of the three is an empty list. */
 export type WireReadPhase = "reading" | "read" | "refused";

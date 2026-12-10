@@ -13,7 +13,7 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{
     ApprovalCategory, ApprovalDecision, ApprovalListRequest, ApprovalResolutionInvalidReason,
-    ApprovalResolveRequest, ApprovalScope, ApprovalState, RememberedRuleSense, RememberedScope,
+    ApprovalResolveRequest, ApprovalScope, RememberedRuleSense, RememberedScope,
     RememberedScopeKind,
 };
 use sidekicks_contracts::event::session::SessionEvent;
@@ -559,30 +559,26 @@ fn an_answer_that_does_not_fit_names_the_first_check_it_breaks(
     #[case] reason: Option<ApprovalResolutionInvalidReason>,
 ) {
     let scope: ApprovalScope = from_json(json!("Bash"));
-    let stored = StoredApprovalRequest {
-        approval_request_id: from_json(json!(mint_uuid_v7())),
-        session_id: test_session_id(),
-        holder: ApprovalHolder::Run {
+    let ask = StoredApprovalRequest::pending_for_test(
+        from_json(json!(mint_uuid_v7())),
+        test_session_id(),
+        ApprovalHolder::Run {
             run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
         },
-        requested_by: from_json(json!("agent")),
+        scope.as_str(),
+        "git push",
+    );
+    let stored = StoredApprovalRequest {
         category: fit.category,
-        scope: scope.clone(),
-        resource_descriptor: from_json::<ApprovalResourceDescriptor>(json!({
-            "subject": "git push",
-            "standingAllowOffered": fit.is_standing_allow_offered,
-            "projectScopeOffered": fit.is_project_scope_offered,
-            "editable": fit.is_editable,
-        })),
-        ask_id: None,
-        tool_call_id: None,
-        input_digest: None,
-        state: ApprovalState::Pending,
-        created_at: WireInstant::now(),
-        updated_at: WireInstant::now(),
+        resource_descriptor: ApprovalResourceDescriptor {
+            standing_allow_offered: fit.is_standing_allow_offered,
+            project_scope_offered: fit.is_project_scope_offered,
+            editable: fit.is_editable,
+            ..ask.resource_descriptor
+        },
         standing_allow_offered: fit.is_standing_allow_offered,
         project_scope_offered: fit.is_project_scope_offered,
-        resolution: None,
+        ..ask
     };
     let widened: ApprovalScope = from_json(json!("Bash and more"));
     let effective_scope = if fit.is_scope_widened { widened } else { scope };

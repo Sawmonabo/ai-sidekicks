@@ -8,24 +8,20 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::PathRules;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
-use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::{failed_resume, failed_resume_error};
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
-use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 
 use super::ClaudeSessionRestarts;
-use crate::session::conversation_home::claude_conversation_home_metadata;
 use crate::session::establishment::ClaudeResumeAnswer;
 use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::slots::ClaudeCloseStart;
 use crate::session::state::LiveClaudeSession;
 use crate::session::ultracode::relaunch_claude_options;
-use crate::spawn::environment::claude_config_folder;
 
 impl ClaudeSessionRestarts {
     /// Resumes through the establishment, which is gone only once the driver is, under a binding
@@ -53,16 +49,12 @@ impl ClaudeSessionRestarts {
             .await
         {
             Ok(legs) => params.on_mcp_server_status = legs.on_mcp_server_status,
-            Err(error) => {
-                return relaunch_failure(&describe_error(&error as &(dyn Error + 'static)));
-            }
+            Err(error) => return relaunch_failure_with(&error),
         }
         establishment
             .resume(params, conversation)
             .await
-            .unwrap_or_else(|error| {
-                relaunch_failure(&describe_error(&error as &(dyn Error + 'static)))
-            })
+            .unwrap_or_else(|error| relaunch_failure_with(&error))
     }
 
     // Has the session directory answer the function legs of `binding_id`, the relaunch's binding,
@@ -103,10 +95,12 @@ impl ClaudeSessionRestarts {
             DriverResumeResult::Resumed { .. } => Ok(SessionSleepState::Awake),
             DriverResumeResult::Deferred { .. } => Ok(SessionSleepState::Asleep),
             DriverResumeResult::Failed {
+                failure,
                 provider_failure_detail,
                 ..
-            } => Err(DriverError::Internal(
-                provider_failure_detail.as_str().into(),
+            } => Err(failed_resume_error(
+                failure,
+                provider_failure_detail.as_ref(),
             )),
         };
         self.record_relaunch(session_id, answer).await?;
@@ -149,16 +143,25 @@ impl ClaudeSessionRestarts {
     }
 }
 
-// A relaunch that failed for `detail` before any process started, which the run needs recovered.
-fn relaunch_failure(detail: &str) -> ClaudeResumeAnswer {
+// A relaunch that failed for the daemon's reason `failure` before any process started, which the
+// run needs recovered.
+fn relaunch_failure(failure: &str) -> ClaudeResumeAnswer {
+    relaunch_answer(DriverResumeResult::Failed {
+        recovery_condition: RecoveryCondition::RecoveryNeeded,
+        failure: failure.to_owned(),
+        provider_failure_detail: None,
+    })
+}
+
+// A relaunch that failed with `error` before any process started, which the run needs recovered.
+fn relaunch_failure_with(error: &(dyn Error + 'static)) -> ClaudeResumeAnswer {
+    relaunch_answer(failed_resume(RecoveryCondition::RecoveryNeeded, error))
+}
+
+// The answer of a relaunch that started no process, with `result`.
+fn relaunch_answer(result: DriverResumeResult) -> ClaudeResumeAnswer {
     ClaudeResumeAnswer {
-        result: DriverResumeResult::Failed {
-            recovery_condition: RecoveryCondition::RecoveryNeeded,
-            provider_failure_detail: bound_failure_detail(
-                detail,
-                UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-            ),
-        },
+        result,
         has_started_process: false,
         has_process_ended: false,
         live_turn_to_continue: None,
@@ -184,8 +187,7 @@ pub(crate) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<Resume
         // Claude Code's model id names its window, so the driver keeps no figure of its own.
         larger_window: None,
         // The home its process wrote the conversation into, whichever account it runs on now.
-        runtime_metadata: claude_config_folder(&legs.spawn_environment, PathRules::NATIVE)
-            .map_or_default(|home| claude_conversation_home_metadata(&home)),
+        runtime_metadata: legs.conversation_home_record(),
         mode: settings.session_mode,
         execution_posture: settings.execution_posture,
         output_speed: settings
