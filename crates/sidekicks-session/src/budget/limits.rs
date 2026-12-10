@@ -88,3 +88,14 @@ pub fn effective_tokens_per_run(
     Ok(read_session_limits(connection, session_id)?
         .map_or(configuration_default, |limits| limits.tokens_per_run))
 }
+
+/// The spend limit `session_id` is held to: its row's, `Unlimited` among them, when it has one,
+/// else `configuration_default`. Fails as [`read_session_limits`] fails.
+pub fn effective_spend_limit(
+    connection: &Connection,
+    session_id: SessionId,
+    configuration_default: Option<UsdMicros>,
+) -> rusqlite::Result<Option<UsdMicros>> {
+    Ok(read_session_limits(connection, session_id)?
+        .map_or(configuration_default, |limits| limits.spend_limit))
+}

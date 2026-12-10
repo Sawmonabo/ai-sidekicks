@@ -28,6 +28,7 @@ use sidekicks_session::attention::{
     service::ATTENTION_SERVICE_STATEMENT_CAPACITY,
 };
 use sidekicks_session::auto_title::SESSION_AUTO_TITLE_STATEMENT_CAPACITY;
+use sidekicks_session::budget::spend::SESSION_SPEND_STATEMENT_CAPACITY;
 use sidekicks_session::changes::SESSION_CHANGES_STATEMENT_CAPACITY;
 use sidekicks_session::checkpoints::command_windows::COMMAND_WINDOWS_STATEMENT_CAPACITY;
 use sidekicks_session::checkpoints::edits::EDIT_CHECKPOINTS_STATEMENT_CAPACITY;
@@ -186,6 +187,8 @@ pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_TREE_LOOKUP_STATEME
     + SESSION_PURGE_STATEMENT_CAPACITY
     + SESSION_SERVICE_STATEMENT_CAPACITY
     + SESSION_SNAPSHOTS_STATEMENT_CAPACITY
+    // The budget accountant's fold: a session's priced rows and its runs' members.
+    + SESSION_SPEND_STATEMENT_CAPACITY
     + SESSION_TAG_SERVICE_STATEMENT_CAPACITY
     + SESSION_WORKING_FOLDERS_STATEMENT_CAPACITY
     + STARTUP_RECOVERY_STATEMENT_CAPACITY

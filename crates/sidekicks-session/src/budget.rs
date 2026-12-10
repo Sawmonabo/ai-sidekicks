@@ -3,3 +3,4 @@
 
 pub mod limits;
 pub mod schema;
+pub mod spend;
