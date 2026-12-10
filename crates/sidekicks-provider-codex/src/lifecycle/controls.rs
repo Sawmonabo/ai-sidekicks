@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderRowValues};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -18,7 +20,7 @@ use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBindingGroup, ProviderCommandEntry,
 };
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -33,9 +35,6 @@ use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::read_current_account;
-use sidekicks_provider::driver::session_control::auth_probe::{
-    DriverAuthProbeResult, DriverAuthProbeStatus, build_auth_probe_result,
-};
 use sidekicks_provider::driver::session_control::{
     AskSideQuestionParams, RevokeRuleParams, StartingLevel, StartingLevelParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams,
@@ -43,7 +42,6 @@ use sidekicks_provider::driver::session_control::{
 
 use super::CodexDriver;
 use crate::DESCRIPTOR;
-use crate::auth_status::{CODEX_AUTH_PROBE_TIMEOUT, read_codex_auth_status};
 use crate::capabilities::read_codex_service_model_catalog;
 use crate::capability_probe::probe_codex_service_capabilities;
 use crate::compaction::{CodexCompactionMark, CodexCompactionTarget, dispatch_codex_compaction};
@@ -51,10 +49,12 @@ use crate::mcp::read_codex_mcp_servers;
 use crate::mcp::requirements::CodexRequirementsSources;
 use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
+use crate::run::turn_end_waiters::CodexTurnWait;
 use crate::service::home::CodexServiceKind;
 use crate::service::registry::CodexHomeResolver;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
+use crate::session::calls::wait_for_codex_turns;
 use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
 use crate::session::recovery::build_move::CodexServiceRestart;
@@ -110,9 +110,9 @@ impl CodexDriver {
     /// the stored one `params.resume` names, forked on the account's service; answers the copy's
     /// answer once its turn ended with it delivered, or `None` once a close or the shutdown stopped
     /// it. Refused `session.sideQuestion.refused` where Codex's policy refused the turn, and
-    /// `provider.unavailable` in Codex's words where it gave no answer otherwise; fails with
-    /// `CodexError::Transport` with neither a live record nor a resume handle, and as the ask
-    /// fails.
+    /// `provider.unavailable` in Codex's words where it gave no answer otherwise; refused as the
+    /// session's process unavailable with neither a live record nor a resume handle, and fails as
+    /// the ask fails.
     pub(crate) async fn ask_side_question(
         &self,
         params: AskSideQuestionParams,
@@ -151,7 +151,7 @@ impl CodexDriver {
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> Result<SessionContextCompactResponse, DriverError> {
+    ) -> Result<CompactionAnswer, DriverError> {
         let session_id = params.session_id;
         let inbound = self.slots.require_live(session_id)?;
         let Some((mark, reading)) = CodexCompactionMark::begin(&inbound).await? else {
@@ -170,6 +170,28 @@ impl CodexDriver {
             },
         )
         .await)
+    }
+
+    /// Answers once what refused the session's compaction for a turn changed: no goal's run claims
+    /// its next turn, and then its record holds no turn in flight, or the record left. A session
+    /// with no live record holds no turn to change, so it never answers.
+    pub(crate) fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()> {
+        let Ok(inbound) = self.slots.require_live(session_id) else {
+            return futures::future::pending().boxed();
+        };
+        let run_routes = Arc::clone(&self.run_routes);
+        async move {
+            run_routes.when_goal_turn_unclaimed(session_id).await;
+            // A record that left or closed is a change too: the next ask reads what stands.
+            if let Err(closed) = wait_for_codex_turns(&inbound, CodexTurnWait::Idle, None).await {
+                tracing::debug!(
+                    session_id = %session_id,
+                    error = &closed as &(dyn Error + 'static),
+                    "a held compaction's turn wait ended with its session"
+                );
+            }
+        }
+        .boxed()
     }
 
     /// Takes a revoked project rule out of the project's own rule file, read beside the rules of
@@ -200,12 +222,12 @@ impl CodexDriver {
 
     /// The models of the account the params name, else of Codex's current account, each with its
     /// windows from the catalog dump; once they are read, the reviewer's models are marked in use
-    /// on the price list. With a session named they are read on the account's lasting service,
-    /// started where it is not; with none, on the service the registry's read on an account's home
-    /// takes, so a read alone leaves no Codex process running. A catalog read on a lasting service
-    /// that asks for a restart starts a second service beside it on the build the program
-    /// resolves to now and reads once more there. Refused `provider.account.notRegistered` with no
-    /// account named and none to run on; fails as the service's start or the catalog read fails.
+    /// on the price list. They are read on the service the registry's read on an account's home
+    /// takes, a session named or not, so a read alone leaves no Codex process running. A catalog
+    /// read on a lasting service that asks for a restart starts a second service beside it on the
+    /// build the program resolves to now and reads once more there. Refused
+    /// `provider.account.notRegistered` with no account named and none to run on; fails as the
+    /// service's start or the catalog read fails.
     pub(crate) async fn list_models(
         &self,
         params: ListModelsParams,
@@ -221,9 +243,12 @@ impl CodexDriver {
                 // A transient service runs the build the program resolves to now.
                 Err(DriverError::Internal(error))
                     if service.kind() != CodexServiceKind::Transient
-                        && error
-                            .downcast_ref::<CodexError>()
-                            .is_some_and(CodexError::asks_for_restart) =>
+                        && std::iter::successors(
+                            Some(&*error as &(dyn std::error::Error + 'static)),
+                            |&current| current.source(),
+                        )
+                        .find_map(|current| current.downcast_ref::<CodexError>())
+                        .is_some_and(CodexError::asks_for_restart) =>
                 {
                     self.parts()?
                         .recovery
@@ -235,19 +260,14 @@ impl CodexDriver {
                 }
                 read => read?,
             };
-            let windows = self.model_windows.refresh(&service).await;
+            let windows = self.model_windows.refresh(&service, Some(&models)).await;
             Ok::<_, DriverError>((models, windows))
         };
-        let (models, windows) = match params.session_id {
-            Some(_) => Box::pin(read(self.registry.service_for(account).await?)).await?,
-            None => {
-                Box::pin(
-                    self.registry
-                        .read_on_account_home(account, |service| Box::pin(read(service))),
-                )
-                .await?
-            }
-        };
+        let (models, windows) = Box::pin(
+            self.registry
+                .read_on_account_home(account, |service| Box::pin(read(service))),
+        )
+        .await?;
         self.pricing.mark_in_use(&CODEX_REVIEWER_MODELS).await;
         Ok(join_codex_model_windows(models, &windows))
     }
@@ -276,31 +296,6 @@ impl CodexDriver {
         }
     }
 
-    /// How `provider_account_id`'s Codex is signed in, read on the account's own service without
-    /// a refresh; a read that fails is indeterminate. Fails as the account's home cannot be
-    /// resolved: `provider.account.notFound` or `provider.account.credentialHome.unavailable`.
-    pub(crate) async fn probe_auth(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> Result<DriverAuthProbeResult, DriverError> {
-        let service = self.registry.service_for(&provider_account_id).await?;
-        let read = async {
-            service
-                .ensure_started(service.dependencies().startup_timeout)
-                .await?;
-            let connection = service.connection()?;
-            Ok::<_, DriverError>(
-                read_codex_auth_status(&connection, CODEX_AUTH_PROBE_TIMEOUT).await?,
-            )
-        };
-        Ok(match read.await {
-            Ok(result) => result,
-            Err(error) => {
-                build_auth_probe_result(DriverAuthProbeStatus::Indeterminate, &error.to_string())
-            }
-        })
-    }
-
     /// Codex's MCP servers for `request`, read on the service on the person's own Codex folder.
     /// Fails as the config read or the probe fails.
     pub(crate) async fn read_mcp_servers(
@@ -323,7 +318,8 @@ impl CodexDriver {
 
     /// The level and mode a new session starts at, as the person's own Codex settings for the
     /// folder set them, read on the person's own Codex folder since no account's home carries their
-    /// config; Read-only with Codex's words as the warning where Codex refuses the read. Fails as
+    /// config, on a service whose throwaway conversation unloads as its connection drops;
+    /// Read-only with Codex's words as the warning where Codex refuses the read. Fails as
     /// `read_on_personal_folder` fails, a service that cannot be started or reached among them,
     /// and as `read_codex_starting_level` fails.
     pub(crate) async fn read_starting_level(
@@ -333,8 +329,8 @@ impl CodexDriver {
         let working_folder = params.working_folder;
         Ok(self
             .registry
-            .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
-                read_codex_starting_level(&*service.connection()?, &working_folder).await
+            .read_on_personal_folder(PersonalFolderRead::Probe, |service| async move {
+                read_codex_starting_level(&service, &working_folder).await
             })
             .await?)
     }
@@ -413,8 +409,9 @@ impl CodexDriver {
     /// Turns terminal reach on or off in `params.place`: on starts the terminal service on the
     /// person's own folder unless it is on already, and the switch reads on only once it started;
     /// off answers once the service left the folder, which retires it once no terminal session is
-    /// inside it. Another row is none of Codex's. Fails with `provider.place.notOffered` for a
-    /// place the computer does not have, and as the start or the home's resolve fails.
+    /// inside it, a service a stopped daemon left there joined first so it is retired too. Another
+    /// row is none of Codex's. Fails with `provider.place.notOffered` for a place the computer does
+    /// not have, and as the start, the join or the home's resolve fails.
     pub(crate) async fn apply_row_value(
         &self,
         params: ApplyRowValueParams,
@@ -430,9 +427,15 @@ impl CodexDriver {
             .into());
         }
         if !matches!(params.value, Some(ProviderValue::Switch(true))) {
-            // The retirement runs on the driver's tracked tasks once the folder is free.
+            let joined = if self.registry.terminal_home_service().is_none() {
+                self.registry.join_kept_terminal_service().await
+            } else {
+                Ok(())
+            };
+            // The retirement runs on the driver's tracked tasks once the folder is free; a join
+            // that failed is taken off the folder too.
             drop(self.registry.stop_terminal_service());
-            return Ok(());
+            return joined;
         }
         if self.registry.is_terminal_service_on() {
             return Ok(());
@@ -441,18 +444,20 @@ impl CodexDriver {
     }
 
     // Every entry of the session's command list, from the live session's list or a fresh read on
-    // its account's service over the folder its runs work in.
+    // a service on its account's home over the folder its runs work in.
     async fn read_command_entries(
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
     ) -> Result<Vec<ProviderCommandEntry>, DriverError> {
-        let source = self
-            .resolve_command_source(session_id, provider_account_id)
-            .await?;
         let listed = self
-            .provider_commands
-            .compose_provider_command_list(&source)
+            .read_with_command_source(session_id, provider_account_id, |source| async move {
+                Ok::<_, DriverError>(
+                    self.provider_commands
+                        .compose_provider_command_list(&source)
+                        .await?,
+                )
+            })
             .await?;
         Ok(listed
             .bindings

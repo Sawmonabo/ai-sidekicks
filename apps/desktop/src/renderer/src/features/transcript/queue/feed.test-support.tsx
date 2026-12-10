@@ -50,7 +50,7 @@ export function queueRow(
     updatedAt,
   } as const;
   return state === "notDelivered"
-    ? { ...message, state, notDeliveredReason: { kind: "failed" } }
+    ? { ...message, state, notDeliveredReason: { kind: "failed", cause: "startFailed" } }
     : { ...message, state };
 }
 

@@ -1,8 +1,8 @@
 //! The provider conversations a session ran on, each with the recovery data that names the home
-//! holding it, read for the whole-session purge and the memory switch, and the plan files the
-//! session's providers reported writing, read for the purge.
+//! holding it, read for the whole-session purge and the memory switch, and the plan files each of
+//! the session's providers reported writing, read for the purge.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -13,6 +13,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::session_control::SessionConversation;
 use sidekicks_provider::left_conversations::read_left_conversations;
 
+use crate::run::read::{NEAREST_LINEAGE_BINDING_ORDER_SQL, provider_lineage_sql};
 use crate::run::stored_leg::read_session_bindings;
 
 pub mod purge;
@@ -22,14 +23,31 @@ pub mod purge;
 /// left and its plan files.
 pub const SESSION_CONVERSATIONS_STATEMENT_CAPACITY: usize = 4;
 
-// Each plan file path the session's proposed plans name, through the index of a session's events
-// by type.
+// Each plan file path the session's proposed plans name, with the provider the proposing run runs
+// on, read as `read_run_provider` reads it: the run's own nearest binding, or a provider
+// subagent's parent's whose process it runs in. Through the index of a session's events by type
+// and the bindings' run index; a plan whose run has no binding up its lineage is left out.
 static PLAN_FILE_PATHS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT DISTINCT json_extract(payload, '$.planFilePath') FROM session_events
-  WHERE session_id = ?1 AND type = '{}'
-    AND json_type(payload, '$.planFilePath') = 'text'",
-        SessionEventType::PlanProposed.as_str()
+        "WITH RECURSIVE proposed AS (
+    SELECT json_extract(payload, '$.runId') AS run_id,
+      json_extract(payload, '$.planFilePath') AS plan_file_path
+    FROM session_events
+    WHERE session_id = ?1 AND type = '{plan_proposed}'
+      AND json_type(payload, '$.planFilePath') = 'text'
+  ),
+  {lineage}
+  SELECT DISTINCT provider_name, plan_file_path FROM (
+    SELECT proposed.plan_file_path,
+      (SELECT binding.provider_name FROM lineage
+        JOIN runtime_bindings AS binding ON binding.run_id = lineage.run_id
+        WHERE lineage.origin_run_id = proposed.run_id
+        {NEAREST_LINEAGE_BINDING_ORDER_SQL}) AS provider_name
+    FROM proposed
+  )
+  WHERE provider_name IS NOT NULL",
+        plan_proposed = SessionEventType::PlanProposed.as_str(),
+        lineage = provider_lineage_sql("SELECT DISTINCT proposed.run_id AS run_id FROM proposed"),
     )
 });
 
@@ -96,16 +114,25 @@ pub fn read_session_conversations(
     Ok(by_provider)
 }
 
-/// The plan files the providers of `session_id` reported writing, each once, as its `plan.proposed`
-/// events recorded them. Fails when the read fails.
+/// The plan files each provider of `session_id` reported writing, keyed by the provider the run
+/// whose `plan.proposed` event recorded it runs on, a provider subagent's through its parent, each
+/// once per provider.
+/// Fails when the read fails.
 pub(crate) fn read_session_plan_file_paths(
     reader: &Connection,
     session_id: SessionId,
-) -> rusqlite::Result<Vec<PathBuf>> {
-    reader
-        .prepare_cached(&PLAN_FILE_PATHS_SQL)?
-        .query_map([session_id.text().as_str()], |row| {
-            row.get::<_, String>(0).map(PathBuf::from)
-        })?
-        .collect()
+) -> rusqlite::Result<HashMap<String, Vec<PathBuf>>> {
+    let mut by_provider: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut statement = reader.prepare_cached(&PLAN_FILE_PATHS_SQL)?;
+    let rows = statement.query_map([session_id.text().as_str()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (provider, plan_file_path) = row?;
+        by_provider
+            .entry(provider)
+            .or_default()
+            .push(PathBuf::from(plan_file_path));
+    }
+    Ok(by_provider)
 }

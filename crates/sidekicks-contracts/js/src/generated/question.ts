@@ -5,6 +5,7 @@
 
 import type { RunId } from "./run/id.js";
 import type { SessionId } from "./session/id.js";
+import type { DeviceId } from "./trust-statement.js";
 
 /**
  * The daemon-minted id of one question record.
@@ -375,6 +376,11 @@ export interface QuestionCanceledPayload {
    * Why it ended.
    */
   reason: QuestionCanceledReason;
+  /**
+   * The device that closed the tool server's form; absent where its turn, its provider or its
+   * run ended it.
+   */
+  deviceId?: DeviceId;
 }
 /**
  * `question.wait.settled`: the write that ended a workflow form or reply wait settled the

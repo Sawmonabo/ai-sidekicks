@@ -89,7 +89,7 @@ async fn only_a_persons_stop_writes_the_intent_and_drains(#[case] case: Case) {
         return;
     };
     let seeded = SeededCodexRun::seed(&home).await;
-    let home = home.with_provider_environment(SeededCodexRun::provider_environment(
+    let home = home.with_codex_in(SeededCodexRun::provider_environment(
         &stand_in,
         "inProgress",
     ));

@@ -11,9 +11,9 @@ import type {
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
-import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
-import { findReadRefusal, type WireReadState } from "#renderer/lib/reads/wire-state.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import type { ListedProviderAccount } from "../../provider-accounts/listing.js";
+import { findReadRefusal, type WireReadState } from "../../reads/wire-state.js";
+import type { ExtendedRefusal } from "../../refusal/extensions.js";
 
 /**
  * The narrow slice of the window's account registry reading this axis reads; the full readout

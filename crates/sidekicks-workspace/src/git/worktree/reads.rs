@@ -44,6 +44,8 @@ pub(crate) const RECORD_COMMONDIR_FILE_NAME: &str = "commondir";
 /// The file in a linked tree's record that keeps the tree locked; `worktree add` writes it first
 /// and removes it once the tree is made, before the checkout hook runs.
 pub(crate) const RECORD_LOCK_FILE_NAME: &str = "locked";
+/// What git writes in a record's lock while it makes the record, its own line end included.
+pub(crate) const INITIALIZING_LOCK: &[u8] = b"initializing\n";
 
 const REMOTE_REF_PREFIX: &[u8] = b"refs/remotes/";
 const REMOTE_HEAD_SUFFIX: &[u8] = b"/HEAD";

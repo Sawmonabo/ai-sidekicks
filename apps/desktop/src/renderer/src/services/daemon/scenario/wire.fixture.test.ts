@@ -19,8 +19,8 @@ import {
 } from "#test/helpers/fixture/bridge.js";
 import type { Scenario, ScenarioBeat } from "#fixtures/scenario.js";
 import { CONCURRENT_STREAMING_SCENARIO } from "#fixtures/scenarios/concurrent-streaming.js";
-import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
-import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
+import { callDaemon, unwrapDaemonReply } from "../reply.js";
+import { readSessionId } from "../wire/identifiers.js";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import { SESSION_EVENT_STREAM } from "#shared/daemon/streams.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";

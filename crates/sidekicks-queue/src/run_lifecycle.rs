@@ -178,6 +178,7 @@ impl QueueRunLifecycle {
         if let Some(change) = read_stored_run_state_change(event_type.as_str(), envelope.payload())?
         {
             self.deps.memory_gate.weigh();
+            self.deps.admission.note_run_change(session_id);
             self.schedule(session_id, |work| {
                 let run_id = *change.run_id();
                 match work
@@ -192,6 +193,7 @@ impl QueueRunLifecycle {
             return Ok(());
         }
         if event_type == SessionEventType::SessionClosed {
+            self.deps.admission.note_session_closed(session_id);
             self.schedule(session_id, |work| work.is_closed = true);
             return Ok(());
         }
@@ -215,6 +217,7 @@ impl QueueRunLifecycle {
     /// message for them, as at their end, and settles the messages their resumes kept from the
     /// provider's record.
     pub(crate) fn on_process_gone(self: &Arc<Self>, session_id: SessionId) {
+        self.deps.admission.note_run_change(session_id);
         self.schedule(session_id, |work| work.is_process_gone = true);
     }
 

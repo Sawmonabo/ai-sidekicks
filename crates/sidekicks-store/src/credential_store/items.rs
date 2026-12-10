@@ -383,13 +383,13 @@ impl SecretItems {
                         return Ok(place);
                     }
                     SecretsPlace::PlainFile {
-                        reason: DaemonSecretsPlainReason::SealFailed,
+                        reason: Some(DaemonSecretsPlainReason::SealFailed),
                     }
                 }
                 Probe::Sealed(header) => {
                     log_boot_bound(header);
                     SecretsPlace::PlainFile {
-                        reason: DaemonSecretsPlainReason::BootBound,
+                        reason: Some(DaemonSecretsPlainReason::BootBound),
                     }
                 }
                 Probe::Failed(SealFailure::NoService(failure)) => {
@@ -400,7 +400,7 @@ impl SecretItems {
                          plain in the items file"
                     );
                     SecretsPlace::PlainFile {
-                        reason: DaemonSecretsPlainReason::NoSealService,
+                        reason: Some(DaemonSecretsPlainReason::NoSealService),
                     }
                 }
                 Probe::Failed(failure) if is_definite_refusal(&failure) => {
@@ -411,7 +411,7 @@ impl SecretItems {
                          secrets are kept plain in the items file"
                     );
                     SecretsPlace::PlainFile {
-                        reason: DaemonSecretsPlainReason::SealFailed,
+                        reason: Some(DaemonSecretsPlainReason::SealFailed),
                     }
                 }
                 Probe::Failed(failure) => return Err(seal_refused(failure)),
@@ -425,9 +425,8 @@ impl SecretItems {
         } else if self.os_store.is_some() {
             SecretsPlace::OperatingSystem
         } else {
-            SecretsPlace::PlainFile {
-                reason: DaemonSecretsPlainReason::NoSealService,
-            }
+            // The plain file is the store this daemon was given, so no seal was passed over.
+            SecretsPlace::PlainFile { reason: None }
         };
         self.check_written(state, place).await?;
         self.record(state, place).await?;
@@ -502,8 +501,8 @@ impl SecretItems {
             }
         };
         let place = match reason_now {
-            Some(now) if now != reason => {
-                let place = SecretsPlace::PlainFile { reason: now };
+            Some(now) if Some(now) != reason => {
+                let place = SecretsPlace::PlainFile { reason: Some(now) };
                 self.record(state, place).await?;
                 place
             }

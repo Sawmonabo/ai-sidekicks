@@ -5,12 +5,14 @@
 //! provider keeps holds its session awake for as long as the provider reports it, since a sleeping
 //! session's job makes no run; a wake-up or a one-shot job holds it until two minutes after it
 //! fires. The kept fires are stored at each check, before a sleep and at the daemon's stop, just
-//! before its drivers shut down, so the daemon's next start resumes at once each sleeping session
-//! that keeps a live recurring job, arms the wake of every other one two minutes before its next
-//! one-shot fire, through the program's scheduler on the wall clock, and leaves the rest asleep. A
+//! before its drivers shut down, so the daemon's next start queues the resume of each sleeping
+//! session that keeps a live recurring job, a few brought up at a time, arms the wake of every
+//! other one two minutes before its next one-shot fire, through the program's scheduler on the
+//! wall clock, and leaves the rest asleep; the rows of a session closed or deleted meanwhile go. A
 //! driver also has the fires stored as soon as those it keeps change. A scheduled wake that fails
 //! leaves the session asleep with the wake of its next fire armed, never the same fire again; a
-//! resume for a recurring job that fails is begun again at each check. A resume the driver defers,
+//! resume for a recurring job that fails is queued again at a later check, each wait twice the one
+//! before up to an hour. A resume the driver defers,
 //! every run in progress waiting on the person, pausing or stopping, is no failure: it is tried
 //! once more at once, and a second deferral leaves the session asleep until its live runs change,
 //! the person's answer waking it.
@@ -48,7 +50,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
-use tokio::sync::{SetOnce, SetOnceError, oneshot};
+use tokio::sync::{Notify, Semaphore, SetOnce, SetOnceError, oneshot};
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
@@ -60,12 +62,15 @@ use crate::idle_sleep::kept_schedules::{
     FIRE_MARGIN, delete_schedules_statement, drop_expired_jobs, holds_recurring_job, next_wake_at,
     read_stored_schedules,
 };
-use crate::idle_sleep::openings::{SessionProcessFollower, SessionProcessWaker};
+use crate::idle_sleep::openings::{SessionProcessFollower, SessionProcessWaker, SessionStartTurn};
+use crate::idle_sleep::recurring_resumes::{QueuedResumeTurn, RESUME_SLOTS, ResumeRetry};
+use crate::run::start_request::DaemonStopRefusal;
 
 mod check;
 mod holds;
 pub mod kept_schedules;
 pub mod openings;
+mod recurring_resumes;
 
 /// The statements the idle sleep prepares on a pooled connection: a session's live runs, its
 /// waiting messages, its state, its lead's binding, and every session's kept schedules.
@@ -153,8 +158,13 @@ pub struct SessionIdleSleep {
     // The place a sleeping session's process is brought up, handed once while the daemon wires its
     // services; it holds the idle sleep, so the idle sleep holds it weakly.
     process_waker: SetOnce<Weak<dyn SessionProcessWaker>>,
-    // Every stop and resume under way, which the daemon's stop waits for.
+    // Every stop and resume under way, and every resume queued, which the daemon's stop waits for.
     transitions: TaskTracker,
+    // The slots the resumes queued for a recurring job take, one per process coming up.
+    resume_slots: Semaphore,
+    // Wakes the resume waiting longest for a slot each time one is given back, and every one at
+    // the daemon's stop and when a trigger joins a waking session.
+    resume_slot_freed: Notify,
     check_job: Mutex<Option<ScheduledJobHandle>>,
     this: Weak<SessionIdleSleep>,
 }
@@ -181,6 +191,10 @@ struct SessionSleep {
     // The failed resumes for a recurring job since the last wake that went through, so a failure
     // repeated at each check is logged once.
     wake_failures: FailureEpisode,
+    // Whether a resume for its recurring job waits in the queue for a slot.
+    is_resume_queued: bool,
+    // The wait before the next resume for its recurring job, after resumes that failed.
+    resume_retry: ResumeRetry,
     // The session's live runs when the driver deferred its last resume twice, every run in
     // progress then waiting on the person: the check takes its recurring job up again only once
     // they differ. Cleared once the session is up.
@@ -233,6 +247,8 @@ impl SessionIdleSleep {
             sessions: Mutex::new(HashMap::new()),
             process_waker: SetOnce::new(),
             transitions: TaskTracker::new(),
+            resume_slots: Semaphore::new(RESUME_SLOTS),
+            resume_slot_freed: Notify::new(),
             check_job: Mutex::new(None),
             this: this.clone(),
         })
@@ -248,11 +264,12 @@ impl SessionIdleSleep {
         self.process_waker.set(waker)
     }
 
-    /// Takes up each session the stored schedules name, counted asleep unless already followed
-    /// awake: its recurring jobs past their expiry are dropped and its rows rewritten without them,
-    /// its resume is begun, never awaited, while it keeps a live one, and the wake of its next
-    /// one-shot fire is armed otherwise; then schedules the check every five minutes. Fails when
-    /// the stored schedules do not read or the scheduler refuses the check.
+    /// Takes up each open session the stored schedules name, counted asleep unless already
+    /// followed awake: its recurring jobs past their expiry are dropped and its rows rewritten
+    /// without them, as they are without a row that did not read, its resume is queued, never
+    /// awaited, while it keeps a live one, and the wake of its next one-shot job is armed; the rows
+    /// of a session closed or deleted go. Then schedules the check every five minutes. Fails when
+    /// SQLite refuses the stored schedules' read or the scheduler refuses the check.
     pub async fn start(&self) -> Result<(), IdleSleepError> {
         let stored = self
             .deps
@@ -261,6 +278,7 @@ impl SessionIdleSleep {
                 Ok(read_stored_schedules(reader)?)
             })
             .await?;
+        self.delete_closed_sessions_schedules().await;
         let now = Timestamp::now();
         let mut unstored: Vec<(SessionId, Vec<KeptSchedule>)> = Vec::new();
         {
@@ -272,7 +290,7 @@ impl SessionIdleSleep {
                 .filter(|(_, entry)| matches!(entry.phase, SleepPhase::Awake { .. }))
                 .map(|(session_id, _)| *session_id)
                 .collect();
-            for (session_id, schedule) in stored {
+            for (session_id, schedule) in stored.schedules {
                 if awake.contains(&session_id) {
                     continue;
                 }
@@ -282,6 +300,14 @@ impl SessionIdleSleep {
                     .kept_schedules
                     .push(schedule);
             }
+            // Its rows are written again, a sleeping session's from what did read and an awake
+            // one's at its next store, so the row that did not goes and no resume reads it again.
+            for session_id in stored.damaged_sessions {
+                sessions
+                    .entry(session_id)
+                    .or_insert_with(SessionSleep::unknown)
+                    .are_schedules_stored = false;
+            }
             for (session_id, entry) in &mut *sessions {
                 if !matches!(entry.phase, SleepPhase::Asleep) {
                     continue;
@@ -289,10 +315,8 @@ impl SessionIdleSleep {
                 if let Some(schedules) = self.take_up_recurring_jobs(*session_id, entry, now) {
                     unstored.push((*session_id, schedules));
                 }
-                // A session whose resume began is waking, so its wake is armed at its next sleep.
-                if matches!(entry.phase, SleepPhase::Asleep) {
-                    self.arm_wake(*session_id, entry);
-                }
+                // A queued resume cancels this wake as it begins.
+                self.arm_wake(*session_id, entry);
             }
         }
         for (session_id, schedules) in unstored {
@@ -310,6 +334,9 @@ impl SessionIdleSleep {
         if let Some(job) = lock(&self.check_job).take() {
             job.cancel();
         }
+        // A resume still queued is dropped, never begun.
+        self.resume_slots.close();
+        self.resume_slot_freed.notify_waiters();
         for entry in lock(&self.sessions).values_mut() {
             if let Some(armed) = entry.armed_wake.take() {
                 armed.job.cancel();
@@ -355,7 +382,12 @@ impl SessionIdleSleep {
                     *idle_since = None;
                     return Ok(());
                 }
-                SleepPhase::Stopping { kept } | SleepPhase::Waking { kept } => kept.push(trigger),
+                SleepPhase::Stopping { kept } => kept.push(trigger),
+                SleepPhase::Waking { kept } => {
+                    kept.push(trigger);
+                    // A queued resume of it waiting for a slot now goes on without one.
+                    self.resume_slot_freed.notify_waiters();
+                }
                 SleepPhase::Asleep => self.begin_resume(session_id, entry, vec![trigger]),
             }
             woken
@@ -377,9 +409,9 @@ impl SessionIdleSleep {
     }
 
     // Takes up sleeping `session_id`'s recurring jobs at `now`: drops each past its expiry, which a
-    // resume does not restore, and begins its resume while a live one is left, since a sleeping
-    // session's job makes no run, unless the driver deferred its last resume twice. Answers its
-    // kept schedules where they are to be stored again.
+    // resume does not restore, and queues its resume while a live one is left, since a sleeping
+    // session's job makes no run, unless the driver deferred its last resume twice or the wait
+    // after a failed one still runs. Answers its kept schedules where they are to be stored again.
     fn take_up_recurring_jobs(
         &self,
         session_id: SessionId,
@@ -390,7 +422,7 @@ impl SessionIdleSleep {
             entry.are_schedules_stored = false;
         }
         if holds_recurring_job(&entry.kept_schedules) && entry.deferred_runs.is_none() {
-            self.begin_resume(session_id, entry, Vec::new());
+            self.queue_resume(session_id, entry);
         }
         (!entry.are_schedules_stored).then(|| entry.kept_schedules.clone())
     }
@@ -403,31 +435,50 @@ impl SessionIdleSleep {
         entry: &mut SessionSleep,
         kept: Vec<oneshot::Sender<WakeOutcome>>,
     ) {
-        entry.phase = SleepPhase::Waking { kept };
-        if let Some(armed) = entry.armed_wake.take() {
-            armed.job.cancel();
-        }
+        entry.enter_waking(kept);
         let idle_sleep = self.shared();
         self.transitions
-            .spawn(async move { idle_sleep.resume(session_id).await });
+            .spawn(async move { idle_sleep.resume(session_id, None).await });
     }
 
     // Resumes `session_id` through its driver and answers each kept trigger in arrival order: up,
     // the session awake, or the failure, the session left asleep with its next wake armed. A
-    // failure no trigger waits on is logged, once per run of failures where the check tries again;
-    // a resume the driver deferred twice is neither logged nor tried again by the check.
-    async fn resume(&self, session_id: SessionId) {
-        let mut outcome = self.wake_process(session_id).await;
+    // failure no trigger waits on is logged, once per run of failures where a later check tries
+    // again; a resume the driver deferred twice is neither logged nor tried again by the check.
+    // A queued resume's wake takes `queued_turn` first: one whose turn found it no longer due
+    // changes nothing, and one whose wake failed before its turn waits as after a failed resume,
+    // unless the daemon's stop ended it.
+    async fn resume(&self, session_id: SessionId, queued_turn: Option<&QueuedResumeTurn<'_>>) {
+        let start_turn = queued_turn.map(|turn| turn as &dyn SessionStartTurn);
+        let mut outcome = self.wake_process(session_id, start_turn).await;
+        if let Some(turn) = queued_turn
+            && !turn.has_begun()
+        {
+            let failure = match outcome {
+                Ok(()) | Err(IdleSleepError::NotWoken { .. }) => None,
+                // The daemon's stop drops every queued resume unlogged.
+                Err(failure) => (!DaemonStopRefusal::is_among_causes(&failure)
+                    && !self.resume_slots.is_closed())
+                .then_some(failure),
+            };
+            turn.settle_untaken(failure);
+            return;
+        }
         if matches!(outcome, Err(IdleSleepError::NotWoken { .. })) {
             // The deferral settled each pausing or stopping run its answer named gone before it
             // answered, so a second deferral leaves only runs held on the person, whose answer
             // wakes the session; a third try would find the same.
-            outcome = self.wake_process(session_id).await;
+            outcome = self.wake_process(session_id, start_turn).await;
         }
         let outcome = outcome.map_err(Arc::new);
         let is_deferred = matches!(
             &outcome,
             Err(failure) if matches!(**failure, IdleSleepError::NotWoken { .. })
+        );
+        // The daemon's stop is no failure of the resume: neither logged nor waited out.
+        let is_stopped = matches!(
+            &outcome,
+            Err(failure) if DaemonStopRefusal::is_among_causes(&**failure)
         );
         // Kept only for a session whose recurring job the check takes up; a read that fails keeps
         // no deferral, so the next check tries the resume again.
@@ -465,49 +516,48 @@ impl SessionIdleSleep {
                 }
             };
             entry.deferred_runs = deferred_runs;
+            let is_retried = holds_recurring_job(&entry.kept_schedules);
             let logged_failure = match &outcome {
-                Err(failure) if kept.is_empty() && !is_deferred => {
-                    let is_retried = holds_recurring_job(&entry.kept_schedules);
-                    (!is_retried || entry.wake_failures.is_first_failure())
-                        .then(|| (Arc::clone(failure), is_retried))
-                }
+                Err(failure) if kept.is_empty() && !is_deferred && !is_stopped => (!is_retried
+                    || entry.wake_failures.is_first_failure())
+                .then(|| (Arc::clone(failure), is_retried)),
                 Ok(()) | Err(_) => None,
             };
             if outcome.is_err() {
-                self.arm_wake(session_id, entry);
+                if is_retried && !is_deferred && !is_stopped {
+                    entry.resume_retry.note_failure();
+                }
+                // No wake is armed again past the daemon's stop, which cancelled them all.
+                if !is_stopped {
+                    self.arm_wake(session_id, entry);
+                }
             } else {
                 entry.served_fire = None;
                 entry.wake_failures.mark_succeeded();
+                entry.resume_retry = ResumeRetry::default();
             }
             (kept, logged_failure)
         };
-        match logged_failure {
-            Some((failure, true)) => tracing::warn!(
-                session_id = %session_id,
-                error = &*failure as &(dyn Error + 'static),
-                "a sleeping session that keeps a recurring job was not resumed; it stays asleep \
-                 and each check tries again"
-            ),
-            Some((failure, false)) => tracing::warn!(
-                session_id = %session_id,
-                error = &*failure as &(dyn Error + 'static),
-                "a sleeping session's scheduled wake failed; it stays asleep"
-            ),
-            None => {}
+        if let Some((failure, is_retried)) = logged_failure {
+            log_resume_failure(session_id, &failure, is_retried);
         }
         answer_triggers(kept, &outcome);
     }
 
     // Brings the session's process up through the place a process opens, never straight through
     // its driver, so a conversation is resumed once.
-    async fn wake_process(&self, session_id: SessionId) -> Result<(), IdleSleepError> {
+    async fn wake_process(
+        &self,
+        session_id: SessionId,
+        start_turn: Option<&dyn SessionStartTurn>,
+    ) -> Result<(), IdleSleepError> {
         let waker = self
             .process_waker
             .get()
             .and_then(Weak::upgrade)
             .ok_or(IdleSleepError::WakeAbandoned { session_id })?;
         let state = waker
-            .wake_process(session_id)
+            .wake_process(session_id, start_turn)
             .await
             .map_err(|cause| IdleSleepError::ProcessNotWoken { session_id, cause })?;
         match state {
@@ -568,7 +618,7 @@ impl SessionIdleSleep {
         // The resume takes no transition lock, so it is let go first.
         drop(held);
         if is_wake_due {
-            self.resume(session_id).await;
+            self.resume(session_id, None).await;
         }
     }
 
@@ -734,7 +784,18 @@ impl SessionSleep {
             are_schedules_stored: true,
             store_failures: FailureEpisode::default(),
             wake_failures: FailureEpisode::default(),
+            is_resume_queued: false,
+            resume_retry: ResumeRetry::default(),
             deferred_runs: None,
+        }
+    }
+
+    // Moves the sleeping session to waking with the `kept` triggers waiting on its one resume,
+    // which the caller runs, and cancels its armed wake.
+    fn enter_waking(&mut self, kept: Vec<oneshot::Sender<WakeOutcome>>) {
+        self.phase = SleepPhase::Waking { kept };
+        if let Some(armed) = self.armed_wake.take() {
+            armed.job.cancel();
         }
     }
 }
@@ -769,6 +830,7 @@ impl SessionProcessFollower for SessionIdleSleep {
             }
             entry.phase = SleepPhase::Awake { idle_since: None };
             entry.deferred_runs = None;
+            entry.resume_retry = ResumeRetry::default();
         }
     }
 
@@ -797,6 +859,25 @@ impl SessionWaker for SessionIdleSleep {
                 .map_err(|failure| Box::new(failure) as Box<dyn Error + Send + Sync>)
         }
         .boxed()
+    }
+}
+
+// Logs `session_id`'s failed resume: one a later check tries again where `is_retried`, else a
+// scheduled wake's.
+fn log_resume_failure(session_id: SessionId, failure: &IdleSleepError, is_retried: bool) {
+    if is_retried {
+        tracing::warn!(
+            session_id = %session_id,
+            error = failure as &(dyn Error + 'static),
+            "a sleeping session that keeps a recurring job was not resumed; it stays asleep and a \
+             later check tries again, each wait twice the one before up to an hour"
+        );
+    } else {
+        tracing::warn!(
+            session_id = %session_id,
+            error = failure as &(dyn Error + 'static),
+            "a sleeping session's scheduled wake failed; it stays asleep"
+        );
     }
 }
 

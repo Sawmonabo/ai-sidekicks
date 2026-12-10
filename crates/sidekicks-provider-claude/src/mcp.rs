@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::join_all;
+use sidekicks_contracts::mcp::server::requests::McpConfigFile;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
 use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpFailedRoot, McpProbeReading, McpProbeTarget, McpServersReadRequest,
+    McpFailedAccount, McpFailedRoot, McpProbeReading, McpProbeTarget, McpServersReadRequest,
     ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::status::{
@@ -23,13 +24,13 @@ use sidekicks_store::data_folder::plugin_home;
 use tokio::sync::mpsc;
 
 use self::config::{
-    ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudePersonConfigFiles, ClaudeRootRead,
+    ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudePersonConfigFiles, ClaudeRootRead, is_refused,
     read_claude_mcp_config, read_installed_plugin_roots,
 };
 use self::machine_probe::{
     ClaudeMcpProbeSources, ClaudeProbePlan, plan_claude_probe, probe_claude_mcp_servers,
 };
-use self::organization::{read_managed_mcp_servers, take_managed_entries};
+use self::organization::{ClaudeManagedMcpFile, read_managed_mcp_file, take_managed_entries};
 use self::precedence::{ClaudeMcpAccountServers, rank_claude_mcp_servers};
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
@@ -61,29 +62,37 @@ pub(crate) struct ClaudeMcpProcess {
 /// refresh also re-reading each account and answering what each account's process reported of its
 /// connectors as their probe readings, and the probe's readings of each declared binding the
 /// request's probe scope names, the managed settings read from `managed_settings_folder`. An
-/// account whose read failed brings no servers, its failure recorded where the read ran. A
-/// connector is never probed, since its account's process already reports it, nor is an
-/// organization's server that process reports past `pending`, which reads as reported; any other
-/// organization server is probed under the first account that brings it, and every other binding
-/// under the first account that answered; with no such account no Claude Code process can run, so
-/// each target reads `unknown`, carrying the first account's failure as its failure text where
-/// accounts were asked. A root's switched-off servers are those the person's own config and the
-/// config of each account the request names for its config file, the one its sessions' processes
-/// read, switch off there, whether or not that account's servers were asked for or read. An
-/// organization server the administrator's MCP file declares is listed and probed as the file's
-/// entry, as Claude Code loads it. Where the request asks for plugin verdicts and the plugin home
-/// lists a plugin, Claude Code's own plugin list runs beside the config and account reads, this
-/// read answered only by a run that began after it asked, one at a time, and each server of a
-/// plugin it did not report loaded carries its verdict for this read and is not probed; a plugin
-/// the list leaves out, or a list that could not be read, gives `Unread` and fails nothing. Fails
-/// as the config read, an account's environment or the probe does.
+/// account whose read failed brings no servers, its failure recorded where the read ran, and is
+/// named among the reading's failed accounts. A `.claude.json`, plugin list or administrator's MCP
+/// file the system refused access to declares nothing and is named among the reading's refused
+/// config files. A connector is never probed, since its account's process already reports it, nor
+/// is an organization's server that process reports past `pending`, which reads as reported; any
+/// other organization server is probed under the first account that brings it, and every other
+/// binding under the first account that answered; with no such account no Claude Code process can
+/// run, so each target reads `unknown`, carrying the first account's failure as its failure text
+/// where accounts were asked. A root's switched-off servers are those the person's own config
+/// switches off there. An organization server the administrator's MCP file declares is listed and
+/// probed as the file's entry, as Claude Code loads it. Where the request asks for plugin verdicts
+/// and the plugin home lists a plugin, Claude Code's own plugin list runs beside the config and
+/// account reads, this read answered only by a run that began after it asked, one at a time, and
+/// each server of a plugin it did not report loaded carries its verdict for this read and is not
+/// probed; a plugin the list leaves out, or a list that could not be read, gives `Unread` and fails
+/// nothing. Fails as the config read, an account's environment or the probe does.
 pub(crate) async fn read_claude_mcp_servers(
     driver: &ClaudeDriver,
     managed_settings_folder: Option<&Path>,
     request: McpServersReadRequest,
 ) -> Result<ProviderMcpServersReading, DriverError> {
     let sources = &driver.sources;
-    let managed_mcp_servers = read_managed_mcp_servers(managed_settings_folder).await;
+    let mut refused_config_files = Vec::new();
+    let managed_mcp_servers = match read_managed_mcp_file(managed_settings_folder).await {
+        ClaudeManagedMcpFile::Servers(servers) => Some(servers),
+        ClaudeManagedMcpFile::Absent => None,
+        ClaudeManagedMcpFile::Refused => {
+            refused_config_files.push(McpConfigFile::AdministratorServers);
+            None
+        }
+    };
     let has_managed_mcp_file = managed_mcp_servers.is_some();
     let plugin_home = plugin_home(&sources.home_folder, &DESCRIPTOR.provider_id());
     let roots: Vec<ClaudeMcpRoot> = request
@@ -96,9 +105,19 @@ pub(crate) async fn read_claude_mcp_servers(
         .collect();
     let person =
         ClaudePersonConfigFiles::resolve(&sources.base_environment, &sources.home_folder).await;
-    let installed_plugins = read_installed_plugin_roots(&plugin_home)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let installed_plugins = match read_installed_plugin_roots(&plugin_home).await {
+        Ok(plugins) => plugins,
+        // Logged at `debug`: the list names the refused file, and it is read on each read.
+        Err(error) if is_refused(&error) => {
+            tracing::debug!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "Claude Code's plugin list was refused access, so no plugin's server is read"
+            );
+            refused_config_files.push(McpConfigFile::PluginList);
+            Vec::new()
+        }
+        Err(error) => return Err(DriverError::Internal(Box::new(error))),
+    };
     let config_sources = ClaudeMcpConfigSources {
         person: &person,
         managed_settings_folder,
@@ -129,9 +148,13 @@ pub(crate) async fn read_claude_mcp_servers(
         plugin_verdicts
     );
     let reading = reading.map_err(|error| DriverError::Internal(Box::new(error)))?;
+    if reading.is_person_config_refused {
+        refused_config_files.push(McpConfigFile::PersonConfig);
+    }
+    let mut failed_accounts: Vec<McpFailedAccount> = Vec::new();
     let mut account_failure = None;
     let mut accounts: Vec<ClaudeMcpAccountServers> = Vec::new();
-    for read in account_reads {
+    for (provider_account_id, read) in request.provider_account_ids.iter().zip(account_reads) {
         match read {
             Ok(servers) => {
                 let mut servers = ClaudeMcpAccountServers::clone(&servers);
@@ -147,6 +170,12 @@ pub(crate) async fn read_claude_mcp_servers(
                 account_failure.get_or_insert_with(|| {
                     sanitize_failure_chain(&*error, FAILURE_TEXT_MAX_CODE_POINTS)
                 });
+                let failed = McpFailedAccount {
+                    provider_account_id: provider_account_id.clone(),
+                };
+                if !failed_accounts.contains(&failed) {
+                    failed_accounts.push(failed);
+                }
             }
         }
     }
@@ -262,6 +291,8 @@ pub(crate) async fn read_claude_mcp_servers(
                 }),
             })
             .collect(),
+        failed_accounts,
+        refused_config_files,
     })
 }
 

@@ -90,8 +90,8 @@ interface MountedDraftLine {
 }
 
 /**
- * What the bar reads from above the composer: the window's clock and the provider list, which a
- * message refused as too long names, and the announcer a refused act speaks through.
+ * What the bar reads from above the composer: the window's clock and the provider list, and the
+ * announcer a refused act speaks through.
  */
 function SendBarProviders(props: { readonly children: ReactNode }): React.JSX.Element {
   const [fixture] = useState(() => createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO }));

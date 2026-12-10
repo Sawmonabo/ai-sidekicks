@@ -5,7 +5,7 @@ import type {
 import type { ReactNode } from "react";
 
 import { readCarriedLoginRemedy } from "#renderer/services/provider-accounts/refusal-details.js";
-import { AccountPlaneRefusal } from "#renderer/features/settings/pages/providers/components/AccountPlaneRefusal.js";
+import { AccountPlaneRefusal } from "../AccountPlaneRefusal.js";
 import type { AccountDefaultMove } from "../../hooks/useAccountDefaultMove.js";
 
 /**

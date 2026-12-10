@@ -40,8 +40,8 @@
 //!   the start waits for the moves, never for a moved lead's first request.
 //! - The follow of a provider's current account moves the leads that follow it and stand on
 //!   another account onto it the same way, on a task of its own: after every removal, each lead's
-//!   conversation home recorded in its binding before the removal and once more after its marking
-//!   write; each time the account notices show the current account able to run, a sign-in on it
+//!   binding naming from its start the home that holds its conversation; each time the account
+//!   notices show the current account able to run, a sign-in on it
 //!   succeeded or its health crossed into signed in; at each signed-in reading of it while a move
 //!   of the provider's last follow failed; and after a pasted token or key leaves the current
 //!   account able to run.
@@ -59,11 +59,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all};
-use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -75,7 +73,6 @@ use sidekicks_provider::account::sign_in::{AccountsInFlight, InFlightGuard};
 use sidekicks_provider::driver::contract::account::{
     ProviderSwitchLegs, SessionAccountMoveOutcome, SessionToMove,
 };
-use sidekicks_provider::driver::contract::params_and_results::ListModesParams;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountReader};
 use sidekicks_queue::provider_session::ProviderSessions;
@@ -91,10 +88,8 @@ use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use self::landing::append_settlement;
-
 mod dead_target;
-mod follow;
+pub(crate) mod follow;
 mod landing;
 pub(crate) mod move_record;
 
@@ -141,8 +136,8 @@ pub(crate) struct AccountSwitchDeps {
 pub(crate) struct AccountSwitch {
     deps: AccountSwitchDeps,
     locks: KeyedLock<ProviderId>,
-    // The in-flight hold of each account a switch moves onto, shared by every switch onto it
-    // until the last one's moves land.
+    // The in-flight hold of each account a switch moves onto or a session starts on, shared by
+    // every switch and start on it until the last one's moves land or start ends.
     in_flight_holds: Mutex<HashMap<ProviderAccountId, Weak<InFlightGuard>>>,
     // Each session whose move a switch handed its driver and has not seen settle, with the account
     // it moves to, so a later switch decides by where the session is heading rather than where its
@@ -152,6 +147,9 @@ pub(crate) struct AccountSwitch {
     // of that account as signed in runs the follow again, with the sessions a follow's failure was
     // already recorded for, which a retry that fails again only logs.
     follows_owed: Mutex<HashMap<ProviderId, HashSet<SessionId>>>,
+    // Each provider a failed resume asked to follow and whose follow is under way, so a resume
+    // failing meanwhile asks no second one.
+    follows_asked: Mutex<HashSet<ProviderId>>,
 }
 
 // The moves handed to the drivers and not yet settled, each under the number of the switch that
@@ -205,14 +203,6 @@ struct SwitchPlan {
     leads: Vec<LeadToMove>,
 }
 
-// Which of a provider's leads that follow its current account a read takes: those whose
-// conversation neither runs on nor is being moved onto the account `Off` names, or those whose
-// conversation's binding stands on the account `On` names.
-enum LeadsToRead {
-    Off(ProviderAccountId),
-    On(ProviderAccountId),
-}
-
 // Where the switch's refusals left the mark: the account now current, whether the mark moved onto
 // it, and the account it moved off, as it now reads.
 struct MarkPlaced {
@@ -247,6 +237,7 @@ impl AccountSwitch {
             in_flight_holds: Mutex::default(),
             held_moves: Mutex::default(),
             follows_owed: Mutex::default(),
+            follows_asked: Mutex::default(),
         }
     }
 
@@ -363,7 +354,7 @@ impl AccountSwitch {
             (account, left)
         };
         let leads = self
-            .read_leads(provider.clone(), LeadsToRead::Off(account_id.clone()))
+            .read_leads(provider.clone(), account_id.clone())
             .await
             .map_err(HandlerError::Internal)?;
         let plan = SwitchPlan {
@@ -392,9 +383,7 @@ impl AccountSwitch {
         else {
             return Ok(None);
         };
-        let leads = self
-            .read_leads(provider.clone(), LeadsToRead::Off(to.clone()))
-            .await?;
+        let leads = self.read_leads(provider.clone(), to.clone()).await?;
         Ok(Some(SwitchPlan {
             provider,
             to,
@@ -402,14 +391,14 @@ impl AccountSwitch {
         }))
     }
 
-    // The leads on `provider` that follow its current account and that `which` takes, a
-    // conversation being moved by a switch held in its driver read as on the account it heads for,
-    // each with its level and the account its binding stands on; a session whose lead or level
-    // cannot be read is logged and left where it is.
+    // The leads on `provider` that follow its current account and whose conversation neither runs
+    // on nor is being moved onto `to`, a conversation being moved by a switch held in its driver
+    // read as on the account it heads for, each with its level and the account its binding stands
+    // on; a session whose lead or level cannot be read is logged and left where it is.
     async fn read_leads(
         &self,
         provider: ProviderId,
-        which: LeadsToRead,
+        to: ProviderAccountId,
     ) -> Result<Vec<LeadToMove>, Box<dyn Error + Send + Sync>> {
         let damaged_from = Arc::clone(&self.deps.read_damaged_from_sequence);
         let heading: HashMap<SessionId, ProviderAccountId> = lock(&self.held_moves)
@@ -437,7 +426,7 @@ impl AccountSwitch {
                             continue;
                         };
                         let from = conversation.spawn_config.provider_account_id;
-                        if !which.takes(&from, heading.get(&standing.session_id)) {
+                        if heading.get(&standing.session_id).unwrap_or(&from) == &to {
                             continue;
                         }
                         let level =
@@ -551,7 +540,7 @@ impl AccountSwitch {
                 return None;
             }
         }
-        match self.read_leads(provider, LeadsToRead::Off(to)).await {
+        match self.read_leads(provider, to).await {
             Ok(leads) => Some(leads),
             Err(error) => {
                 tracing::warn!(
@@ -564,8 +553,9 @@ impl AccountSwitch {
         }
     }
 
-    // Puts `account_id` in flight for a switch onto it, sharing the hold of a switch onto it
-    // whose moves have not landed; `None` where a sign-in or a reset holds it.
+    // Puts `account_id` in flight for a switch onto it or a session's start on it, sharing the
+    // hold of either whose moves or start have not ended; `None` where a sign-in or a reset holds
+    // it.
     fn hold_in_flight(&self, account_id: &ProviderAccountId) -> Option<Arc<InFlightGuard>> {
         let mut holds = lock(&self.in_flight_holds);
         if let Some(guard) = holds.get(account_id).and_then(Weak::upgrade) {
@@ -589,7 +579,8 @@ impl AccountSwitch {
         switch_number
     }
 
-    // Takes `session_id` out of the sessions told of a failed follow of `provider`, once it landed.
+    // Takes `session_id` out of the sessions told of a failed follow of `provider`, once any move
+    // of it landed or was replaced, so a later follow failing for it writes its line again.
     fn forget_failure_told(&self, provider: &ProviderId, session_id: SessionId) {
         if let Some(told) = lock(&self.follows_owed).get_mut(provider) {
             told.remove(&session_id);
@@ -610,7 +601,8 @@ impl AccountSwitch {
     // it landed, and answers the watch of each moved lead's first request on the new account,
     // which ends once every one has settled. A follow of the current account, `is_following`,
     // leaves its provider owing another where a move failed and owing none where none did, and
-    // records a session's failure once while its provider owes, logging each later one.
+    // records a session's failure once while its provider owes, logging each later one; any move
+    // that lands or is replaced lets its session's next failure be recorded again.
     async fn carry_out(
         self: &Arc<Self>,
         plan: SwitchPlan,
@@ -692,9 +684,7 @@ impl AccountSwitch {
                         provider_account_id,
                         first_request,
                     }) => {
-                        if is_following {
-                            self.forget_failure_told(&provider, session_id);
-                        }
+                        self.forget_failure_told(&provider, session_id);
                         let watch = self
                             .land(
                                 lead.landing,
@@ -706,9 +696,7 @@ impl AccountSwitch {
                         first_requests.push(watch);
                     }
                     Ok(SessionAccountMoveOutcome::Replaced { landed_on }) => {
-                        if is_following {
-                            self.forget_failure_told(&provider, session_id);
-                        }
+                        self.forget_failure_told(&provider, session_id);
                         tracing::debug!(
                             %session_id,
                             landed_on = landed_on.as_str(),
@@ -741,77 +729,6 @@ impl AccountSwitch {
             lock(&self.follows_owed).remove(&provider);
         }
         join_all(first_requests).map(drop).boxed()
-    }
-
-    // Moves a lead at `reviewed` to `ask` where its model lists no `reviewed` on `to`, then posts
-    // the notice naming the level it left.
-    async fn move_level_where_unavailable(&self, lead: &LandingLead, to: &ProviderAccountId) {
-        if lead.level != PermissionLevel::Reviewed {
-            return;
-        }
-        let session_id = lead.session_id;
-        let binding = &lead.lead.binding;
-        let Ok(driver) = self.deps.providers.lookup(&binding.provider_name) else {
-            return;
-        };
-        // No session is named, so the list is read on `to` rather than the process's own catalog.
-        let modes = match driver
-            .list_modes(ListModesParams {
-                session_id: None,
-                provider_account_id: Some(to.clone()),
-                model: Some(lead.lead.binding.model_id.clone()),
-            })
-            .await
-        {
-            Ok(modes) => modes,
-            Err(error) => {
-                tracing::warn!(
-                    %session_id,
-                    error = &error as &(dyn Error + 'static),
-                    "the levels of a switched session's new account could not be read"
-                );
-                return;
-            }
-        };
-        let reviewed = <&'static str>::from(PermissionLevel::Reviewed);
-        if modes.iter().any(|mode| mode.id.as_str() == reviewed) {
-            return;
-        }
-        if let Err(error) = self
-            .deps
-            .level_moves
-            .change_level(session_id, PermissionLevel::Ask)
-            .await
-        {
-            tracing::warn!(
-                %session_id,
-                error = &*error as &(dyn Error + 'static),
-                "a switched session's level its new account cannot run was not moved"
-            );
-            return;
-        }
-        append_settlement(
-            &self.deps.appender,
-            session_id,
-            &SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
-                SessionNotice::LevelUnavailable {
-                    session_id,
-                    level: PermissionLevel::Reviewed,
-                },
-            )),
-        )
-        .await;
-    }
-}
-
-impl LeadsToRead {
-    // Whether a lead whose binding stands on `from`, its conversation heading for `heading` where
-    // a switch's move of it is held in its driver, is taken.
-    fn takes(&self, from: &ProviderAccountId, heading: Option<&ProviderAccountId>) -> bool {
-        match self {
-            Self::Off(to) => heading.unwrap_or(from) != to,
-            Self::On(account) => from == account,
-        }
     }
 }
 

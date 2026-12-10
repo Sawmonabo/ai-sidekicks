@@ -28,6 +28,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{
     bound_failure_detail, is_session_turn_in_flight,
 };
+use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_provider::driver::run_control::DriverRunRefusal;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -40,15 +41,17 @@ use sidekicks_workspace::run_setup_gates::{
 };
 use tokio::sync::SetOnce;
 
-use crate::queue_store::take_over_interrupted_statement;
+use crate::queue_store::{QueueItemReader, take_over_interrupted_statement};
 use crate::run::agent::RunAgentReader;
 use crate::run::daemon_turn::queue_daemon_turn_run;
 use crate::run::engine::errors::{RunEngineError, RunResumeError};
-use crate::run::engine::live::{ContinuingGuard, StartingGuard, StartingRun};
+use crate::run::engine::live::{ContinuingGuard, StartInFlightGuard, StartingGuard, StartingRun};
 use crate::run::engine::{RunEngine, with_cleanup_failures};
 use crate::run::read::{RunRead, RunStateReader, read_run_provider, read_turn_taken_through};
 use crate::run::refusals::{RunRefusal, require_expected_version};
-use crate::run::start_request::{RunContinueRequest, RunStartRequest, RunTurnStart};
+use crate::run::start_request::{
+    DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
+};
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
 // The states a resume continues: a run still finishing its step, or one already held.
@@ -69,11 +72,20 @@ static SETUP_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX
     });
 
 impl RunEngine {
+    /// Whether a start of `run_id` in this engine is in flight, from just before its `starting`
+    /// write until its driver has it or the start returned: the run's own start opens its
+    /// provider process and records its binding, a daemon's turn's included.
+    pub fn is_start_in_flight(&self, run_id: RunId) -> bool {
+        lock(&self.live).starts_in_flight.contains_key(&run_id)
+    }
+
     /// Starts a queued run: `starting`, every setup gate in order, the driver's start with the
     /// posture the posture gate resolved, then `running` stamped with that posture. A gate's
     /// failure ends the run `failed` with the gate's failure as its cause, unless an interrupt
     /// claimed or ended it first, and is returned; a run interrupted in its gates is never handed
-    /// to the driver; a driver's failure ends the run `failed` and is returned, and so does a
+    /// to the driver; a driver step the daemon's stop refused ([`DaemonStopRefusal`]) writes no
+    /// end, the run left `starting`, and is returned; any other failure of the driver's ends the
+    /// run `failed` and is returned, and so does a
     /// `running` write that fails once the driver has the run, after the driver's turn is
     /// interrupted. A lead run whose driver step is refused for a turn in flight while a newer lead
     /// run of its session, a turn its provider started, counts as current gives way to it: it
@@ -107,6 +119,8 @@ impl RunEngine {
             }
             None => None,
         };
+        // Marked before the write, so no reader sees the run `starting` and not being started.
+        let start_in_flight = StartInFlightGuard::new(&self.live, run_id);
         let starting = self
             .change(
                 RunStateChange {
@@ -190,6 +204,11 @@ impl RunEngine {
             lock(&self.live).carried_output_speeds.insert(run_id, speed);
         }
         if let Err(source) = start_driver(resolved_posture.clone()).await {
+            // The stop is no failure of the run, so no end is written; the run stays `starting`
+            // for the stop's settle of the runs it finds live, or the next start's.
+            if DaemonStopRefusal::is_among_causes(&*source as &(dyn Error + 'static)) {
+                return Err(RunEngineError::Driver { run_id, source });
+            }
             let driver_error = self
                 .driver_step_failure(starting.session_id, run_id, source)
                 .await;
@@ -199,6 +218,7 @@ impl RunEngine {
             return Err(self.fail_start(run_id, driver_error).await);
         }
         guard.has_driver_run = true;
+        drop(start_in_flight);
         // Written before a waiting interrupt is released, so a stop the driver applies never ends
         // the run under its own `running` write.
         let running = self
@@ -241,10 +261,12 @@ impl RunEngine {
     /// Starts a turn the daemon starts on a session itself, such as a goal, as the
     /// session's own run: `agent.run.queued` naming the session's lead and no parent, then the
     /// start [`RunEngine::start_run`] makes, its setup gates given no queue item, and returns the
-    /// new run's id once it is `running`. Refuses with [`RunRefusal::SessionTurnHeld`], writing
-    /// nothing: a turn the provider started while a lead run of the session holds its turn past
-    /// `starting`, and a turn the daemon starts while a lead run of the session is queued or live,
-    /// or a lead message waits for the session's interrupted lead run, whose continue is the
+    /// new run's id once it is `running`. A turn the provider started takes the session from a
+    /// current lead run waiting on the person, which ends `stopped` with `turnTaken` and its asks
+    /// with it, since its own turn is gone. Refuses with [`RunRefusal::SessionTurnHeld`], writing
+    /// nothing: a turn the provider started while a lead run of the session runs, pauses or rests
+    /// paused, and a turn the daemon starts while a lead run of the session is queued or live, or
+    /// a lead message waits for the session's interrupted lead run, whose continue is the
     /// session's next turn; a turn in a process of its own is neither refused nor the session's
     /// lead run.
     /// The run of a provider's own turn takes over, in its `running` write, the lead messages
@@ -263,6 +285,9 @@ impl RunEngine {
                 Ok::<_, RunEngineError>(RunAgentReader::new(reader).read_lead_agent(&session_id)?)
             })
             .await?;
+        if request.is_provider_started {
+            self.end_lead_run_held_on_person(session_id).await?;
+        }
         let run_id = queue_daemon_turn_run(&self.appender, &request, lead_agent).await?;
         let DaemonTurnStartRequest {
             provider,
@@ -556,6 +581,51 @@ impl RunEngine {
         }
     }
 
+    // Ends the session's current lead run `stopped` with `turnTaken` where it waits on the person,
+    // as a turn its provider started takes the session; a run that moved meanwhile keeps its state,
+    // which the provider run's guard then reads.
+    async fn end_lead_run_held_on_person(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), RunEngineError> {
+        let current = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, RunEngineError>(
+                    QueueItemReader::new(reader).read_current_lead_run(&session_id)?,
+                )
+            })
+            .await?;
+        let Some(held) = current.filter(|run| {
+            matches!(
+                run.state,
+                RunState::WaitingForApproval | RunState::WaitingForInput
+            )
+        }) else {
+            return Ok(());
+        };
+        let stopped = RunStateChange {
+            expected_state: Some(held.state),
+            ..RunStateChange::new(
+                held.run_id,
+                RunStateEntry::Stopped {
+                    intended_close: None,
+                    trigger: Some(StopTrigger::TurnTaken),
+                },
+            )
+        };
+        match self
+            .change(stopped, RunWriteCompanions::default(), None)
+            .await
+        {
+            Ok(_)
+            | Err(RunEngineError::Refused(
+                RunRefusal::AlreadyEnded { .. } | RunRefusal::InvalidTransition { .. },
+            )) => Ok(()),
+            Err(stop_error) => Err(stop_error),
+        }
+    }
+
     // Ends a start that gave way to a newer lead run `stopped`, as no turn of its ran; a run an
     // interrupt moved out of `starting` meanwhile keeps that end. Returns what the start fails
     // with.
@@ -616,7 +686,7 @@ impl RunEngine {
     }
 
     // Ends a run whose start failed `failed`: refused as the daemon's own refusal where its driver
-    // refused the start, else a provider failure carrying the failure's words.
+    // refused the start, else a provider failure carrying the provider's own words, if any.
     async fn end_failed_start(
         &self,
         run_id: RunId,
@@ -638,13 +708,11 @@ impl RunEngine {
                     }),
                     None,
                 ),
+                // Only the provider's own words; the daemon's stay in the start's failure.
                 None => (
                     RunFailureCategory::ProviderFailure,
                     None,
-                    Some(bound_failure_detail(
-                        &failure_words(start_error),
-                        DRIVER_START_FAILURE_FALLBACK.clone(),
-                    )),
+                    read_provider_failure_words(start_error).cloned(),
                 ),
             };
         let failed = RunStateChange {

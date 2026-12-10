@@ -10,10 +10,7 @@ import type {
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 import type { AccountRegistryReading } from "./axis.js";
-import {
-  listedAccount,
-  type ListedProviderAccount,
-} from "#renderer/lib/provider-accounts/listing.js";
+import { listedAccount, type ListedProviderAccount } from "../../provider-accounts/listing.js";
 import { providerSectionOf } from "#renderer/store/providers/name.js";
 import { providerSectionsFixture } from "#renderer/store/providers/sections.test-support.js";
 

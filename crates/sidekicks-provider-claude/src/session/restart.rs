@@ -25,7 +25,7 @@ use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::error_causes::session_process_unavailable;
+use sidekicks_provider::driver::error_causes::{failed_resume_error, session_process_unavailable};
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, ProviderBuildChange, ResumeSessionParams,
@@ -191,11 +191,12 @@ impl ClaudeSessionRestarts {
 
     /// Takes `live`'s process, which ended on its own while its slot held it, the slot already
     /// released so no run starts on it: each run it held ends on `exit`, its held presses are let
-    /// go, and the session restarts after its window's wait or stops restarting.
+    /// go, and the session restarts after its window's wait or stops restarting. `exit` is `None`
+    /// for an end no wait read.
     pub(crate) async fn process_exited(
         self: &Arc<Self>,
         live: Arc<LiveClaudeSession>,
-        exit: ProcessExit,
+        exit: Option<ProcessExit>,
     ) {
         let session_id = live.session_id;
         let runs = self.routes.bound_runs_on(session_id);
@@ -245,7 +246,7 @@ impl ClaudeSessionRestarts {
             self.routes.forget_run(run.run_id);
             let process_exit = ProviderProcessExit {
                 provider: DESCRIPTOR.provider_id(),
-                exit: Some(exit.clone()),
+                exit: exit.clone(),
             };
             if let Err(error) = self
                 .engine
@@ -264,7 +265,9 @@ impl ClaudeSessionRestarts {
         self.report_gone(session_id);
         match outcome {
             None => {}
-            Some(CrashOutcome::CrashLoop) => self.report_crash_loop(session_id, &exit).await,
+            Some(CrashOutcome::CrashLoop) => {
+                self.report_crash_loop(session_id, exit.as_ref()).await;
+            }
             Some(CrashOutcome::RestartAfter(wait)) => {
                 // Spawned under the lock its wait is kept under, so the wait cannot end before it
                 // is kept.
@@ -397,6 +400,7 @@ impl ClaudeSessionRestarts {
             return Ok(());
         };
         let DriverResumeResult::Failed {
+            failure,
             provider_failure_detail,
             ..
         } = &result
@@ -404,7 +408,7 @@ impl ClaudeSessionRestarts {
             return Ok(());
         };
         self.report_gone(session_id);
-        let failure = DriverError::Internal(provider_failure_detail.as_str().into());
+        let failure = failed_resume_error(failure, provider_failure_detail.as_ref());
         if let Err(error) = self.report_relaunch(session_id, result).await {
             record_unheard_claude_failure(
                 DriverDiagnosticKind::ProcessReportFailed,
@@ -665,11 +669,22 @@ impl ClaudeSessionRestarts {
         live: &Arc<LiveClaudeSession>,
         is_recorded: bool,
     ) -> Option<ClaudeResumeAnswer> {
+        let (_relaunching, relaunch) = self.retire_for_relaunch(live).await?;
+        Some(self.resume(relaunch, is_recorded).await)
+    }
+
+    // Ends `live`'s process the way a close does, its conversation kept, and answers the resume
+    // composed from it, beside the mark that holds the session relaunching until it drops; `None`,
+    // with nothing ended, once the process is no longer the session's or the daemon stops.
+    async fn retire_for_relaunch(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+    ) -> Option<(ClaudeRelaunchMark<'_>, Option<ResumeSessionParams>)> {
         let close = self.begin_own_close(live)?;
-        let _relaunching = self.mark_relaunching(live.session_id);
+        let relaunching = self.mark_relaunching(live.session_id);
         let relaunch = compose_claude_relaunch(live);
         self.retire_keeping_conversation(close, live).await;
-        Some(self.resume(relaunch, is_recorded).await)
+        Some((relaunching, relaunch))
     }
 
     /// Stops `live`'s process, whose resume ran another conversation, while it is still the
@@ -793,16 +808,21 @@ impl ClaudeSessionRestarts {
         }
     }
 
-    async fn report_crash_loop(&self, session_id: SessionId, exit: &ProcessExit) {
+    // Reports the crash loop with how its last process ended, `exit`, or, where no wait read
+    // that end, that it was unread.
+    async fn report_crash_loop(&self, session_id: SessionId, exit: Option<&ProcessExit>) {
         let (exit_code, signal, silent_seconds) = match exit {
-            ProcessExit::Code(ended) => (Some(ended.exit_code), None, None),
-            ProcessExit::Signal(ended) => (None, Some(ended.signal.clone()), None),
-            ProcessExit::Silent(ended) => (None, None, Some(ended.silent_seconds)),
+            Some(ProcessExit::Code(ended)) => (Some(ended.exit_code), None, None),
+            Some(ProcessExit::Signal(ended)) => (None, Some(ended.signal.clone()), None),
+            Some(ProcessExit::Silent(ended)) => (None, None, Some(ended.silent_seconds)),
+            None => (None, None, None),
         };
+        let is_end_unread = exit.is_none().then_some(true);
         let ending = match (&exit_code, &signal, &silent_seconds) {
             (Some(code), _, _) => ("exitCode".to_owned(), json!(code)),
             (None, None, Some(seconds)) => ("silentSeconds".to_owned(), json!(seconds)),
-            (None, signal, _) => ("signal".to_owned(), json!(signal)),
+            (None, Some(signal), _) => ("signal".to_owned(), json!(signal)),
+            (None, None, None) => ("isEndUnread".to_owned(), json!(true)),
         };
         emit_driver_diagnostic(&DriverDiagnosticRecord {
             provider: DESCRIPTOR.provider_id(),
@@ -824,6 +844,7 @@ impl ClaudeSessionRestarts {
                 signal,
                 silent_seconds,
                 start_failure: None,
+                is_end_unread,
             },
         )
         .await;

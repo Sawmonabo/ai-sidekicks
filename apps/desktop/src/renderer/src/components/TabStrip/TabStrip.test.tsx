@@ -5,7 +5,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import { LiveAnnouncerProvider } from "../LiveAnnouncer/LiveAnnouncerProvider.js";
 import { ManualClock } from "#renderer/lib/clock.js";
 import { TabStrip, type StripTab, type TabStripProps } from "./TabStrip.js";
 

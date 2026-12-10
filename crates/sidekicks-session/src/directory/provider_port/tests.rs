@@ -8,7 +8,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::binding::store::{MCP_BINDING_STORE_STATEMENT_CAPACITY, McpBindingStore};
@@ -139,8 +139,8 @@ async fn a_relaunch_that_records_nothing_forgets_its_opened_cursor(#[case] is_an
     } else {
         DriverResumeResult::Failed {
             recovery_condition: RecoveryCondition::RecoveryNeeded,
-            provider_failure_detail: FreeFormText::new("the test's resume fails".to_owned())
-                .expect("a failure detail"),
+            failure: "the test's resume fails".to_owned(),
+            provider_failure_detail: None,
         }
     };
     port.session_relaunched(session_id, result)

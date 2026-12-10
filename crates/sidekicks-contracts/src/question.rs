@@ -20,6 +20,7 @@ use crate::method::methods;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::run::id::RunId;
 use crate::session::id::SessionId;
+use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::Never;
 use crate::wire::id::UuidTextForm;
@@ -549,6 +550,15 @@ pub struct QuestionCanceledPayload {
     pub question_id: QuestionId,
     /// Why it ended.
     pub reason: QuestionCanceledReason,
+    /// The device that closed the tool server's form; absent where its turn, its provider or its
+    /// run ended it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "DeviceId")]
+    pub device_id: Option<DeviceId>,
 }
 
 /// How a workflow wait's question was settled: answered, timed out at its step's own `Timeout`, or

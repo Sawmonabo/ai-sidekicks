@@ -1,11 +1,11 @@
 //! The rules every session holds about the session tools: when to look, when to act, and how to
 //! treat what another session writes.
 
-/// The session tools' shared rules. Claude Code takes them as the tool server's instructions,
-/// shown once; Codex takes them as the conversation's developer instructions when the daemon
-/// starts it, and the tool server sends Codex none.
+/// The session tools' shared rules. Each driver hands them to its provider in the provider's own
+/// way: as the tool server's instructions, shown once, or as the conversation's developer
+/// instructions when the daemon starts it, the tool server then sending none.
 pub const SHARED_RULES: &str = "\
-These tools reach the person's other sessions: Claude Code and Codex conversations on this \
+These tools reach the person's other sessions: their coding agents' conversations on this \
 computer and on their other computers. Name a session by its name (builder) or its id (s-8f21).
 
 - Looking is free. Use session_list, session_search, session_options, session_read and \

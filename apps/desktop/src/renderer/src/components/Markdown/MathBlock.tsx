@@ -12,7 +12,7 @@ import "./MathBlock.css";
 import { getWindow } from "@floating-ui/utils/dom";
 import { useLayoutEffect, useMemo, useRef } from "react";
 
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { Nothing } from "../Nothing/Nothing.js";
 import { useChunkLoad } from "#renderer/hooks/useChunkLoad.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { displayFormulaFitsFor } from "./display-formula-fit.js";

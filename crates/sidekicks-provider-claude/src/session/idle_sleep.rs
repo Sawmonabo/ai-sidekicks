@@ -7,7 +7,7 @@
 //! `CronDelete`, a `CronList` or a turn end's list that leaves it out, or a process that comes up
 //! at or after its expiry, which Claude Code's resume leaves out; a list with an entry that does
 //! not read changes nothing. Each change of the fires kept has the idle sleep store them.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use jiff::{SignedDuration, Timestamp};
@@ -56,8 +56,9 @@ pub(crate) struct ClaudeIdleSleep {
 struct SessionSleep {
     // When each pending wake-up fires.
     wakeups: Vec<Timestamp>,
-    // The jobs the session keeps, by their key.
-    jobs: HashMap<JobKey, KeptJob>,
+    // The jobs the session keeps, in their key's order, so the same set always reads alike and
+    // its stored rows are not rewritten.
+    jobs: BTreeMap<JobKey, KeptJob>,
     // The calls whose result has not come yet, by their tool-use id.
     pending_calls: HashMap<String, PendingScheduleCall>,
     // The side questions running.
@@ -80,8 +81,9 @@ struct UnreadableList {
     is_first: bool,
 }
 
-// A job's key: its Claude Code id, or its place in the stored schedules where no id was kept.
-#[derive(PartialEq, Eq, Hash)]
+// A job's key: its Claude Code id, or its place in the stored schedules where no id was kept;
+// ordered by id, then by place.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum JobKey {
     ClaudeCodeId(String),
     StoredPlace(usize),
@@ -358,12 +360,12 @@ impl ClaudeIdleSleep {
 
     /// Takes the schedules the daemon stored for a session it found asleep after its own restart,
     /// as of `now`, the instant its resume began: each recurring job not yet expired with the
-    /// expiry it was stored with, if any, and each single fire still ahead as a one-shot job, since
-    /// the resume restores jobs and no wake-up and leaves out a recurring job already expired. A
-    /// job the session already knows by its id takes the stored expiry and next run it lacks, and
-    /// any other stored job is added, keyed by its Claude Code id or by its place where none was
-    /// kept, only while Claude Code has not listed the session's jobs since the bring-up, whose
-    /// list it would otherwise undo.
+    /// expiry it was stored with, if any, and each single fire with a job id still ahead as a
+    /// one-shot job, since the resume restores jobs and no wake-up and leaves out a recurring job
+    /// already expired. A job the session already knows by its id takes the stored expiry and next
+    /// run it lacks, and any other stored job is added, keyed by its Claude Code id or by its place
+    /// where none was kept, only while Claude Code has not listed the session's jobs since the
+    /// bring-up, whose list it would otherwise undo.
     pub(crate) fn seed_schedules(
         &self,
         session_id: SessionId,
@@ -487,7 +489,7 @@ impl SessionSleep {
     // time and that the session never kept, such as a wake-up, which its own result holds by its
     // time, is no job here. A job a list leaves out is gone.
     fn replace_jobs(&mut self, listed: Vec<ListedJob<'_>>) -> bool {
-        let jobs: HashMap<JobKey, KeptJob> = listed
+        let jobs: BTreeMap<JobKey, KeptJob> = listed
             .into_iter()
             .filter_map(|listed_job| {
                 let key = JobKey::ClaudeCodeId(listed_job.id.to_owned());
@@ -781,7 +783,7 @@ fn read_listed_job(listed_job: &Value) -> Option<ListedJob<'_>> {
 // its stored Claude Code id: a single fire still ahead as a one-shot job, or a row in the
 // recurring shape not yet expired, which is a recurring job or a one-shot job whose time Claude
 // Code did not state, held alike until a list leaves it out; `None` for a recurring-shaped row
-// already expired or a fire already past.
+// already expired, a fire already past, or a fire with no id, a wake-up a resume never restores.
 fn read_stored_job(schedule: KeptSchedule, now: Timestamp) -> Option<(Option<String>, KeptJob)> {
     match schedule {
         KeptSchedule::Recurring {
@@ -802,8 +804,11 @@ fn read_stored_job(schedule: KeptSchedule, now: Timestamp) -> Option<(Option<Str
                 expires_at,
             },
         )),
-        KeptSchedule::Once { fires_at, job_id } if fires_at > now => Some((
-            job_id,
+        KeptSchedule::Once {
+            fires_at,
+            job_id: Some(job_id),
+        } if fires_at > now => Some((
+            Some(job_id),
             KeptJob {
                 cron: String::new(),
                 is_recurring: false,

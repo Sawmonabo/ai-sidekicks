@@ -28,6 +28,7 @@ use crate::session::detached_conversation::CODEX_DETACHED_INTERRUPT_DEADLINE;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 use crate::session::establishment::helpers::reopen_registered_codex_helper;
 use crate::session::inbound::CodexSessionCall;
+use crate::thread::settings::memories::CodexMemorySwitch;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::turn_evidence::CodexTurnStatus;
 
@@ -126,7 +127,7 @@ impl CodexRunControl {
                 &connection,
                 params.session_id,
                 thread_id,
-                reading.auto_memory,
+                CodexMemorySwitch::of(reading.auto_memory, &reading.working_directory),
             )
             .await
             {

@@ -210,6 +210,45 @@ pub(crate) fn insert_worktree_statement(row: &NewWorktreeRow) -> WriteStatement 
     }
 }
 
+// `creating` at one name -> `creating` at the next a creation's name walk tries, for a row git has
+// made no tree for yet.
+static MOVE_CREATING_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
+    let creating = <&'static str>::from(WorktreeState::Creating);
+    format!(
+        "UPDATE worktrees
+    SET branch_name = @branch_name, fs_root = @fs_root, updated_at = @now
+  WHERE id = @worktree_id AND state = '{creating}' AND git_worktree_id IS NULL"
+    )
+});
+
+/// Moves the `creating` row `worktree_id` to the next name its walk tries, `branch_name` at
+/// `fs_root`, before git runs at that name. The write is refused unless it changes that one row,
+/// and by the active-branch index while a live tree holds `branch_name`.
+pub(crate) fn move_creating_row_statement(
+    worktree_id: &WorktreeId,
+    branch_name: &GitRefName,
+    fs_root: &FilesystemPath,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(MOVE_CREATING_ROW_SQL.as_str()),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@worktree_id", worktree_id.text().as_str()),
+            text_binding("@branch_name", branch_name.as_str()),
+            text_binding("@fs_root", fs_root.as_str()),
+            text_binding("@now", WireInstant::now().as_str()),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Whether `failure` is a unique index's refusal of a statement, the active-branch index's among
+/// them.
+pub(crate) fn is_unique_refusal(failure: &WriteError) -> bool {
+    failure.failed_statement().is_some_and(|(_index, error)| {
+        error.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+    })
+}
+
 const STAMP_GIT_WORKTREE_ID_SQL: &str = "UPDATE worktrees
     SET git_worktree_id = @git_worktree_id, updated_at = @now
   WHERE id = @worktree_id";

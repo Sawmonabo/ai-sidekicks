@@ -13,7 +13,7 @@ import { RunCallWindows, rowBesideRunWindowEdge, type RunWindowMeasure } from ".
 import { longRunEvents, onlyRunGroupOf } from "./call-window.test-support.js";
 import { type RunGroup } from "./groups.js";
 import { runEntitiesOf } from "#test/helpers/transcript/run-facts.js";
-import { fixtureProviderNameOf } from "#renderer/features/transcript/system-messages/provider-names.test-support.js";
+import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
 
 const SCREEN_HEIGHT_PX = 100;
 

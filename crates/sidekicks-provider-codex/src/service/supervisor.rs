@@ -113,8 +113,8 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) provider_services: Arc<ProviderServiceProcesses>,
     /// The daemon's provider processes, whose one spawn count each process pinned draws from.
     pub(crate) processes: Arc<ProviderProcessRegistry>,
-    /// The daemon's record of its own children, which the capability read's service is recorded
-    /// in; a lasting service keeps its own record and never enters it.
+    /// The daemon's record of its own children, which each service of the daemon's own that no
+    /// session runs on is recorded in; a lasting service keeps its own record and never enters it.
     pub(crate) child_records: Arc<dyn DaemonChildRecords>,
     /// Resolves the Codex command at each start.
     pub(crate) program: Arc<dyn CodexProgramResolver>,
@@ -710,7 +710,9 @@ impl CodexService {
         let session_id = sender.session_id();
         let mut routing = self.lock_routing();
         let warnings = routing.config_warnings.attach(session_id);
-        for warning in warnings {
+        // A start's own warnings follow the service's, which its reading began from.
+        let start_warnings = self.lock_threads().take_start_warnings(session_id);
+        for warning in warnings.into_iter().chain(start_warnings) {
             // A queue whose task ended takes nothing more; its session is closing.
             let _unheard = sender
                 .push(CodexSessionInbound::Frame {
@@ -789,7 +791,13 @@ impl CodexService {
     /// Opens a claim on the conversation a start or fork in flight is about to name, so its
     /// frames are held until it is registered.
     pub(crate) fn begin_thread_claim(&self) -> ThreadClaim {
-        CodexServiceThreads::begin_claim(&self.threads)
+        CodexServiceThreads::begin_claim(&self.threads, None)
+    }
+
+    /// Opens the claim of `session_id`'s own `thread/start`, which also takes the config warnings
+    /// Codex sends while that start is in flight.
+    pub(crate) fn begin_thread_start_claim(&self, session_id: SessionId) -> ThreadClaim {
+        CodexServiceThreads::begin_claim(&self.threads, Some(session_id))
     }
 
     /// Answers once Codex sends `thread_id`'s `thread/closed`, or once the connection ends, which

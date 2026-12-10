@@ -32,6 +32,7 @@ use crate::session::establishment::{CodexInPlaceOutcome, CodexSessionEstablishme
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound};
 use crate::session::owed_turn_ends::{end_owed_codex_helper_turn, end_owed_codex_turns};
 use crate::session::state::CodexSessionRecord;
+use crate::thread::settings::memories::CodexMemorySwitch;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
@@ -352,14 +353,16 @@ async fn reopen_bound_codex_helper(
 ) -> CodexRoutedFrames {
     let record = &*task.record;
     let session_id = record.session_id;
-    let auto_memory = record.thread_settings.auto_memory;
     let service = Arc::clone(&record.service);
     match reopen_registered_codex_helper(
         &service,
         connection,
         session_id,
         &helper.thread_id,
-        auto_memory,
+        CodexMemorySwitch::of(
+            record.thread_settings.auto_memory,
+            &record.thread_settings.working_directory,
+        ),
     )
     .await
     {

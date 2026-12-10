@@ -1,8 +1,8 @@
 // A sentence that carries figures in its words, drawn inline with each figure in the class its
 // origin calls for.
 
-import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { DerivedFigure } from "../DerivedFigure/DerivedFigure.js";
+import { WireFigure } from "../WireFigure/WireFigure.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 
 /** A sentence drawn inline, with each figure in its own figure class. */

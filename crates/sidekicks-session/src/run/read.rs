@@ -38,7 +38,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::session_scope::SessionScopedSql;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{
-    StoredJsonFault, closed_word, optional_text_column, safe_int_column, text_column,
+    closed_word, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::read::readable_event_sql;
 
@@ -643,15 +643,15 @@ pub fn safe_run_version(version: i64) -> SafeInt<0> {
 }
 
 /// The cause on `run_id`'s newest readable `agent.run.failed` in `session_id` while it reads
-/// `failed`, read on `reader` up to `read_bound`; `None` for a run that does not, or a failure with
-/// no cause. Fails when SQLite refuses the read or the stored cause does not read as one.
-pub fn read_run_failure_cause(
+/// `failed`, read on `reader` up to `read_bound`, none for a run that does not or a failure with no
+/// cause. Fails when SQLite refuses the read.
+pub(crate) fn read_run_failure_cause(
     reader: &Connection,
     session_id: &SessionId,
     run_id: &RunId,
     read_bound: i64,
-) -> rusqlite::Result<Option<RunFailureCause>> {
-    Ok(reader
+) -> rusqlite::Result<FailureCauseRead> {
+    let stored = reader
         .prepare_cached(&FAILURE_CAUSE_OF_RUN_SQL)?
         .query_row(
             named_params! {
@@ -659,14 +659,52 @@ pub fn read_run_failure_cause(
                 "@run_id": run_id.text().as_str(),
                 "@read_bound": read_bound,
             },
-            |row| {
-                optional_text_column(row, 0, |text| {
-                    serde_json::from_str::<RunFailureCause>(&text).map_err(StoredJsonFault::from)
-                })
-            },
+            |row| row.get::<_, Option<String>>(0),
         )
         .optional()?
-        .flatten())
+        .flatten();
+    Ok(FailureCauseRead::of(
+        run_id.text().as_str(),
+        stored.map(|text| serde_json::from_str(&text)),
+    ))
+}
+
+/// A run's failure cause as read from its stored form: none where none is stored, or where the
+/// stored one does not read as a cause, which `is_readable` tells apart.
+pub(crate) struct FailureCauseRead {
+    /// The cause.
+    pub(crate) cause: Option<RunFailureCause>,
+    /// Whether the stored cause read as one, or none was stored.
+    pub(crate) is_readable: bool,
+}
+
+impl FailureCauseRead {
+    /// The read of `run_id`'s stored cause, `parsed` from its stored form, `None` where none is
+    /// stored. One that does not read as a cause is logged and read as none, so a bad stored
+    /// cause costs only its own run the cause, never a whole read.
+    pub(crate) fn of(run_id: &str, parsed: Option<serde_json::Result<RunFailureCause>>) -> Self {
+        match parsed {
+            None => Self {
+                cause: None,
+                is_readable: true,
+            },
+            Some(Ok(cause)) => Self {
+                cause: Some(cause),
+                is_readable: true,
+            },
+            Some(Err(error)) => {
+                tracing::warn!(
+                    run_id,
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "a run's stored failure cause does not read as one, so it is read as none"
+                );
+                Self {
+                    cause: None,
+                    is_readable: false,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 
 use futures::FutureExt as _;
 use rstest::rstest;
+use serde_json::Map;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::driver::test_registry::new_run_id;
@@ -103,6 +104,7 @@ async fn a_process_whose_binding_row_fails_is_closed(#[case] is_create: bool) {
                     provider_session_id: "provider-session".to_owned(),
                     resume_handle: "conversation-2".to_owned(),
                     spawned_version: spawned_build("2.0.0", "/opt/provider/bin"),
+                    runtime_metadata: Map::new(),
                 })
             }
             .boxed()

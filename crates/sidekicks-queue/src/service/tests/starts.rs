@@ -17,7 +17,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
 use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::run_control::DaemonTurnBindingResolver as _;
@@ -37,10 +37,11 @@ use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::test_opening::read_provider_missing_notices;
 
 // A process that never settles fails the start once the delivery timeout passed: the driver is
-// never handed the run, the run fails `provider.unavailable` in the daemon's own words, its message
-// reads not delivered and its place at the gate is given back. Killed by a settle waited on with
-// no bound, and by the timer's own text in the run's end. The clock is paused only to step past
-// the bound, as the store's writes run on threads of their own.
+// never handed the run, the run fails as a provider failure carrying none of the daemon's words as
+// the provider's, its message reads not delivered and its place at the gate is given back. Killed
+// by a settle waited on with no bound, and by the daemon's or the timer's words in the run's end.
+// The clock is paused only to step past the bound, as the store's writes run on threads of their
+// own.
 #[tokio::test]
 async fn a_process_that_never_settles_fails_the_start_after_the_delivery_timeout() {
     let calls = Arc::new(DriverCalls::default());
@@ -65,7 +66,10 @@ async fn a_process_that_never_settles_fails_the_start_after_the_delivery_timeout
     assert_eq!(
         item.state,
         RecordedQueueItemState::NotDelivered {
-            reason: QueueItemNotDeliveredReason::Failed {}
+            reason: QueueItemNotDeliveredReason::Failed {
+                cause: QueueItemDeliveryFailureCause::StartFailed,
+                provider_failure_detail: None,
+            }
         }
     );
     let run_id = item.target_run_id.expect("the message names its run");
@@ -84,10 +88,13 @@ async fn a_process_that_never_settles_fails_the_start_after_the_delivery_timeout
     let [end] = ends.as_slice() else {
         panic!("the run ends failed once: {ends:?}");
     };
-    assert!(end.contains("provider process is not running"), "{end}");
     assert!(
-        !end.contains("elapsed"),
-        "the timer's words reach no one: {end}"
+        end.contains(r#""failureCategory":"providerFailure""#),
+        "{end}"
+    );
+    assert!(
+        !end.contains("providerFailureDetail"),
+        "the provider said nothing, so the end carries no words as its own: {end}"
     );
 }
 

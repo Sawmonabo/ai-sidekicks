@@ -4,6 +4,7 @@
 //! failed lead continue, the interrupts' queue and an interrupt's late return to the draft, a plan
 //! message's withdrawal, an undo and a compaction held behind a turn in the modules below.
 
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,14 +12,16 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::{self, BoxFuture};
 use rusqlite::params;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
-    AgentQueueItemCreateRequest, MessageText, QueueItemId, QueuedSkillPick,
+    AgentQueueItemCreateRequest, MessageText, QueueItemDeliveryFailureCause, QueueItemId,
+    QueueItemNotDeliveredReason, QueuedSkillPick,
 };
 use sidekicks_contracts::session::cost::TokensPerRun;
 use sidekicks_contracts::session::id::SessionId;
@@ -27,17 +30,28 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::contract::params_and_results::{
+    RunOpeningItem, SessionProcessState,
+};
+use sidekicks_provider::driver::error_causes::{
+    provider_failure_refusal, session_process_unavailable,
+};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::registry::test_provider;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, ResumeRunOutcome,
-    SteerTurnEndedError, WithdrawQueuedMessageResult,
+    SteerRank, SteerTurnEndedError, WithdrawQueuedMessageResult,
 };
-use sidekicks_provider::driver::session_control::ProviderSessionHandle;
+use sidekicks_provider::driver::session_control::{
+    DriverResumeResult, ProviderSessionHandle, ProviderTurnAnswer, ResumeSessionParams,
+    ResumedRunAnswer,
+};
 use sidekicks_provider::driver::test_registry::registered_test_accounts;
 use sidekicks_provider::driver::test_registry::{
     NothingServed, first_provider, new_run_id, registry_of_first_provider,
@@ -72,6 +86,7 @@ use sidekicks_workspace::lost_folder::LostFolderCheck;
 use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -130,14 +145,23 @@ struct DriverCalls {
     start_failures_left: AtomicUsize,
     /// How many priority steers find their turn ended before one is taken.
     dropped_priority_steers_left: AtomicUsize,
+    /// How many steers are refused, nothing sent, before one is taken.
+    refused_steers_left: AtomicUsize,
     /// Whether the provider's process keeps a message it took past its run's end.
     is_kept_by_process: AtomicBool,
+    /// Whether the provider keeps a message for its next turn out of the running one, rather than
+    /// being handed it at the turn's end.
+    is_next_turn_handed_during_turn: AtomicBool,
     /// How many compactions were asked.
     compactions: AtomicUsize,
     /// Holds a compaction before it answers.
     compaction_pause: PausePoint,
     /// Whether a start or a compaction is refused, sending nothing, for a turn in flight.
     is_turn_in_flight: AtomicBool,
+    /// Signals the session's turn changed, which the driver's turn-change wait answers on.
+    turn_changes: Notify,
+    /// Whether the session's process is gone: it reads down and a compaction is refused for it.
+    is_process_down: AtomicBool,
 }
 
 impl DriverCalls {
@@ -159,6 +183,23 @@ impl DriverCalls {
 }
 
 // Takes one from `left` when any is left.
+/// The provider's own words for a start the stand-in provider refuses.
+const PROVIDER_START_WORDS: &str = "the provider's own words for the refused start";
+
+/// The daemon's own words beneath a refused start, which never reach the item's reason.
+const DAEMON_START_WORDS: &str = "the daemon's wrapper around the refused start";
+
+/// How an item whose start the stand-in provider refused reads: failed, with the provider's own
+/// words and none of the daemon's.
+fn start_failed() -> RecordedQueueItemState {
+    RecordedQueueItemState::NotDelivered {
+        reason: QueueItemNotDeliveredReason::Failed {
+            cause: QueueItemDeliveryFailureCause::StartFailed,
+            provider_failure_detail: FreeFormText::new(PROVIDER_START_WORDS.to_owned()).ok(),
+        },
+    }
+}
+
 fn take_one(left: &AtomicUsize) -> bool {
     left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
         left.checked_sub(1)
@@ -167,7 +208,8 @@ fn take_one(left: &AtomicUsize) -> bool {
 }
 
 /// A driver whose provider takes messages at once, reads a priority message and gives back what
-/// it was handed, its process keeping one past the run's end as `calls` says, recording each
+/// it was handed, its process keeping one past the run's end and its next turn's messages handed
+/// during a turn or at its end as `calls` says, recording each
 /// start, steer, resume and compaction in `calls`; a start, unrecorded, and a compaction are
 /// refused while `calls` says a turn is in flight.
 fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
@@ -180,6 +222,14 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
             can_withdraw: true,
             kept_by_process: handing.is_kept_by_process.load(Ordering::SeqCst),
             reads_priority_message: true,
+            hands_next_turn_at: if handing
+                .is_next_turn_handed_during_turn
+                .load(Ordering::SeqCst)
+            {
+                NextTurnHandMoment::DuringTurn
+            } else {
+                NextTurnHandMoment::AtTurnEnd
+            },
         });
     driver
         .expect_starts_process()
@@ -192,6 +242,7 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
                 provider_session_id: "provider-session".to_owned(),
                 resume_handle: "conversation-1".to_owned(),
                 spawned_version: spawned_build("1.0.0", "/opt/provider/bin"),
+                runtime_metadata: Map::new(),
             })
         }
         .boxed()
@@ -220,7 +271,13 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
             lock(&calls.starts).push((params.run_id, params.opening.message_id));
             lock(&calls.opening_items).push(params.opening.item);
             if take_one(&calls.start_failures_left) {
-                return Err(DriverError::Internal("the test's start fails".into()));
+                return Err(DriverError::from(provider_failure_refusal(
+                    &test_provider(),
+                    "The provider refused the start",
+                    RefusalCode::ProviderUnavailable,
+                    Some(PROVIDER_START_WORDS),
+                    io::Error::other(DAEMON_START_WORDS),
+                )));
             }
             Ok(())
         }
@@ -240,11 +297,19 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         else {
             panic!("the queue only steers");
         };
-        lock(&steering.steers).push((client_idempotency_key, payload.is_priority));
-        let is_dropped = payload.is_priority && take_one(&steering.dropped_priority_steers_left);
+        let is_priority = payload.rank == SteerRank::Priority;
+        lock(&steering.steers).push((client_idempotency_key, is_priority));
+        let is_dropped = is_priority && take_one(&steering.dropped_priority_steers_left);
+        let is_refused = take_one(&steering.refused_steers_left);
         let steering = Arc::clone(&steering);
         async move {
             steering.steer_pause.pass().await;
+            if is_refused {
+                return Err(DriverError::Refused(Box::new(DomainError::new(
+                    "the test's run is not live",
+                    RefusalCode::AgentRunNotFound,
+                ))));
+            }
             if is_dropped {
                 return Err(DriverError::SteerTurnEnded(SteerTurnEndedError {
                     run_id: target_run_id,
@@ -268,17 +333,59 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
         let calls = Arc::clone(&compacting);
         async move {
             calls.compactions.fetch_add(1, Ordering::SeqCst);
+            if calls.is_process_down.load(Ordering::SeqCst) {
+                return Err(DriverError::from(session_process_unavailable(
+                    params.session_id,
+                )));
+            }
             if calls.is_turn_in_flight.load(Ordering::SeqCst) {
                 return Err(DriverError::SessionTurnInFlight {
                     session_id: params.session_id,
                 });
             }
             calls.compaction_pause.pass().await;
-            Ok(SessionContextCompactResponse::Applied {})
+            Ok(CompactionAnswer::Applied {})
         }
         .boxed()
     });
+    let process = Arc::clone(calls);
+    driver.expect_session_process_state().returning(move |_| {
+        if process.is_process_down.load(Ordering::SeqCst) {
+            SessionProcessState::Down
+        } else {
+            SessionProcessState::Live
+        }
+    });
+    let turn_watch = Arc::clone(calls);
+    driver.expect_when_turn_changes().returning(move |_| {
+        let calls = Arc::clone(&turn_watch);
+        async move { calls.turn_changes.notified().await }.boxed()
+    });
     driver
+}
+
+/// A resume that brings the session's process back on its conversation, each of its runs waiting.
+fn resumed_with_runs_waiting(
+    params: ResumeSessionParams,
+) -> BoxFuture<'static, Result<DriverResumeResult, DriverError>> {
+    let runs = params
+        .live_runs
+        .iter()
+        .map(|run| ResumedRunAnswer {
+            run_id: run.run_id,
+            turn: ProviderTurnAnswer::Waiting,
+        })
+        .collect();
+    async move {
+        Ok(DriverResumeResult::Resumed {
+            binding_id: params.binding_id,
+            session_position: SafeInt::new(1).expect("a position"),
+            resume_handle: NonEmptyText::new("conversation-1".to_owned()).expect("a resume handle"),
+            spawned_version: spawned_build("1.0.0", "/opt/provider/bin"),
+            runs,
+        })
+    }
+    .boxed()
 }
 
 /// The steer's answer that delivered the message into its own target.
@@ -286,7 +393,6 @@ fn applied() -> ApplyInterventionResponse {
     ApplyInterventionResponse {
         status: InterventionResultStatus::Applied,
         fallback_action: None,
-        delivered_run_id: None,
         canceled: Vec::new(),
     }
 }

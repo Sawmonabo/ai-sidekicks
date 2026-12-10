@@ -13,7 +13,8 @@ use sidekicks_provider::port::question::test_card::QuestionCard;
 use sidekicks_std::mutex_lock::lock;
 
 use super::{LiveCodexSession, TEST_TURN, answer_stopping_request, prompt_hook_completed};
-use crate::session::test_fixture::{TEST_THREAD, turn_completed};
+use crate::session::test_fixture::TEST_THREAD;
+use crate::session::test_fixture::messages::turn_completed;
 
 // Real time under a timeout, since the session's task applies each frame on its own task. Two
 // handlers run on each prompt: the opening prompt's second blocks, the first steer
@@ -183,6 +184,7 @@ fn refused_words(session: &LiveCodexSession) -> Vec<(String, String)> {
             let QueueItemNotDeliveredReason::RefusedByHook { words } = reason else {
                 panic!("each steer is refused by its hook");
             };
+            let words = words.as_ref().expect("each hook here gives its words");
             (message_id.clone(), words.as_str().to_owned())
         })
         .collect()

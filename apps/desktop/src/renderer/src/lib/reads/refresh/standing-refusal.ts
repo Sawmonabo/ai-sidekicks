@@ -3,7 +3,7 @@
 // not told it again. A refusal answering a person's own ask is a new attempt, even in the same
 // words.
 
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { Refusal } from "../../refusal/contract.js";
 import type { RefreshReason } from "./scheduler.js";
 
 /**

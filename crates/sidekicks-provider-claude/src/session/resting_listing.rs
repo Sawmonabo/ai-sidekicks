@@ -12,7 +12,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::ProviderAgent;
-use sidekicks_provider::driver::ports::resolve_run_folder;
+use sidekicks_provider::driver::ports::require_run_folder;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 
 use crate::handshake_register::{ClaudeHandshakeRegister, compose_resting_command_entries};
@@ -52,7 +52,7 @@ impl ClaudeRestingListingReads {
         let start = move || {
             async move {
                 let run_folder =
-                    resolve_run_folder(&sources.ports.spawn_contexts, session_id).await?;
+                    require_run_folder(&sources.ports.spawn_contexts, session_id).await?;
                 let environment = sources.account_environment(&account).await?;
                 Ok::<_, DriverError>(
                     starts

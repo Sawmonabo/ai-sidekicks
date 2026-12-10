@@ -22,6 +22,8 @@ pub struct AttachmentReferenceList(pub Vec<ArtifactId>);
 pub enum UnresolvedAttachmentCause {
     /// The session holds no stored copy of it.
     Deleted,
+    /// Its stored record is damaged and does not read, so its copy cannot be found.
+    Unreadable,
 }
 
 /// The marker in the place of an attachment the daemon could not bind to its stored copy, so a

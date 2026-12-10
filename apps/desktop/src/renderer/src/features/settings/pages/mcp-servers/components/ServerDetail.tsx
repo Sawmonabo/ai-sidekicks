@@ -50,12 +50,13 @@ const RECONNECTING_WORDS = "Asking for the connection again…";
 const NO_LEGS: readonly McpServerLegStatus[] = [];
 
 /**
- * The selected server: its state with the probe's reason where one decides it, `Kept out by` each
- * managed layer that switches it off, its set-up read back, one reading per running session under
- * `Running sessions`, then its controls: `Reconnect` first, the primary control on a server
- * reading `Failed`, then its switches, its sign-in and, on a server a person wrote, `Remove`,
- * confirmed in place. With nothing selected it says how to pick one, under how the last removal
- * settled where the selected server was just removed.
+ * The selected server: its state with why it failed where the probe's reading or the provider's
+ * verdict on the plugin that declares it decides that, `Kept out by` each managed layer that
+ * switches it off, its set-up read back, one reading per running session under `Running sessions`,
+ * then its controls: `Reconnect` first, the primary control on a server reading `Failed`, then its
+ * switches, its sign-in and, on a server a person wrote, `Remove`, confirmed in place. With
+ * nothing selected it says how to pick one, under how the last removal settled where the selected
+ * server was just removed.
  *
  * Every control is offered and none is eligibility-gated; each disables only while its own call
  * is in flight and settles in place under itself. A control whose reading the service did not

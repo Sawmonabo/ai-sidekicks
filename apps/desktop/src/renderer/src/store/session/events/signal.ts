@@ -10,7 +10,7 @@
 
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 
-import { isRepairEdge } from "#renderer/store/reads/triggers.js";
+import { isRepairEdge } from "../../reads/triggers.js";
 import type { SessionStore } from "../store.js";
 
 /**

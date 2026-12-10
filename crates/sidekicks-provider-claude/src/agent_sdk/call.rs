@@ -1,7 +1,7 @@
 //! One call of the Agent SDK under bun: what it waits on, the installed Claude Code's version, the
-//! SDK's file fetched for it and bun, all within one bound, and its run, a constant script with
-//! every input an argument, against one Claude Code config folder, a refusal read in the SDK's
-//! own words.
+//! SDK's file fetched for it, or for a delete the newest one held where that cannot be had, and
+//! bun, all within one bound, and its run, a constant script with every input an argument, against
+//! one Claude Code config folder, a refusal read in the SDK's own words.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -98,7 +98,8 @@ pub(crate) struct InstalledVersionReadError {
     description: String,
 }
 
-/// What a call runs on: bun and the SDK's file for the installed Claude Code version.
+/// What a call runs on: bun and the SDK's file, for the installed Claude Code version or the
+/// newest one held, its folder kept from removal while this lives.
 pub(crate) struct AgentSdkReady {
     /// bun's path.
     pub(crate) bun: PathBuf,
@@ -201,7 +202,7 @@ impl ClaudeAgentSdkCalls {
     }
 
     /// Notes that one of the driver's reads of the installed build's version failed, `failure`
-    /// saying why, so a call fails at once with it until a later read reports a version. A
+    /// saying why, so a call does not wait on the version until a later read reports one. A
     /// version already parsed is kept, since its SDK still serves a call though one read failed.
     pub(crate) fn note_version_read_failure(&self, failure: &(dyn Error + 'static)) {
         let failure = Arc::new(InstalledVersionReadError {
@@ -216,26 +217,42 @@ impl ClaudeAgentSdkCalls {
         });
     }
 
-    /// bun and the SDK's file for the installed version, all waited for within one bound of two
-    /// minutes, the version only until the first read of it, at the daemon's start or a session's
-    /// start, ends, and the SDK's file only while a try of its fetch is in flight. Fails at once
-    /// as the last version read failed or found no semantic version, the SDK's fetch failed or
-    /// bun's install was refused or bun is not registered, and with the step it waited on once the
-    /// bound passes.
-    pub(crate) async fn ready(&self) -> Result<AgentSdkReady, AgentSdkReadyError> {
+    /// bun and the SDK's file a delete runs on, all waited for within one bound of two minutes:
+    /// the file for the installed version, the version waited for only until the first read of it,
+    /// at the daemon's start or a session's start, ends, and the file only while a try of its
+    /// fetch is in flight. Where that file cannot be had, the version unread or holding no
+    /// semantic version, or its fetch failed or unfinished at the bound, the newest file the daemon
+    /// already holds answers instead. Fails with why the installed version's file cannot be had
+    /// where none was ever fetched, at once as bun's install was refused or bun is not registered,
+    /// and with bun's step once the bound passes.
+    pub(crate) async fn ready_for_delete(&self) -> Result<AgentSdkReady, AgentSdkReadyError> {
         let deadline = Instant::now() + AGENT_SDK_READY_BOUND;
         let bun_program = self
             .bun_program
             .require_port()
             .map_err(AgentSdkReadyError::BunUnregistered)?;
         let module = async {
-            let version = match timeout_at(deadline, self.wait_for_installed_version()).await {
-                Ok(version) => version?,
-                Err(_elapsed) => return Err(AgentSdkReadyError::VersionUnread),
+            let unpaired = match self.installed_version_module(deadline).await {
+                Ok(module) => return Ok(module),
+                Err(unpaired) => unpaired,
             };
-            match timeout_at(deadline, self.sdk.ensure_for(&version)).await {
-                Ok(fetched) => fetched.map_err(AgentSdkReadyError::Fetch),
-                Err(_elapsed) => Err(AgentSdkReadyError::FetchUnfinished),
+            match self.sdk.newest_held().await {
+                Ok(Some(module)) => {
+                    tracing::warn!(
+                        error = &unpaired as &(dyn Error + 'static),
+                        "the Agent SDK's file for the installed Claude Code cannot be had, so the \
+                         delete runs on the newest one held"
+                    );
+                    Ok(module)
+                }
+                Ok(None) => Err(unpaired),
+                Err(listing) => {
+                    tracing::warn!(
+                        error = &listing as &(dyn Error + 'static),
+                        "the Agent SDK's files held could not be listed"
+                    );
+                    Err(unpaired)
+                }
             }
         };
         let bun = async {
@@ -247,6 +264,22 @@ impl ClaudeAgentSdkCalls {
         // Waited for together, so either one's refusal answers at once.
         let (module, bun) = tokio::try_join!(module, bun)?;
         Ok(AgentSdkReady { bun, module })
+    }
+
+    // The SDK's file for the installed version, waited for until `deadline`: the version until a
+    // read of it has ended, the file while a try of its fetch is in flight.
+    async fn installed_version_module(
+        &self,
+        deadline: Instant,
+    ) -> Result<AgentSdkModule, AgentSdkReadyError> {
+        let version = match timeout_at(deadline, self.wait_for_installed_version()).await {
+            Ok(version) => version?,
+            Err(_elapsed) => return Err(AgentSdkReadyError::VersionUnread),
+        };
+        match timeout_at(deadline, self.sdk.ensure_for(&version)).await {
+            Ok(fetched) => fetched.map_err(AgentSdkReadyError::Fetch),
+            Err(_elapsed) => Err(AgentSdkReadyError::FetchUnfinished),
+        }
     }
 
     // The installed build's version once a read of it has ended, or how the last read failed.

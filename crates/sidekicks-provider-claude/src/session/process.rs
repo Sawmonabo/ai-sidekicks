@@ -44,7 +44,6 @@ use tokio::time::{Instant, timeout, timeout_at};
 use self::account::ClaudeProcessAccount;
 use self::stdin::ClaudeInputWriter;
 use crate::DESCRIPTOR;
-use crate::delivery::turn_end::read_claude_result_user_message_uuid;
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::mcp::config::ClaudeProjectToolServers;
 use crate::run::routes::ClaudeRunRoutes;
@@ -163,9 +162,7 @@ pub(crate) fn release_ended_turn(
         && frame.observation.subagent_id.is_none()
         && listener.is_turn_ending(frame)
     {
-        // Read before the routes' lock, which every session's routing shares.
-        let ended_input_uuid = read_claude_result_user_message_uuid(&frame.text);
-        routes.settle_turn_holds(session_id, ended_input_uuid);
+        routes.settle_turn_holds(session_id, frame.observation.result_input_uuid);
     }
 }
 

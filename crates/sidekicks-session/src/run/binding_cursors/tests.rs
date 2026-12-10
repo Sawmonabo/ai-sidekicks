@@ -25,7 +25,8 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::run::delivery::DeliveryOperation;
 use sidekicks_provider::runtime_binding::store::{
-    CreateRuntimeBindingInput, RuntimeBindingSpawnConfig, read_binding,
+    CreateRuntimeBindingInput, RuntimeBindingRelaunch, RuntimeBindingSpawnConfig,
+    RuntimeBindingStoreError, read_binding,
 };
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, open_store, spawn_config_on, spawned_build, test_provider_account_id,
@@ -85,7 +86,11 @@ async fn a_session_closed_while_its_opens_read_opens_no_cursor() {
         close_while_held,
     );
 
-    for answer in [opened_answer, relaunch_answer, driver_relaunch_answer] {
+    for answer in [
+        opened_answer,
+        relaunch_answer.map(drop),
+        driver_relaunch_answer,
+    ] {
         assert!(
             matches!(
                 answer,
@@ -102,6 +107,82 @@ async fn a_session_closed_while_its_opens_read_opens_no_cursor() {
         harness.cursors.lock_sessions().by_session.is_empty(),
         "no entry outlives the session"
     );
+}
+
+// Killed by a relaunch's mark that only its record or forget settles: a relaunch whose future
+// drops runs neither, so the driver's write to its binding would wait for good and the mark stay.
+// A record of the same binding afterwards still lands, and the next write keeps its data on it.
+#[tokio::test]
+async fn a_relaunch_dropped_before_its_record_ends_the_writes_waiting_on_its_binding() {
+    let harness = Harness::new().await;
+    let run_id = harness.run();
+    let leg = harness
+        .cursors
+        .create(harness.session_id, binding_of(run_id))
+        .await
+        .expect("the binding is recorded");
+    let minted = binding_of(run_id).id;
+    let reading = json!({ "contextFixedStartTokens": 14191 })
+        .as_object()
+        .cloned()
+        .expect("the test's reading is an object");
+    let (opened, is_opened) = tokio::sync::oneshot::channel();
+    // A relaunch that opens its binding, then is dropped mid-way, as a canceled caller drops it.
+    let mut relaunch = Box::pin(async {
+        let _unrecorded = harness
+            .cursors
+            .open_relaunch(harness.session_id, &leg, minted.clone())
+            .await
+            .expect("the relaunch opens");
+        opened.send(()).expect("the test hears the open");
+        std::future::pending::<()>().await;
+    });
+    tokio::select! {
+        () = &mut relaunch => unreachable!("the relaunch never ends by itself"),
+        heard = is_opened => heard.expect("the relaunch opens"),
+    }
+    let mut write = harness
+        .cursors
+        .keep_recovery_data(minted.clone(), reading.clone());
+    assert!(
+        futures::poll!(&mut write).is_pending(),
+        "a write waits for the row while its relaunch runs"
+    );
+
+    drop(relaunch);
+
+    let unwritten = write.await.expect_err("the binding has no row to write");
+    assert!(
+        matches!(
+            unwritten.downcast_ref::<RuntimeBindingStoreError>(),
+            Some(RuntimeBindingStoreError::NoRowToWrite { binding_id }) if *binding_id == minted
+        ),
+        "{unwritten}"
+    );
+    assert!(
+        lock(&harness.cursors.unrecorded_relaunches.marks).is_empty(),
+        "no mark outlives its relaunch"
+    );
+    harness
+        .cursors
+        .record_relaunch(RuntimeBindingRelaunch {
+            predecessor_id: leg.id.clone(),
+            binding_id: minted.clone(),
+            resume_handle: "conversation-2".to_owned(),
+            spawned_version: spawned_build("2.0.0", "/opt/provider/bin"),
+            left_conversations: Vec::new(),
+        })
+        .await
+        .expect("a later record of the binding lands");
+    harness
+        .cursors
+        .keep_recovery_data(minted.clone(), reading.clone())
+        .await
+        .expect("the reading is kept on the recorded row");
+    let recorded = read_binding(&harness.database.reader(), &minted)
+        .expect("the binding reads")
+        .expect("the binding has a row");
+    assert_eq!(recorded.runtime_metadata, reading);
 }
 
 // Killed by the fence skipped, so the fork has no cursor and a delivery from before the cut

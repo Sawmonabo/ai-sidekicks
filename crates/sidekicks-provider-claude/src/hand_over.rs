@@ -84,6 +84,7 @@ impl ClaudeDriver {
                 &DESCRIPTOR.provider_id(),
                 "Claude Code gave the hand-over summary no answer",
                 RefusalCode::ProviderUnavailable,
+                None,
                 TemplateUnanswered,
             )));
         }

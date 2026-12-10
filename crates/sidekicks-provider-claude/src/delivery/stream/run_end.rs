@@ -13,12 +13,12 @@ use serde_json::Value;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::events::CutGroupStart;
+use sidekicks_contracts::run::failure_cause::{TooLongTurnCutFailure, TooLongTurnCutFailureCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::restore::SessionRestoreFailure;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery};
+use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, RunMarker};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::run::turn_end::ProviderTurnEnd;
 use sidekicks_provider::terminal_emission_gate::{TerminalEmissionDecision, TerminalRunFrame};
@@ -34,20 +34,11 @@ use crate::delivery::run_readings::{
     ClaudeEndedAs, ClaudeOpenTurn, ClaudeTooLongRun, ClaudeTurnEndDelivery,
 };
 use crate::delivery::turn_end::{
-    ClaudeTurnEndMarks, claude_conversation_failure, compose_claude_turn_end,
+    ClaudeTurnEndMarks, compose_claude_turn_end, too_long_cut_failure,
 };
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::hooks::peer_send::ClaudeTurnSenders;
 use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
-
-// Why the conversation still holds a turn too long for the window that ended while another cut or
-// an interrupt of the daemon's was under way, which sends no cut of its own.
-const CLAUDE_TOO_LONG_TURN_UNDER_CUT: &str =
-    "Another cut or interrupt was under way, so the turn was not cut";
-
-/// Why a run ended failed when the run engine could not take the end Claude Code reported.
-const CLAUDE_UNRECORDED_TURN_END_DETAIL: &str =
-    "Claude Code ended this run's turn, but the end it reported could not be recorded.";
 
 impl ClaudeDeliveryStream {
     // The first frame of a run's turn opens it: an interrupt still held answered as taken, the
@@ -292,7 +283,7 @@ impl ClaudeDeliveryStream {
                 pauses.reported_lead_pause(&session.session_id).copied(),
             )
         };
-        let has_untaken_steer = session.lock_prompts().has_untaken_steer(lead.run_id);
+        let has_untaken_message = session.lock_prompts().has_untaken_message(lead.run_id);
         let (mut end, reader_carried, marked, holds_too_long_end, intended_close) = {
             let mut readings = session.lock();
             let reader_carried = readings.reader_carried_run.take() == Some(lead.run_id);
@@ -305,7 +296,21 @@ impl ClaudeDeliveryStream {
                 .as_ref()
                 .filter(|too_long| too_long.run_id == lead.run_id)
                 .map(|too_long| too_long.failure.is_some());
-            if let Some(is_held) = held_for_cut {
+            // So does a run whose too-long end an unanswered interrupt holds: the `result` of the
+            // steer that rode its turn is not the run's end, and the turn stays the session's.
+            let is_held_under_interrupt =
+                readings
+                    .daemon_ended
+                    .get(&lead.run_id)
+                    .is_some_and(|marked| {
+                        marked.is_for_interrupt
+                            && !marked.is_confirmed
+                            && marked
+                                .held
+                                .as_ref()
+                                .is_some_and(|held| held.end.too_long_message().is_some())
+                    });
+            if let Some(is_held) = held_for_cut.or(is_held_under_interrupt.then_some(true)) {
                 if is_held && readings.turn.is_none() {
                     readings.turn = open_turn;
                 }
@@ -374,8 +379,9 @@ impl ClaudeDeliveryStream {
         // failure, delivered should that cut not land or that interrupt not reach Claude Code,
         // says the conversation still holds it; an interrupt Claude Code answers has it cut.
         if marked.is_some() && end.too_long_message().is_some() {
-            end.set_conversation_failure(Some(claude_conversation_failure(
-                CLAUDE_TOO_LONG_TURN_UNDER_CUT.to_owned(),
+            end.set_cut_failure(Some(too_long_cut_failure(
+                TooLongTurnCutFailureCause::AnotherCutUnderWay,
+                None,
             )));
         }
         let goal_ending =
@@ -390,8 +396,18 @@ impl ClaudeDeliveryStream {
         // A turn too long for the window even after compaction is cut out of the conversation
         // before its run fails: the failure waits for that cut's answer, the run keeping its turn
         // open and the session's turn meanwhile. A run whose end the daemon already writes is
-        // under a cut or an interrupt of its own.
-        if marked.is_none() && end.too_long_message().is_some() {
+        // under a cut or an interrupt of its own. The refusal is written first, so a run that
+        // ends any other way, a restart's settle among them, still has the turn cut and handed
+        // back; this end is on the session's task, which spawns the cut only once it returns.
+        if marked.is_none()
+            && let Some(message) = end.too_long_message()
+        {
+            let marker = RunMarker::ContextWindowExceeded {
+                run_id: lead.run_id,
+                cut_target_id: FreeFormText::new(message.to_owned()).ok(),
+            };
+            self.send_marker(session, lead, marker, Some("result"))
+                .await;
             {
                 let mut readings = session.lock();
                 readings.too_long_run = Some(ClaudeTooLongRun::new(lead.run_id, delivery));
@@ -417,12 +433,13 @@ impl ClaudeDeliveryStream {
                 .await;
             return None;
         };
-        // Claude Code starts its next turn at once with a steer this turn did not take, so a run
-        // that completed cleanly with one waiting goes on into that turn, whose end ends the run.
+        // Claude Code starts its next turn at once with a message of the run this turn did not
+        // take, a steer or a resume's message, so a run that completed cleanly with one waiting
+        // goes on into that turn, whose end ends the run.
         if matches!(change.entry, RunStateEntry::Completed { .. })
             && !intended_close
             && marked.is_none()
-            && has_untaken_steer
+            && has_untaken_message
         {
             self.release_reader_carry(lead.run_id, reader_carried, true);
             self.record_turn_end_alone(session, lead.run_id, &delivery)
@@ -443,7 +460,7 @@ impl ClaudeDeliveryStream {
         let is_carried = !is_confirmed_end
             && (end.is_daemon_interrupt_end
                 || marked.is_some_and(|(is_for_interrupt, _)| is_for_interrupt))
-            && has_untaken_steer;
+            && has_untaken_message;
         // A turn too long for the window under an interrupt not yet answered, this one or one
         // held before it, keeps the session's turn, since that answer leaves it to be cut; a
         // release or a landed cut lets it go.
@@ -498,13 +515,13 @@ impl ClaudeDeliveryStream {
         &self,
         session: &ClaudeSessionStream,
         run_id: RunId,
-        conversation_failure: Option<SessionRestoreFailure>,
+        cut_failure: Option<TooLongTurnCutFailure>,
         removed: Vec<String>,
     ) {
         let Some(mut failure) = session.lock().take_too_long_failure(run_id) else {
             return;
         };
-        let is_landed = conversation_failure.is_none();
+        let is_landed = cut_failure.is_none();
         let untaken: Vec<String> = {
             let prompts = session.lock_prompts();
             let untaken: HashSet<&str> = prompts.untaken_for(session.session_id, run_id).collect();
@@ -516,7 +533,7 @@ impl ClaudeDeliveryStream {
         for uuid in &untaken {
             self.report_taken(session, uuid).await;
         }
-        failure.end.set_conversation_failure(conversation_failure);
+        failure.end.set_cut_failure(cut_failure);
         let routes = &self.dependencies.routes;
         session.lock().settle_run_ended_outside_turn(routes, run_id);
         if is_landed {
@@ -587,9 +604,7 @@ impl ClaudeDeliveryStream {
             self.deliver_unrecorded_turn_end(session, run_id, binding_id)
                 .await;
         }
-        self.dependencies
-            .routes
-            .note_run_end_written(session.session_id);
+        self.dependencies.routes.note_turn_freed(session.session_id);
     }
 
     // Ends the run failed where the run engine did not take its turn's end, naming why.
@@ -599,6 +614,12 @@ impl ClaudeDeliveryStream {
         run_id: RunId,
         binding_id: RuntimeBindingId,
     ) {
+        tracing::warn!(
+            session_id = %session.session_id,
+            %run_id,
+            "Claude Code ended the run's turn, but the end it reported could not be recorded; the \
+             run ends failed"
+        );
         let failed = RunStateReport {
             failure_category: Some(RunFailureCategory::ProviderFailure),
             ..RunStateReport::new(
@@ -606,10 +627,7 @@ impl ClaudeDeliveryStream {
                 RunStateEntry::Failed {
                     intended_close: None,
                     failure_cause: None,
-                    provider_failure_detail: Some(
-                        FreeFormText::new(CLAUDE_UNRECORDED_TURN_END_DETAIL.to_owned())
-                            .expect("the unrecorded end's words fit a failure's detail"),
-                    ),
+                    provider_failure_detail: None,
                     process_exit: None,
                 },
             )
@@ -655,10 +673,10 @@ impl ClaudeDeliveryStream {
         }
     }
 
-    /// A steer a run carried its turn over for was taken back or never written: with none left for
-    /// Claude Code to start that turn with, the run ends as its last turn did.
+    /// A message a run carried its turn over for was taken back or never written: with none left
+    /// for Claude Code to start that turn with, the run ends as its last turn did.
     pub(crate) async fn release_carried_turn(&self, session: &ClaudeSessionStream, run_id: RunId) {
-        if session.lock_prompts().has_untaken_steer(run_id) {
+        if session.lock_prompts().has_untaken_message(run_id) {
             return;
         }
         let Some(carried) = session.lock().carried_ends.remove(&run_id) else {

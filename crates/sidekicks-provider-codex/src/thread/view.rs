@@ -14,10 +14,8 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::app_server_protocol::{THREAD_READ_METHOD, ThreadReadParams};
-use crate::permission_level::compose_codex_profile_name;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::errors::CodexError;
-use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::{
     CodexAppServerConnection, read_codex_given_text, read_codex_object,
 };
@@ -69,6 +67,17 @@ struct ReasoningEffortReply {
 #[serde(rename_all = "camelCase")]
 struct PermissionProfileReply {
     active_permission_profile: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct SandboxReply {
+    sandbox: Option<SandboxMembers>,
+}
+
+#[derive(Deserialize)]
+struct SandboxMembers {
+    #[serde(rename = "type")]
+    sandbox_type: Option<String>,
 }
 
 /// The permission profile a thread runs under, as a start, resume or fork reply and a
@@ -315,9 +324,7 @@ pub(crate) fn assert_active_permission_profile(
     requested_profile: &str,
     method: &str,
 ) -> Result<(), CodexError> {
-    let active_profile = read_codex_object::<PermissionProfileReply>(reply.get())
-        .and_then(|reply| reply.active_permission_profile)
-        .and_then(|profile| read_active_permission_profile(&profile));
+    let active_profile = read_thread_permission_profile(reply);
     if active_profile.as_deref() == Some(requested_profile) {
         return Ok(());
     }
@@ -331,18 +338,20 @@ pub(crate) fn assert_active_permission_profile(
     })
 }
 
-/// Checks that a start, resume or fork reply runs the conversation under the profile `settings`'
-/// level selects. Fails as [`assert_active_permission_profile`] does.
-pub(crate) fn assert_codex_thread_profile(
-    reply: &RawValue,
-    settings: &CodexThreadSettings,
-    method: &str,
-) -> Result<(), CodexError> {
-    assert_active_permission_profile(
-        reply,
-        &compose_codex_profile_name(settings.level, &settings.profile_folders),
-        method,
-    )
+/// The permission profile a start, resume or fork reply names the conversation running under;
+/// `None` where it names none, as for a conversation on Codex's older sandbox keys.
+pub(crate) fn read_thread_permission_profile(reply: &RawValue) -> Option<String> {
+    read_codex_object::<PermissionProfileReply>(reply.get())
+        .and_then(|reply| reply.active_permission_profile)
+        .and_then(|profile| read_active_permission_profile(&profile))
+}
+
+/// The kind of sandbox a start, resume or fork reply names the conversation running in, as Codex
+/// words it (`readOnly`, `workspaceWrite`, `dangerFullAccess`); `None` where it names none.
+pub(crate) fn read_thread_sandbox_type(reply: &RawValue) -> Option<String> {
+    read_codex_object::<SandboxReply>(reply.get())
+        .and_then(|reply| reply.sandbox)
+        .and_then(|sandbox| sandbox.sandbox_type)
 }
 
 /// The turn a `turn/steer` acknowledgement names, or `None`. Never fails, unlike

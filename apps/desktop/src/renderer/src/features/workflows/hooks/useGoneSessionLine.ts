@@ -10,10 +10,7 @@ import { useUntilNextAct } from "#renderer/hooks/useUntilNextAct.js";
 import { scrollingAncestorOf } from "#renderer/lib/clipping-ancestors.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { revealInColumn } from "#renderer/lib/scroll/chokepoint.js";
-import type {
-  SessionPointerControl,
-  SessionPointerOutcome,
-} from "#renderer/features/workflows/open-session.js";
+import type { SessionPointerControl, SessionPointerOutcome } from "../open-session.js";
 import { GoneSessionStepBackContext } from "../gone-session-step-back.js";
 
 /** A control's `Session not found` line: what it draws, how the control follows, and its box. */

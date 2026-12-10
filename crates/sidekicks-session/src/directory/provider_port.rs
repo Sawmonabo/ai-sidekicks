@@ -25,7 +25,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceState;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::TextError;
+use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::{
     McpSessionToolServers, McpSessionToolServersError,
@@ -103,13 +103,6 @@ pub enum SessionDirectoryProviderPortError {
     /// The session has no workspace whose root is ready to run a process in.
     #[error("session {session_id} has no workspace ready to run in")]
     NoWorkingFolder {
-        /// The session.
-        session_id: SessionId,
-    },
-    /// The session has no live workspace, or none naming a folder: the run folder's resolver
-    /// answers this, while an opening answers the typed [`Self::GitFolderUnavailable`].
-    #[error("session {session_id} has no workspace to work in")]
-    NoRunFolder {
         /// The session.
         session_id: SessionId,
     },
@@ -386,11 +379,12 @@ impl SessionDirectoryProviderPort {
             .await
     }
 
-    // The place the session works in and the folder its runs work in.
+    // The place the session works in and the folder its runs work in, `None` where it names no
+    // folder yet.
     async fn read_run_folder(
         &self,
         session_id: SessionId,
-    ) -> Result<(Option<Place>, PathBuf), SessionDirectoryProviderPortError> {
+    ) -> Result<Option<(Option<Place>, PathBuf)>, SessionDirectoryProviderPortError> {
         let (place, folder) = self
             .deps
             .pool
@@ -406,8 +400,7 @@ impl SessionDirectoryProviderPort {
             })
             .await?
             .unwrap_or_default();
-        let folder = folder.ok_or(SessionDirectoryProviderPortError::NoRunFolder { session_id })?;
-        Ok((place, PathBuf::from(folder)))
+        Ok(folder.map(|folder| (place, PathBuf::from(folder))))
     }
 
     /// The common git folder of the repository `session_id` runs in, which the posture of
@@ -417,14 +410,10 @@ impl SessionDirectoryProviderPort {
         &self,
         session_id: SessionId,
     ) -> Result<SessionGitFolder, SessionDirectoryProviderPortError> {
-        let (place, run_folder) = match self.read_run_folder(session_id).await {
-            Ok(read) => read,
-            Err(SessionDirectoryProviderPortError::NoRunFolder { .. }) => {
-                return Ok(SessionGitFolder::Unavailable(
-                    GitFolderUnavailable::NoRunFolder,
-                ));
-            }
-            Err(failure) => return Err(failure),
+        let Some((place, run_folder)) = self.read_run_folder(session_id).await? else {
+            return Ok(SessionGitFolder::Unavailable(
+                GitFolderUnavailable::NoRunFolder,
+            ));
         };
         let git_folder = match self
             .read_git_common_folder_or_refusal(place.as_ref(), &run_folder)
@@ -579,15 +568,17 @@ impl SessionDirectoryProviderPort {
         let (binding_id, resume_handle, spawned_version) = match result {
             DriverResumeResult::Failed {
                 recovery_condition,
+                failure,
                 provider_failure_detail,
             } => {
                 tracing::warn!(
                     session_id = %session_id,
                     recovery_condition = ?recovery_condition,
-                    detail = provider_failure_detail.as_str(),
+                    failure,
+                    provider_words = provider_failure_detail.as_ref().map(FreeFormText::as_str),
                     "the provider could not resume the session on its own"
                 );
-                if let Some((opened_id, _)) = opened {
+                if let Some((opened_id, _, _)) = opened {
                     self.deps.binding_cursors.forget_binding(&opened_id);
                 }
                 return Ok(());
@@ -595,7 +586,7 @@ impl SessionDirectoryProviderPort {
             // No process was started, so the opened binding is never recorded; a deferral is no
             // failure, so nothing is logged.
             DriverResumeResult::Deferred { .. } => {
-                if let Some((opened_id, _)) = opened {
+                if let Some((opened_id, _, _)) = opened {
                     self.deps.binding_cursors.forget_binding(&opened_id);
                 }
                 return Ok(());
@@ -608,8 +599,10 @@ impl SessionDirectoryProviderPort {
             } => (binding_id, resume_handle, spawned_version),
         };
         // The leg the opening continued, read again only for a relaunch that opened nothing.
-        let (opened_id, predecessor) = match opened {
-            Some((opened_id, predecessor)) => (Some(opened_id), predecessor),
+        let (opened, predecessor) = match opened {
+            Some((opened_id, predecessor, unrecorded)) => {
+                (Some((opened_id, unrecorded)), predecessor)
+            }
             None => (
                 None,
                 read_session_leg(&self.deps.pool, session_id)
@@ -617,21 +610,25 @@ impl SessionDirectoryProviderPort {
                     .ok_or(SessionDirectoryProviderPortError::NoLeg { session_id })?,
             ),
         };
-        if opened_id.as_ref() != Some(&binding_id) {
-            // The binding the opening opened is never recorded.
-            if let Some(opened_id) = opened_id {
-                self.deps.binding_cursors.forget_binding(&opened_id);
+        // The hold of the binding recorded, kept until the record lands or this call ends.
+        let _unrecorded = match opened {
+            Some((opened_id, unrecorded)) if opened_id == binding_id => unrecorded,
+            opened => {
+                // The binding the opening opened is never recorded.
+                if let Some((opened_id, _)) = opened {
+                    self.deps.binding_cursors.forget_binding(&opened_id);
+                }
+                // A process already up on the leg's own binding, which another resume recorded,
+                // is answered with that binding: nothing new is opened or recorded.
+                if predecessor.id == binding_id {
+                    return Ok(());
+                }
+                self.deps
+                    .binding_cursors
+                    .open_relaunch(session_id, &predecessor, binding_id.clone())
+                    .await?
             }
-            // A process already up on the leg's own binding, which another resume recorded, is
-            // answered with that binding: nothing new is opened or recorded.
-            if predecessor.id == binding_id {
-                return Ok(());
-            }
-            self.deps
-                .binding_cursors
-                .open_relaunch(session_id, &predecessor, binding_id.clone())
-                .await?;
-        }
+        };
         // A provider that continued the conversation in a new one left the old one behind.
         let left_conversations =
             LeftConversation::of_relaunch(session_id, &predecessor, resume_handle.as_str())
@@ -671,15 +668,15 @@ impl SessionSpawnContextResolver for SessionDirectoryProviderPort {
     }
 
     /// The session's newest live workspace's prepared root, else the folder it was bound to, else
-    /// the checkout that holds it. Fails for a session with no live workspace naming one, and as
-    /// the read fails.
+    /// the checkout that holds it; `None` for a session with no live workspace naming one. Fails
+    /// as the read fails.
     fn resolve_run_folder(
         &self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<PathBuf, Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>> {
         async move {
-            let (_, folder) = self.read_run_folder(session_id).await?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(folder)
+            let read = self.read_run_folder(session_id).await?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(read.map(|(_, folder)| folder))
         }
         .boxed()
     }

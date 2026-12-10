@@ -506,7 +506,6 @@ methods! {
             refusals: [
                 ProviderAccountPermissionDenied,
                 ProviderAccountNotFound,
-                ProviderAccountSignInInFlight,
                 ProviderAccountSignInUnsupported,
                 ProviderAccountCredentialHomeUnavailable,
                 ProviderUnavailable,

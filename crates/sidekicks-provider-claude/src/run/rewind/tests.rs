@@ -466,7 +466,7 @@ async fn a_turn_too_long_for_the_window_is_cut_at_its_message_before_its_failure
     let expected = RunFailureCause::ContextWindowExceeded {
         origin: ProviderFailureOrigin::Value,
         returned_message_id: Some(FreeFormText::new(message.clone()).expect("a uuid fits")),
-        conversation_failure: None,
+        cut_failure: None,
     };
     let moves = session.engine.moves_of_run(lead);
     assert!(

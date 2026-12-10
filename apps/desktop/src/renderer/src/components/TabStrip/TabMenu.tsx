@@ -4,8 +4,8 @@
 
 import { Menu } from "@base-ui/react/menu";
 
-import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
+import { OverlayMenuPopup } from "../OverlayPopups/OverlayMenuPopup.js";
 
 /** One of the pane's own rows: its words, what pressing it does, and why it cannot, if it cannot. */
 export interface TabMenuRow {

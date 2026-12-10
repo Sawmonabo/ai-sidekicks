@@ -86,7 +86,8 @@ export type DaemonSecretsFile =
        */
       path: string;
       /**
-       * Why the file on Linux is plain; absent on a Mac.
+       * Why the file on Linux is plain; absent on a Mac and where the plain file is the store
+       * the daemon was given.
        */
       reason?: DaemonSecretsPlainReason;
     };

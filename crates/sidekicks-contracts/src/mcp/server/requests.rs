@@ -14,6 +14,7 @@ use crate::mcp::server::inventory::{
 use crate::mcp::server::{McpApplicationGrade, McpToolName, binding_addressed};
 use crate::method::KeyedRequest;
 use crate::place::{PlacedPath, WslPlace};
+use crate::provider::account::record::ProviderAccountId;
 use crate::provider::driver::runtime_binding::RuntimeBindingId;
 use crate::provider::id::ProviderId;
 use crate::session::id::SessionId;
@@ -175,8 +176,8 @@ binding_addressed! {
 }
 
 /// What `mcp.server.list` answers with: the bindings of every provider whose read answered, each
-/// provider whose read failed, and each project root part of whose config a provider could not
-/// read.
+/// provider whose read failed, and each project root, account and provider-wide config file a
+/// provider could not read whole.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerListResponse {
@@ -192,6 +193,14 @@ pub struct McpServerListResponse {
     /// was read whole.
     #[garde(skip)]
     pub failed_roots: Vec<McpRootReadFailure>,
+    /// One entry per provider account whose servers (its connectors and its organization's
+    /// servers) did not read, so `servers` leaves them out. Empty when every account answered.
+    #[garde(skip)]
+    pub failed_accounts: Vec<McpAccountReadFailure>,
+    /// One entry per provider-wide config file the system refused a provider access to, whose
+    /// servers `servers` leaves out. Empty when no such file was refused.
+    #[garde(skip)]
+    pub failed_config_files: Vec<McpConfigFileReadFailure>,
 }
 
 /// A project root part of whose MCP config a provider's read could not read. It carries no
@@ -219,6 +228,40 @@ pub struct McpRootReadFailure {
 pub enum McpRootReadFailureCause {
     /// The system refused the provider access to the root's config.
     NoAccess,
+}
+
+/// A provider account whose servers, its connectors and its organization's servers, did not read,
+/// so the list leaves them out. It carries no system error text; the daemon's log keeps that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpAccountReadFailure {
+    /// The provider.
+    pub provider: ProviderId,
+    /// The account.
+    pub provider_account_id: ProviderAccountId,
+}
+
+/// A provider-wide MCP config file the system refused a provider access to. It carries no system
+/// error text or path; the daemon's log keeps those.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpConfigFileReadFailure {
+    /// The provider.
+    pub provider: ProviderId,
+    /// Which file.
+    pub file: McpConfigFile,
+}
+
+/// A provider-wide file that declares MCP servers, apart from any project's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum McpConfigFile {
+    /// The person's own config file, which declares their `user` and `local` servers.
+    PersonConfig,
+    /// The list of installed plugins, which declares the plugins whose servers load.
+    PluginList,
+    /// The administrator's MCP file, which declares the organization's servers.
+    AdministratorServers,
 }
 
 /// A provider whose MCP servers could not be read, with why.

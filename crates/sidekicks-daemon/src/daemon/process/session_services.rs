@@ -57,6 +57,7 @@ use sidekicks_session::interventions::service::{InterventionService, Interventio
 use sidekicks_session::links::service::SessionLinkService;
 use sidekicks_session::plan_holds::PlanHolds;
 use sidekicks_session::questions::service::QuestionsService;
+use sidekicks_session::readings::OpenSessions;
 use sidekicks_session::readings::context::ContextReadings;
 use sidekicks_session::readings::tool_call_status::ToolCallStatuses;
 use sidekicks_session::readings::turn::TurnReadings;
@@ -99,6 +100,7 @@ use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
 use sidekicks_workspace::run_setup_gates::RunSetupGate;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::daemon::process::approvals::{
     ApprovalAttachments, ApprovalStart, Approvals, build_approvals, start_approval_attachments,
@@ -209,6 +211,8 @@ pub(crate) struct SessionServiceStart {
     /// The run that records each MCP binding the status tracker first observes, ending once the
     /// tracker is let go; spawned with the services.
     pub(crate) mcp_first_observations: BoxFuture<'static, ()>,
+    /// The daemon's stop, which refuses every provider start once begun.
+    pub(crate) stop: CancellationToken,
 }
 
 /// The session services, each built once for the daemon's life.
@@ -289,6 +293,9 @@ pub(crate) struct SessionServices {
     pub(crate) plans: Arc<PlansService>,
     /// The plans' verdicts: their lock, settles and seed copies.
     pub(crate) plan_verdicts: Arc<PlanVerdicts>,
+    /// The sessions the latest readings hold: the open ones, taken in at the start and at each
+    /// create or rebuild that opens one.
+    pub(crate) open_sessions: Arc<OpenSessions>,
     /// Each run's latest turn readings, released as the run ends.
     pub(crate) turn_readings: Arc<TurnReadings>,
     /// The status line under each running tool call, cleared as the call closes.
@@ -389,6 +396,7 @@ pub(crate) fn build_session_services(
         scheduler,
         mcp_status,
         mcp_first_observations,
+        stop,
     } = start;
     // The fallible steps first, so a failure leaves no follow or task begun.
     let terminals = Arc::new(Terminals::new(spawner, console_helper(daemon_program)?));
@@ -445,12 +453,13 @@ pub(crate) fn build_session_services(
         data_folder,
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
     };
-    let turn_readings = Arc::new(TurnReadings::new(Arc::clone(&reads), &followers));
-    let tool_call_statuses = Arc::new(ToolCallStatuses::new(Arc::clone(&reads), &followers));
+    let open_sessions = OpenSessions::new(&followers);
+    let turn_readings = Arc::new(TurnReadings::new(Arc::clone(&reads), &open_sessions));
+    let tool_call_statuses = Arc::new(ToolCallStatuses::new(Arc::clone(&reads), &open_sessions));
     let context_readings = Arc::new(ContextReadings::new(
         Arc::clone(&reads),
         Arc::clone(&writer),
-        &followers,
+        &open_sessions,
     ));
     let drafts = Arc::new(SessionDraftStore::new(
         Arc::clone(&reads),
@@ -554,6 +563,7 @@ pub(crate) fn build_session_services(
         resumed_runs: Arc::clone(&resumed_runs),
         orphaned_approvals: Arc::clone(&approvals.service) as Arc<_>,
         orphaned_questions: Arc::clone(&questions) as Arc<_>,
+        stop,
     }));
     execution_postures
         .set_stored_postures(Arc::downgrade(&provider_sessions) as Weak<_>)
@@ -705,6 +715,7 @@ pub(crate) fn build_session_services(
         appender,
         engine,
         approvals,
+        open_sessions,
         turn_readings,
         tool_call_statuses,
         context_readings,

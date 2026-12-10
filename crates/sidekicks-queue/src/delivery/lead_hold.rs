@@ -4,15 +4,26 @@
 //! one session hold it until both let go, and the last release closes the signal a start that
 //! waits to read its opening waits on. An undo's provider calls never overlap a compaction's: a
 //! compaction takes its hold only once no other stands, and an undo's hold waits out a compaction
-//! already inside its provider calls.
+//! already inside its provider calls. The one hand a hold lets through is the compaction's own,
+//! once its command holds the session's turn: the items waiting behind it for a queued run, to a
+//! provider that keeps them out of the command's turn and runs them right after it, while no
+//! other hold stands.
+
+use std::sync::Arc;
 
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::message_handing::NextTurnHandMoment;
+use sidekicks_session::queue_store::QueueItemBody;
 use sidekicks_std::keyed_lock::KeyHold;
 use tokio::sync::watch;
 
-use crate::delivery::QueueDelivery;
-use crate::delivery::state::LeadHoldId;
+use crate::delivery::chain::ChainJob;
+use crate::delivery::lead_hand::after_turn_hands;
+use crate::delivery::state::{HandRoute, LeadHoldId};
+use crate::delivery::{DeliveryError, QueueDelivery};
 use crate::session_lock::QueueSessionLock;
 
 /// The compactions of a session inside their provider calls as an undo took its lead hold, which
@@ -75,6 +86,55 @@ impl QueueDelivery {
         })
         .await;
         call
+    }
+
+    /// Hands `driver` the lead items waiting for the queued run `run_id` behind the compaction that
+    /// holds the session's lead under `hold_id`, once its command holds the session's turn: for
+    /// after that turn, in the queue's order, as a hand for after a turn takes them. Nothing goes
+    /// where the provider keeps no item out of a turn, the run is no longer queued, another hold
+    /// stands, or another compaction waits, which would run between them. Called under `hold`;
+    /// fails as a read fails.
+    pub(crate) async fn hand_behind_compaction(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        run_id: RunId,
+        hold_id: LeadHoldId,
+        driver: &Arc<dyn ProviderDriver>,
+    ) -> Result<(), DeliveryError> {
+        let handing = driver.message_handing();
+        if handing.hands_next_turn_at != NextTurnHandMoment::DuringTurn
+            || self
+                .read_run(run_id)
+                .await?
+                .is_none_or(|run| run.state != RunState::Queued)
+        {
+            return Ok(());
+        }
+        let session_id = *hold.key();
+        let process = self.shared.deps.processes.process_identity(&session_id);
+        let (lead_waiting, mut state) = self.lead_waiting_under_lock(run_id).await?;
+        let is_compaction_behind = lead_waiting
+            .iter()
+            .any(|item| matches!(item.body, QueueItemBody::Compaction {}));
+        if is_compaction_behind || state.is_lead_held_beyond(session_id, Some(hold_id)) {
+            return Ok(());
+        }
+        let items: Vec<_> = after_turn_hands(lead_waiting, &state)
+            .into_iter()
+            .filter(|hand| state.hand_of(&hand.item.id).is_none())
+            .collect();
+        if items.is_empty() {
+            return Ok(());
+        }
+        state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
+        let job = ChainJob::Hand {
+            run_id,
+            driver: Arc::clone(driver),
+            items,
+            behind_hold: Some(hold_id),
+        };
+        self.push_job(&mut state, session_id, job);
+        Ok(())
     }
 
     /// Takes the session's queue lock from `session_lock` once no hold on `session_id`'s lead

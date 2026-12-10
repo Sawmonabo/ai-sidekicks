@@ -161,7 +161,7 @@ mod tests {
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::instant::WireInstant;
-    use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+    use sidekicks_contracts::wire::text::NonEmptyText;
 
     use super::{RuleRow, revoked_payload, session_end_revocations};
     use crate::request_create::ApprovalResourceDescriptor;
@@ -210,35 +210,23 @@ mod tests {
 
     // The ask whose answer made a rule that replaces a standing one.
     fn replacing_ask(approval_request_id: &str, run_id: &str) -> StoredApprovalRequest {
-        let at = WireInstant::try_from("2026-10-18T09:30:00.000Z".to_owned()).expect("an instant");
-        StoredApprovalRequest {
-            approval_request_id: ApprovalRequestId::new(approval_request_id).expect("an ask id"),
-            session_id: SessionId::new(SESSION).expect("a session id"),
-            holder: ApprovalHolder::Run {
+        let ask = StoredApprovalRequest::pending_for_test(
+            ApprovalRequestId::new(approval_request_id).expect("an ask id"),
+            SessionId::new(SESSION).expect("a session id"),
+            ApprovalHolder::Run {
                 run_id: RunId::new(run_id).expect("a run id"),
             },
-            requested_by: NonEmptyText::new("agent".to_owned()).expect("an actor"),
-            category: ApprovalCategory::ToolExecution,
-            scope: ApprovalScope::new("npm run test".to_owned()).expect("a scope"),
+            "npm run test",
+            "npm run",
+        );
+        StoredApprovalRequest {
             resource_descriptor: ApprovalResourceDescriptor {
-                subject: FreeFormText::new("npm run".to_owned()).expect("a subject"),
                 standing_allow_offered: true,
-                project_scope_offered: false,
-                editable: false,
-                action: None,
-                tool_name: None,
-                tool_server_tool: None,
-                prompt: None,
+                ..ask.resource_descriptor
             },
-            ask_id: None,
-            tool_call_id: None,
-            input_digest: None,
             state: ApprovalState::Approved,
-            created_at: at.clone(),
-            updated_at: at,
             standing_allow_offered: true,
-            project_scope_offered: false,
-            resolution: None,
+            ..ask
         }
     }
 

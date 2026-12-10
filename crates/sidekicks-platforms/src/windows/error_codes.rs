@@ -1,7 +1,7 @@
-//! What a failed file or process call on Windows means, read from its system error code: out of
-//! open files, a busy entry, a volume with no hard links, a link the system refuses, a rename a
-//! held file stops, a link that loops, a name the file system cannot hold, a kill that found no
-//! process.
+//! What a failed file, process or socket call on Windows means, read from its system error code:
+//! out of open files, a busy entry, a volume with no hard links, a link the system refuses, a
+//! rename a held file stops, a link that loops, a name the file system cannot hold, a kill that
+//! found no process, an address family the system has turned off.
 
 use std::io::{self, ErrorKind};
 
@@ -10,7 +10,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_ELEVATION_REQUIRED, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED,
     ERROR_PIPE_BUSY, ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, ERROR_TOO_MANY_OPEN_FILES,
 };
-use windows_sys::Win32::Networking::WinSock::{WSAEACCES, WSAEMFILE};
+use windows_sys::Win32::Networking::WinSock::{WSAEACCES, WSAEAFNOSUPPORT, WSAEMFILE};
 
 /// Whether `error` says the process is out of open files (`ERROR_TOO_MANY_OPEN_FILES`, or
 /// `WSAEMFILE` for sockets).
@@ -32,6 +32,12 @@ pub fn is_illegal_byte_sequence(error: &io::Error) -> bool {
     use windows_sys::Win32::Foundation::ERROR_NO_UNICODE_TRANSLATION;
 
     win32_code(error) == Some(ERROR_NO_UNICODE_TRANSLATION)
+}
+
+/// Whether `error`, from opening a socket, says the system does not support its address family
+/// (`WSAEAFNOSUPPORT`), as Winsock answers where no IPv6 stack is installed.
+pub(crate) fn is_address_family_unsupported(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(WSAEAFNOSUPPORT)
 }
 
 /// Whether `error` says the entry is busy: `ERROR_BUSY`, or a sharing, lock or pipe-busy refusal,

@@ -15,7 +15,7 @@ use sidekicks_std::retry::jitter::draw_jitter_sample;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::service::home::CodexHomeKind;
+use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::transient::TRANSIENT_HOLDS;
 use crate::service::supervisor::CodexService;
@@ -177,13 +177,18 @@ impl CodexServiceRegistry {
     // each wait its turn's reading, and retires the service holding the folder until it has
     // stopped. A folder terminal reach no longer names starts no service, its turns unreachable.
     async fn read_stored_turns(self: Arc<Self>, folder: PathBuf) {
-        let hold = TRANSIENT_HOLDS.acquire(folder).await;
-        let folder = hold.key().clone();
+        let hold = TRANSIENT_HOLDS
+            .acquire(CodexServiceHome {
+                codex_home: folder,
+                kind: CodexHomeKind::PersonalFolder,
+            })
+            .await;
+        let folder = hold.key().codex_home.clone();
         let is_reached = folder == self.homes.terminal_reach_home().codex_home;
         let mut service = None;
         let mut connection = None;
         if is_reached {
-            let started = match self.transient_service(hold, CodexHomeKind::PersonalFolder) {
+            let started = match self.transient_service(hold) {
                 Ok(made) => {
                     let started = self.start_transient(made.service()).await;
                     let made_connection = started.and_then(|()| made.service().connection());

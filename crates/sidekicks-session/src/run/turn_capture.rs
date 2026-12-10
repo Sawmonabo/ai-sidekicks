@@ -42,7 +42,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::messages::WriteJob;
-use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::database::writer::{DatabaseWriter, PendingWrite, WriteError};
 use sidekicks_store::events::session::followers::{
     CommittedEvent, FollowerAttachment, SessionEventFollowers,
 };
@@ -66,6 +66,7 @@ use crate::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
 
 mod last_run;
 pub use self::last_run::LastRunReadError;
+use self::last_run::log_marks_unwritten;
 
 /// The statements a turn end's capture prepares on a pooled connection: the run's checkout and
 /// place, the sequence of the turn's own start, the run's rollbacks and its turn starts and steers
@@ -164,12 +165,14 @@ struct TurnCheckout {
 }
 
 // Where one run's turn ends stand in this service's run: those taken and not yet settled, the
-// latest settled, and the mark last written.
+// latest settled, the mark last written, and whether a stored turn end of it did not read, which
+// holds its mark where it stands.
 #[derive(Default)]
 struct RunTurnEnds {
     unsettled: BTreeSet<u64>,
     latest_settled: Option<u64>,
     written_mark: Option<u64>,
+    has_unreadable_end: bool,
 }
 
 // Every run's turn ends, under one lock, with whether the captures have stopped, whether the
@@ -235,18 +238,51 @@ impl TurnCapturing {
         capture.snapshots.packing().folder_work().cut();
     }
 
+    /// Waits with no bound for every copy holding git's index lock in a person's repository to end,
+    /// for a stop whose bound [`TurnCapturing::finish`] spent; called once the captures are cut.
+    pub async fn wait_for_index_locks(&self) {
+        self.capture
+            .snapshots
+            .packing()
+            .folder_work()
+            .wait_for_index_lock_spans()
+            .await;
+    }
+
     /// Cuts as [`TurnCapturing::cut`] does and waits for every task it cut to end. Then queues
     /// the write of each run's mark, a turn end left unsettled staying past its run's mark, and
     /// waits out the file work the packing records, every capture's, pack's, fold's, sweep's,
     /// edit copy's and command window's, so nothing writes into an owner's folder once this
-    /// answers.
-    pub async fn finish(&self) {
+    /// answers. Answers the queued marks' write, which the caller settles once the database
+    /// file has closed.
+    pub async fn finish(&self) -> QueuedMarksWrite {
         self.cut();
         self.capture.captures.wait().await;
-        // Queued, not waited for: a write held for the file's check would spend the stop's bound,
-        // and the file's close commits it or fails it.
-        drop(self.capture.enqueue_marks());
+        // Queued, not waited for here: a write held for the file's check would spend the stop's
+        // bound, and the file's close commits it or fails it.
+        let marks = QueuedMarksWrite(
+            self.capture
+                .enqueue_marks()
+                .map(|(_marks, pending)| pending),
+        );
         self.capture.snapshots.packing().end_folder_work().await;
+        marks
+    }
+}
+
+/// The write of each run's mark a stop queued, which the database file's close commits or fails.
+#[must_use = "a dropped write still lands, but its failure goes unlogged"]
+pub struct QueuedMarksWrite(Option<PendingWrite>);
+
+impl QueuedMarksWrite {
+    /// Waits for the write's answer, which comes by the database file's close at the latest, and
+    /// logs a write not kept.
+    pub async fn settle(self) {
+        if let Some(pending) = self.0
+            && let Err(error) = pending.await
+        {
+            log_marks_unwritten(&error);
+        }
     }
 }
 
@@ -391,15 +427,23 @@ impl TurnCapture {
         }
     }
 
-    // Spawns `work` on `runtime` as a task `captures` tracks, which `cut` ends where it stands.
+    // Spawns `work` on `runtime` as a task `captures` tracks, which `cut` ends where it stands and
+    // never polls once it fired, so no capture begins its file work past the cut.
     fn spawn_until_cut(
         &self,
         cut: &CancellationToken,
         work: impl Future<Output = ()> + Send + 'static,
         runtime: &Handle,
     ) {
-        self.captures
-            .spawn_on(cut.clone().run_until_cancelled_owned(work), runtime);
+        let cut = cut.clone();
+        let task = async move {
+            tokio::select! {
+                biased;
+                () = cut.cancelled() => {}
+                () = work => {}
+            }
+        };
+        self.captures.spawn_on(task, runtime);
     }
 
     // Captures the checkout at `ending`, where its run has one, settling it once its ref is
@@ -552,18 +596,24 @@ impl RunTurnEnds {
     }
 
     // The sequence the run is settled through: just before its first unsettled turn end, or its
-    // latest settled one; `None` when neither says more than its stored mark.
+    // latest settled one; `None` when neither says more than its stored mark, or a turn end of it
+    // did not read.
     fn settled_through(&self) -> Option<u64> {
+        if self.has_unreadable_end {
+            return None;
+        }
         match self.unsettled.first() {
             Some(first) => first.checked_sub(1),
             None => self.latest_settled,
         }
     }
 
-    // Whether nothing of the run is left to settle or to write: no turn end unsettled, and its
-    // latest settled one, where it has one, at or below its written mark.
+    // Whether nothing of the run is left to settle or to write: no turn end unsettled or unread,
+    // and its latest settled one, where it has one, at or below its written mark.
     fn is_spent(&self) -> bool {
-        self.unsettled.is_empty() && self.latest_settled <= self.written_mark
+        self.unsettled.is_empty()
+            && !self.has_unreadable_end
+            && self.latest_settled <= self.written_mark
     }
 }
 
@@ -574,13 +624,14 @@ fn uncaptured_turn_statement(
     failed_step: Option<CaptureStep>,
 ) -> WriteStatement {
     let ended_at = WireInstant::from_timestamp(ending.ended_at)
-        .expect("a stored occurredAt lies after year 0000, which its form writes");
+        .expect("the append path and the start's read take only an instant with a stored form");
     insert_uncaptured_turn_statement(
         ending.run_id,
         ending.turn_number,
         cause,
         failed_step,
         &ended_at,
+        ending.sequence,
     )
 }
 

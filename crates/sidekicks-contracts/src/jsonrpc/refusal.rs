@@ -229,14 +229,14 @@ refusal_codes! {
     /// The daemon program's restore mode found no backup whose manifest reads in the folder it was
     /// named, so it changed nothing; it answers on its standard output, not the socket.
     DaemonBackupNotFound = "daemon.backup.notFound" (NotFound, 404);
+    /// `daemon.data.erase` while an erase runs; nothing new starts, since the running one erases
+    /// everything.
+    DaemonDataEraseRunning = "daemon.data.eraseRunning" (FailedPrecondition, 409);
     /// `daemon.data.erase` refused before its answer, so nothing was erased: the keychain the erase
     /// must empty is locked or cannot be used. `data.fields.cause` is `locked` (drawn `Unlock the
     /// keychain, then try again.`) or `unavailable` (drawn `The keychain cannot be used right now.
     /// Nothing was erased.`).
     DaemonDataStoreUnavailable = "daemon.data.storeUnavailable" (Unavailable, 503);
-    /// `daemon.data.erase` while an erase runs; nothing new starts, since the running one erases
-    /// everything.
-    DaemonDataEraseRunning = "daemon.data.eraseRunning" (FailedPrecondition, 409);
     /// `daemon.dataExport.start` while another export runs; `data.fields.jobId` names the running
     /// one, whose progress the caller can follow instead.
     DaemonDataExportAlreadyRunning = "daemon.dataExport.alreadyRunning" (FailedPrecondition, 409);
@@ -299,8 +299,8 @@ refusal_codes! {
     /// keychain's `locked` or `unavailable`, or `receiptKeyLost`, which a retry under the same
     /// idempotency key answers again.
     McpBindingStoreUnavailable = "mcp.bindingStoreUnavailable" (Unavailable, 503);
-    /// The registry search could not leave this machine: the registry's name did not resolve, or
-    /// this machine has no route to any of the registry's addresses.
+    /// The registry search could not leave this machine: it has no route to any of the
+    /// registry's addresses or, where the registry's name does not resolve, to the internet.
     McpRegistryNoNetwork = "mcp.registry.noNetwork" (Unavailable, 503);
     /// A policy the provider applies keeps the server out of its sessions, so the sign-in, the
     /// write or the reconnect does nothing for it (`data.fields`:
@@ -313,6 +313,11 @@ refusal_codes! {
     /// The submitted server configuration failed validation, or the provider refused the entry
     /// when the write reached it.
     McpServerConfigInvalid = "mcp.server.configInvalid" (InvalidArgument, 400);
+    /// The binding's config could not be read, so nothing was read, changed or signed: no provider
+    /// lists it and the part of its provider's config that may declare it could not be read, or
+    /// the system refused access to the file that holds its entry (`data.fields`: `provider`,
+    /// `scope` and `serverName`).
+    McpServerConfigUnreadable = "mcp.server.configUnreadable" (FailedPrecondition, 409);
     /// A write to a provider's own configuration lost to a concurrent edit: a `user`-scope write's
     /// expected version was refused as stale, returned at once with no retry and carrying both
     /// version tokens so the caller can re-inspect; the provider's config file no longer holds
@@ -335,8 +340,9 @@ refusal_codes! {
     McpServerSignInFailed = "mcp.server.signInFailed" (Unavailable, 503);
     /// The daemon cannot sign in to the server, or sign out of it (`data.fields`: `provider`,
     /// `scope`, `serverName` and `reason`, an `McpServerSignInUnsupportedReason`): it is not
-    /// reached at an address, its sign-in settings name a metadata address that is not `https:`,
-    /// its address does not read, or it publishes no sign-in route or none the daemon can use.
+    /// reached at an address, its sign-in settings name a metadata address that does not parse or
+    /// is not `https:`, its address does not read, or it publishes no sign-in route or none the
+    /// daemon can use.
     McpServerSignInUnsupported = "mcp.server.signInUnsupported" (Unimplemented, 422);
     /// The keychain refused to delete the server's sign-in, so it stays held and in use
     /// (`data.fields`: `provider`, `scope`, `serverName`, and the keychain's `cause`).
@@ -458,12 +464,12 @@ refusal_codes! {
     /// `provider.install.start` or `provider.installUpdate.start` named a place the provider ships
     /// no build for.
     ProviderNoBuildForSystem = "provider.noBuildForSystem" (FailedPrecondition, 409);
-    /// The provider's command is not installed, so a setting that needs it cannot be turned on:
-    /// availability for new sessions, the shared terminal service, and the terminal plugin.
-    ProviderNotInstalled = "provider.notInstalled" (FailedPrecondition, 409);
     /// A provider id no registered driver answers to, such as a session made by a provider this
     /// build lacks.
     ProviderNotFound = "provider.notFound" (NotFound, 404);
+    /// The provider's command is not installed, so a setting that needs it cannot be turned on:
+    /// availability for new sessions, the shared terminal service, and the terminal plugin.
+    ProviderNotInstalled = "provider.notInstalled" (FailedPrecondition, 409);
     /// A per-place provider call named a place on macOS or Linux, which offer none.
     ProviderPlaceNotOffered = "provider.place.notOffered" (InvalidArgument, 422);
     /// A per-place provider call named no place on a computer where a WSL 2 distribution is.
@@ -493,13 +499,13 @@ refusal_codes! {
     ProviderTimeout = "provider.timeout" (DeadlineExceeded, 504);
     /// Provider driver is currently unavailable.
     ProviderUnavailable = "provider.unavailable" (Unavailable, 503);
-    /// `question.resolve` was sent answers that do not cover every question of the record.
-    QuestionAnswersIncomplete = "question.answersIncomplete" (InvalidArgument, 422);
     /// `question.resolve` was sent an answer its question cannot take, naming the question's page
     /// (`data.fields`: `page`) and why (`data.fields.reason`: `secretOnPlain`, `pathOnPlain`,
     /// `labelNotOffered`, `severalOnSingle`, `textOnChoice`, `notANumber`, `notAWholeNumber`,
     /// `notAFlag`, `skipOnRequired` or `fieldValueInvalid`).
     QuestionAnswerInvalid = "question.answerInvalid" (InvalidArgument, 422);
+    /// `question.resolve` was sent answers that do not cover every question of the record.
+    QuestionAnswersIncomplete = "question.answersIncomplete" (InvalidArgument, 422);
     /// `question.resolve` closed a question that is no tool server's form, which only an answer
     /// settles; nothing is sent and the question stays open.
     QuestionNotClosable = "question.notClosable" (FailedPrecondition, 409);
@@ -508,12 +514,12 @@ refusal_codes! {
     /// `question.resolve` named a question the agent does not wait for, whose answer is a message
     /// sent through the queue.
     QuestionNotWaiting = "question.notWaiting" (FailedPrecondition, 409);
-    /// `question.resolve` named a question that waits for its run to read running before it takes
-    /// an answer.
-    QuestionWaitingForRun = "question.waitingForRun" (FailedPrecondition, 409);
     /// `question.resolve` named a workflow wait's question no run the engine holds waits on: its
     /// run ended, or is not loaded yet; the answer is not taken and the question stays open.
     QuestionWaitNotHeld = "question.waitNotHeld" (FailedPrecondition, 409);
+    /// `question.resolve` named a question that waits for its run to read running before it takes
+    /// an answer.
+    QuestionWaitingForRun = "question.waitingForRun" (FailedPrecondition, 409);
     /// Relay authentication failed.
     RelayAuthenticationFailed = "relay.authenticationFailed" (Unauthenticated, 401);
     /// A relay connection to the service upstream of it failed, or the relay could not be reached
@@ -650,12 +656,12 @@ refusal_codes! {
     SessionRecoveryRefused = "session.recovery.refused" (FailedPrecondition, 409);
     /// Raised by `session.reviewNote.update` and `session.reviewNote.add`.
     SessionReviewNoteNotFound = "session.reviewNote.notFound" (NotFound, 404);
-    /// The model refused a `session.sideQuestion.ask` question, so no answer lands (`data.fields`:
-    /// `sessionId`, `sideQuestionId`, `cause`, the refusal as the provider gave it).
-    SessionSideQuestionRefused = "session.sideQuestion.refused" (FailedPrecondition, 409);
     /// A `session.search` `afterCursor` the daemon did not write, one written for another query, or
     /// one whose search the daemon no longer holds.
     SessionSearchCursorUnresolvable = "session.search.cursorUnresolvable" (InvalidArgument, 400);
+    /// The model refused a `session.sideQuestion.ask` question, so no answer lands (`data.fields`:
+    /// `sessionId`, `sideQuestionId`, `cause`, the refusal as the provider gave it).
+    SessionSideQuestionRefused = "session.sideQuestion.refused" (FailedPrecondition, 409);
     /// An `agent.queueItem.create` send to a session whose project folder now holds another
     /// repository, nothing being written (`data.fields`:
     /// `SessionWorkingFolderIdentityMismatchDetails`).
@@ -816,6 +822,9 @@ refusal_codes! {
     WorkflowSecretNotFound = "workflow.secret.notFound" (NotFound, 404);
     /// The keychain is locked or unavailable.
     WorkflowSecretStoreUnavailable = "workflow.secret.storeUnavailable" (Unavailable, 503);
+    /// A step that was running when the daemon stopped, failed by the next start's sweep, which
+    /// parks its run for a Resume whatever its node's `onError` says.
+    WorkflowStepCrashed = "workflow.step.crashed" (Unavailable, 503);
     /// A step key that does not exist in its run.
     WorkflowStepNotFound = "workflow.step.notFound" (NotFound, 404);
     /// A form submitted, an approval answered or a form read on a step that is no longer waiting.
@@ -823,9 +832,6 @@ refusal_codes! {
     /// A `Run a command` step whose shell is none the engine writes a filled value's reference
     /// for; nothing runs.
     WorkflowStepShellUnknown = "workflow.step.shellUnknown" (FailedPrecondition, 422);
-    /// A step that was running when the daemon stopped, failed by the next start's sweep, which
-    /// parks its run for a Resume whatever its node's `onError` says.
-    WorkflowStepCrashed = "workflow.step.crashed" (Unavailable, 503);
     /// A quick step's engine that could not be started: its thread, `rquickjs` runtime or context
     /// could not be created.
     WorkflowStepThreadFailed = "workflow.step.threadFailed" (Internal, 500);

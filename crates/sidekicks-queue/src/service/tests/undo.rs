@@ -31,9 +31,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{
     ForkedBinding, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
-use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, ProviderTurnAnswer, ResumedRunAnswer, SessionCloseCause,
-};
+use sidekicks_provider::driver::session_control::SessionCloseCause;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::runtime_binding::test_store::spawned_build;
 use sidekicks_session::auto_title::message_first_words;
@@ -47,7 +45,10 @@ use sidekicks_session::run::engine::test_fixture::{append, stored_run_state};
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use tokio::time::timeout;
 
-use super::{DriverCalls, Fixture, HELD_WATCH, fixture, recording_driver, take_one};
+use super::{
+    DriverCalls, Fixture, HELD_WATCH, fixture, recording_driver, resumed_with_runs_waiting,
+    take_one,
+};
 use crate::service::undo::reach::{ReachRead, UndoReach};
 use crate::session_lock::QueueSessionLock;
 use crate::test_items::Form;
@@ -204,27 +205,9 @@ async fn scene_on(answer: RewindAnswer, opening: Form) -> Scene {
             async { Ok(()) }.boxed()
         });
     // A process brought back after it ended resumes the session's conversation, its runs waiting.
-    driver.expect_resume_session().returning(|params| {
-        let runs = params
-            .live_runs
-            .iter()
-            .map(|run| ResumedRunAnswer {
-                run_id: run.run_id,
-                turn: ProviderTurnAnswer::Waiting,
-            })
-            .collect();
-        async move {
-            Ok(DriverResumeResult::Resumed {
-                binding_id: params.binding_id,
-                session_position: SafeInt::new(1).expect("a position"),
-                resume_handle: NonEmptyText::new("conversation-1".to_owned())
-                    .expect("a resume handle"),
-                spawned_version: spawned_build("1.0.0", "/opt/provider/bin"),
-                runs,
-            })
-        }
-        .boxed()
-    });
+    driver
+        .expect_resume_session()
+        .returning(resumed_with_runs_waiting);
     driver
         .expect_skill_resolve_starts_process()
         .return_const(false);

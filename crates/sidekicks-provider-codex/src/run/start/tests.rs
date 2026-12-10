@@ -14,9 +14,8 @@ use crate::run::start::record::CodexTurnRequest;
 use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 use crate::session::state::CodexTurnMessage;
-use crate::session::test_fixture::{
-    TEST_THREAD, TestCodexSession, turn_completed, turn_reply, turn_started,
-};
+use crate::session::test_fixture::messages::{turn_completed, turn_reply, turn_started};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 /// How long a test waits before it counts a hold on the session's task as a deadlock.
 const DEADLOCK_BOUND: Duration = Duration::from_secs(10);

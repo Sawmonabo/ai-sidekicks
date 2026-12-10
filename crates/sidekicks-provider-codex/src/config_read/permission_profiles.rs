@@ -1,9 +1,8 @@
-//! Codex's permission profiles as a `config/read` reply carries them: whether its enabled layers
-//! select the profiles over the older sandbox keys, the selected profile's name and every profile
-//! as Codex serializes it, and the filesystem entries in force for the selected profile once each
-//! profile is laid over the one it `extends`. Codex itself refuses a config whose chain does not
-//! resolve, so a reply that answered holds one Codex accepted; a name the reply defines no profile
-//! for is one of Codex's built-in profiles and ends the chain.
+//! Codex's permission profiles as a `config/read` reply carries them: every profile as Codex
+//! serializes it, and the filesystem entries in force for a profile once each profile is laid over
+//! the one it `extends`, which no answer of Codex's carries. Codex itself refuses a config whose
+//! chain does not resolve, so a reply that answered holds one Codex accepted; a name the reply
+//! defines no profile for is one of Codex's built-in profiles and ends the chain.
 
 use std::collections::BTreeMap;
 
@@ -11,7 +10,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
-use crate::config_read::{CodexConfigLayer, unreadable_config_reply};
+use crate::config_read::unreadable_config_reply;
 use crate::session::errors::CodexError;
 
 /// The config key that selects a permission profile.
@@ -34,14 +33,10 @@ const FILESYSTEM_KEY: &str = "filesystem";
 // The sub-path of a scoped filesystem entry that names its path itself.
 const SCOPED_ROOT_SUBPATH: &str = ".";
 
-/// The permission members of Codex's effective config, read raw from its extra members: the
-/// selected profile's name and every profile, `extends` unresolved; either absent or `null` where
-/// the config sets none.
+/// The permission members of Codex's effective config, read raw from its extra members: every
+/// profile, `extends` unresolved; absent or `null` where the config sets none.
 #[derive(Deserialize)]
 pub(crate) struct CodexPermissionConfig {
-    /// The profile `default_permissions` selects.
-    #[serde(default)]
-    pub(crate) default_permissions: Option<String>,
     /// Every profile, by name.
     #[serde(default)]
     pub(crate) permissions: Option<BTreeMap<String, CodexPermissionProfile>>,
@@ -132,21 +127,6 @@ enum FoldedAccess {
     Scoped(BTreeMap<String, (String, String)>),
 }
 
-/// Whether Codex's enabled `layers`, highest first as a reply lists them, select the permission
-/// profiles: the highest enabled layer whose own config names `sandbox_mode` or
-/// `default_permissions` decides, one naming `default_permissions` selecting them; `false` where
-/// no enabled layer names either.
-pub(crate) fn selects_permission_profiles(layers: &[CodexConfigLayer]) -> bool {
-    layers
-        .iter()
-        .filter(|layer| layer.disabled_reason.is_none())
-        .find(|layer| {
-            layer.config.get(SANDBOX_MODE_KEY).is_some()
-                || layer.config.get(DEFAULT_PERMISSIONS_KEY).is_some()
-        })
-        .is_some_and(|layer| layer.config.get(DEFAULT_PERMISSIONS_KEY).is_some())
-}
-
 /// The chain from the profile `selected` up through each profile it `extends`, `selected` first,
 /// as `profiles` defines them, and the name it stops on: the first name `profiles` defines no
 /// profile for, one of Codex's built-in profiles (`selected` itself where `profiles` does not
@@ -172,11 +152,13 @@ pub(crate) fn walk_profile_chain<'profiles>(
     })
 }
 
-/// The filesystem entries in force for the profile `selected`: the chain [`walk_profile_chain`]
-/// walks, folded from the root parent down, each child's entry replacing its parent's and two
-/// scoped entries merging sub-path by sub-path. No entry where `profiles` does not define
-/// `selected`. Fails as [`walk_profile_chain`] fails, and with [`unreadable_config_reply`]'s
-/// failure where a filesystem table of the chain does not read as Codex serializes one.
+/// The filesystem entries the config's own profiles set for the profile `selected`: the chain
+/// [`walk_profile_chain`] walks, folded from the root parent down, each child's entry replacing its
+/// parent's and two scoped entries merging sub-path by sub-path. A built-in parent's own entries
+/// are left out: `:read-only` and `:workspace`, the two a profile may extend, only read or write,
+/// so no deny in force is missed. No entry where `profiles` does not define `selected`. Fails as
+/// [`walk_profile_chain`] fails, and with [`unreadable_config_reply`]'s failure where a filesystem
+/// table of the chain does not read as Codex serializes one.
 pub(crate) fn resolve_filesystem_entries(
     selected: &str,
     profiles: Option<&BTreeMap<String, CodexPermissionProfile>>,

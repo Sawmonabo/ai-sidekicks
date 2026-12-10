@@ -326,7 +326,8 @@ fn add_failure_reason_rule(schema: &mut Schema) {
 
 /// Declares one inventory arm: the binding, what an entry carries whether or not the binding
 /// store answered, and the members the caller adds. `status` is the daemon's aggregate over
-/// `legs`, and a failure reason sits only on a failed leg.
+/// `legs`, or what a read outside every session decided: the machine probe's reading or the
+/// provider's own verdict on the server's plugin. A leg's failure reason sits only on a failed leg.
 macro_rules! inventory_entry {
     ($(#[$meta:meta])+ pub enum $name:ident { $($extra:tt)* }) => {
         binding_addressed! {
@@ -336,7 +337,7 @@ macro_rules! inventory_entry {
                 server_binding_id: McpServerBindingId,
                 /// The redacted declaration.
                 config: McpServerConfigView,
-                /// The status folded over the legs.
+                /// The status folded over the legs, or decided by a read outside every session.
                 status: McpServerStatus,
                 /// Each live session's observation.
                 #[serde(

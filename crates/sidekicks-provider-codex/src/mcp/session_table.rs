@@ -5,7 +5,8 @@
 //! or `project` binding only in its own repository, carrying each approval value the service's
 //! home layers set for it, which a project's file then cannot change; a server the session
 //! switches on that the read does not load is sent whole, its values read for this call from the
-//! person's own Codex folder; and the daemon's own server goes on its route, its secret in a header.
+//! person's own Codex folder; and the daemon's own server goes on its route, its secret in a
+//! header.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,12 +18,14 @@ use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
 use sidekicks_provider::tool_server_name::{DAEMON_TOOL_SERVER_NAMES, McpServerNameRefusal};
 
+use crate::config_read::CodexConfigRead;
 use crate::mcp::config::server_entry::{
     ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER, read_approval_members,
 };
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::mcp::server_name::CODEX_MCP_SERVER_NAMES;
 use crate::thread::settings::MCP_SERVERS_KEY;
+use crate::thread::settings::memories::is_codex_legacy_memories_key_set;
 use crate::thread::settings::tool_servers::insert_codex_daemon_tool_servers;
 
 /// The servers one call's `config/read` loads, by name, each with its entry's members, values
@@ -33,6 +36,8 @@ use crate::thread::settings::tool_servers::insert_codex_daemon_tool_servers;
 pub(crate) struct CodexLoadedServers {
     servers: BTreeMap<String, McpServerEntry>,
     home_approvals: BTreeMap<String, Map<String, Value>>,
+    // Whether one of the read's layers sets the memories feature's legacy name.
+    is_legacy_memories_key_set: bool,
 }
 
 /// Everything one call's `mcp_servers` table is composed from.
@@ -66,7 +71,24 @@ impl CodexLoadedServers {
         Self {
             servers,
             home_approvals: BTreeMap::new(),
+            is_legacy_memories_key_set: false,
         }
+    }
+
+    /// The servers `read`, one call's `config/read` of a folder, loads, as [`Self::of_config`]
+    /// reads them, with whether its layers set the memories feature's legacy name.
+    pub(crate) fn of_read(read: CodexConfigRead<Value>) -> Self {
+        let is_legacy_memories_key_set = is_codex_legacy_memories_key_set(&read);
+        Self {
+            is_legacy_memories_key_set,
+            ..Self::of_config(read.config)
+        }
+    }
+
+    /// Whether one of the read's layers sets the memories feature's legacy name, which the
+    /// session's memory switch then sets too.
+    pub(crate) fn is_legacy_memories_key_set(&self) -> bool {
+        self.is_legacy_memories_key_set
     }
 
     /// These servers with the approval members each server sets in `config`, the service's

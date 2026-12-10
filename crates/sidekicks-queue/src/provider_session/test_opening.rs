@@ -52,6 +52,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use tokio_util::sync::CancellationToken;
 
 use crate::provider_session::ProviderSessionsDeps;
 use crate::provider_session::held_run_continue::{
@@ -339,6 +340,7 @@ pub fn test_provider_sessions(
         resumed_runs,
         orphaned_approvals,
         orphaned_questions: Arc::new(OrphanedAnswersStandIn::<QuestionId>::default()),
+        stop: CancellationToken::new(),
     }))
 }
 

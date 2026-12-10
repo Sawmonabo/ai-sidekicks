@@ -22,6 +22,7 @@ use super::{
     reset_credential_home, sign_out_every_home,
 };
 use crate::account::home_lock::AccountHomeLock;
+use crate::account::registry::tests::create_workflow_steps_table;
 use crate::account::registry::{
     AccountAdmission, HealthObservation, PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY,
     ProviderAccountRegistry, RegisteredAccount, open_test_registry,
@@ -162,19 +163,7 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
         Arc::new(stand_in_descriptor_of),
     )
     .await;
-    // The workflow crate's table, cut to the columns the removal's guard reads.
-    writer
-        .write(vec![WriteStatement {
-            sql: Cow::Borrowed(
-                "CREATE TABLE workflow_steps (
-                   workflow_run_id TEXT, wait_account_id TEXT, status TEXT, wait_cause TEXT
-                 )",
-            ),
-            bindings: StatementBindings::None,
-            expected_row_count: None,
-        }])
-        .await
-        .expect("the table is made");
+    create_workflow_steps_table(&database);
     let listed = admit_signed_in(&registry).await;
     let removing = admit_signed_in(&registry).await;
     registry

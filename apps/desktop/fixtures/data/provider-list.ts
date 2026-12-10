@@ -54,6 +54,7 @@ function providerSection(
     helpersAtOnce: null,
     canMoveCommandToBackground: false,
     canMoveHelperToBackground: false,
+    canCompactContext: false,
     autoCompactPercent: null,
     rows: [],
     sessionOptions: [],

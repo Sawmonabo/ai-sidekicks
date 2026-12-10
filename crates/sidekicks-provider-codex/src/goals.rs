@@ -42,9 +42,7 @@ use crate::app_server_protocol::{
     ThreadGoalMutationOrigin, ThreadGoalSetParams, ThreadGoalStatus,
 };
 use crate::run::control::interrupt_codex_run;
-use crate::run::routes::{
-    CodexGoalReplace, CodexGoalReplaceEnd, CodexGoalRunEndGuard, CodexRunBinding, CodexRunRoutes,
-};
+use crate::run::routes::{CodexGoalReplace, CodexGoalReplaceEnd, CodexRunBinding, CodexRunRoutes};
 use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{CodexSessionReading, call_codex_session, wait_for_codex_turns};
@@ -276,12 +274,7 @@ impl CodexSessionGoals {
                 .boxed()
             }),
         };
-        let started = {
-            // Once the start returned the goal's run has ended, so a turn Codex started meanwhile
-            // opens its own; a set dropped before then ends the mark too.
-            let _run_end = CodexGoalRunEndGuard::new(Arc::clone(&self.run_routes), session_id);
-            self.engine.start_daemon_turn(request).await
-        };
+        let started = self.engine.start_daemon_turn(request).await;
         let set_answer = lock(&set_answer).take();
         match set_answer {
             Some(answer) => answer,
@@ -317,16 +310,10 @@ impl CodexSessionGoals {
                     },
                 );
                 run_routes.claim_goal_turn(session_id, run_id);
-                // The turn's start took the claim; one still held is taken back, and the run marked
-                // ending, so a turn the restored goal starts opens a run of its own once this one
-                // ended.
-                let take_back = || {
-                    let is_held = run_routes.take_goal_turn_claim(session_id).is_some();
-                    if is_held {
-                        run_routes.begin_goal_run_ending(session_id);
-                    }
-                    is_held
-                };
+                // The turn's start took the claim; one still held is taken back, so a turn the
+                // restored goal starts opens a run of its own, which this still-starting run gives
+                // way to.
+                let take_back = || run_routes.take_goal_turn_claim(session_id).is_some();
                 let mut is_claim_held = false;
                 let set = self
                     .set_goal(session_id, inbound, reading, goal_text, |has_turn| {

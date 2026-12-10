@@ -2,7 +2,7 @@
 // `hoverLabel` carries what the reading stands for, as `WireFigure`'s does: for a time the app
 // read off the window's own clock, that time with its zone.
 
-import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 
 /** Props for `DerivedFigure`. */
 export interface DerivedFigureProps {

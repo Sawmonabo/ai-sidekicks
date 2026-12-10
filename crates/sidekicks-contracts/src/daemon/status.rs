@@ -418,7 +418,8 @@ secrets_file! {
         },
         /// Kept as given.
         Plain {
-            /// Why the file on Linux is plain; absent on a Mac.
+            /// Why the file on Linux is plain; absent on a Mac and where the plain file is the store
+            /// the daemon was given.
             #[serde(
                 default,
                 skip_serializing_if = "Option::is_none",

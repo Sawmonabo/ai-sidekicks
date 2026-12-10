@@ -23,8 +23,8 @@ pub const DESCRIPTION: ToolDescription = ToolDescription {
     body: "{\"session\": \"review-bot\", \"question\": \"Which files have you flagged so far, \
            and why?\"}\n\nThe copy can read files and run commands that only read. It cannot \
            write, and it does not ask for approval; anything that would need approval is \
-           refused, and it answers with what it can see. A copy of a Codex session the person \
-           typed in a terminal also runs commands the person pre-approved in their own Codex \
+           refused, and it answers with what it can see. A copy of a session the person typed in \
+           a terminal may also run commands the person pre-approved in its provider's own \
            settings. Use session_send instead when you want the session itself to act or \
            remember.",
 };

@@ -27,6 +27,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::error::Error;
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,7 +47,7 @@ use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use ceiling::{CeilingMisses, CeilingRetryOutcome, log_watch_ceiling, retry_after_ceiling};
+use ceiling::{CeilingMisses, CeilingRetryOutcome, log_watch_ceiling};
 use root_watchers::{RootWatchers, arms_each_folder};
 use walk::{WalkOutput, WalkRequest, arm_roots, walk};
 
@@ -183,6 +184,10 @@ pub struct FileWatch<W = RecommendedWatcher> {
     events: mpsc::Receiver<notify::Result<Event>>,
     has_lost_events: Arc<AtomicBool>,
     has_unreported_incomplete: bool,
+    // A batch taken off the feed and not yet told, and the roots it named to check first; kept
+    // here, not across an await, so a reader that drops the wait loses neither.
+    unreported_changes: BTreeSet<PathBuf>,
+    unchecked_roots: Vec<PathBuf>,
     // Polled folders whose failed read is logged, until an event names them again.
     unreadable_polled_folders: BTreeSet<PathBuf>,
     pending_walks: VecDeque<WalkRequest>,
@@ -299,6 +304,8 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
             walk: None,
             failure: None,
             has_ended: false,
+            unreported_changes: BTreeSet::new(),
+            unchecked_roots: Vec::new(),
         };
         if has_reached_ceiling {
             watch.retry_after_ceiling();
@@ -339,11 +346,18 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
     }
 
     /// The next thing the watch has to tell, waiting for the system's feed or a walk; `None` once
-    /// the watch has failed and told it.
+    /// the watch has failed and told it. Cancel-safe: a wait dropped part-way loses no change.
     pub async fn next_notice(&mut self) -> Option<FileWatchNotice> {
         loop {
             if self.has_ended {
                 return None;
+            }
+            if !self.unchecked_roots.is_empty() {
+                self.check_roots().await;
+            }
+            if !self.unreported_changes.is_empty() {
+                let changed = mem::take(&mut self.unreported_changes);
+                return Some(FileWatchNotice::Changed(changed.into_iter().collect()));
             }
             if let Some(failure) = self.failure.take() {
                 self.has_ended = true;
@@ -375,21 +389,14 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
                     self.has_ended = true;
                     return None;
                 }
+                // Told at the loop's top, after the roots it named are checked.
                 Next::Event(Some(first)) => {
-                    let mut changed = BTreeSet::new();
-                    let mut named_roots = Vec::new();
-                    self.take_event(first, &mut changed, &mut named_roots);
-                    while changed.len() < CHANGE_BATCH_LIMIT {
+                    self.take_event(first);
+                    while self.unreported_changes.len() < CHANGE_BATCH_LIMIT {
                         match self.events.try_recv() {
-                            Ok(event) => self.take_event(event, &mut changed, &mut named_roots),
+                            Ok(event) => self.take_event(event),
                             Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                         }
-                    }
-                    if !named_roots.is_empty() {
-                        self.check_roots(named_roots).await;
-                    }
-                    if !changed.is_empty() {
-                        return Some(FileWatchNotice::Changed(changed.into_iter().collect()));
                     }
                 }
                 Next::Walk(None) => self.walk = None,
@@ -414,48 +421,6 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
                     self.failure = Some(FileWatchError::Interrupted(failure));
                 }
             }
-        }
-    }
-
-    // Once the ceiling refused a watch, tries again after a wait, on a task the watch tracks, until
-    // every refused root is watched or refused for another reason; one retry waits at a time, and
-    // the task ends with the watch.
-    fn retry_after_ceiling(&mut self) {
-        if self.is_ceiling_retry_waiting {
-            return;
-        }
-        self.is_ceiling_retry_waiting = true;
-        let watcher = Arc::downgrade(&self.watcher);
-        let misses = Arc::downgrade(&self.ceiling_misses);
-        let stop = self.retry_stop.clone();
-        let outcomes = self.ceiling_retry_sender.clone();
-        self.retries.spawn(async move {
-            let Some(outcome) = retry_after_ceiling(watcher, misses, stop).await else {
-                return;
-            };
-            // A watch dropped meanwhile reads nothing more.
-            if outcomes.send(outcome).await.is_err() {
-                tracing::debug!("a file watch ended before its retry after the ceiling was told");
-            }
-        });
-    }
-
-    // The retry found room: the watch is complete again, and every root a watch was refused or
-    // skipped under is walked again, its folders watched and what changed since the first refusal
-    // told; a refusal on the way records it again and tells `Incomplete` again.
-    fn walk_ceiling_misses(&mut self) {
-        self.is_ceiling_retry_waiting = false;
-        let (roots, since) = {
-            let mut misses = lock(&self.ceiling_misses);
-            (std::mem::take(&mut misses.roots), misses.since.take())
-        };
-        for root in roots {
-            self.queue_walk(WalkRequest {
-                start: root.clone(),
-                root,
-                rearms_root: false,
-                modified_since: since,
-            });
         }
     }
 
@@ -487,12 +452,7 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
 
     // Sorts one event from the feed: a change the filter keeps, a rescan, a folder to watch and
     // walk, a root named by itself, or an error.
-    fn take_event(
-        &mut self,
-        event: notify::Result<Event>,
-        changed: &mut BTreeSet<PathBuf>,
-        named_roots: &mut Vec<PathBuf>,
-    ) {
+    fn take_event(&mut self, event: notify::Result<Event>) {
         let event = match event {
             Ok(event) => event,
             Err(error) => {
@@ -516,7 +476,7 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
                 continue;
             };
             if relative_path.as_os_str().is_empty() {
-                named_roots.push(root);
+                self.unchecked_roots.push(root);
             } else if self.filter_of(&root).keeps(relative_path) {
                 if may_bring_a_folder && arms_each_folder(&self.polled_roots, &root) {
                     // The walk reports the entry itself, and watches it first when it is a folder.
@@ -527,7 +487,7 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
                         modified_since: None,
                     });
                 } else {
-                    changed.insert(path);
+                    self.unreported_changes.insert(path);
                 }
             }
         }
@@ -677,14 +637,18 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
 
     // A root an event names by itself is checked, each within the bounded read's ceiling: one
     // that is gone fails the watch.
-    async fn check_roots(&mut self, mut roots: Vec<PathBuf>) {
-        roots.sort();
-        roots.dedup();
-        for root in roots {
-            match read_within_ceiling(&root, |root| std::fs::symlink_metadata(root).map(drop)).await
-            {
+    async fn check_roots(&mut self) {
+        self.unchecked_roots.sort();
+        self.unchecked_roots.dedup();
+        // Each root leaves the list only once its read answered, so a dropped wait checks it again.
+        while let Some(root) = self.unchecked_roots.first().cloned() {
+            let read =
+                read_within_ceiling(&root, |root| std::fs::symlink_metadata(root).map(drop)).await;
+            self.unchecked_roots.remove(0);
+            match read {
                 Ok(()) => {}
                 Err(error) if is_missing_entry(&error) => {
+                    self.unchecked_roots.clear();
                     self.failure = Some(FileWatchError::RootRemoved { root });
                     return;
                 }

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::callback_tools::host::test_host::completing_callback_tool_host;
@@ -17,11 +18,8 @@ use sidekicks_std::mutex_lock::lock;
 use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
-use crate::session::errors::CodexError;
-use crate::session::test_fixture::{
-    TEST_THREAD, TestCodexSession, answer_loaded_servers_reads, create_session_params, fork_reply,
-    no_turns,
-};
+use crate::session::test_fixture::messages::{answer_loaded_servers_reads, fork_reply, no_turns};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, create_session_params};
 
 mod adoption;
 mod answered;
@@ -39,17 +37,27 @@ struct EveryEntryRoute {
     opened_sessions: Mutex<HashSet<SessionId>>,
 }
 
-// Killed by dropping the profile's read-back, and by dropping the let-go of the conversation a
-// refused read-back leaves.
+// A start Codex runs under another profile than the level's, as it does where the person's
+// managed requirements disallow that one, keeps its conversation and holds the level the running
+// profile gives, read from the person's own profiles at the session's folder, for the daemon to
+// store. Killed by dropping the fallback's read, and by reading the level from the asked profile.
 #[tokio::test(start_paused = true)]
-async fn a_start_whose_profile_reads_back_wrong_lets_its_conversation_go_and_installs_nothing() {
+async fn a_start_codex_runs_under_another_profile_holds_the_level_that_profile_gives() {
     let mut session = TestCodexSession::start().await;
+    session.scripted.report_version("codex-cli 0.163.0");
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = session.establishment(folder.path());
     let session_id = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
     let params = create_session_params(session_id);
 
-    let created = tokio::spawn(async move { establishment.create(&params).await.map(|_| ()) });
+    let created = tokio::spawn(async move {
+        establishment.create(&params).await.map(|(_, established)| {
+            (
+                established.record.fallback_level,
+                established.record.is_fallback_level_owed,
+            )
+        })
+    });
     let script = &mut session.scripted.script;
     answer_loaded_servers_reads(script).await;
     let started = script.next_sent().await;
@@ -58,21 +66,27 @@ async fn a_start_whose_profile_reads_back_wrong_lets_its_conversation_go_and_ins
         &started,
         &json!({
             "thread": {"id": "thread-started", "sessionId": "codex-session"},
-            "activePermissionProfile": {"id": "another-profile"},
+            "activePermissionProfile": {"id": "managed-default"},
+            "approvalPolicy": "never",
         }),
     );
-    let unsubscribed = script.next_sent().await;
-    assert_eq!(unsubscribed["method"], "thread/unsubscribe");
-    assert_eq!(unsubscribed["params"]["threadId"], "thread-started");
-    script.answer(&unsubscribed, &json!({"status": "unsubscribed"}));
+    let profiles = script.next_sent().await;
+    assert_eq!(profiles["method"], "config/read");
+    assert_eq!(profiles["params"]["cwd"], started["params"]["cwd"]);
+    script.answer(
+        &profiles,
+        &json!({
+            "config": {"permissions": {"managed-default": {"extends": ":workspace"}}},
+            "origins": {},
+        }),
+    );
 
-    assert!(matches!(
-        created.await.expect("the create's task ends"),
-        Err(CodexError::Transport { .. })
-    ));
     assert_eq!(
-        session.scripted.service.threads_of(&session_id),
-        Vec::<String>::new()
+        created
+            .await
+            .expect("the create's task ends")
+            .expect("the start keeps its conversation"),
+        (Some(PermissionLevel::Sandboxed), true)
     );
 }
 

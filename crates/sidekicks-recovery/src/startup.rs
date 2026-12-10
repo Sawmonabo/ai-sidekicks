@@ -250,9 +250,9 @@ impl StartupRecovery {
         self.name_drops.wait().await;
     }
 
-    /// Runs the pass and returns once it has ended, either way; the recovery state then says how
-    /// it ended. `stop` ends it before its next step.
-    pub async fn run(&self, stop: &CancellationToken) {
+    /// Runs the pass and returns once it has ended, either way, answering whether it ran to its
+    /// end; the recovery state then says how it ended. `stop` ends it before its next step.
+    pub async fn run(&self, stop: &CancellationToken) -> bool {
         let started = Instant::now();
         let mut pass = PassRecord {
             machine_id: self.deps.machine_id.clone(),
@@ -263,10 +263,12 @@ impl StartupRecovery {
         };
         let mut tally = PassTally::default();
         let ended = self.run_pass(&mut pass, &mut tally, stop).await;
+        let has_run_to_its_end = ended.is_ok();
         if let Err(failure) = ended {
             self.end_failed_pass(&pass, failure, stop).await;
         }
         self.deps.status.mark_pass_ended();
+        has_run_to_its_end
     }
 
     async fn run_pass(

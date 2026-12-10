@@ -12,6 +12,7 @@ use sidekicks_provider::driver::contract::known_names::ProviderAgent;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusIngestResult;
 use sidekicks_provider::record_readers::is_digits;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
+use uuid::Uuid;
 
 use crate::event_normalizer::ClaudeSubagentLifecycleSignal;
 
@@ -180,6 +181,9 @@ pub(crate) struct ClaudeInboundFrameObservation {
     /// A `result`'s spend per model since the process's previous result; `None` on a `result`
     /// carrying no figures and on any other frame, while an empty list states nothing spent.
     pub(crate) model_costs: Option<Vec<ClaudeModelCost>>,
+    /// The message a `result` names as the input of the turn it ends, by its `user_message_uuid`;
+    /// `None` where it names none or no uuid, and on any other frame.
+    pub(crate) result_input_uuid: Option<Uuid>,
 }
 impl ClaudeInitializeDeclaration {
     /// The offered model `model` names: compared lowercase, with a window suffix such as `-1m`

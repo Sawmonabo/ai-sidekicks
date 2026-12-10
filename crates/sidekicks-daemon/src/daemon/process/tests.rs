@@ -1,6 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -95,18 +95,34 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 // the daemon's does not wait for: short of the test runner's two-minute end of a hung test.
 const MONITOR_WAIT: Duration = Duration::from_secs(60);
 
+// The daemon's own table cut to the Codex driver, which a test's stand-in service answers, so no
+// other provider the machine has is started, and none reads its registry through the network.
+static CODEX_REGISTRATION: LazyLock<[ProviderRegistration; 1]> = LazyLock::new(|| {
+    let codex = PROVIDER_REGISTRATIONS
+        .iter()
+        .find(|registration| registration.descriptor.id == sidekicks_provider_codex::DESCRIPTOR.id)
+        .expect("the table holds Codex");
+    [ProviderRegistration {
+        descriptor: codex.descriptor,
+        build: codex.build,
+        helper_mode_account_legs: codex.helper_mode_account_legs,
+        recorded_services: codex.recorded_services,
+    }]
+});
+
 // The longest a test waits for the watch to spawn a monitor, which it does at once.
 const SPAWN_WAIT: Duration = Duration::from_secs(5);
 
 // A temporary home the daemon starts on, its run folder at `run_folder_path`, beside the data
-// folder as a runtime folder sits, the script that runs the stand-in monitor, the environment its
-// providers start in and the table of providers it builds.
+// folder as a runtime folder sits, the script that runs the stand-in monitor, and the providers it
+// registers with the environment they start in: none by default, so no provider the machine has
+// is started.
 struct TestHome {
     home: TempDir,
     run_folder: DaemonRunFolder,
     daemon_program: PathBuf,
-    provider_environment: Arc<[(String, String)]>,
     provider_registrations: &'static [ProviderRegistration],
+    provider_environment: Arc<[(String, String)]>,
 }
 
 // The crash monitor the daemon starts in these tests: this test binary, run through a script as
@@ -156,8 +172,8 @@ impl TestHome {
                 folder_path: run_folder_path,
             },
             daemon_program,
+            provider_registrations: &[],
             provider_environment: Arc::from([]),
-            provider_registrations: PROVIDER_REGISTRATIONS,
         }
     }
 
@@ -167,15 +183,16 @@ impl TestHome {
         self
     }
 
-    // This home with its providers started in `environment` in place of none.
-    fn with_provider_environment(self, environment: Vec<(String, String)>) -> Self {
+    // This home with the Codex driver alone, started in `environment`, where a stand-in serves it.
+    fn with_codex_in(self, environment: Vec<(String, String)>) -> Self {
         Self {
+            provider_registrations: &*CODEX_REGISTRATION,
             provider_environment: environment.into(),
             ..self
         }
     }
 
-    // This home with its daemon building `registrations` in place of the table of providers.
+    // This home with its daemon building `registrations` in place of none.
     fn with_provider_registrations(self, registrations: &'static [ProviderRegistration]) -> Self {
         Self {
             provider_registrations: registrations,
@@ -218,6 +235,7 @@ impl TestHome {
             is_isolated: false,
             service_log_files: open_service_log(&data_folder, io::sink()).files(),
             provider_registrations: self.provider_registrations,
+            taken_in_orphans: None,
         }))
         .await
     }

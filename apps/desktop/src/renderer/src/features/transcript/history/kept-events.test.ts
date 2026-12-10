@@ -13,7 +13,7 @@ import { longRunEvents, onlyRunGroupOf } from "../runs/call-window.test-support.
 import { runGroupHeadingOf } from "../runs/heading.js";
 import { TranscriptWindowDerivation } from "../window/transcript-window.js";
 import { keptEventCursors } from "./kept-events.js";
-import { fixtureProviderNameOf } from "#renderer/features/transcript/system-messages/provider-names.test-support.js";
+import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
 
 /** The run's own events, between the person's two messages. */
 const RUN_EVENT_COUNT = 400;

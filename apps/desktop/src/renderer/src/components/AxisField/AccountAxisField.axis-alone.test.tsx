@@ -12,7 +12,7 @@ import {
 } from "#renderer/lib/provider-binding/account/reading.test-support.js";
 import { providerSectionsFixture } from "#renderer/store/providers/sections.test-support.js";
 import { AccountAxisField, type AccountAxisFieldProps } from "./AccountAxisField.js";
-import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import { LiveAnnouncerProvider } from "../LiveAnnouncer/LiveAnnouncerProvider.js";
 
 /**
  * Two accounts under `claude` and one under `codex`. `acct-team` is marked default while the

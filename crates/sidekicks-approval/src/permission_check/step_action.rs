@@ -3,10 +3,10 @@
 //! - A file write follows the session levels' own table: inside the step's checkout it asks only at
 //!   Read-only; outside it asks at Read-only, Ask and Reviewed, is refused at Sandboxed and is free
 //!   at YOLO. Sandboxed also keeps the repository's hooks and config closed.
-//! - A tool server's tool follows the decision Codex itself makes for the binding's approval mode,
-//!   reading the tool's annotations as Codex does: a call the mode lets run without asking runs at
-//!   every level, and a call that asks asks at each level but Sandboxed, which never asks and so
-//!   refuses it.
+//! - A tool server's tool follows the binding's approval mode, read by the daemon itself since no
+//!   provider takes part in the call, against the tool's own annotations: a call the mode lets run
+//!   without asking runs at every level, and a call that asks asks at each level but Sandboxed,
+//!   which never asks and so refuses it.
 //! - A command and a program with host access ask at Read-only, Ask and Reviewed, since no
 //!   provider's reviewer sees a step the daemon runs, and run free at Sandboxed, inside the
 //!   provider's own sandbox, and at YOLO. A command's card shows its filled, masked line, and its

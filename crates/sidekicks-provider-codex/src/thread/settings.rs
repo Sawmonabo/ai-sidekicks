@@ -187,8 +187,9 @@ pub(crate) fn compose_codex_thread_start_params(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
     environment_id: &str,
+    is_legacy_memories_key_set: bool,
 ) -> ThreadStartParams {
-    let members = compose_thread_members(settings, mcp_servers);
+    let members = compose_thread_members(settings, mcp_servers, is_legacy_memories_key_set);
     ThreadStartParams {
         environments: Some(compose_codex_relay_environments(
             environment_id,
@@ -210,9 +211,10 @@ pub(crate) fn compose_codex_thread_start_params(
 pub(crate) fn compose_codex_thread_resume_params(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
+    is_legacy_memories_key_set: bool,
     thread_id: String,
 ) -> ThreadResumeParams {
-    let members = compose_thread_members(settings, mcp_servers);
+    let members = compose_thread_members(settings, mcp_servers, is_legacy_memories_key_set);
     ThreadResumeParams {
         thread_id,
         cwd: Some(members.cwd),
@@ -266,9 +268,10 @@ pub(crate) fn compose_codex_bare_thread_resume_params(thread_id: String) -> Thre
 pub(crate) fn compose_codex_thread_fork_params(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
+    is_legacy_memories_key_set: bool,
     thread_id: String,
 ) -> ThreadForkParams {
-    let members = compose_thread_members(settings, mcp_servers);
+    let members = compose_thread_members(settings, mcp_servers, is_legacy_memories_key_set);
     ThreadForkParams {
         thread_id,
         cwd: Some(members.cwd),
@@ -363,6 +366,7 @@ impl From<CodexApprovalsReviewer> for ApprovalsReviewer {
 fn compose_thread_members(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
+    is_legacy_memories_key_set: bool,
 ) -> CodexThreadMembers {
     let level_settings = compose_codex_level_settings(settings.level, &settings.profile_folders);
     CodexThreadMembers {
@@ -372,7 +376,7 @@ fn compose_thread_members(
         approval_policy: level_settings.approval_policy.into(),
         approvals_reviewer: level_settings.approvals_reviewer.into(),
         base_instructions: settings.base_instructions.clone(),
-        config: compose_thread_config(settings, mcp_servers),
+        config: compose_thread_config(settings, mcp_servers, is_legacy_memories_key_set),
     }
 }
 
@@ -384,6 +388,7 @@ fn compose_thread_members(
 fn compose_thread_config(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
+    is_legacy_memories_key_set: bool,
 ) -> Map<String, Value> {
     let mut config = Map::new();
     if let Some(window) = settings.model_context_window {
@@ -418,7 +423,10 @@ fn compose_thread_config(
         settings.level,
         &settings.profile_folders,
     ));
-    config.extend(memories::compose_codex_memory_config(settings.auto_memory));
+    config.extend(memories::compose_codex_memory_config(
+        settings.auto_memory,
+        is_legacy_memories_key_set,
+    ));
     config
 }
 
@@ -524,10 +532,16 @@ mod tests {
         let thread_id = "thread".to_owned();
 
         let configs = [
-            compose_codex_thread_start_params(&settings, Map::new(), CODEX_RELAY_ENVIRONMENT_ID)
+            compose_codex_thread_start_params(
+                &settings,
+                Map::new(),
+                CODEX_RELAY_ENVIRONMENT_ID,
+                false,
+            )
+            .config,
+            compose_codex_thread_resume_params(&settings, Map::new(), false, thread_id.clone())
                 .config,
-            compose_codex_thread_resume_params(&settings, Map::new(), thread_id.clone()).config,
-            compose_codex_thread_fork_params(&settings, Map::new(), thread_id).config,
+            compose_codex_thread_fork_params(&settings, Map::new(), false, thread_id).config,
         ];
 
         for config in configs {

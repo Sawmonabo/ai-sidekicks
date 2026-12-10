@@ -40,16 +40,29 @@ pub enum ProviderAttachment {
     Unresolved(UnresolvedAttachmentMarker),
 }
 
+/// Why a message's stored copies could not be read at all: the store closed with the daemon's
+/// stop, or the read failed.
+#[derive(Debug, thiserror::Error)]
+pub enum AttachmentReadError {
+    /// The store closed with the daemon's stop, so nothing is read any more.
+    #[error("the stored files were not read: the store is closed")]
+    StoreClosed,
+    /// The read of the stored copies failed.
+    #[error("the stored files could not be read")]
+    Failed(#[source] Box<dyn Error + Send + Sync>),
+}
+
 /// Binds a message's attachments to their stored copies, answering one entry per id in the same
-/// order; an id it cannot bind is an unresolved marker in its place. An error when the stored
-/// copies could not be read at all. Wired by the daemon.
+/// order; an id it cannot bind, its stored record damaged among them, is an unresolved marker in
+/// its place. Fails as [`AttachmentReadError`] says when the stored copies could not be read at
+/// all. Wired by the daemon.
 pub trait AttachmentResolver: Send + Sync {
     /// The attachments `artifact_ids` of a message in `session_id`, one per id in order.
     fn resolve_attachments(
         &self,
         session_id: SessionId,
         artifact_ids: Vec<ArtifactId>,
-    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, Box<dyn Error + Send + Sync>>>;
+    ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, AttachmentReadError>>;
 }
 
 /// Binds a message's attachments in staging order; one with none asks the resolver nothing. An
@@ -58,7 +71,7 @@ pub async fn resolve_message_attachments(
     resolver: &dyn AttachmentResolver,
     session_id: &SessionId,
     artifact_ids: &[ArtifactId],
-) -> Result<Vec<ProviderAttachment>, Box<dyn Error + Send + Sync>> {
+) -> Result<Vec<ProviderAttachment>, AttachmentReadError> {
     if artifact_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -105,5 +118,6 @@ pub fn compose_message_text(content: &str, attachments: &[ProviderAttachment]) -
 const fn reason_of(cause: UnresolvedAttachmentCause) -> &'static str {
     match cause {
         UnresolvedAttachmentCause::Deleted => "it was deleted",
+        UnresolvedAttachmentCause::Unreadable => "its stored record could not be read",
     }
 }

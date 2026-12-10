@@ -478,6 +478,9 @@ impl ProjectionRebuildService {
             if let Err(error) = self.writer.write(statements).await {
                 return Err(page_write_failure(session_id, &event_ends, error));
             }
+            for (_, fold) in &folds {
+                fold.committed();
+            }
             if !has_more {
                 return Ok(events_read);
             }

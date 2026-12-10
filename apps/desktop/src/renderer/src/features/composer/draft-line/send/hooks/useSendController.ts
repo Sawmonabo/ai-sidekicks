@@ -63,7 +63,6 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     heldDraft,
     sessionStore,
     clock,
-    readProviderName,
     lineCaret,
     raiseRefusalBanner,
     commandExecutor,
@@ -191,7 +190,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         );
         const failure = {
           key,
-          label: sendFailedLabel(refusal, readProviderName()),
+          label: sendFailedLabel(refusal),
           failedAt: instantOf(clock),
           afterEventId: selectTranscript(sessionStore.snapshot()).at(-1)?.id,
         };
@@ -223,7 +222,6 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       heldDraft,
       sessionStore,
       clock,
-      readProviderName,
       lineCaret,
       raiseRefusalBanner,
       history,

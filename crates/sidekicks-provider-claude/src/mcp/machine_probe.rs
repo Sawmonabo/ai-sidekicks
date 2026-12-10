@@ -24,12 +24,13 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
     McpProbeReading, McpProbeStart, McpProbeTarget,
 };
 use sidekicks_provider::driver::mcp_server::status::{
-    McpListedTool, McpServerReading, bound_mcp_server_status_emission,
+    FAILURE_TEXT_MAX_CODE_POINTS, McpListedTool, McpServerReading, bound_mcp_server_status_emission,
 };
 use tokio::time::Instant;
 
@@ -38,7 +39,7 @@ use self::sent_entry::{SentEntry, compose_sent_entry, compose_tool_server_entry}
 use self::variables::expand_entry_variables;
 use crate::mcp::config::{
     ClaudeMcpRootConfig, ClaudePersonConfigFiles, ClaudePluginRoot, ClaudeServerEntryReader,
-    is_kept_out_server,
+    is_kept_out_server, is_refused,
 };
 use crate::mcp::organization::{ClaudeManagedEntry, read_managed_entry};
 use crate::mcp::precedence::claude_reported_server_name;
@@ -228,9 +229,10 @@ pub(crate) fn plan_claude_probe(
 /// plugin's server is sent only where Claude Code loaded its plugin, and reads `failed` with a
 /// plain line otherwise, or with Claude Code's notice, unsent, where a deployed managed MCP file
 /// connects no plugin's server. A target whose entry or plugin is gone gets no reading; one whose
-/// entry the set cannot carry whole, an organization's server with no sendable entry among them,
-/// reads `unknown` unsent; a sent one no status answer names by the ceiling reads `failed`.
-/// Fails as the config read, a start or a request does, the process then closed.
+/// file the system refused access to reads `unknown` with that refusal; one whose entry the set
+/// cannot carry whole, an organization's server with no sendable entry among them, reads `unknown`
+/// unsent; a sent one no status answer names by the ceiling reads `failed`. Fails as the config
+/// read, a start or a request does, the process then closed.
 pub(crate) async fn probe_claude_mcp_servers(
     sources: &ClaudeMcpProbeSources<'_>,
     targets: &[McpProbeTarget],
@@ -273,12 +275,23 @@ pub(crate) async fn probe_claude_mcp_servers(
                 | McpServerBindingRef::Local { .. }
                 | McpServerBindingRef::Plugin { .. }
                 | McpServerBindingRef::Connector { .. }) => {
-                    let Some(declared) = entries
-                        .read(binding)
-                        .await
-                        .map_err(|error| DriverError::Internal(Box::new(error)))?
-                    else {
-                        continue;
+                    let declared = match entries.read(binding).await {
+                        Ok(Some(declared)) => declared,
+                        Ok(None) => continue,
+                        // A file the system refused is that server's failure, not the probe's.
+                        Err(error) if is_refused(&error) => {
+                            readings.push(McpProbeReading {
+                                binding: target.binding.clone(),
+                                reading: McpServerReading::Observed(McpServerStatus::Unknown),
+                                failure_text: Some(sanitize_failure_chain(
+                                    &error,
+                                    FAILURE_TEXT_MAX_CODE_POINTS,
+                                )),
+                                tool_names: Vec::new(),
+                            });
+                            continue;
+                        }
+                        Err(error) => return Err(DriverError::Internal(Box::new(error))),
                     };
                     let plugin = match &declared.plugin_folders {
                         Some(folders) => {
@@ -514,9 +527,10 @@ fn target_root(binding: &McpServerBindingRef) -> Option<PlacedPath> {
 // Reads what becomes of each of `names` on `probe`. Where it probes plugins' servers it first asks
 // `reload_plugins`, since a process sent no message writes no `system/init` frame: a server whose
 // plugin the answer lists as loaded joins `servers`, and the rest read `failed` with the plain
-// line. Then `servers` are sent: one the set's reply names in its errors reads `failed` with that
-// text, and the rest are asked `mcp_status` until each is past `pending` or `ceiling` passes from
-// the send. A sent server no answer names by then reads `failed`. Fails as a request does.
+// line, or `unknown` where the answer cannot be read. Then `servers` are sent: one the set's reply
+// names in its errors reads `failed` with that text, and the rest are asked `mcp_status` until each
+// is past `pending` or `ceiling` passes from the send. A sent server no answer names by then reads
+// `failed`. Fails as a request does.
 async fn read_probe_statuses(
     probe: &dyn ClaudeProcessChannel,
     mut servers: BTreeMap<String, ClaudeToolServerEntry>,
@@ -531,13 +545,21 @@ async fn read_probe_statuses(
             .await?;
         let report = PluginLoadReport::read(answer.response.as_deref());
         for server in plugin_servers {
-            if report.is_loaded(server.plugin) {
-                servers.insert(server.name, server.entry);
-            } else {
-                statuses.insert(
-                    server.name,
-                    failed_status(PLUGIN_NOT_LOADED_TEXT.to_owned()),
-                );
+            match &report {
+                Some(report) if report.is_loaded(server.plugin) => {
+                    servers.insert(server.name, server.entry);
+                }
+                Some(_) => {
+                    statuses.insert(
+                        server.name,
+                        failed_status(PLUGIN_NOT_LOADED_TEXT.to_owned()),
+                    );
+                }
+                // An answer that cannot be read says nothing of the plugin, so its server is
+                // neither sent nor read failed.
+                None => {
+                    statuses.insert(server.name, unknown_status());
+                }
             }
         }
     }
@@ -601,6 +623,16 @@ fn failed_status(failure_text: String) -> ProbeStatus {
         reading: McpServerReading::Observed(McpServerStatus::Failed),
         failure_text: Some(failure_text),
         tools: Vec::new(),
+        is_final: true,
+    }
+}
+
+// A server whose state the probe could not learn, which no later answer changes.
+fn unknown_status() -> ProbeStatus {
+    ProbeStatus {
+        reading: McpServerReading::Observed(McpServerStatus::Unknown),
+        failure_text: None,
+        tool_names: Vec::new(),
         is_final: true,
     }
 }

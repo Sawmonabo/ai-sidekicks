@@ -6,7 +6,7 @@ import type {
   TranscriptBodyReadResponse,
 } from "@ai-sidekicks/contracts/transcript/operations";
 
-import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { type PlatformBridge } from "../../platform/bridge.js";
 import { callDaemon, type DaemonCallOptions, type DaemonReply } from "../reply.js";
 
 /**

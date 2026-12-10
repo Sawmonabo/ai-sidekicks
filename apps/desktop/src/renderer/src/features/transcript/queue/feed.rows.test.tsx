@@ -364,11 +364,17 @@ describe("a held compaction waits as the person's own row", () => {
     const feed = await mount(false);
     expect(heldRowOf(feed)).toStrictEqual(waiting);
 
-    deliver(heldCompaction(QUEUE_ITEM_A, "2026-09-02T09:00:01.000Z", { kind: "timedOut" }));
+    deliver(
+      heldCompaction(QUEUE_ITEM_A, "2026-09-02T09:00:01.000Z", {
+        kind: "failed",
+        cause: "compactionCallFailed",
+        providerFailureDetail: "stream disconnected before completion",
+      }),
+    );
     expect(heldRowOf(feed)).toStrictEqual({
       ...waiting,
-      lines: ["Not delivered · Retry", "Timed out"],
-      reasonHoverLabel: "Timed out",
+      lines: ["Not delivered · Retry", "stream disconnected before completion"],
+      reasonHoverLabel: "stream disconnected before completion",
       acts: ["Retry", "Copy"],
     });
     await settle(() => {
@@ -438,6 +444,7 @@ function heldCompaction(
     kind: "compaction",
     id: id as QueueItemId,
     position: 0,
+    isCompacting: false,
     isSentNow: false,
     createdAt: AT,
     updatedAt,

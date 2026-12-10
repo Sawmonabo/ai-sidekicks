@@ -23,9 +23,10 @@ use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
+use crate::session::test_fixture::messages::no_turns;
 use crate::session::test_fixture::one_folder::OneFolder;
 use crate::session::test_fixture::{
-    TEST_THREAD, TestDaemonTurnBindings, codex_test_driver_services, no_turns,
+    TEST_THREAD, TestDaemonTurnBindings, codex_test_driver_services,
 };
 use crate::transport::connection::scripted_service::ScriptedService;
 

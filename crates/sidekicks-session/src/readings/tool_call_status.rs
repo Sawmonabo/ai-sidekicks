@@ -2,7 +2,7 @@
 //! words for the call's progress, live and keyed per call, never stored. A subscriber follows a
 //! whole session and reads each held line at once, then each call's newest after a change, at
 //! most one a second per call; a closed call's line is cleared with a `null`, and a session's
-//! lines go once the session closes or is purged, one published after either dropped.
+//! lines go once the session is no longer open, one published after that dropped.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -18,12 +18,11 @@ use sidekicks_ipc::stream::latest_value::{
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{ClosedSessions, ReadingFollowError, follow_closed_sessions, refuse_unknown_session};
+use super::{OpenSessions, ReadingFollowError, is_session_ended};
 
 // A provider can report several times a second, and the line needs at most one update a second.
 const STATUS_SEND_INTERVAL: Duration = Duration::from_secs(1);
@@ -35,20 +34,18 @@ type ToolCallStatus = FreeFormText<TOOL_CALL_STATUS_MAX_LEN>;
 pub struct ToolCallStatuses {
     pool: Arc<DatabaseReadPool>,
     held: Arc<HeldStatuses>,
-    closed: Arc<ClosedSessions>,
-    // Lets a closed session's lines and subscribers go; dropped with the statuses.
-    _session_closes: FollowerAttachment,
+    open_sessions: Arc<OpenSessions>,
 }
 
-// The held sessions behind one lock, and the runtime a held-back line's send is timed on.
+// Each session's statuses behind one lock, and the runtime a held-back line's send is timed on.
 struct HeldStatuses {
     runtime: Handle,
-    sessions: Mutex<HeldSessions>,
+    sessions: Mutex<StatusesBySession>,
 }
 
 // Each session's entry, every entry and armed send stamped from one counter, so a detach or a
 // send that outlived what it was armed for never reaches what is held after it.
-struct HeldSessions {
+struct StatusesBySession {
     next_stamp: u64,
     by_session: HashMap<SessionId, SessionStatuses>,
 }
@@ -74,39 +71,30 @@ struct HeldBackSend {
 }
 
 impl ToolCallStatuses {
-    /// Statuses that hold none until a driver publishes one, reading sessions on `pool`, and
-    /// letting a session's lines go once `followers` hears the session closed. It times a held-back
-    /// send on the runtime it is built in, so it is built inside the daemon's runtime.
-    pub fn new(pool: Arc<DatabaseReadPool>, followers: &Arc<SessionEventFollowers>) -> Self {
+    /// Statuses that hold none until a driver publishes one, reading sessions on `pool`, holding
+    /// lines only for the sessions `open_sessions` holds and letting a session's go as it leaves
+    /// it. It times a held-back send on the runtime it is built in, so it is built inside the
+    /// daemon's runtime.
+    pub fn new(pool: Arc<DatabaseReadPool>, open_sessions: &Arc<OpenSessions>) -> Self {
         let held = Arc::new(HeldStatuses {
             runtime: Handle::current(),
-            sessions: Mutex::new(HeldSessions {
+            sessions: Mutex::new(StatusesBySession {
                 next_stamp: 0,
                 by_session: HashMap::new(),
             }),
         });
         let released = Arc::clone(&held);
-        let closed = Arc::new(ClosedSessions::new(move |session_id| {
-            released.release(session_id);
-        }));
-        let session_closes = follow_closed_sessions(followers, &closed);
+        open_sessions.register_release(move |session_id| released.release(session_id));
         Self {
             pool,
             held,
-            closed,
-            _session_closes: session_closes,
+            open_sessions: Arc::clone(open_sessions),
         }
-    }
-
-    /// Lets go the lines and subscribers of `session_id`, which was purged, as its close does, and
-    /// drops any line published for it afterwards.
-    pub fn forget_purged_session(&self, session_id: SessionId) {
-        self.closed.close(session_id);
     }
 
     /// Sends each held line of `session_id`'s tool calls through `outlet` at once, then each call's
     /// newer line and its clear, until the answered detach runs or the session closes or is
-    /// purged, and ends at once for a session whose close or purge was heard. Refused
+    /// purged, and ends at once for a session not open. Refused
     /// `session.notFound` for a session this daemon holds no row for, following nothing; fails
     /// when the session cannot be read.
     pub async fn follow(
@@ -114,14 +102,15 @@ impl ToolCallStatuses {
         session_id: SessionId,
         outlet: KeyedLatestValueOutlet<ToolCallId, ToolCallStatusUpdate>,
     ) -> Result<impl FnOnce() + Send + use<>, ReadingFollowError> {
-        self.pool
+        let is_ended = self
+            .pool
             .read(ReadLength::Short, move |reader| {
-                refuse_unknown_session(reader, &session_id)
+                is_session_ended(reader, &session_id)
             })
             .await?;
-        let attached = self
-            .closed
-            .attach_unless_closed(session_id, || self.held.attach(session_id, outlet));
+        let attached = self.open_sessions.attach_if_open(session_id, is_ended, || {
+            self.held.attach(session_id, outlet)
+        });
         let held = Arc::downgrade(&self.held);
         Ok(move || {
             if let (Some((stamp, id)), Some(held)) = (attached, held.upgrade()) {
@@ -138,7 +127,7 @@ impl ToolCallStatusPublisher for ToolCallStatuses {
         tool_call_id: ToolCallId,
         status: ToolCallStatus,
     ) {
-        self.closed.publish_unless_closed(session_id, || {
+        self.open_sessions.publish_if_open(session_id, || {
             self.held.publish(session_id, tool_call_id, status);
         });
     }
@@ -159,7 +148,7 @@ impl HeldStatuses {
     ) {
         let now = Instant::now();
         let mut sessions = self.lock();
-        let HeldSessions {
+        let StatusesBySession {
             next_stamp,
             by_session,
         } = &mut *sessions;
@@ -262,7 +251,7 @@ impl HeldStatuses {
         outlet: KeyedLatestValueOutlet<ToolCallId, ToolCallStatusUpdate>,
     ) -> (u64, LatestValueOutletId) {
         let mut sessions = self.lock();
-        let HeldSessions {
+        let StatusesBySession {
             next_stamp,
             by_session,
         } = &mut *sessions;
@@ -304,8 +293,8 @@ impl HeldStatuses {
         drop(released);
     }
 
-    fn lock(&self) -> MutexGuard<'_, HeldSessions> {
-        // Every change keeps the held sessions whole.
+    fn lock(&self) -> MutexGuard<'_, StatusesBySession> {
+        // Every change keeps each session's statuses whole.
         lock(&self.sessions)
     }
 }
@@ -370,8 +359,13 @@ mod tests {
             database.path(),
             READINGS_STATEMENT_CAPACITY,
         ));
+        let open_sessions = OpenSessions::new(&log.followers);
+        open_sessions
+            .take_in_stored(&pool)
+            .await
+            .expect("the open sessions read");
         Fixture {
-            statuses: Arc::new(ToolCallStatuses::new(pool, &log.followers)),
+            statuses: Arc::new(ToolCallStatuses::new(pool, &open_sessions)),
             session_id,
             _database: database,
             _log: log,

@@ -44,7 +44,7 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::ports::{
-    ContinueGivenBackListener, DriverPorts, ProcessGoneListener, SessionPlace,
+    ContinueGivenBackListener, DriverPorts, LeadFreeRunner, ProcessGoneListener, SessionPlace,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::{
@@ -206,6 +206,8 @@ pub(crate) struct DriverPortOwners {
     pub(crate) process_gone: Arc<dyn ProcessGoneListener>,
     /// The run queue's intake of a held lead's continue its provider did not carry.
     pub(crate) continue_given_back: Arc<dyn ContinueGivenBackListener>,
+    /// The run queue's run of a driver's own write outside every hold on a session's lead.
+    pub(crate) lead_free_runner: Arc<dyn LeadFreeRunner>,
     /// The approval pipeline's permission asks.
     pub(crate) permission_asks: Arc<PermissionAsks>,
     /// The questions card's service.
@@ -482,6 +484,7 @@ pub(crate) fn register_driver_ports(
     ports
         .continue_given_back
         .register(owners.continue_given_back)?;
+    ports.lead_free_runs.register(owners.lead_free_runner)?;
     ports.permission_asks.register(owners.permission_asks)?;
     ports.questions.register(owners.questions)?;
     ports.server_prompts.register(owners.server_prompts)?;
@@ -751,15 +754,16 @@ mod tests {
     // An entry's owner reads as the person's for their own file and as no one's for an absent
     // entry, and a read the system refuses fails as `notReadable` rather than reading as not
     // owned. Killed by turning every failed read into `false`, and by refusing an absent entry.
-    #[cfg(unix)]
     #[test]
     fn an_owner_read_the_system_refuses_fails_and_an_absent_entry_is_not_owned() {
         use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-        use sidekicks_platforms::{is_superuser, make_unreadable};
+        use sidekicks_platforms::{
+            CAN_OPEN_INSIDE_UNREADABLE_FOLDER, is_superuser, make_unreadable,
+        };
 
         use super::read_entry_owner;
 
-        if is_superuser() {
+        if is_superuser() || CAN_OPEN_INSIDE_UNREADABLE_FOLDER {
             return;
         }
         let folder = tempfile::tempdir().expect("a temporary folder");

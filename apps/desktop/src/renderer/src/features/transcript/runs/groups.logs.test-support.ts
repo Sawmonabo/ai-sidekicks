@@ -4,6 +4,7 @@
 // instants and row ids come from `features/transcript/logs.test-support.ts` so there is one
 // fixture epoch.
 
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import {
@@ -31,7 +32,7 @@ export function openSessionStoreWithTerminalRunGroup(): SessionStore {
       kind: "agent.run.running",
       occurredAt: transcriptFixtureStampAt(0),
       payload: { sessionId: SESSION_ID, runId: TERMINAL_RUN_ID, newState: "running" },
-      runStamp: { position: 0, epoch: 0 },
+      runStamp: { runId: TERMINAL_RUN_ID as RunId, position: 0, epoch: 0 },
     },
     {
       id: transcriptFixtureEventId(1),
@@ -45,7 +46,7 @@ export function openSessionStoreWithTerminalRunGroup(): SessionStore {
         runId: TERMINAL_RUN_ID,
         providerMessageId: "msg_reply_1",
       },
-      runStamp: { position: 1, epoch: 0 },
+      runStamp: { runId: TERMINAL_RUN_ID as RunId, position: 1, epoch: 0 },
     },
     {
       id: transcriptFixtureEventId(2),
@@ -55,7 +56,7 @@ export function openSessionStoreWithTerminalRunGroup(): SessionStore {
       kind: "agent.run.paused",
       occurredAt: transcriptFixtureStampAt(2),
       payload: { sessionId: SESSION_ID, runId: TERMINAL_RUN_ID, newState: "paused" },
-      runStamp: { position: 2, epoch: 0 },
+      runStamp: { runId: TERMINAL_RUN_ID as RunId, position: 2, epoch: 0 },
     },
     {
       id: transcriptFixtureEventId(3),
@@ -65,7 +66,7 @@ export function openSessionStoreWithTerminalRunGroup(): SessionStore {
       kind: "agent.run.completed",
       occurredAt: transcriptFixtureStampAt(3),
       payload: { sessionId: SESSION_ID, runId: TERMINAL_RUN_ID, newState: "completed" },
-      runStamp: { position: 3, epoch: 0 },
+      runStamp: { runId: TERMINAL_RUN_ID as RunId, position: 3, epoch: 0 },
     },
     {
       id: transcriptFixtureEventId(4),
@@ -75,7 +76,7 @@ export function openSessionStoreWithTerminalRunGroup(): SessionStore {
       kind: "agent.run.running",
       occurredAt: transcriptFixtureStampAt(4),
       payload: { sessionId: SESSION_ID, runId: LIVE_RUN_ID, newState: "running" },
-      runStamp: { position: 0, epoch: 0 },
+      runStamp: { runId: LIVE_RUN_ID as RunId, position: 0, epoch: 0 },
     },
     {
       id: transcriptFixtureEventId(5),
@@ -89,7 +90,7 @@ export function openSessionStoreWithTerminalRunGroup(): SessionStore {
         runId: LIVE_RUN_ID,
         providerMessageId: "msg_reply_5",
       },
-      runStamp: { position: 1, epoch: 0 },
+      runStamp: { runId: LIVE_RUN_ID as RunId, position: 1, epoch: 0 },
     },
   ]);
   return sessionStore;
@@ -108,7 +109,7 @@ export function openSessionStoreWithSystemMessage(): SessionStore {
       kind: "agent.run.running",
       occurredAt: transcriptFixtureStampAt(0),
       payload: { sessionId: SESSION_ID, runId: LIVE_RUN_ID, newState: "running" },
-      runStamp: { position: 0, epoch: 0 },
+      runStamp: { runId: LIVE_RUN_ID as RunId, position: 0, epoch: 0 },
     },
     {
       id: transcriptFixtureEventId(1),
@@ -118,7 +119,7 @@ export function openSessionStoreWithSystemMessage(): SessionStore {
       kind: "session.context.compacted",
       occurredAt: transcriptFixtureStampAt(1),
       payload: { sessionId: SESSION_ID, runId: LIVE_RUN_ID },
-      runStamp: { position: 1, epoch: 0 },
+      runStamp: { runId: LIVE_RUN_ID as RunId, position: 1, epoch: 0 },
     },
     {
       id: transcriptFixtureEventId(2),
@@ -132,7 +133,7 @@ export function openSessionStoreWithSystemMessage(): SessionStore {
         runId: LIVE_RUN_ID,
         providerMessageId: "msg_reply_2",
       },
-      runStamp: { position: 2, epoch: 0 },
+      runStamp: { runId: LIVE_RUN_ID as RunId, position: 2, epoch: 0 },
     },
   ]);
   return sessionStore;
@@ -238,6 +239,6 @@ function runEventAt(
     payload: kind.startsWith("agent.run.")
       ? { sessionId: SESSION_ID, runId, newState: kind.slice("agent.run.".length) }
       : { sessionId: SESSION_ID, runId },
-    runStamp: { position, epoch: 0 },
+    runStamp: { runId: runId as RunId, position, epoch: 0 },
   };
 }

@@ -4,6 +4,7 @@
 
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::future::join_all;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -479,10 +480,11 @@ impl ClaudeDriver {
     /// the one its last process here wrote, else the one its stored leg names, which outlives a
     /// restart of the daemon. A restart held or relaunching is waited out first, so the name goes
     /// to the process it brings up; the rename at rest holds the session's slot until its process
-    /// ends, so no start of the session resumes the conversation beside it. A session that never
-    /// ran has nothing to rename and answers `Ok`. Fails as the session pieces cannot be composed,
-    /// as Claude Code refuses the rename or the resume, as the process cannot start or ends before
-    /// it answers, and `SessionAlreadyLive` while a process that refused to die holds the session.
+    /// ends, so no start of the session resumes the conversation beside it, even where the caller
+    /// stops waiting first. A session that never ran has nothing to rename and answers `Ok`. Fails
+    /// as the session pieces cannot be composed, as Claude Code refuses the rename or the resume,
+    /// as the process cannot start or ends before it answers, and `SessionAlreadyLive` while a
+    /// process that refused to die holds the session.
     pub(crate) async fn tell_session_name(
         &self,
         session_id: SessionId,
@@ -520,9 +522,17 @@ impl ClaudeDriver {
             .restarts
             .ended_conversation(session_id)
             .unwrap_or(known);
-        let renamed = self.starts.rename_conversation(ended, name).await;
-        drop(hold);
-        renamed.map_err(DriverError::from)
+        // On a task of its own, so a caller that stops waiting leaves the hold until the process
+        // has ended, never giving the slot back while that process may still write.
+        let starts = Arc::clone(&self.starts);
+        tokio::spawn(async move {
+            let renamed = starts.rename_conversation(ended, name).await;
+            drop(hold);
+            renamed
+        })
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .map_err(DriverError::from)
     }
 
     /// The conversation the session's stored leg names, at rest on the account the leg ran on,
@@ -635,7 +645,7 @@ impl ClaudeDriver {
             &params,
             &place,
             |provider_account_id| self.account_home(session_id, provider_account_id),
-            || self.agent_sdk.ready(),
+            || self.agent_sdk.ready_for_delete(),
         )
         .await;
         drop(hold);

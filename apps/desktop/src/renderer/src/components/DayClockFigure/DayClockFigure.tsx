@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 
-import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { DerivedFigure } from "../DerivedFigure/DerivedFigure.js";
+import { WireFigure } from "../WireFigure/WireFigure.js";
 import { formatDayClock, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 
 /** Props for `DayClockFigure`. */

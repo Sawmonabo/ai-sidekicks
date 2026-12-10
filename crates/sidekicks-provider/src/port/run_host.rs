@@ -103,6 +103,12 @@ pub trait RunHost: Send + Sync {
     /// Ends `run_id`'s turn, and the helpers beneath it, as the daemon closed its session.
     fn end_turn_on_close(&self, run_id: RunId) -> BoxFuture<'_, Result<(), RunHostError>>;
 
+    /// Ends `run_id`, a live run its driver answered still running on a resume, as a resume that
+    /// found its turn gone ends it: by its stops, else interrupted as the restart cut it. A driver
+    /// calls it once its provider shows the turn it owed the run never started; a run that ended
+    /// meanwhile is left as it is. Fails as the run's read or its end's write fails.
+    fn end_run_on_turn_gone(&self, run_id: RunId) -> BoxFuture<'_, Result<(), RunHostError>>;
+
     /// `session_id`'s stored leg, its newest binding with a conversation to resume, at rest as
     /// live; `None` for a session that never ran. Fails as its read fails.
     fn read_session_leg(

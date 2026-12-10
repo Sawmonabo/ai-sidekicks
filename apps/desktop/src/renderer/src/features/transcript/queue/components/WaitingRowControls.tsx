@@ -14,10 +14,10 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { refusalWords } from "#renderer/lib/code-words.js";
+import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered.js";
 import { commandFailedLine } from "#renderer/registries/commands/refusal.js";
 import type { WaitingRow } from "../placement.js";
 import {
-  NOT_DELIVERED_WORDS,
   notDeliveredReasonLine,
   type WaitingRowAct,
   type WaitingRowRefusal,

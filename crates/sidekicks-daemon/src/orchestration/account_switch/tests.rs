@@ -391,12 +391,9 @@ enum MarkLeft {
 // A session following the current account whose conversation stands on another account moves onto
 // the current one, settled in place, though a session beside it has a lead that does not read: at
 // the start, which waits on no first request, and after its account's removal, whether or not the
-// removal moved the mark, its driver having recorded the removed account's home in its binding
-// before the removal and once more after its marking write, from that write's own answer. Killed by
-// any of the moves dropped, by its leg called on the current account as the one left, by the start
-// waiting on the first request (it never ends), by one unreadable session failing the move, and by
-// the home not kept, kept only once, kept with other folders after the write, or kept for the
-// start.
+// removal moved the mark. Killed by any of the moves dropped, by its leg called on the current
+// account as the one left, by the start waiting on the first request (it never ends), and by one
+// unreadable session failing the move.
 #[rstest]
 #[case::at_the_start(MarkLeft::WhileDown)]
 #[case::once_a_removal_makes_another_current(MarkLeft::ByRemoval)]
@@ -430,7 +427,7 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
     fixture
         .session_led_by(unreadable, &old, PermissionLevel::Ask, true)
         .await;
-    let kept_home = match mark_left {
+    match mark_left {
         MarkLeft::WhileDown => {
             lock(&fixture.legs.script).insert(left_behind, ScriptedMove::FirstRequestNeverComes);
             fixture
@@ -445,7 +442,6 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
             .await
             .expect("the start does not wait on the first request")
             .expect("the start's move settles");
-            None
         }
         MarkLeft::ByRemoval | MarkLeft::BeforeRemoval => {
             if matches!(mark_left, MarkLeft::BeforeRemoval) {
@@ -455,14 +451,6 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
                     .await
                     .expect("the mark moves, its session left behind");
             }
-            let folders = fixture
-                .switch
-                .deps
-                .account_reader
-                .resolve_account_folders(old.clone())
-                .await
-                .expect("the account to remove resolves");
-            fixture.switch.keep_homes_before_removal(&old).await;
             let marked = fixture
                 .accounts
                 .mark_removal_intent(&old)
@@ -477,37 +465,20 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
             assert_eq!(marked.new_current, made_current);
             tokio::time::timeout(
                 Duration::from_secs(10),
-                fixture.switch.follow_removal(old.clone(), &marked, actor()),
+                fixture
+                    .switch
+                    .follow_current_account(marked.provider, actor()),
             )
             .await
             .expect("the moves land and the first request settles")
             .expect("the move's task ends");
-            Some(folders)
         }
-    };
+    }
 
     let calls = lock(&fixture.legs.calls).clone();
     assert_eq!(calls.len(), 1);
     assert_eq!((&calls[0].0, &calls[0].1), (&old, &current));
     assert_eq!(calls[0].2[0].session_id, left_behind);
-    let kept_homes: Vec<_> = lock(&fixture.legs.kept_homes)
-        .iter()
-        .map(|(folders, sessions)| {
-            let sessions: Vec<_> = sessions.iter().map(|session| session.session_id).collect();
-            (folders.clone(), sessions)
-        })
-        .collect();
-    // Before the removal and once more after its marking write.
-    let expected_homes: Vec<_> = kept_home
-        .into_iter()
-        .flat_map(|folders| {
-            [
-                (folders.clone(), vec![left_behind]),
-                (folders, vec![left_behind]),
-            ]
-        })
-        .collect();
-    assert_eq!(kept_homes, expected_homes);
     let events = fixture.appended(left_behind);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, "agent.providerBinding.changed");

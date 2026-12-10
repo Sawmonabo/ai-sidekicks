@@ -42,7 +42,7 @@ import { type RunWindowInputs } from "../feed/run-group-fold.js";
 import { FindMatchList, type FindResult } from "../find/matcher.js";
 import { ChangingRowIndex } from "./changing-rows.js";
 import { TranscriptWindowDerivation, type TranscriptWindowModel } from "./transcript-window.js";
-import { fixtureProviderNameOf } from "#renderer/features/transcript/system-messages/provider-names.test-support.js";
+import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
 
 /**
  * The run the script streams long past its window, rewinds, and folds. It is a child run, so each
@@ -580,7 +580,7 @@ function scriptedSession(): {
   const stamped = [...TRANSCRIPT_STATES_SCENARIO.beats.map((beat) => beat.event), ...extension].map(
     (event) => {
       delivered.push(event);
-      const runStamp = attribution.attribute(event)?.stamp;
+      const runStamp = attribution.attribute(event);
       return runStamp === undefined ? event : { ...event, runStamp };
     },
   );

@@ -21,6 +21,12 @@ pub trait ContextReadingPublisher: Send + Sync {
     /// replaced by the state the intake holds.
     fn publish_context_reading(&self, reading: SessionContextReading);
 
+    /// The session's window and stops with no usage, sent as its provider's process opens it and
+    /// as what they are composed from changes: the intake keeps the usage of the reading it holds,
+    /// else of the one kept, where that reading's window is the same, and holds it fresh where
+    /// there is none or the window changed.
+    fn publish_settings_reading(&self, reading: SessionContextReading);
+
     /// Sets whether a compaction of the session's conversation runs now.
     fn publish_compacting(&self, session_id: SessionId, is_compacting: bool);
 }

@@ -21,10 +21,6 @@ pub struct ResumedRuns {
     /// The provider's answer for each run the resume named, lead and children alike, in the
     /// provider's order.
     pub runs: Vec<ResumedRunAnswer>,
-    /// The run whose admission the resume opens the session for. It runs no turn on any process
-    /// and handed nothing yet, so the provider's answer for it says nothing and it is left to its
-    /// own start.
-    pub opened_for: Option<RunId>,
 }
 
 /// Takes the runs a resume found, after the provider answered and before the resumed binding is

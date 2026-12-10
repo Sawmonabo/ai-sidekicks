@@ -12,14 +12,15 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_artifact::attachment_resolver::is_read_pool_closed;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::run::control::{
     AgentQueueItemCancel, AgentQueueItemCreate, AgentQueueItemList, AgentQueueItemReorder,
     AgentQueueItemSubscribe,
 };
-use sidekicks_contracts::run::queue::{AgentQueueItemSubscribeRequest, RunQueueStreamFrame};
+use sidekicks_contracts::run::queue::summary::{
+    AgentQueueItemSubscribeRequest, RunQueueStreamFrame,
+};
 use sidekicks_contracts::session::event_cursor::decode_event_cursor;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_ipc::registry::{
@@ -27,7 +28,8 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::{ChangeRecord, DistanceRead, Feed, RecordPage};
 use sidekicks_ipc::stream::frame_batcher::{ChangeFeed, FrameRead};
-use sidekicks_provider::driver::attachments::AttachmentResolver;
+use sidekicks_provider::driver::attachments::{AttachmentReadError, AttachmentResolver};
+use sidekicks_queue::admission::QueueAdmission;
 use sidekicks_queue::changes::{
     QueueChange, QueueChangeCursor, QueueChangeReadError, QueueChangeSignals, QueueKey,
     compose_queue_changes, read_current_queue_cursor, read_queue_changes_after,
@@ -80,6 +82,8 @@ struct QueueRecord {
     signals: Arc<QueueChangeSignals>,
     read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     attachments: Arc<dyn AttachmentResolver>,
+    // Reads which held compactions run now.
+    admission: Arc<QueueAdmission>,
     queue: QueueKey,
     change_count: watch::Receiver<u64>,
 }
@@ -119,6 +123,7 @@ pub(crate) fn register_run_queue(
     let signals = Arc::clone(&methods.signals);
     let read_damaged_from_sequence = Arc::clone(&methods.read_damaged_from_sequence);
     let attachments = Arc::clone(&methods.attachments);
+    let admission = methods.queue.admission();
     registry.register_subscription::<AgentQueueItemSubscribe, _>(
         move |request: AgentQueueItemSubscribeRequest,
               _context: HandlerContext,
@@ -134,6 +139,7 @@ pub(crate) fn register_run_queue(
                 signals: Arc::clone(&signals),
                 read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
                 attachments: Arc::clone(&attachments),
+                admission: Arc::clone(&admission),
                 queue,
                 change_count,
             };
@@ -215,8 +221,10 @@ impl ChangeRecord for QueueRecord {
                 .await?;
             // The queue's read is cut by its count alone.
             let is_cut_short = rows.len() == max;
+            let compacting = self.admission.compacting_items();
             let changes =
-                compose_queue_changes(self.attachments.as_ref(), &session_id, rows).await?;
+                compose_queue_changes(self.attachments.as_ref(), &session_id, rows, &compacting)
+                    .await?;
             Ok(RecordPage {
                 read_through: changes.last().map(|change| change.resume_cursor.clone()),
                 is_cut_short,
@@ -244,11 +252,14 @@ impl ChangeRecord for QueueRecord {
 
     fn is_store_closed(error: &QueueStreamError) -> bool {
         match error {
-            QueueStreamError::Pool(DatabaseReadError::Closed) => true,
-            QueueStreamError::Summaries(QueueItemSummaryReadError(cause)) => {
-                is_read_pool_closed(cause.as_ref())
-            }
+            QueueStreamError::Pool(DatabaseReadError::Closed)
+            | QueueStreamError::Summaries(QueueItemSummaryReadError(
+                AttachmentReadError::StoreClosed,
+            )) => true,
             QueueStreamError::Pool(DatabaseReadError::Open(_) | DatabaseReadError::Join(_))
+            | QueueStreamError::Summaries(QueueItemSummaryReadError(
+                AttachmentReadError::Failed(_),
+            ))
             | QueueStreamError::Read(_)
             | QueueStreamError::Log(_) => false,
         }

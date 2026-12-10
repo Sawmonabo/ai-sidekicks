@@ -296,18 +296,18 @@ interface DriverCliVersionReport {
   parsedVersion?: string;
 }
 
-// Zero-turn authentication probe result. `deny_unknown_fields` — a result
-// envelope refusing unknown keys, correct for an internal owned contract paired with
-// contract versioning. The probe feeds the account's sign-in reading, never a check before a
-// session starts: a start runs, and a real sign-in failure arrives as the provider's own refusal.
-// `indeterminate` (probe surface unavailable or unparsable) stays distinguishable so the person
-// can tell probe health from credential state, and it never refuses a start (Spec-004 §Required
-// Behavior). Mid-run credential expiry is a different surface: the
-// provider's typed auth-failure signals map to RecoveryCondition 'reauthRequired'.
-interface DriverAuthProbeResult {
-  status: "authenticated" | "unauthenticated" | "indeterminate";
-  detail?: string; // provider-reported account/plan detail (untrusted free-form, bounded)
-}
+// No driver method checks a sign-in, and nothing checks one before a session starts: a start runs,
+// and a real sign-in failure arrives as the provider's own refusal. What an account's health says
+// of its sign-in comes from the provider's limits read of that account's home, a plain Rust value
+// (`ProviderObservation` in `crates/sidekicks-provider/src/driver/contract/account.rs`) the account
+// observer stores: the figures, a refusal in the answer, the sign-in gone, an answer outside the
+// read's scope, or no answer. A read that could not answer stays apart from the credential's state
+// and never refuses a start (Spec-004 §Required Behavior). Where Codex refuses a limits read, its
+// driver asks `account/read` and reads the reply as its own `CodexAccountReading`
+// (`crates/sidekicks-provider-codex/src/auth_status.rs`): signed out reads as the sign-in gone,
+// signed in as a refusal in the answer, and a reply it cannot read as no answer. Mid-run
+// credential expiry is a different surface: the provider's typed auth-failure signals map to
+// RecoveryCondition 'reauthRequired'.
 
 // Return type of `ProviderDriver.getCapabilities()`. Spec-004 §Tool Metadata semantically
 // separates whole-driver capability flags from per-tool metadata; the wrapper keeps

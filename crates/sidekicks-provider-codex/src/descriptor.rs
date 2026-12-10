@@ -304,9 +304,7 @@ pub(crate) fn find_codex_descriptor(provider_id: &str) -> Option<&'static Provid
 
 #[cfg(test)]
 mod tests {
-    use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
-
-    use super::{DESCRIPTOR, read_codex_channel_version};
+    use super::read_codex_channel_version;
 
     // The channel's answer reads as its tag less `rust-v`, not as an asset's name. Killed by a
     // read of another member or a tag kept whole.
@@ -318,21 +316,5 @@ mod tests {
         }"#;
         let version = read_codex_channel_version(body).expect("the channel's answer reads");
         assert_eq!(version.as_str(), "0.166.0");
-    }
-
-    // Codex defers whole tool-server entries, so the daemon's tool server marks no tool on its
-    // listing; takes the tools' shared rules with the conversation, so the server sends it none on
-    // connection; and has no wake-up tool of its own, so it is listed the server's reminder tool.
-    #[test]
-    fn codex_loads_the_agent_tools_by_entry_and_takes_their_rules_with_the_conversation() {
-        assert_eq!(
-            DESCRIPTOR.agent_tool_loading,
-            AgentToolLoading::EntryPerLoading
-        );
-        assert_eq!(
-            DESCRIPTOR.agent_tool_instructions,
-            AgentToolInstructions::OnConversation
-        );
-        assert_eq!(DESCRIPTOR.own_wake_up_tool, None);
     }
 }

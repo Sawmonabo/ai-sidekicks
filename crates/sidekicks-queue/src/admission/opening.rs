@@ -7,6 +7,7 @@
 //! of a turn the daemon starts on a session itself, which opens a session this daemon has not
 //! opened as an admitted run does, after a place at the memory gate.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::mem::ManuallyDrop;
@@ -43,6 +44,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use super::{Placed, QueueAdmission};
+use crate::changes::{QueueChangeSignals, QueueKey};
 use crate::delivery::OpeningMessages;
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
@@ -84,11 +86,14 @@ struct NotPlaced {
 }
 
 /// The mark of a held compaction running, which its drop forgets: under the session's queue lock
-/// once its end is written or it was left waiting, or whenever its call is dropped.
+/// once its end is written or it was left waiting, or whenever its call is dropped. Its making and
+/// its drop each raise the lead's queue, whose rows read the compaction running while it stands.
 #[must_use = "a compaction's mark is forgotten as it is dropped"]
 pub(crate) struct CompactingMark<'admission> {
     openings: &'admission RunOpenings,
+    signals: &'admission QueueChangeSignals,
     item_id: QueueItemId,
+    queue: QueueKey,
 }
 
 /// The reservation of a run whose start or continue has not yet read its opening: dropped, with
@@ -139,6 +144,7 @@ impl OpeningMessages for RunOpenings {
 impl Drop for CompactingMark<'_> {
     fn drop(&mut self) {
         self.openings.lock().compacting.remove(&self.item_id);
+        self.signals.raise_change(&self.queue, true);
     }
 }
 
@@ -183,20 +189,55 @@ impl QueueAdmission {
     /// read found, and answers it: the item reserved for the run when `candidates` still holds it,
     /// else the first. The run's reservation is taken whatever is answered, so a read that finds
     /// nothing to open with leaves none behind. Called under the session's queue lock.
-    pub(super) fn take_opening(
+    pub(super) fn take_opening<Candidate: Borrow<QueueItemRecord> + Clone>(
         &self,
         pending: PendingReservation<'_>,
-        candidates: &[QueueItemRecord],
-    ) -> Option<QueueItemRecord> {
+        candidates: &[Candidate],
+    ) -> Option<Candidate> {
         let run_id = pending.into_run_id();
         let mut table = self.deps.openings.lock();
         let reserved = table.reserved_by_run.remove(&run_id);
+        let record = |candidate: &Candidate| -> QueueItemRecord { candidate.borrow().clone() };
         let opening = reserved
-            .and_then(|reserved| candidates.iter().find(|item| item.id == reserved))
+            .and_then(|reserved| {
+                let mut ids = candidates.iter();
+                ids.find(|candidate| Borrow::<QueueItemRecord>::borrow(*candidate).id == reserved)
+            })
             .or_else(|| candidates.first())
             .cloned()?;
-        table.by_run.insert(run_id, opening.clone());
+        table.by_run.insert(run_id, record(&opening));
         Some(opening)
+    }
+
+    /// Waits while `item_id`, the opening of the queued run `run_id`, stays handed to the provider,
+    /// which starts a turn of its own with it that a run of its own takes: until a lead run holds
+    /// the session's turn or the hand ends, read again at each change of the session's runs and
+    /// at the end of that hand. Answers `false` once the daemon's stop or the session's close ends
+    /// the wait, which leaves the run as it is. Never called under the session's queue lock; fails
+    /// as a read fails.
+    pub(super) async fn wait_out_handed_opening(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        item_id: QueueItemId,
+    ) -> Result<bool, QueueError> {
+        let mut run_changes = self.run_changes.follow(session_id);
+        let mut hand_end = self.deps.delivery.follow_hand_end(item_id);
+        let mut stopping = self.stopping.subscribe();
+        // Read after following both, so a change before the follow is seen here.
+        while self.deps.delivery.is_handed(&item_id)
+            && !read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await?
+        {
+            let followed = tokio::select! {
+                _ = stopping.wait_for(|is_stopping| *is_stopping) => return Ok(false),
+                changed = run_changes.changed() => changed,
+                changed = hand_end.changed() => changed,
+            };
+            if followed.is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Reserves `item_id` as the opening of `run_id`, replacing any earlier reservation of the run,
@@ -210,16 +251,32 @@ impl QueueAdmission {
             .insert(run_id, item_id);
     }
 
-    /// Marks the held compaction `item_id` as running, so no hand, removal, reorder or edit takes
-    /// it, until the answer is dropped; `None` when another call holds the mark. Called under the
+    /// Marks the held compaction `item` as running, so no hand, removal, reorder or edit takes it,
+    /// until the answer is dropped; `None` when another call holds the mark. Called under the
     /// session's queue lock.
-    pub(crate) fn mark_compacting(&self, item_id: QueueItemId) -> Option<CompactingMark<'_>> {
+    pub(crate) fn mark_compacting(&self, item: &QueueItemRecord) -> Option<CompactingMark<'_>> {
         // Its own statement, so the table's lock is let go before a mark exists to drop.
-        let is_free = self.deps.openings.lock().compacting.insert(item_id);
-        is_free.then(|| CompactingMark {
+        let is_free = self.deps.openings.lock().compacting.insert(item.id);
+        if !is_free {
+            return None;
+        }
+        let queue = QueueKey {
+            session_id: item.session_id,
+            child_handle: None,
+        };
+        // A change no item event records, so the queue's rows are read again from the first.
+        self.deps.signals.raise_change(&queue, true);
+        Some(CompactingMark {
             openings: &self.deps.openings,
-            item_id,
+            signals: &self.deps.signals,
+            item_id: item.id,
+            queue,
         })
+    }
+
+    /// The held compactions running now, which the queue's rows read as running.
+    pub fn compacting_items(&self) -> HashSet<QueueItemId> {
+        self.deps.openings.lock().compacting.clone()
     }
 
     /// Drops the reservation of `run_id`, writing nothing, so the item waits as any message does.

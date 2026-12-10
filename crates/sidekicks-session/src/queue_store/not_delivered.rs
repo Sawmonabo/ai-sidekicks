@@ -1,5 +1,6 @@
 //! How a not-delivered item's reason is kept in its row: its kind in `not_delivered_reason`, a
-//! hook's words in `not_delivered_words`, and a held compaction's own refusal or failure in
+//! failed delivery's cause in `not_delivered_cause`, a hook's words or a failed delivery's provider
+//! words in `not_delivered_words`, and a held compaction's own refusal or failure in
 //! `not_compacted` as its JSON; and the read that pairs them back, refusing a row whose columns do
 //! not pair, as the table's checks refuse to write one.
 
@@ -8,7 +9,9 @@ use std::borrow::Cow;
 use rusqlite::Row;
 use rusqlite::types::Value as SqlValue;
 use sidekicks_contracts::provider::driver::compaction::CompactionNotApplied;
-use sidekicks_contracts::run::queue::{QueueItemNotDeliveredKind, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::queue::{
+    QueueItemDeliveryFailureCause, QueueItemNotDeliveredKind, QueueItemNotDeliveredReason,
+};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::statement::nullable_text_binding;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
@@ -20,28 +23,38 @@ use sidekicks_store::database::stored_column::{closed_word, optional_text_column
 #[error("the stored queue item state and its not-delivered reason do not pair")]
 struct UnpairedNotDeliveredReason;
 
-/// The bindings `@reason`, `@words` and `@not_compacted` of `reason`, all null for none.
+/// The bindings `@reason`, `@cause`, `@words` and `@not_compacted` of `reason`, all null for
+/// none.
 pub(super) fn reason_bindings(
     reason: Option<&QueueItemNotDeliveredReason>,
-) -> [(Cow<'static, str>, SqlValue); 3] {
+) -> [(Cow<'static, str>, SqlValue); 4] {
     let kind = reason.map(|reason| <&'static str>::from(QueueItemNotDeliveredKind::from(reason)));
-    let (words, compaction) = match reason {
+    let (cause, words, compaction) = match reason {
+        Some(QueueItemNotDeliveredReason::Failed {
+            cause,
+            provider_failure_detail,
+        }) => (
+            Some(<&'static str>::from(*cause)),
+            provider_failure_detail.as_ref().map(FreeFormText::as_str),
+            None,
+        ),
         Some(QueueItemNotDeliveredReason::RefusedByHook { words }) => {
-            (Some(words.as_str().to_owned()), None)
+            (None, words.as_ref().map(FreeFormText::as_str), None)
         }
         Some(QueueItemNotDeliveredReason::NotCompacted { compaction }) => (
+            None,
             None,
             Some(
                 serde_json::to_string(compaction)
                     .expect("a compaction's answer of typed members serializes to JSON"),
             ),
         ),
-        Some(QueueItemNotDeliveredReason::TimedOut {} | QueueItemNotDeliveredReason::Failed {})
-        | None => (None, None),
+        Some(QueueItemNotDeliveredReason::TimedOut {}) | None => (None, None, None),
     };
     [
         nullable_text_binding("@reason", kind),
-        nullable_text_binding("@words", words.as_deref()),
+        nullable_text_binding("@cause", cause),
+        nullable_text_binding("@words", words),
         nullable_text_binding("@not_compacted", compaction.as_deref()),
     ]
 }
@@ -54,18 +67,22 @@ pub(super) fn read_reason(row: &Row<'_>) -> rusqlite::Result<Option<QueueItemNot
     let compaction = optional_text_column(row, 13, |text| {
         serde_json::from_str::<CompactionNotApplied>(&text)
     })?;
-    Ok(match (kind, words, compaction) {
-        (None, None, None) => None,
-        (Some(QueueItemNotDeliveredKind::TimedOut), None, None) => {
+    let cause: Option<QueueItemDeliveryFailureCause> = optional_text_column(row, 16, closed_word)?;
+    Ok(match (kind, cause, words, compaction) {
+        (None, None, None, None) => None,
+        (Some(QueueItemNotDeliveredKind::TimedOut), None, None, None) => {
             Some(QueueItemNotDeliveredReason::TimedOut {})
         }
-        (Some(QueueItemNotDeliveredKind::Failed), None, None) => {
-            Some(QueueItemNotDeliveredReason::Failed {})
+        (Some(QueueItemNotDeliveredKind::Failed), Some(cause), provider_failure_detail, None) => {
+            Some(QueueItemNotDeliveredReason::Failed {
+                cause,
+                provider_failure_detail,
+            })
         }
-        (Some(QueueItemNotDeliveredKind::RefusedByHook), Some(words), None) => {
+        (Some(QueueItemNotDeliveredKind::RefusedByHook), None, words, None) => {
             Some(QueueItemNotDeliveredReason::RefusedByHook { words })
         }
-        (Some(QueueItemNotDeliveredKind::NotCompacted), None, Some(compaction)) => {
+        (Some(QueueItemNotDeliveredKind::NotCompacted), None, None, Some(compaction)) => {
             Some(QueueItemNotDeliveredReason::NotCompacted { compaction })
         }
         (
@@ -76,6 +93,7 @@ pub(super) fn read_reason(row: &Row<'_>) -> rusqlite::Result<Option<QueueItemNot
                 | QueueItemNotDeliveredKind::NotCompacted,
             )
             | None,
+            Some(_) | None,
             Some(_) | None,
             Some(_) | None,
         ) => return Err(unpaired_reason()),

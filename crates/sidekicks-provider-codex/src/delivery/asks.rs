@@ -481,6 +481,7 @@ impl CodexAskHandOff {
             action,
             rule_scopes,
             is_provider_flagged: false,
+            is_asked_by_rule: false,
             tool_call_id,
             prompt,
             correction_of,
@@ -821,6 +822,7 @@ fn compose_correction_key(action: &ProviderAskAction) -> Option<String> {
         },
         ProviderAskAction::CommandInput { .. }
         | ProviderAskAction::FileRead { .. }
+        | ProviderAskAction::Search { .. }
         | ProviderAskAction::Network { .. }
         | ProviderAskAction::Tool { .. } => None,
     }

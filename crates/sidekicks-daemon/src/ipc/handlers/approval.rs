@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_approval::permission_asks::PermissionAsks;
 use sidekicks_approval::projection::read::{ApprovalProjectionReadError, read_approval_projection};
-use sidekicks_approval::reviewer_denials::ReviewerDenials;
+use sidekicks_approval::reviewer_denials::{DenialOverrideError, ReviewerDenials};
 use sidekicks_approval::rules::ApprovalRules;
 use sidekicks_contracts::approval::{
     ApprovalDenialOverride, ApprovalList, ApprovalListRequest, ApprovalListResponse,
@@ -19,15 +19,18 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
+use sidekicks_queue::error::driver_failure_answer;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::session::appender::SessionEventAppendError;
 
-/// The statements `approval.list` prepares on a read connection: whether the session exists, and
-/// its asks.
-pub(crate) const APPROVAL_METHODS_STATEMENT_CAPACITY: usize = 2;
+/// The statements `approval.list` prepares on a read connection: whether the session exists, the
+/// place of the ask a page continues after, and its asks.
+pub(crate) const APPROVAL_METHODS_STATEMENT_CAPACITY: usize = 3;
 
 /// What the approval methods read and act through.
 pub(crate) struct ApprovalMethodSources {
@@ -39,11 +42,13 @@ pub(crate) struct ApprovalMethodSources {
     pub(crate) rules: Arc<ApprovalRules>,
     /// Allows a reviewer's block once.
     pub(crate) reviewer_denials: Arc<ReviewerDenials>,
-    /// Continues a lead the restart held once its orphaned answers are given.
+    /// Continues a lead the restart held once its orphaned answers are given, and runs an
+    /// `Allow once` outside every hold on the session's lead.
     pub(crate) queue: Arc<RunQueue>,
 }
 
-/// A read of the session's asks did not run: a fault in the daemon.
+/// A read of the session's asks did not run: a cursor the session does not hold, else a fault in
+/// the daemon.
 #[derive(Debug, thiserror::Error)]
 enum ApprovalListReadError {
     /// SQLite refused the session's read.
@@ -60,8 +65,9 @@ enum ApprovalListReadError {
 /// Registers `approval.resolve`, `approval.list`, `approval.rule.list`, `approval.rule.revoke` and
 /// `approval.denial.override` over `sources`. An answer with no calling device is a fault in the
 /// daemon, answered as an internal error; an orphaned answer is answered once it is recorded, its
-/// lead's continue run after on the queue's own task. Fails the start when one is already
-/// registered.
+/// lead's continue run after on the queue's own task. An `Allow once`, which can open the lead's
+/// turn, runs outside every undo's and compaction's hold on the session's lead. Fails the start
+/// when one is already registered.
 pub(crate) fn register_approval_methods(
     registry: &mut MethodRegistryBuilder,
     sources: &Arc<ApprovalMethodSources>,
@@ -101,18 +107,58 @@ pub(crate) fn register_approval_methods(
     let override_sources = Arc::clone(sources);
     registry.register::<ApprovalDenialOverride, _>(move |request, _context: HandlerContext| {
         let sources = Arc::clone(&override_sources);
-        async move { Ok(sources.reviewer_denials.override_denial(&request).await?) }.boxed()
+        async move {
+            let overridden = sources
+                .queue
+                .run_with_lead_free(
+                    request.session_id,
+                    sources.reviewer_denials.override_denial(&request),
+                )
+                .await?;
+            overridden.map_err(denial_override_answer)
+        }
+        .boxed()
     })
+}
+
+// What a refused or failed `Allow once` answers: a refusal by its code, the session's refusal of
+// the record among them; a driver's failure as `driver_failure_answer` says, a failed wake of the
+// session's process among them; the rest are faults in the daemon.
+fn denial_override_answer(error: DenialOverrideError) -> HandlerError {
+    match error {
+        DenialOverrideError::Refused(refusal) => HandlerError::Refused(refusal),
+        DenialOverrideError::Append(SessionEventAppendError::Append(
+            EventAppendError::SessionWriteRefused(refusal),
+        )) => HandlerError::Refused(refusal.into()),
+        DenialOverrideError::Driver(driver) => driver_failure_answer(driver),
+        fault @ (DenialOverrideError::Read(_)
+        | DenialOverrideError::Pool(_)
+        | DenialOverrideError::StoredDenial(_)
+        | DenialOverrideError::NoBinding { .. }
+        | DenialOverrideError::Draft(_)
+        | DenialOverrideError::Append(_)) => HandlerError::Internal(Box::new(fault)),
+    }
 }
 
 impl From<ApprovalListReadError> for HandlerError {
     fn from(error: ApprovalListReadError) -> Self {
-        Self::Internal(Box::new(error))
+        match error {
+            ApprovalListReadError::Projection(ApprovalProjectionReadError::Refused(refusal)) => {
+                Self::Refused(refusal)
+            }
+            fault @ (ApprovalListReadError::Read(_)
+            | ApprovalListReadError::Projection(
+                ApprovalProjectionReadError::Database(_)
+                | ApprovalProjectionReadError::Measure(_)
+                | ApprovalProjectionReadError::StateAndAnswerDisagree { .. },
+            )
+            | ApprovalListReadError::Pool(_)) => Self::Internal(Box::new(fault)),
+        }
     }
 }
 
-// The session's asks, read with the session's existence in one read, so a session the daemon does
-// not hold is refused rather than answered with no asks.
+// One page of the session's asks, read with the session's existence in one read, so a session the
+// daemon does not hold is refused rather than answered with no asks.
 async fn list_approvals(
     pool: &DatabaseReadPool,
     request: ApprovalListRequest,

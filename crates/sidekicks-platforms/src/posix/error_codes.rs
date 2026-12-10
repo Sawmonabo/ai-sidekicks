@@ -1,7 +1,7 @@
-//! What a failed file or process call on macOS and Linux means, read from its system error code:
-//! out of open files, a busy entry, a volume with no hard links, a link the system refuses, a
+//! What a failed file, process or socket call on macOS and Linux means, read from its system error
+//! code: out of open files, a busy entry, a volume with no hard links, a link the system refuses, a
 //! rename a held file stops, a link that loops, a name the file system cannot hold, a signal that
-//! found no process.
+//! found no process, an address family the system has turned off.
 
 use std::io::{self, ErrorKind};
 
@@ -23,6 +23,12 @@ pub fn is_link_loop(error: &io::Error) -> bool {
 #[cfg(any(test, feature = "test-support"))]
 pub fn is_illegal_byte_sequence(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::EILSEQ)
+}
+
+/// Whether `error`, from opening a socket, says the system does not support its address family
+/// (`EAFNOSUPPORT`), as Linux answers for IPv6 booted with it off.
+pub(crate) fn is_address_family_unsupported(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EAFNOSUPPORT)
 }
 
 /// Whether `error` says the entry is busy (`EBUSY`).

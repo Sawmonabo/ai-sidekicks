@@ -99,7 +99,8 @@ export interface CapturesHeld {
 }
 /**
  * The `repoMount.health.changed` payload: a mount's health after the daemon's re-probe changed
- * it, or a re-attach or a move made it, sent on the stream of every session on that mount.
+ * it, a re-attach or a move made it, or an opener's ask found what holds its captures changed,
+ * sent on the stream of every session on that mount.
  */
 export interface RepoMountHealthChangedPayload {
   /**

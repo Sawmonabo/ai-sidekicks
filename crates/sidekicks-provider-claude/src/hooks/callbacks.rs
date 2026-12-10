@@ -17,11 +17,9 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
@@ -601,11 +599,7 @@ pub(crate) async fn answer_claude_request(
         provider_account_id: Some(provider_account_id.clone()),
         kind: DriverDiagnosticKind::ControlAnswerFailed,
         raw_wire_type: None,
-        disposition_reason: bound_failure_detail(
-            &describe_error(&failure),
-            UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-        )
-        .into_string(),
+        disposition_reason: describe_error(&failure),
         details: serde_json::Map::from_iter([
             (
                 "sessionId".to_owned(),

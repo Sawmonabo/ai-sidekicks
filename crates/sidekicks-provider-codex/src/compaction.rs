@@ -10,9 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::compaction::{
-    CompactionFailure, SessionContextCompactResponse,
-};
+use sidekicks_contracts::provider::driver::compaction::{CompactionAnswer, CompactionFailure};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -93,7 +91,8 @@ impl<'inbound> CodexCompactionMark<'inbound> {
 
 /// Sends `thread/compact/start` on `connection`, the wait armed first, for the compaction `mark`
 /// holds, and answers `applied` only on the compaction item's completion in its proven turn. While
-/// it waits for a turn, none taken within the request deadline ends it `failed {providerError}`,
+/// it waits for a turn, none taken within the request deadline, counted from the end of a turn it
+/// gave back while that turn ran, ends it `failed {providerError}`,
 /// or in the words of the turn it last gave back where that turn failed; every other end is
 /// `failed` with its reason, reported as a diagnostic.
 pub(crate) async fn dispatch_codex_compaction(
@@ -101,7 +100,7 @@ pub(crate) async fn dispatch_codex_compaction(
     mut mark: CodexCompactionMark<'_>,
     pending_compactions: &PendingCompactionRegistry,
     target: CodexCompactionTarget<'_>,
-) -> SessionContextCompactResponse {
+) -> CompactionAnswer {
     let wait = pending_compactions.arm(target.wait_key);
     let sent = connection
         .request(
@@ -127,7 +126,7 @@ pub(crate) async fn dispatch_codex_compaction(
             &describe_error(&error),
             CompactionFailure::ProviderError,
         );
-        return SessionContextCompactResponse::Failed {
+        return CompactionAnswer::Failed {
             reason: CompactionFailure::ProviderError,
             detail: read_request_refusal(&error),
         };
@@ -137,6 +136,20 @@ pub(crate) async fn dispatch_codex_compaction(
     // The settle is read first: the session's task settles the wait before it clears the mark,
     // which answers the turn waits.
     let terminal = loop {
+        // A turn given back while it still ran is Codex's own to finish: the deadline starts at
+        // its end, so a compaction Codex still runs is never failed by this clock.
+        let given_back_ended = tokio::select! {
+            biased;
+            terminal = &mut settled => break terminal,
+            ended = wait_for_codex_turns(
+                mark.inbound,
+                CodexTurnWait::CompactionGivenBackTurnEnded { compaction_id },
+                None,
+            ) => ended,
+        };
+        if !matches!(given_back_ended, Ok(true)) {
+            break (&mut settled).await;
+        }
         let deadline = CodexTurnEndDeadline::for_request();
         let taken = tokio::select! {
             biased;
@@ -161,7 +174,7 @@ pub(crate) async fn dispatch_codex_compaction(
                 "codex started no compaction turn within the request deadline",
                 CompactionFailure::ProviderError,
             );
-            return SessionContextCompactResponse::Failed {
+            return CompactionAnswer::Failed {
                 reason: CompactionFailure::ProviderError,
                 detail: None,
             };
@@ -184,8 +197,8 @@ pub(crate) async fn dispatch_codex_compaction(
     };
     mark.is_owed = false;
     let failure_detail = terminal.failure_detail();
-    let answer = terminal.into_response();
-    if let (Some(failure_detail), SessionContextCompactResponse::Failed { reason, .. }) =
+    let answer = terminal.into_answer();
+    if let (Some(failure_detail), CompactionAnswer::Failed { reason, .. }) =
         (failure_detail, &answer)
     {
         report_compaction_end(&target, failure_detail, *reason);

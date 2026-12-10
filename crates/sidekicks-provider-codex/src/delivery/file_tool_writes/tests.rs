@@ -14,7 +14,8 @@ use sidekicks_provider::port::file_tool_write::{
 use sidekicks_std::mutex_lock::lock;
 
 use crate::session::inbound::CodexSessionInbound;
-use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, turn_completed, turn_started};
+use crate::session::test_fixture::messages::{turn_completed, turn_started};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 const TURN: &str = "turn-1";
 const ITEM: &str = "change-1";

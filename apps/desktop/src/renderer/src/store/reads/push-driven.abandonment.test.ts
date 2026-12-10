@@ -31,7 +31,7 @@ import { bridgeAnswering } from "#test/helpers/fixture/bridge.js";
 import { ManualClock } from "#renderer/lib/clock.js";
 import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
-import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
+import { PushDrivenRead } from "./push-driven.js";
 
 /**
  * How many open / read / close cycles one claim is measured over.

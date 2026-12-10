@@ -88,8 +88,8 @@ pub(crate) mod preparation;
 
 /// The statements the service's reads keep prepared on each read connection: a session's live
 /// workspace, the attached mount, the managed folder hold, the attached roots, the mount's live
-/// trees, a workspace, a run's workspace (`SELECT_RUN_WORKSPACE_SQL`), the workspace list and the
-/// session state read.
+/// trees, a workspace, a run's workspace (`SELECT_WORKFLOW_RUN_WORKSPACE_SQL`), the workspace
+/// list and the session state read.
 pub const WORKSPACE_SERVICE_STATEMENT_CAPACITY: usize = 9;
 
 // A session's own live workspace on one mount; `idx_workspaces_live_session_mount` holds it to one
@@ -176,7 +176,7 @@ const SELECT_WORKSPACE_SQL: &str = "SELECT workspace.id, workspace.session_id,
   WHERE workspace.id = @workspace_id";
 
 // The workspace a workflow run owns.
-const SELECT_RUN_WORKSPACE_SQL: &str =
+const SELECT_WORKFLOW_RUN_WORKSPACE_SQL: &str =
     "SELECT id FROM workspaces WHERE workflow_run_id = @workflow_run_id";
 
 // The deletes of the workspace one workflow run owns, its branch contexts first, then itself.
@@ -371,7 +371,7 @@ impl WorkspaceService {
             .reads
             .read::<_, WorkspaceServiceError>(ReadLength::Short, move |connection| {
                 Ok(connection
-                    .prepare_cached(SELECT_RUN_WORKSPACE_SQL)?
+                    .prepare_cached(SELECT_WORKFLOW_RUN_WORKSPACE_SQL)?
                     .query_row(
                         named_params! { "@workflow_run_id": workflow_run_id.text().as_str() },
                         |row| text_column(row, 0, |text| WorkspaceId::new(&text)),
@@ -822,9 +822,9 @@ pub(crate) fn workspace_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
     })
 }
 
-// A run-owned workspace's row write that failed, as the emit error a session's own transition fails
-// with, so a caller reads a refused row count alike either way.
-fn row_write_failure(error: WriteError) -> SessionEventEmitError {
+/// A workspace row write that failed, as the emit error a session's own transition fails with, so
+/// a caller reads a refused row count alike either way.
+pub(crate) fn row_write_failure(error: WriteError) -> SessionEventEmitError {
     SessionEventAppendError::from(EventAppendError::from(error)).into()
 }
 

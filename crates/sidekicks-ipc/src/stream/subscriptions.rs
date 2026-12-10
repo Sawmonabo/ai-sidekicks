@@ -269,11 +269,7 @@ impl Subscription {
         if self.has_ended {
             return None;
         }
-        let span = tracing::error_span!(
-            "subscription",
-            subscription_id = %self.id,
-            method = self.method,
-        );
+        let span = self.span();
         let frame = self.read_frame(gate).instrument(span).await;
         if !matches!(frame, Some(SubscriptionFrame::Notify(_))) {
             self.has_ended = true;
@@ -297,16 +293,42 @@ impl Subscription {
             },
             Some(Err(error)) => {
                 self.subscriptions.failures.report_dispatch_failure(&error);
-                SubscriptionEndParams::Refused {
-                    subscription_id: self.id,
-                    // Mapped even when no frame goes out, so a fault is still logged once.
-                    error: json_rpc_error_of(CallFailure::Dispatch(error)),
-                }
+                self.refused(error)
             }
         };
         self.subscriptions
             .mark_ended(&self.id)
             .then_some(SubscriptionFrame::End(end))
+    }
+
+    /// Ends the subscription for `error`, raised on a value the gateway could not send: the
+    /// `refused` end to send, its error mapped and logged once as a failed read's is, or `None`
+    /// once it already ended or a cancel came first.
+    pub fn end_refused(&mut self, error: DispatchError) -> Option<SubscriptionEndParams> {
+        if self.has_ended {
+            return None;
+        }
+        self.has_ended = true;
+        let end = self.span().in_scope(|| self.refused(error));
+        self.subscriptions.mark_ended(&self.id).then_some(end)
+    }
+
+    // The span the subscription's log lines carry, naming it and its method.
+    fn span(&self) -> tracing::Span {
+        tracing::error_span!(
+            "subscription",
+            subscription_id = %self.id,
+            method = self.method,
+        )
+    }
+
+    // The `refused` end of `error`, mapped even when no frame goes out, so a fault is still logged
+    // once.
+    fn refused(&self, error: DispatchError) -> SubscriptionEndParams {
+        SubscriptionEndParams::Refused {
+            subscription_id: self.id,
+            error: json_rpc_error_of(CallFailure::Dispatch(error)),
+        }
     }
 }
 

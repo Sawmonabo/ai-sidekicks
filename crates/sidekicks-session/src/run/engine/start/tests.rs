@@ -15,15 +15,17 @@ use sidekicks_store::events::log_service::test_fixture::open_log;
 use crate::questions::schema::schema_parts;
 use crate::run::engine::InterruptRoute;
 use crate::run::engine::errors::RunEngineError;
-use crate::run::engine::test_fixture::test_engine;
-use crate::run::engine::tests::{DRIVER_HOLD, SETTLE_WAIT, held_driver, turn_start};
+use crate::run::engine::test_fixture::{held_driver, test_engine, turn_start};
+use crate::run::engine::tests::{DRIVER_HOLD, SETTLE_WAIT};
 use crate::run::refusals::RunRefusal;
 use crate::run::start_request::RunStartRequest;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
 // Killed by dropping the report's wait on the starting run's settlement: the report then reads
 // the run `starting`, which may not move to `waitingForApproval`, and is refused before the
-// start's `running` write lands.
+// start's `running` write lands. The start reads in flight while its driver opens the run, so a
+// wake's resume leaves the unbound run to it, and not once the driver has it; killed by a mark
+// never set (the wake settles the run as gone) or never cleared (a later resume never settles it).
 #[tokio::test]
 async fn a_provider_report_during_a_start_waits_for_its_running_write() {
     let database = TestDatabase::new(schema_parts());
@@ -56,6 +58,10 @@ async fn a_provider_report_during_a_start_waits_for_its_running_write() {
         driver_has_started
             .await
             .expect("the driver's start is reached");
+        assert!(
+            engine.is_start_in_flight(run_id),
+            "the driver is opening the run"
+        );
         let report = engine.apply_provider_state_change(
             RunStateChange::new(run_id, RunStateEntry::WaitingForApproval),
             None,
@@ -75,6 +81,7 @@ async fn a_provider_report_during_a_start_waits_for_its_running_write() {
     .expect("the report and the start settle without waiting on each other");
 
     started.expect("the start writes its run running");
+    assert!(!engine.is_start_in_flight(run_id), "the driver has the run");
     let reported = reported.expect("the report is written after the start's running write");
     assert_eq!(
         reported.written.state,
@@ -99,7 +106,8 @@ async fn a_provider_report_during_a_start_waits_for_its_running_write() {
 }
 
 // Killed by refusing the start of a run that ended during its gate without letting go what the
-// gate took after that end: the run's resolved posture would stay held for the daemon's life.
+// gate took after that end: the run's resolved posture would stay held for the daemon's life, and
+// by a refused start that leaves its run read as in flight.
 #[tokio::test]
 async fn a_run_that_ended_during_its_gate_lets_go_its_resolved_posture() {
     let database = TestDatabase::new(schema_parts());
@@ -178,5 +186,9 @@ async fn a_run_that_ended_during_its_gate_lets_go_its_resolved_posture() {
     assert_eq!(
         engine.execution_postures.resolved_posture_for(&run_id),
         None
+    );
+    assert!(
+        !engine.is_start_in_flight(run_id),
+        "a refused start is no longer in flight"
     );
 }

@@ -36,7 +36,7 @@ import { deriveTranscriptWindow, type TranscriptWindowModel } from "../window/tr
 import { PreparedRowGate, type FeedRowSources } from "./prepared-rows.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
-import { fixtureProviderNameOf } from "#renderer/features/transcript/system-messages/provider-names.test-support.js";
+import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
 
 /** The gate never reads these: the stand-in preparation below decides every row itself. */
 const SOURCES: FeedRowSources = {

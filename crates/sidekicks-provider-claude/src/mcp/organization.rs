@@ -8,6 +8,7 @@
 //! listing, the probe and the sign-in alike.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -93,26 +94,51 @@ struct ClaudeManagedServerEntry {
 /// presence is checked, never its contents: a parse that disagreed with Claude Code's own would
 /// fail toward the startup exit.
 pub(crate) async fn has_readable_managed_mcp_file(managed_settings_folder: Option<&Path>) -> bool {
-    let Some(folder) = managed_settings_folder else {
-        return false;
-    };
-    tokio::fs::File::open(folder.join(CLAUDE_MANAGED_MCP_FILE))
-        .await
-        .is_ok()
+    match managed_settings_folder {
+        Some(folder) => open_managed_mcp_file(folder).await.is_ok(),
+        None => false,
+    }
 }
 
-/// The servers of the administrator's MCP file in `managed_settings_folder`, by name, each entry as
-/// the administrator wrote it with its `${VAR}` unfilled, for any reader of the file's servers:
-/// `None` where Claude Code can read no such file, and no servers where the file does not parse,
-/// does not read once opened, as a folder of its name does, or lists none, since it is still
-/// deployed. A file that does not read is logged once per daemon life.
+/// The administrator's MCP file as a reader of its servers finds it.
+pub(crate) enum ClaudeManagedMcpFile {
+    /// Claude Code reads no such file: the system has no managed folder, or the file does not open.
+    Absent,
+    /// The system refused access to the file, which Claude Code then starts without, as without it.
+    Refused,
+    /// Its servers, by name, each entry as the administrator wrote it with its `${VAR}` unfilled.
+    Servers(Map<String, Value>),
+}
+
+/// The servers of the administrator's MCP file in `managed_settings_folder`, as
+/// [`read_managed_mcp_file`] reads them; `None` where Claude Code reads no such file.
 pub(crate) async fn read_managed_mcp_servers(
     managed_settings_folder: Option<&Path>,
 ) -> Option<Map<String, Value>> {
+    match read_managed_mcp_file(managed_settings_folder).await {
+        ClaudeManagedMcpFile::Servers(servers) => Some(servers),
+        ClaudeManagedMcpFile::Absent | ClaudeManagedMcpFile::Refused => None,
+    }
+}
+
+/// The administrator's MCP file in `managed_settings_folder`, its readability and a refusal read
+/// from one open: `Absent` where Claude Code can read no such file, `Refused` where the system
+/// refused access to it, and no servers where the file does not parse, does not read once opened,
+/// as a folder of its name does, or lists none, since it is still deployed. A file that does not
+/// read is logged once per daemon life.
+pub(crate) async fn read_managed_mcp_file(
+    managed_settings_folder: Option<&Path>,
+) -> ClaudeManagedMcpFile {
     static IS_UNREAD_FILE_LOGGED: AtomicBool = AtomicBool::new(false);
-    let folder = managed_settings_folder?;
-    if !has_readable_managed_mcp_file(Some(folder)).await {
-        return None;
+    let Some(folder) = managed_settings_folder else {
+        return ClaudeManagedMcpFile::Absent;
+    };
+    match open_managed_mcp_file(folder).await {
+        Ok(_file) => {}
+        Err(failure) if failure.kind() == io::ErrorKind::PermissionDenied => {
+            return ClaudeManagedMcpFile::Refused;
+        }
+        Err(_failure) => return ClaudeManagedMcpFile::Absent,
     }
     let file: Option<Map<String, Value>> = match read_json_file(
         &folder.join(CLAUDE_MANAGED_MCP_FILE),
@@ -137,7 +163,12 @@ pub(crate) async fn read_managed_mcp_servers(
         )
         | None => Map::new(),
     };
-    Some(servers)
+    ClaudeManagedMcpFile::Servers(servers)
+}
+
+// The open of the administrator's MCP file in the managed settings folder `folder`.
+async fn open_managed_mcp_file(folder: &Path) -> io::Result<tokio::fs::File> {
+    tokio::fs::File::open(folder.join(CLAUDE_MANAGED_MCP_FILE)).await
 }
 
 /// The entry of the organization's server `server_name` as Claude Code loads it: the one

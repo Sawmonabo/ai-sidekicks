@@ -1,6 +1,7 @@
 //! Routes a normalized intervention onto Codex's native operation: a steer, the delivery of a
 //! message the run queue held, onto `turn/steer` with its picked skills and staged files, and an
-//! interrupt onto `turn/interrupt`.
+//! interrupt onto `turn/interrupt`. A review is refused, as Codex runs one only as a turn of its
+//! own.
 //!
 //! The steer's idempotency key rides the wire unchanged as `clientUserMessageId`; `turn/interrupt`
 //! has no such field, and a minted key would defeat the queue's dedupe on retry. `turn/steer`
@@ -13,9 +14,12 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterruptRunRequest,
     InterventionResultStatus, PickedSkill,
@@ -89,13 +93,27 @@ impl CodexInterventionDispatcher {
                 payload,
                 expected_run_version: _,
             } => {
+                // Codex keeps nothing for after a turn, so the queue hands it no review, which runs
+                // as a turn of its own.
+                let RunOpeningItem::Message {
+                    content,
+                    attachments,
+                    skills,
+                } = payload.item
+                else {
+                    return Err(DomainError::new(
+                        "Codex takes no review into a running turn",
+                        RefusalCode::ProviderCapabilityUnsupported,
+                    )
+                    .into());
+                };
                 let acknowledgment = self
                     .runtime
                     .steer_run(CodexSteerRunRequest {
                         run_id: target_run_id,
-                        content: payload.content,
-                        skills: payload.skills,
-                        attachments: payload.attachments,
+                        content,
+                        skills,
+                        attachments,
                         expected_turn_id: payload.expected_turn_id,
                         client_idempotency_key,
                     })
@@ -128,7 +146,6 @@ impl CodexInterventionDispatcher {
         Ok(ApplyInterventionResponse {
             status,
             fallback_action: None,
-            delivered_run_id: None,
             canceled,
         })
     }

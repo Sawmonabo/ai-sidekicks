@@ -448,6 +448,7 @@ async fn a_dictation_read_joins_the_five_minute_read_in_flight() {
     };
     let fixture = Arc::new(Fixture::open(&database, data_folder.path(), new_clock(), legs).await);
     let account = fixture.register().await;
+    let account_id = account.account_id.clone();
 
     let cadence = tokio::spawn({
         let (fixture, account) = (Arc::clone(&fixture), account.clone());
@@ -463,9 +464,15 @@ async fn a_dictation_read_joins_the_five_minute_read_in_flight() {
                 .await
         }
     });
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    // The dictation read first takes its own database reads, so the gate opens only once it awaits
+    // the cadence read's flight beside it.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fixture.observer.shared.reads.askers(&account_id) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the dictation read joins the read in flight");
     permits.add_permits(2);
 
     let cadence = cadence.await.expect("the cadence read ends");

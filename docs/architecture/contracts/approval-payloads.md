@@ -305,15 +305,21 @@ type PermissionCheckResponse =
 //   resolve, or an agent's start whose run has no posture to read; context = `{ posture }` of the
 //   asking run. No start waits on a card.
 // A card that cannot be recorded rejects with the typed `approval.persistenceUnavailable`, and the
-// action does not proceed; a provider ask the check could not decide is refused at its provider.
+// action does not proceed; a provider ask whose read or path the check could not take is refused
+// at its provider. An ask with a blank tool name or no target is described on a stand-in scope (the
+// target, else the tool's name, else the action kind's wire word) and never refused.
 
 // `approval.list`
 interface ApprovalListRequest {
   sessionId: SessionId;
+  // the previous page's last ask, its nextCursor; one the session does not hold is refused
+  // approval.notFound
+  afterCursor?: ApprovalRequestId;
   state?: ApprovalState; // filter
   category?: ApprovalCategory; // filter
 }
 interface ApprovalListResponse {
+  // as many as fit one page (the shared page budget, at most 256), oldest first
   approvals: Array<{
     id: ApprovalRequestId;
     holder: ApprovalHolder; // an agent run, or a workflow wait
@@ -350,17 +356,22 @@ interface ApprovalListResponse {
     deviceId?: DeviceId;
     effectiveScope?: string; // AC-3: what scope
     rememberedScope?: RememberedScope; // present iff the resolution handed a rule to the provider
+    // the held tool call's id, where the provider named one, as the call's own transcript row
+    // carries it
+    toolCallId?: ToolCallId;
   }>;
+  nextCursor?: ApprovalRequestId; // this page's last ask; absent on the last page
 }
 
 // What an ask would do and to what, read by the driver from the provider's own ask (Rust:
 // `ApprovalAction` in `crates/sidekicks-contracts/src/approval/action.rs`).
 type ApprovalAction = {
-  // one of the kinds of `ToolCallAction` in orchestration-payloads.md, never `search` on an ask
+  // one of the kinds of `ToolCallAction` in orchestration-payloads.md
   kind: ToolCallAction["kind"];
   // the exact thing whole, never cut, joined or trimmed: the command line, the input, the path
-  // read, the host or the tool's name as the one entry, and each path a file change touches as its
-  // own
+  // read, the address reached, or its host where the provider sent no address, or the tool's name
+  // as the one entry; each path a file change touches as its own; a search's pattern, then the
+  // folder it searches where the provider named one
   targets: string[];
 };
 
@@ -570,7 +581,7 @@ Plan-009's approval surface is exposed as the `approval.*` methods below (D-009-
 | Method | Procedure type | Request schema | Response schema | Refusals |
 | --- | --- | --- | --- | --- |
 | `approval.resolve` | `mutation` | `ApprovalResolveRequest` | `ApprovalResolveResponse` | `approval.notFound`, `approval.alreadyResolved`, `approval.requestCanceled`, `approval.resolutionInvalid`, `approval.persistenceUnavailable`, `approval.rule.notKept` |
-| `approval.list` | `query` | `ApprovalListRequest` | `ApprovalListResponse` | `session.notFound` |
+| `approval.list` | `query` | `ApprovalListRequest` | `ApprovalListResponse` | `session.notFound`, `approval.notFound` |
 | `approval.rule.list` | `query` | `ApprovalRuleListRequest` | `ApprovalRuleListResponse` | `session.notFound` |
 | `approval.rule.revoke` | `mutation` | `ApprovalRuleRevokeRequest` | `ApprovalRuleRevokeResponse` | `approval.rule.notFound`, `approval.rule.alreadyRevoked`, `approval.rule.notKept` |
 | `approval.denial.override` | `mutation` | `ApprovalDenialOverrideRequest` | `ApprovalDenialOverrideResponse` | `session.notFound`, `approval.denial.notFound`, `approval.denial.notOverridable`, `session.alreadyClosed`, `session.changeRefused`, `provider.notFound`, `provider.unavailable`, `provider.timeout` |

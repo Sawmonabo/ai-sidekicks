@@ -22,7 +22,6 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::session_control::auth_probe::DriverAuthProbeStatus;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
@@ -31,7 +30,7 @@ use crate::account::auth_file::CodexAuthTokens;
 use crate::account::switch::wait_for_move;
 use crate::account::token_refresh::CodexTokenRenewer;
 use crate::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
-use crate::auth_status::read_codex_auth_status;
+use crate::auth_status::{CodexAccountReading, read_codex_account};
 use crate::service::supervisor::CodexService;
 use crate::service::switching::{
     CarriedAccount, CarriedSignIn, CodexHandedLogin, CodexSwitchingAccount, PreparedLogin,
@@ -200,13 +199,13 @@ impl CodexSwitchingAccount {
     ) {
         let windows = Arc::clone(&self.windows);
         service.dependencies().tasks.spawn(async move {
-            let checked = read_codex_auth_status(&connection, CODEX_HAND_BACK_CHECK_WAIT).await;
+            let checked = read_codex_account(&connection, CODEX_HAND_BACK_CHECK_WAIT).await;
             // A read that failed says nothing of the login, so it never hands back.
             let first_request = match checked {
-                Ok(reading) if matches!(reading.status, DriverAuthProbeStatus::Authenticated) => {
-                    FirstRequestAfterMove::Ran
+                Ok(CodexAccountReading::SignedIn { .. }) => FirstRequestAfterMove::Ran,
+                Ok(CodexAccountReading::SignedOut | CodexAccountReading::Unreadable) | Err(_) => {
+                    FirstRequestAfterMove::Unobserved
                 }
-                Ok(_) | Err(_) => FirstRequestAfterMove::Unobserved,
             };
             windows.close_checked(serial, first_request);
         });

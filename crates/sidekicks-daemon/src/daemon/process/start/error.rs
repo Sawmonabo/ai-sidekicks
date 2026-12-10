@@ -47,6 +47,9 @@ pub(crate) enum DaemonStartError {
     /// The thread every child starts on could not start.
     #[error("the start's spawner could not start")]
     Spawner(#[source] std::io::Error),
+    /// The reap of the orphans the daemon takes in could not watch for their ends.
+    #[error("the reap of the orphans the daemon takes in could not start")]
+    OrphanReap(#[source] std::io::Error),
     /// The run folder could not be prepared or the socket bound, another daemon running there
     /// among the reasons.
     #[error(transparent)]

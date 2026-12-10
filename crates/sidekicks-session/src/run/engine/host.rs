@@ -111,6 +111,10 @@ impl RunHost for RunEngine {
         async move { Ok(RunEngine::end_turn_on_close(self, run_id).await?) }.boxed()
     }
 
+    fn end_run_on_turn_gone(&self, run_id: RunId) -> BoxFuture<'_, Result<(), RunHostError>> {
+        async move { Ok(RunEngine::end_run_on_turn_gone(self, run_id).await?) }.boxed()
+    }
+
     fn read_session_leg(
         &self,
         session_id: SessionId,

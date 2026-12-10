@@ -2,8 +2,10 @@
 //! boundary or a steer moves the run to its next position, and an accepted rollback ends the epoch
 //! it rewound and opens the next at its point. Any other event takes the run position of its own
 //! execution: the source stamped on a row appended after a cut, else the run position its tool call
-//! opened at, else the run position the run stands at. A run first met partway through the log, or
-//! met again after its fold ended at a terminal event, is seeded from its log before that event.
+//! opened at, else the run position the run stands at. A message the person sent that moved, while
+//! it waited, to another run takes that run and the run position it stood at at the newest move
+//! the log holds. A run first met partway through the log, or met again after its fold ended at a
+//! terminal event, is seeded from its log before that event.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -17,11 +19,12 @@ use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::row::{TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE, TranscriptRunStamp};
 use sidekicks_contracts::transcript::run_attribution::transcript_run_id_of;
+use sidekicks_contracts::transcript::run_facts::USER_MESSAGE_EVENT_TYPE;
 use sidekicks_contracts::transcript::turn_attribution::{
-    EpochPosition, RUN_POSITION_EVENT_TYPES, RUN_START_POSITION, SupersededTurns,
-    TOOL_CALL_OPENING_EVENT_TYPE, add_superseding_cut, stamped_source_of,
-    standing_after_message_taken, standing_after_rollback, transcript_run_stamp_at,
-    transcript_tool_call_id_of,
+    EpochPosition, MESSAGE_MOVED_EVENT_TYPE, QUEUE_ITEM_ID_PAYLOAD_KEY, RUN_POSITION_EVENT_TYPES,
+    RUN_START_POSITION, SupersededTurns, TOOL_CALL_OPENING_EVENT_TYPE, add_superseding_cut,
+    stamped_source_of, standing_after_message_taken, standing_after_rollback,
+    transcript_run_stamp_at, transcript_tool_call_id_of,
 };
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_store::database::schema::SESSION_EVENTS_RUN_INDEX;
@@ -74,6 +77,20 @@ static SELECT_POSITIONS_BETWEEN_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+// The newest move of the message `@queue_item_id` after `@after_sequence`, on the log's type index:
+// its sequence and the run it moved to.
+static SELECT_MESSAGE_MOVE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT sequence, run_id FROM session_events AS event
+  WHERE session_id = @session_id AND type = '{MESSAGE_MOVED_EVENT_TYPE}'
+    AND sequence > @after_sequence AND {}
+    AND json_extract(payload, '$.{QUEUE_ITEM_ID_PAYLOAD_KEY}') = @queue_item_id
+  ORDER BY sequence DESC
+  LIMIT 1",
+        readable_event_sql("event")
+    )
+});
+
 // The latest opening wins: a provider may reuse a call's key after a cut.
 static SELECT_TOOL_CALL_OPENING_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -114,12 +131,10 @@ pub enum TurnAttributionError {
     },
 }
 
-/// One event of a run, attributed: the run, the stamp its row carries and, on a
-/// `agent.run.rolledBack`, the rollback read into its contract.
+/// One event of a run, attributed: the stamp its row carries, which names the run it belongs to,
+/// and, on a `agent.run.rolledBack`, the rollback read into its contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunEventAttribution {
-    /// The run the event belongs to.
-    pub run_id: RunId,
     /// The stamp its row carries.
     pub stamp: TranscriptRunStamp,
     /// The rollback, on an `agent.run.rolledBack`.
@@ -272,6 +287,41 @@ where
             .optional()?)
     }
 
+    /// The newest move after `after_sequence` of the person's message whose queue item is
+    /// `queue_item_id` to another run: the move's sequence and that run, or `None` where it never
+    /// moved.
+    pub(crate) fn read_message_move_after(
+        &self,
+        session_id: &SessionId,
+        queue_item_id: &str,
+        after_sequence: i64,
+    ) -> Result<Option<(i64, RunId)>, TurnAttributionError> {
+        let read_bound = session_read_bound(&self.read_damaged_from_sequence, session_id, None);
+        let moved = self
+            .reader
+            .prepare_cached(&SELECT_MESSAGE_MOVE_SQL)?
+            .query_row(
+                named_params! {
+                    "@session_id": session_id.text().as_str(),
+                    "@queue_item_id": queue_item_id,
+                    "@after_sequence": after_sequence,
+                    "@read_bound": read_bound,
+                },
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        moved
+            .map(|(sequence, run_id)| {
+                RunId::new(&run_id)
+                    .map(|run_id| (sequence, run_id))
+                    .map_err(|cause| TurnAttributionError::PayloadRunId {
+                        sequence: sequence.unsigned_abs(),
+                        cause,
+                    })
+            })
+            .transpose()
+    }
+
     /// A run's fold seeded from its log before `before_sequence`: where it stands, and its turns
     /// every rollback of it the log holds superseded.
     fn read_seed(
@@ -322,6 +372,9 @@ impl SessionTurnAttribution {
         let Some(payload_run_id) = transcript_run_id_of(Some(&event.payload)) else {
             return Ok(None);
         };
+        if let Some(moved) = self.attribute_moved_message(reads, event)? {
+            return Ok(Some(moved));
+        }
         let run_id =
             RunId::new(payload_run_id).map_err(|cause| TurnAttributionError::PayloadRunId {
                 sequence: event.sequence.get(),
@@ -352,8 +405,43 @@ impl SessionTurnAttribution {
             self.fold_by_run_id.insert(run_id, fold);
         }
         Ok(Some(RunEventAttribution {
-            run_id,
             stamp,
+            rollback: None,
+        }))
+    }
+
+    // A sent message's row whose message the log shows moved since to another run: that run, and
+    // the stamp it takes where it stood at the newest move, as the move's own row is stamped.
+    // `None` for any other row, and for a message that never moved, which its own run stamps.
+    fn attribute_moved_message<DamagedFrom>(
+        &self,
+        reads: &RunTurnReads<'_, DamagedFrom>,
+        event: &EventEnvelope,
+    ) -> Result<Option<RunEventAttribution>, TurnAttributionError>
+    where
+        DamagedFrom: Fn(&SessionId) -> Option<i64>,
+    {
+        if event.event_type.as_str() != USER_MESSAGE_EVENT_TYPE {
+            return Ok(None);
+        }
+        let Some(queue_item_id) = event
+            .payload
+            .get(QUEUE_ITEM_ID_PAYLOAD_KEY)
+            .and_then(|id| id.as_str())
+        else {
+            return Ok(None);
+        };
+        let Some((move_sequence, run_id)) = reads.read_message_move_after(
+            &self.session_id,
+            queue_item_id,
+            i64::from(event.sequence),
+        )?
+        else {
+            return Ok(None);
+        };
+        let moved = reads.read_seed(&self.session_id, &run_id, move_sequence)?;
+        Ok(Some(RunEventAttribution {
+            stamp: transcript_run_stamp_at(&moved.turns, moved.standing),
             rollback: None,
         }))
     }
@@ -383,7 +471,6 @@ impl SessionTurnAttribution {
         let stamp = transcript_run_stamp_at(&fold.turns, boundary);
         self.fold_by_run_id.insert(rollback.run_id, fold);
         Ok(RunEventAttribution {
-            run_id: rollback.run_id,
             stamp,
             rollback: Some(rollback),
         })
@@ -447,7 +534,9 @@ impl SessionTurnAttribution {
 mod tests {
     use rstest::rstest;
     use serde_json::json;
+    use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::session::id::SessionId;
+    use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_store::events::session::read::{SessionEventFilter, SessionEventReads};
     use sidekicks_store::events::test_log::SessionTestLog;
 
@@ -563,6 +652,109 @@ mod tests {
                     .map(|marker| marker.target_position.0.get()),
             ),
             (0, 2, superseded_at)
+        );
+    }
+
+    // A message sent toward run A while A stood at turn 2 moves, waiting, to run B, which stands
+    // at turn 1, and opens B's turn 2. A rollback of A to turn 0 leaves its row; one of B to turn
+    // 0 supersedes it. Killed by the row stamped with the run its payload names: A at turn 2, cut
+    // at 0 by A's rollback and untouched by B's.
+    #[rstest]
+    #[case::rollback_of_the_run_sent_toward(false, None)]
+    #[case::rollback_of_the_run_that_took_it(true, Some(0))]
+    fn a_moved_message_goes_with_the_run_that_took_it(
+        #[case] is_rollback_of_the_run_that_took_it: bool,
+        #[case] superseded_at: Option<u64>,
+    ) {
+        let log = SessionTestLog::new(schema_parts());
+        let session_id = log.session_id;
+        let sent_toward = log.run_id;
+        let took_it = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        let turn_started = |run_id: RunId, turn_number: u64| {
+            log.write(
+                json!({
+                    "type": "agent.turn.started",
+                    "payload": {
+                        "sessionId": session_id,
+                        "runId": run_id,
+                        "runVersion": 1,
+                        "turnNumber": turn_number,
+                    },
+                }),
+                None,
+            );
+        };
+        turn_started(sent_toward, 1);
+        turn_started(sent_toward, 2);
+        turn_started(took_it, 1);
+        let queue_item_id = mint_uuid_v7().to_string();
+        log.write(
+            json!({
+                "type": "user.message.sent",
+                "payload": {
+                    "sessionId": session_id,
+                    "queueItemId": queue_item_id,
+                    "runId": sent_toward,
+                    "actor": "device-1",
+                    "message": "carry on",
+                    "firstWords": "carry on",
+                },
+            }),
+            None,
+        );
+        log.write(
+            json!({
+                "type": "user.message.moved",
+                "payload": {
+                    "sessionId": session_id,
+                    "queueItemId": queue_item_id,
+                    "runId": took_it,
+                },
+            }),
+            None,
+        );
+        turn_started(took_it, 2);
+        log.write(
+            json!({
+                "type": "agent.run.rolledBack",
+                "payload": {
+                    "sessionId": session_id,
+                    "runId": if is_rollback_of_the_run_that_took_it { took_it } else { sent_toward },
+                    "runVersion": 2,
+                    "targetPosition": 0,
+                },
+            }),
+            None,
+        );
+
+        let reader = log.database.reader();
+        let no_damage = |_: &SessionId| None;
+        let events = SessionEventReads::new(&reader, no_damage)
+            .read_after(&session_id, -1, -1, SessionEventFilter::default())
+            .expect("the session's events read");
+        let reads = RunTurnReads::new(&reader, no_damage);
+        let mut attribution = SessionTurnAttribution::new(session_id);
+        let mut sent = None;
+        for event in &events {
+            let attributed = attribution
+                .attribute(&reads, event)
+                .expect("each event is attributed");
+            if event.event_type.as_str() == "user.message.sent" {
+                sent = attributed;
+            }
+        }
+        let sent = sent.expect("the sent message belongs to a run");
+
+        assert_eq!(
+            (
+                sent.stamp.run_id,
+                sent.stamp.epoch.0.get(),
+                sent.stamp.position.0.get(),
+                sent.stamp
+                    .superseded
+                    .map(|marker| marker.target_position.0.get()),
+            ),
+            (took_it, 0, 1, superseded_at)
         );
     }
 }

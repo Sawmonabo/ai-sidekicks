@@ -4,8 +4,7 @@
 //! new session starts at, the live permission-level and mode moves, a revoked rule's removal, the
 //! session's goal, the commands the daemon answers itself, the side question and the review, the
 //! hand-over brief's summary, the followed command list, the move onto a fork or a new provider
-//! build, and the purge of the provider's own copy of its conversations; the sign-in probe's answer
-//! is in [`auth_probe`].
+//! build, and the purge of the provider's own copy of its conversations.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,7 +51,6 @@ use crate::driver::idle_sleep::KeptSchedule;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
 use crate::driver::session_control::held_run_continue::HeldRunContinue;
 
-pub mod auth_probe;
 mod effort;
 mod held_calls;
 pub mod held_run_continue;
@@ -470,7 +468,8 @@ pub struct PurgeSessionParams {
     pub session_id: SessionId,
     /// Its conversations, newest first.
     pub conversations: Vec<SessionConversation>,
-    /// Each plan file a provider reported writing in the session, as the daemon recorded it.
+    /// Each plan file this driver's provider reported writing in the session, as the daemon
+    /// recorded it.
     pub plan_file_paths: Vec<PathBuf>,
 }
 
@@ -598,6 +597,9 @@ pub struct ProviderSessionHandle {
     /// The build the session's own process reported when the create started it, which the
     /// binding records.
     pub spawned_version: SpawnedVersionBindingCarriers,
+    /// The recovery data the new binding keeps from the conversation's start, which every later
+    /// binding of the conversation carries and a resume hands back.
+    pub runtime_metadata: Map<String, Value>,
 }
 
 /// What a resume did, built by the driver from provider output. A failed resume carries why and
@@ -624,9 +626,10 @@ pub enum DriverResumeResult {
     Failed {
         /// What recovery the run needs.
         recovery_condition: RecoveryCondition,
-        /// The provider's failure, fitted by
-        /// [`bound_failure_detail`](super::contract::error::bound_failure_detail).
-        provider_failure_detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// Why the resume failed, in the daemon's words.
+        failure: String,
+        /// The provider's own words for the failure, where it gave any.
+        provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// No process was started, since every run in progress waits on the person, is pausing, or
     /// stops: what the provider answered for each run, with no binding, position or build.

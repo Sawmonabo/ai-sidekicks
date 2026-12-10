@@ -10,10 +10,10 @@ import { useRegisterCommands } from "#renderer/registries/commands/hooks/useRegi
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { FollowedSessionContext } from "#renderer/features/composer/followed-session-context.js";
-import type { ComposerCommandLine } from "#renderer/features/composer/types.js";
-import type { ComposerCommandLineHandlers } from "../../line-handlers.js";
-import { compactCommandDefinition, compactFromLine } from "../command.js";
+import type { FollowedSessionContext } from "../../followed-session-context.js";
+import type { ComposerCommandLine } from "../../types.js";
+import type { ComposerCommandLineHandlers } from "../line-handlers.js";
+import { compactCommandDefinition, compactFromLine } from "../compaction.js";
 
 /**
  * Contribute `/compact` for `sessionId` while mounted, and hand back its line handler, keyed by

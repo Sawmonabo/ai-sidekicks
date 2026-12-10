@@ -66,10 +66,10 @@ pub mod test_fixture;
 const DEFAULT_EVENT_READ_LIMIT: u32 = 100;
 
 /// The distinct statements run on the service's read connections: the head, the rows after a
-/// position, those rows of chosen types, and a window of rows; and the three turn attribution
+/// position, those rows of chosen types, and a window of rows; and the four turn attribution
 /// reads a session's event stream runs on the same connection, the rollbacks before a position,
-/// the turns between two, and a tool call's opening.
-pub const EVENT_LOG_STATEMENT_CAPACITY: usize = 7;
+/// the turns between two, a tool call's opening and a sent message's move.
+pub const EVENT_LOG_STATEMENT_CAPACITY: usize = 8;
 
 /// How the append path names itself in a refusal.
 const APPEND_REFUSER: &str = "EventLogService::append";

@@ -1,8 +1,8 @@
 # Mutation testing over the crates' TypeScript packages, called by `ci.yml` as its `mutation` job
 # wherever that workflow's `slow-jobs` is set: informational, no score threshold, and outside
-# `ci-gate`, so it never holds a merge. StrykerJS has no sharding, so `tools/mutation-shards.mjs` splits each
-# package's source files into shards balanced by the tests their mutants ran last time, and the
-# matrix runs every shard in parallel against the package's saved results.
+# `ci-gate`, so it never holds a merge. StrykerJS has no sharding, so `tools/mutation-shards.mjs`
+# splits each package's source files into shards balanced by the tests their mutants ran last
+# time, and the matrix runs every shard in parallel against the package's saved results.
 #
 # A pull request into main mutates only the files it changed, re-tests only the mutants whose code
 # or covering tests changed since the saved results, and skips static mutants (module-level code,
@@ -126,7 +126,8 @@ jobs:
           status=0
           static=()
           [[ "$PULL_REQUEST" == "true" ]] && static=(--ignoreStatic)
-          pnpm exec stryker run ../../../stryker.config.json --mutate "$MUTATE" "${static[@]}" > "$report" 2>&1 || status=$?
+          pnpm exec stryker run ../../../stryker.config.json --mutate "$MUTATE" "${static[@]}" \
+            > "$report" 2>&1 || status=$?
           {
             echo "### Mutation testing: $CRATE, shard $SHARD"
             echo '```text'

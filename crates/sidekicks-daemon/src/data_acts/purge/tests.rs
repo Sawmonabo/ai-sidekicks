@@ -40,9 +40,7 @@ use sidekicks_session::conversations::purge::ConversationPurge;
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::directory::run_activity::ProjectSessionActivityReader;
 use sidekicks_session::questions::service::QuestionsService;
-use sidekicks_session::readings::context::ContextReadings;
-use sidekicks_session::readings::tool_call_status::ToolCallStatuses;
-use sidekicks_session::readings::turn::TurnReadings;
+use sidekicks_session::readings::OpenSessions;
 use sidekicks_session::related::ranking::SessionRelatedRanking;
 use sidekicks_session::run::engine::test_fixture::test_engine;
 use sidekicks_session::run::live_count::test_log::counted_log;
@@ -275,13 +273,7 @@ pub(crate) async fn test_purge(
             Arc::new(|_: &SessionId| None),
             Arc::new(|_: &ProviderId| None),
         )),
-        context_readings: Arc::new(ContextReadings::new(
-            Arc::clone(&reads),
-            Arc::clone(&log.writer),
-            &log.followers,
-        )),
-        tool_call_statuses: Arc::new(ToolCallStatuses::new(Arc::clone(&reads), &log.followers)),
-        turn_readings: Arc::new(TurnReadings::new(reads, &log.followers)),
+        open_sessions: OpenSessions::new(&log.followers),
         execution_postures: Arc::new(ExecutionPostureService::new(
             home.path(),
             home.path().join("daemon.token"),

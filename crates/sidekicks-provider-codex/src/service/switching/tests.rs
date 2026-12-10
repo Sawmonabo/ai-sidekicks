@@ -28,9 +28,8 @@ use crate::service::switching::test_sign_in::{
 };
 use crate::session::errors::CodexError;
 use crate::session::state::CodexTurnMessage;
-use crate::session::test_fixture::{
-    TEST_THREAD, TestCodexSession, TestCodexTask, turn_completed, turn_reply, turn_started,
-};
+use crate::session::test_fixture::messages::{turn_completed, turn_reply, turn_started};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, TestCodexTask};
 use crate::transport::connection::scripted_service::ScriptedService;
 
 /// The key sealed for the account that signs in with one.

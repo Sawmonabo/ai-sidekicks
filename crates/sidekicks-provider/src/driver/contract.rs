@@ -23,7 +23,7 @@ use sidekicks_contracts::provider::declaration::{
 };
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
@@ -68,7 +68,6 @@ use crate::driver::run_control::{
     OverrideDenialParams, PauseRunParams, PickedSkill, ReattachHelpersParams, ResumeRunOutcome,
     ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
-use crate::driver::session_control::auth_probe::DriverAuthProbeResult;
 use crate::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
     CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
@@ -449,13 +448,6 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     /// The driver's capability flags, tool declarations and provider version, read live.
     fn get_capabilities(&self) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>>;
 
-    /// A zero-turn authentication probe of `provider_account_id`'s account, run in that account's
-    /// own home; no flag exists for it, so no driver opts out.
-    fn probe_auth(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<DriverAuthProbeResult, DriverError>>;
-
     /// Reads the provider's MCP servers for `request`: what its config, its project roots, its
     /// plugins and its accounts declare, and what each root's sessions load. A refresh reads again
     /// what the driver keeps between reads; the request's probe scope names the bindings the driver
@@ -474,7 +466,8 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
 
     /// What the provider's own config holds for `binding`, with the version and files a write
     /// after it is checked against; a provider whose config keeps no switch never answers one.
-    /// Fails as the provider's config cannot be read.
+    /// Refuses `mcp.server.configUnreadable` where the system refused access to the file that
+    /// holds the binding's entry, and fails as the provider's config cannot otherwise be read.
     fn observe_mcp_server(
         &self,
         binding: McpServerBindingRef,
@@ -534,7 +527,14 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> BoxFuture<'_, Result<SessionContextCompactResponse, DriverError>>;
+    ) -> BoxFuture<'_, Result<CompactionAnswer, DriverError>>;
+
+    /// Answers once `session_id`'s turn, as the driver keeps it, changes after this call: a hold
+    /// let go, a run's end, or the end of a command of the driver's own that held it. A driver that
+    /// hands items for the next turn during a turn also answers at a hold taken, the session's
+    /// first included, which a held compaction's hand waits on. Taken before a call the driver may
+    /// refuse for a turn in flight, it wakes for a change during that call.
+    fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()>;
 
     /// The provider's own commands and skills for the bound session (gated on `providerCommands`):
     /// one group carrying the params' run and binding, every entry stamped with that binding. A

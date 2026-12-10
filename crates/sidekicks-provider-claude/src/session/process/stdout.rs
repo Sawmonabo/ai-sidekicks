@@ -1,10 +1,11 @@
 //! The one reader of a Claude Code process's output. It frames the output into lines under a
-//! ceiling, settles each control answer at once on the reader, never behind the frames, and hands
-//! every request and stream frame to the session's listener in the order read. An answer that
+//! ceiling, settles each control answer at once on the reader, never behind the frames, drops
+//! Claude Code's echo of each answer the daemon wrote to one of its requests, and hands every
+//! request and stream frame to the session's listener in the order read. An answer that
 //! acknowledges an account switch also queues the move behind the frames read before it. A lead
 //! `result` that ends the turn releases the turn's hold here, a command's only at that command's
-//! own `result`, before the frame is handed on, so a run start waiting for the turn never waits
-//! on the session's task.
+//! own `result`, before the frame is handed on, so a run start waiting for the turn never waits on
+//! the session's task.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -219,7 +220,9 @@ impl ClaudeOutputReader {
             return;
         }
         match self.requests.settle(&answer.request_id, answer.outcome) {
-            ClaudeControlSettlement::Settled | ClaudeControlSettlement::Late => {}
+            ClaudeControlSettlement::Settled
+            | ClaudeControlSettlement::Late
+            | ClaudeControlSettlement::Echoed => {}
             ClaudeControlSettlement::NeverIssued => self.control_frames.report_unissued_answer(),
         }
     }

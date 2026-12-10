@@ -1,3 +1,4 @@
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import { describe, expect, it } from "vitest";
 
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
@@ -25,7 +26,7 @@ function event(
     kind,
     occurredAt: `2026-01-01T11:0${String(sequence % 10)}:00.000Z`,
     payload,
-    runStamp: { position: sequence, epoch: 0 },
+    runStamp: { runId: payload["runId"] as RunId, position: sequence, epoch: 0 },
   };
 }
 

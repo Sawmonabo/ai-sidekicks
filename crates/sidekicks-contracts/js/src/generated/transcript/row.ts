@@ -20,12 +20,19 @@ export const TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE = "agent.run.rolledBack" as const
 
 /**
  * The category every `runLifecycle` event belongs to, and the one the boundary arm pins.
- * Every type in it is run-scoped, which is why the `general` arm refuses the category.
+ * Every type in it but a stop of every agent the session dispatched is run-scoped, so the
+ * `general` arm takes the category only on that type.
  */
 export const TRANSCRIPT_RUN_LIFECYCLE_CATEGORY = "runLifecycle" as const;
 
-/** The payload keys that name a run: `runId` everywhere, and `targetRunId` on interventions. */
-export const TRANSCRIPT_RUN_ATTRIBUTION_PAYLOAD_KEYS = ["runId", "targetRunId"] as const;
+/**
+ * The payload paths that name the run an event is its own: `runId`, and an ask holder's
+ * `runId`.
+ */
+export const TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS = [["runId"], ["holder", "runId"]] as const;
+
+/** The payload key an intervention names the run it targets by. */
+export const TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY = "targetRunId" as const;
 
 /**
  * The event type of a turn boundary, which moves its run to the position its opening message
@@ -44,6 +51,12 @@ export const RUN_POSITION_EVENT_TYPES = ["agent.turn.started", "agent.turn.steer
  * opened at.
  */
 export const TOOL_CALL_OPENING_EVENT_TYPE = "agent.toolCall.invoked" as const;
+
+/**
+ * The event type that moves one of the person's waiting messages to another run; the
+ * message's sent row takes the run this row names and the stamp this row takes.
+ */
+export const MESSAGE_MOVED_EVENT_TYPE = "user.message.moved" as const;
 
 /**
  * Where every run starts: the first epoch, before the first of the person's messages it
@@ -245,6 +258,7 @@ export type TranscriptReadRow =
       payload: {
         runId?: unknown;
         targetRunId?: unknown;
+        holder?: unknown;
         sourceEpoch?: unknown;
         sourcePosition?: unknown;
         [k: string]: unknown | undefined;
@@ -293,7 +307,7 @@ export type TranscriptReadRow =
        */
       content: TranscriptRowContent;
       /**
-       * The event's category; never `runLifecycle`, whose every event is run-scoped.
+       * The event's category; `runLifecycle` only on a type of it that names no run.
        */
       category: EventCategory;
       /**
@@ -306,6 +320,7 @@ export type TranscriptReadRow =
       payload: {
         runId?: unknown;
         targetRunId?: unknown;
+        holder?: unknown;
         [k: string]: unknown | undefined;
       };
     };
@@ -340,11 +355,16 @@ export interface TranscriptOmittedPatch {
   size: number;
 }
 /**
- * The run attribution the daemon stamps on one event of a run: its run position, its execution
- * epoch and, when the position was rolled back, the superseded marker, which ranks below the
- * position.
+ * The run attribution the daemon stamps on one event of a run: the run it belongs to, its run
+ * position, its execution epoch and, when the position was rolled back, the superseded marker,
+ * which ranks below the position.
  */
 export interface TranscriptRunStamp {
+  /**
+   * The run the event belongs to: the one its payload names, or for a message that moved while
+   * it waited, the run that holds it.
+   */
+  runId: RunId;
   /**
    * The run position: the person's messages the run took (a turn's opening or a steer).
    */

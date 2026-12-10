@@ -28,7 +28,8 @@ use crate::run::steer::register_codex_steer;
 use crate::service::supervisor::test_service::start_scripted_joined_service;
 use crate::session::inbound::CodexSessionInbound;
 use crate::session::state::CodexSteerContent;
-use crate::session::test_fixture::{TestCodexSession, turn_completed};
+use crate::session::test_fixture::TestCodexSession;
+use crate::session::test_fixture::messages::turn_completed;
 
 // A held lead's continuation that still ran at the adoption and then ends live is written as the
 // daemon's, not as the run's end: no move of the run, the run's deliveries' binding gone, the turn
@@ -145,10 +146,12 @@ async fn open_held_running_continuation(session: &mut TestCodexSession, folder: 
             .held_continuation_turn_ids
             .contains(CONTINUATION_TURN)
     );
-    let opened = session
-        .establishment(folder)
-        .open(established, UsageAxisCounts::default())
-        .await;
+    let opened = Box::pin(
+        session
+            .establishment(folder)
+            .open(established, UsageAxisCounts::default()),
+    )
+    .await;
     session.task.record = opened.record;
     session.task.routing = opened.routing;
     run_id

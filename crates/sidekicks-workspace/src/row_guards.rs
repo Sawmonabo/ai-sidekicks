@@ -34,6 +34,11 @@ pub(crate) const ROOT_COMMIT_METADATA_PATH: &str = "$.rootCommit";
 /// the one metadata key that reaches the wire.
 pub(crate) const LAST_ERROR_METADATA_PATH: &str = "$.lastError";
 
+/// The JSON path in `workspaces.metadata` of the tree a worktree preparation is making, written
+/// before git makes it and cleared when a preparation begins or completes, so a preparation a stop
+/// cut short adopts that tree rather than making another.
+pub(crate) const PREPARING_WORKTREE_METADATA_PATH: &str = "$.preparingWorktreeId";
+
 /// The JSON path in `workspaces.metadata` of the folder the bind admitted, where a `boundRoot` run
 /// works. The bind writes it and nothing clears it.
 pub const BOUND_ROOT_METADATA_PATH: &str = "$.boundRoot";

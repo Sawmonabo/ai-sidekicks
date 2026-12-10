@@ -6,6 +6,7 @@ use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_ipc::registry::RegistrationError;
 use sidekicks_mcp::client::McpClientError;
+use sidekicks_session::readings::OpenSessionsReadError;
 use sidekicks_std::port_registration::PortRegistrationError;
 
 use crate::daemon::process::session_services::SessionServiceStartError;
@@ -20,6 +21,9 @@ pub(crate) enum MethodInputsError {
     /// The session services could not be built.
     #[error(transparent)]
     SessionServices(#[from] SessionServiceStartError),
+    /// The sessions open at the start could not be read, so the readings hold none.
+    #[error(transparent)]
+    OpenSessions(#[from] OpenSessionsReadError),
     /// The terminals' table could not be built.
     #[error(transparent)]
     ShellTable(#[from] ShellTableStartError),

@@ -242,6 +242,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
                     &settings,
                     Map::new(),
                     CODEX_RELAY_ENVIRONMENT_ID,
+                    false,
                 ),
             )
             .await

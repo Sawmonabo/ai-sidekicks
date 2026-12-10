@@ -7,7 +7,6 @@
 //! every run in progress waits on the person, is pausing, or stops, no process is started and the
 //! resume is deferred.
 
-use std::error::Error;
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -20,9 +19,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
-use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
+use sidekicks_provider::driver::error_causes::failed_resume;
 use sidekicks_provider::driver::session_control::held_run_continue::compose_continuation_text;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, LiveRunResume, OpenTurnResume, ProviderTurnAnswer, ResumeSessionParams,
@@ -87,7 +86,7 @@ impl ClaudeSessionEstablishment {
                 return Err(error.into());
             }
             Err(error) => ClaudeResumeAnswer {
-                result: resume_failure(error.recovery_condition(), &error),
+                result: failed_resume(RecoveryCondition::RecoveryNeeded, &error),
                 has_started_process: false,
                 has_process_ended: error.has_process_ended(),
                 live_turn_to_continue: None,
@@ -487,19 +486,5 @@ fn resumed(
             .expect("a resumed conversation's id is never empty"),
         spawned_version,
         runs,
-    }
-}
-
-// The `Failed` resume arm for `error`, its words fitted to the detail's cap.
-fn resume_failure(
-    recovery_condition: RecoveryCondition,
-    error: &(dyn Error + 'static),
-) -> DriverResumeResult {
-    DriverResumeResult::Failed {
-        recovery_condition,
-        provider_failure_detail: bound_failure_detail(
-            &sidekicks_std::error_description::describe_error(error),
-            UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-        ),
     }
 }

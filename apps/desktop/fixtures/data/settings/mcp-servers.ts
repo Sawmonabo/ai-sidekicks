@@ -271,6 +271,8 @@ function answerMcpList(
     }),
     failedProviders: [],
     failedRoots: [],
+    failedAccounts: [],
+    failedConfigFiles: [],
   };
 }
 

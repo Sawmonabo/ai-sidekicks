@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::json;
+use serde_json::value::RawValue;
 use sidekicks_contracts::command::{CommandId, ExitCode};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_contracts::session::id::SessionId;
@@ -54,7 +55,7 @@ use self::executor::{
     CodexExecutor, ConnectionHold, DETACHED_CONNECTION_HOLD, DetachedClient, ProcessEnd,
     RelayConnectionId,
 };
-use self::message::{MessageHead, RoutedMessage};
+use self::message::{ClientParams, MessageHead, RoutedMessage};
 use self::methods::{ClientMethod, INITIALIZED_METHOD};
 use self::session_environments::SessionEnvironment;
 use crate::app_server_protocol::EnvironmentAddParams;
@@ -366,10 +367,11 @@ impl CodexExecRelay {
     /// executor's one on a task of its own, every other request goes on under a relay id and the
     /// relay's id for any process, file or http request it names, for the executor to answer, a
     /// start and a terminate through their tasks, and an answer only to a request asked of the
-    /// connection. A request the relay carries specially whose params do not read is answered
-    /// `-32602`, a line that is no message `-32600`, and a relayed request once the executor ended
-    /// the error naming its end; a notification is dropped, since the relay sent its own
-    /// `initialized` and the executor closes its one connection at any other.
+    /// connection. Of its params only the members the relay uses are read; a request the relay
+    /// carries specially whose members do not read is answered `-32602`, a line that is no message
+    /// `-32600`, and a relayed request once the executor ended the error naming its end; a
+    /// notification is dropped, since the relay sent its own `initialized` and the executor closes
+    /// its one connection at any other.
     async fn take_client_message(
         &self,
         executor: &Arc<CodexExecutor>,
@@ -377,7 +379,7 @@ impl CodexExecRelay {
         text: String,
     ) {
         let line = one_line(text);
-        let Some(message) = RoutedMessage::read(&line) else {
+        let Some(message) = RoutedMessage::<ClientParams<'_>>::read(&line) else {
             pass_or_refuse_unreadable(executor, connection, &line).await;
             return;
         };
@@ -414,19 +416,26 @@ impl CodexExecRelay {
             let resume_session_id = message
                 .params
                 .as_ref()
-                .and_then(|params| params.resume_session_id.as_deref());
-            let answer = match executor.initialize_connection(connection, resume_session_id) {
-                Ok(initialized) => {
-                    relay
-                        .end_unowned_processes(executor, initialized.released_processes)
-                        .await;
-                    json!({ "id": id, "result": initialized.result })
-                }
-                Err(refusal) => json!({ "id": id, "error": {
-                    "code": refusal.code,
-                    "message": refusal.message,
-                }}),
+                .and_then(|params| params.resume_session_id)
+                .map(|raw| serde_json::from_str::<Option<String>>(raw.get()))
+                .transpose();
+            let Ok(resume_session_id) = resume_session_id.map(Option::flatten) else {
+                refuse_unread_params(executor, connection, id);
+                return;
             };
+            let answer =
+                match executor.initialize_connection(connection, resume_session_id.as_deref()) {
+                    Ok(initialized) => {
+                        relay
+                            .end_unowned_processes(executor, initialized.released_processes)
+                            .await;
+                        json!({ "id": id, "result": initialized.result })
+                    }
+                    Err(refusal) => json!({ "id": id, "error": {
+                        "code": refusal.code,
+                        "message": refusal.message,
+                    }}),
+                };
             executor.answer_connection(connection, answer.to_string());
             return;
         }
@@ -803,15 +812,25 @@ async fn pass_or_refuse_unreadable(
             }
             return;
         }
-        Some((id, _method)) => json!({ "id": id, "error": {
-            "code": JsonRpcErrorCode::InvalidParams.code(),
-            "message": "The request's params cannot be read.",
-        }}),
+        Some((id, _method)) => {
+            refuse_unread_params(executor, connection, id);
+            return;
+        }
         None => json!({ "id": -1, "error": {
             "code": JsonRpcErrorCode::InvalidRequest.code(),
             "message": "The message is no JSON-RPC message.",
         }}),
     };
+    executor.answer_connection(connection, refusal.to_string());
+}
+
+// Answers the connection `connection`'s request `id` as params the executor refuses, so its caller
+// is not left waiting.
+fn refuse_unread_params(executor: &CodexExecutor, connection: RelayConnectionId, id: &RawValue) {
+    let refusal = json!({ "id": id, "error": {
+        "code": JsonRpcErrorCode::InvalidParams.code(),
+        "message": "The request's params cannot be read.",
+    }});
     executor.answer_connection(connection, refusal.to_string());
 }
 

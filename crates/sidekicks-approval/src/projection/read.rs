@@ -1,8 +1,8 @@
 //! A session's asks as the card reads them, pending and answered alike, read straight from this
-//! machine's approval tables. What the card shows beyond the row, the subject its standing allow
-//! names, the provider's own reason, the action it asks about, whole, and the answers it may offer,
-//! is derived here from the ask as it was raised, never stored apart and never read from the log.
-//! A session the daemon holds no ask for reads as none.
+//! machine's approval tables, a page at a time. What the card shows beyond the row, the subject its
+//! standing allow names, the provider's own reason, the action it asks about, whole, and the
+//! answers it may offer, is derived here from the ask as it was raised, never stored apart and
+//! never read from the log. A session the daemon holds no ask for reads as none.
 
 use rusqlite::Connection;
 use sidekicks_contracts::approval::action::ApprovalAction;
@@ -10,11 +10,18 @@ use sidekicks_contracts::approval::{
     ApprovalDecision, ApprovalListRequest, ApprovalListResponse, ApprovalProjectionRow,
     ApprovalRequestId, ApprovalState, ApprovedDecision, RejectedDecision,
 };
+use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
+use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
 use sidekicks_contracts::wire::text::{NonEmptyText, is_ecmascript_whitespace};
+use sidekicks_ipc::domain_error::DomainError;
 
+use crate::refusals::approval_not_found;
 use crate::store::{
     ApprovalRequestFilter, ApprovalRequestReader, StoredApprovalRequest, StoredApprovalResolution,
 };
+
+// The most asks one page carries, before its byte budget cuts it shorter.
+const APPROVAL_LIST_PAGE_ROWS_MAX: usize = 256;
 
 /// Why a session's asks could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +29,12 @@ pub enum ApprovalProjectionReadError {
     /// SQLite refused the read, or a stored column does not read as its type.
     #[error("a read of the session's approval requests failed")]
     Database(#[from] rusqlite::Error),
+    /// `approval.notFound`: the ask the page continues after is not one of the session's.
+    #[error(transparent)]
+    Refused(#[from] DomainError),
+    /// A row could not be measured for the page's byte budget.
+    #[error("an approval row could not be measured")]
+    Measure(#[from] serde_json::Error),
     /// The ask's state and its answer row disagree: an answered state with no answer, an answer on
     /// an unanswered state, or an answer of the other decision.
     #[error("the stored approval request {approval_request_id} is {state} with no answer to match")]
@@ -33,9 +46,11 @@ pub enum ApprovalProjectionReadError {
     },
 }
 
-/// The session's asks, oldest first, narrowed by state or category where `request` names it, read
-/// on `connection`, a read-only connection inside a read of the daemon's read pool; the store's
-/// statement set covers the read. Fails as [`ApprovalProjectionReadError`] says.
+/// One page of the session's asks, oldest first, narrowed by state or category where `request`
+/// names it and continuing after its cursor's ask: as many as fit the shared page budget, up to a
+/// row bound, with the cursor of the next page where more follow. Read on `connection`, a
+/// read-only connection inside a read of the daemon's read pool; the store's statement set covers
+/// the read. Fails as [`ApprovalProjectionReadError`] says.
 pub fn read_approval_projection(
     connection: &Connection,
     request: &ApprovalListRequest,
@@ -44,13 +59,35 @@ pub fn read_approval_projection(
         session_id: request.session_id,
         state: request.state,
         category: request.category,
+        after_cursor: request.after_cursor,
     };
-    let approvals = ApprovalRequestReader::new(connection)
-        .list_session_requests(&filter)?
+    // One past the bound, so a full page knows whether more follow.
+    let Some(stored) = ApprovalRequestReader::new(connection)
+        .list_session_requests(&filter, APPROVAL_LIST_PAGE_ROWS_MAX + 1)?
+    else {
+        let after_cursor = request
+            .after_cursor
+            .expect("only a cursor's ask can be missing from the session");
+        return Err(approval_not_found(after_cursor).into());
+    };
+    let ids: Vec<ApprovalRequestId> = stored.iter().map(|ask| ask.approval_request_id).collect();
+    let mut approvals = stored
         .into_iter()
         .map(projection_row_of)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ApprovalListResponse { approvals })
+    let page_size = count_entries_fitting_one_frame(
+        &approvals,
+        APPROVAL_LIST_PAGE_ROWS_MAX,
+        PAGE_MAX_BYTES,
+        json_utf8_byte_length,
+    )?;
+    let has_more = approvals.len() > page_size;
+    approvals.truncate(page_size);
+    let next_cursor = has_more.then(|| ids[page_size - 1]);
+    Ok(ApprovalListResponse {
+        approvals,
+        next_cursor,
+    })
 }
 
 fn projection_row_of(
@@ -69,9 +106,9 @@ fn projection_row_of(
         standing_allow_offered,
         project_scope_offered,
         resolution,
+        tool_call_id,
         session_id: _,
         ask_id: _,
-        tool_call_id: _,
         input_digest: _,
     } = stored;
     let reason = resource_descriptor
@@ -95,6 +132,7 @@ fn projection_row_of(
             subject,
             reason,
             action,
+            tool_call_id,
             standing_allow_offered,
             project_scope_offered,
             created_at,
@@ -115,6 +153,7 @@ fn projection_row_of(
             subject,
             reason,
             action,
+            tool_call_id,
             standing_allow_offered,
             project_scope_offered,
             created_at,
@@ -148,6 +187,7 @@ fn projection_row_of(
             subject,
             reason,
             action,
+            tool_call_id,
             standing_allow_offered,
             project_scope_offered,
             created_at,
@@ -181,6 +221,7 @@ fn projection_row_of(
             subject,
             reason,
             action,
+            tool_call_id,
             standing_allow_offered,
             project_scope_offered,
             created_at,
@@ -228,14 +269,11 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
     use sidekicks_contracts::approval::holder::ApprovalHolder;
-    use sidekicks_contracts::approval::{
-        ApprovalCategory, ApprovalRequestId, ApprovalScope, ApprovalState,
-    };
+    use sidekicks_contracts::approval::{ApprovalCategory, ApprovalRequestId};
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::UuidTextForm;
-    use sidekicks_contracts::wire::instant::WireInstant;
-    use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+    use sidekicks_contracts::wire::text::NonEmptyText;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
     use sidekicks_provider::port::permission_ask::ProviderAskAction;
 
@@ -259,35 +297,20 @@ mod tests {
         category: ApprovalCategory,
         action: Option<ProviderAskAction>,
     ) -> StoredApprovalRequest {
-        let at = WireInstant::try_from("2026-10-18T09:30:00.000Z".to_owned()).expect("an instant");
-        StoredApprovalRequest {
-            approval_request_id: ApprovalRequestId::new("0190a5a0-0000-7000-8000-00000000000c")
-                .expect("an ask id"),
-            session_id: SessionId::new("0190a5a0-0000-7000-8000-000000000001")
-                .expect("a session id"),
+        let ask = StoredApprovalRequest::pending_for_test(
+            ApprovalRequestId::new("0190a5a0-0000-7000-8000-00000000000c").expect("an ask id"),
+            SessionId::new("0190a5a0-0000-7000-8000-000000000001").expect("a session id"),
             holder,
-            requested_by: NonEmptyText::new("agent".to_owned()).expect("an actor"),
+            "echo",
+            "echo",
+        );
+        StoredApprovalRequest {
             category,
-            scope: ApprovalScope::new("echo".to_owned()).expect("a scope"),
             resource_descriptor: ApprovalResourceDescriptor {
-                subject: FreeFormText::new("echo".to_owned()).expect("a subject"),
-                standing_allow_offered: false,
-                project_scope_offered: false,
-                editable: false,
                 action,
-                tool_name: None,
-                tool_server_tool: None,
-                prompt: None,
+                ..ask.resource_descriptor
             },
-            ask_id: None,
-            tool_call_id: None,
-            input_digest: None,
-            state: ApprovalState::Pending,
-            created_at: at.clone(),
-            updated_at: at,
-            standing_allow_offered: false,
-            project_scope_offered: false,
-            resolution: None,
+            ..ask
         }
     }
 

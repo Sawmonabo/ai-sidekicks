@@ -316,6 +316,11 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: zsh -fc 'autoload -Uz compaudit; compaudit' | tee /dev/stderr | xargs -r sudo chmod go-w
 
+      # Ubuntu's AppArmor denies the unprivileged network namespace Remote Control's tests run in.
+      - name: Let the test runner make its own network namespace
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       # The desktop package runs in the `desktop` matrix job, one tier per runner. Under turbo's
       # default concurrency (10), `@ai-sidekicks/desktop#test:smoke`, the one project that spawns a
       # full Electron tree and asserts a wall-clock boot deadline, would share a 4-vCPU runner with

@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::web_address::WebAddress;
+use crate::wire::Never;
 use crate::wire::list::{UniqueList, closed_list_key};
 use crate::wire::number::PositiveNumber;
 use crate::wire::record::Record;
@@ -158,6 +159,54 @@ server_config! {
             )]
             #[schemars(with = "crate::wire::NullableSchema<Vec<McpRequestText>>")]
             env_vars: Option<Option<Vec<McpRequestText>>>,
+            /// Only a server reached at an address carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            url: Option<Never>,
+            /// Only a server reached at an address carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            headers: Option<Never>,
+            /// Only a server reached at an address carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            bearer_token_env_var: Option<Never>,
+            /// Only a server reached at an address carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            env_http_headers: Option<Never>,
+            /// Only a server reached at an address carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            oauth_scopes: Option<Never>,
+            /// Only a server reached at an address carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            oauth_resource: Option<Never>,
         }
         remote {
             /// Its address.
@@ -208,6 +257,38 @@ server_config! {
             )]
             #[schemars(with = "crate::wire::NullableSchema<McpRequestText>")]
             oauth_resource: Option<Option<McpRequestText>>,
+            /// Only a program the provider starts carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            command: Option<Never>,
+            /// Only a program the provider starts carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            args: Option<Never>,
+            /// Only a program the provider starts carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            env: Option<Never>,
+            /// Only a program the provider starts carries it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            env_vars: Option<Never>,
         }
         shared {
             /// Whether the server is on; unset keeps the provider's value.

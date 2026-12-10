@@ -1,7 +1,8 @@
 //! The few provider asks the daemon answers itself, with no rule evaluation and no card: it refuses
 //! a command that starts a provider's background work, and allows an agent's own read or change of
-//! a `.md` note in the agent-memory folder, as a provider allows its own memory folder unasked.
-//! Every other ask is left to the rest of the permission check. Neither answer depends on the
+//! a `.md` note in the agent-memory folder, as a provider allows its own memory folder unasked,
+//! and as its allowance does, yields to an ask one of the provider's own ask rules raised. Every
+//! other ask is left to the rest of the permission check. Neither answer depends on the
 //! session's level: the refusal holds at every level, and the memory asks arrive only at the
 //! levels that ask.
 
@@ -33,10 +34,11 @@ pub(crate) enum ProviderAskAnswer {
 /// line on the ask's reader. `agent_memory_folder` is the one all-projects agent-memory folder; a
 /// file is in it when its path, every link resolved, lies beneath that folder's, so a configuration
 /// home's link to the folder counts and a link out of it does not, and a change is allowed only
-/// when every file it touches is such a note. Fails when a path cannot be resolved for a reason
-/// other than its absence.
+/// when every file it touches is such a note and no ask rule of the provider's raised the ask
+/// (`is_asked_by_rule`). Fails when a path cannot be resolved for a reason other than its absence.
 pub(crate) async fn answer_provider_ask(
     action: &ProviderAskAction,
+    is_asked_by_rule: bool,
     command_refusal: Option<&'static str>,
     agent_memory_folder: &Path,
 ) -> io::Result<Option<ProviderAskAnswer>> {
@@ -46,11 +48,12 @@ pub(crate) async fn answer_provider_ask(
         }
         ProviderAskAction::FileChange { paths } => paths,
         ProviderAskAction::FileRead { path } => std::slice::from_ref(path),
+        ProviderAskAction::Search { path, .. } => path.as_slice(),
         ProviderAskAction::CommandInput { .. }
         | ProviderAskAction::Network { .. }
         | ProviderAskAction::Tool { .. } => &[],
     };
-    if paths.is_empty() {
+    if paths.is_empty() || is_asked_by_rule {
         return Ok(None);
     }
     let folder_key = canonical_folder_path(agent_memory_folder).await?;
@@ -113,13 +116,18 @@ mod tests {
             .expect("the link out is made");
         let memory = root.join("memory");
         let linked_note = root.join("config/agent-memory/notes.md");
-        let answer = answer_provider_ask(&change(&[&linked_note]), None, &memory)
+        let answer = answer_provider_ask(&change(&[&linked_note]), false, None, &memory)
             .await
             .expect("the linked note resolves");
         assert_eq!(answer, Some(ProviderAskAnswer::Allow));
+        // The person's own ask rule on the note gets its card, as the provider's allowance yields.
+        let answer = answer_provider_ask(&change(&[&linked_note]), true, None, &memory)
+            .await
+            .expect("the linked note resolves");
+        assert_eq!(answer, None);
 
         let outside = root.join("outside/notes.md");
-        let answer = answer_provider_ask(&change(&[&outside]), None, &memory)
+        let answer = answer_provider_ask(&change(&[&outside]), false, None, &memory)
             .await
             .expect("the outside note resolves");
         assert_eq!(answer, None);
@@ -130,9 +138,10 @@ mod tests {
             "memory/script.sh",
         ] {
             let other = root.join(relative_path);
-            let answer = answer_provider_ask(&change(&[&linked_note, &other]), None, &memory)
-                .await
-                .expect("the paths resolve");
+            let answer =
+                answer_provider_ask(&change(&[&linked_note, &other]), false, None, &memory)
+                    .await
+                    .expect("the paths resolve");
             assert_eq!(answer, None, "{relative_path}");
         }
     }

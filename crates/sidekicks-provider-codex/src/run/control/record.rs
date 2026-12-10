@@ -113,6 +113,19 @@ pub(crate) fn run_codex_run_control_call(
 ) {
     match call {
         CodexRunControlCall::BeginInterrupt { run_id, reply } => {
+            // A stop ends a run owed a continuation, or the lead an adoption held with no turn, so
+            // a turn arriving later is no run's.
+            let was_owed = record
+                .owed_continuation
+                .take_if(|owed| owed.run_id == run_id)
+                .is_some();
+            let was_held = record
+                .held_lead_run_id
+                .take_if(|held| *held == run_id)
+                .is_some();
+            if was_owed || (was_held && record.newest_active_turn_for_run(run_id).is_none()) {
+                dependencies.run_routes.forget_turnless_run(run_id);
+            }
             let _unheard = reply.send(begin_interrupt(record, run_id));
         }
         CodexRunControlCall::SettleInterrupt {
@@ -249,6 +262,10 @@ fn place_continue(record: &mut CodexSessionRecord, params: ResumeRunParams) -> C
             .continues_awaiting_pause
             .insert(params.run_id, CodexWaitingContinue { params, started });
         return CodexContinuePlace::AwaitsPause { resolved };
+    }
+    // The held lead's continue starts its own turn, so no turn Codex starts takes its routes.
+    if record.held_lead_run_id == Some(params.run_id) {
+        record.held_lead_run_id = None;
     }
     CodexContinuePlace::StartTurn(params)
 }

@@ -6,7 +6,9 @@
 //! spawned helper's ahead of its spawn item, is held until it is, within a frame count, a byte
 //! bound and a timeout. On a service terminals join, a status change, close or item end of a
 //! conversation no session holds also reaches the terminal-session code, which watches the
-//! conversations people typed in a terminal with no seat on them.
+//! conversations people typed in a terminal with no seat on them. A throwaway conversation of the
+//! driver's own, a title's, a settings read's, a probe's or a resting session's copy, goes nowhere.
+//! A config warning read during a session's own start is kept for that session's attach.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -331,6 +333,9 @@ impl CodexService {
         let Some(thread_id) = thread_id else {
             return;
         };
+        if self.lock_threads().take_own_frame(method, &thread_id) {
+            return;
+        }
         // Held as any other after, since a helper's frame can come ahead of its spawn item; a
         // conversation the last terminal listing named is a terminal's, so its frame is taken.
         if TERMINAL_WATCHED_METHODS.contains(&method)
@@ -389,6 +394,11 @@ impl CodexService {
         params: &RawValue,
     ) -> (FrameAudience, bool) {
         if method == CONFIG_WARNING_METHOD {
+            // A start's own reading goes to the starting session alone, once it attaches, and is
+            // not the service's; starts are sent one at a time, as the frame names none.
+            if self.lock_threads().record_start_warning(params) {
+                return (FrameAudience::Nobody, false);
+            }
             // Every attached session, a conversation registered on it or not, but only those not
             // told it already, so a reconnect repeats nothing.
             let attached: Vec<SessionId> = routing.sessions.keys().copied().collect();

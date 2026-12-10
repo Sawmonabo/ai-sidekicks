@@ -113,12 +113,6 @@ pub(super) fn register_provider_account_registration(
             async move {
                 let method = ProviderAccountDelete::DESCRIPTOR.method;
                 let device = context.calling_device(method)?;
-                // While the account still resolves, so the sessions it leaves find their
-                // conversations in its home once they move.
-                sources
-                    .account_switch
-                    .keep_homes_before_removal(&request.account_id)
-                    .await;
                 let removal = sources
                     .accounts
                     .remove_account(
@@ -131,16 +125,19 @@ pub(super) fn register_provider_account_registration(
                     .await;
                 let marked = match removal {
                     Ok(marked) => marked,
-                    // The removal's first write, which moved any mark, stands.
+                    // The removal's first write, which moved any mark and took the account off
+                    // every list, stands.
                     Err(ProviderAccountRemovalError::Unfinished { marked, cause }) => {
-                        follow_marked_removal(&sources, method, &device, &request, marked).await;
+                        sources.observer.forget(&request.account_id);
+                        sources.publish_removal(method, &device, &request.account_id);
+                        follow_marked_removal(&sources, method, &device, marked).await;
                         return Err((*cause).into());
                     }
                     Err(error) => return Err(error.into()),
                 };
                 sources.observer.forget(&request.account_id);
                 sources.publish_removal(method, &device, &request.account_id);
-                follow_marked_removal(&sources, method, &device, &request, marked).await;
+                follow_marked_removal(&sources, method, &device, marked).await;
                 Ok(ProviderAccountDeleteResponse {
                     account_id: request.account_id,
                     removed: True::default(),
@@ -152,22 +149,21 @@ pub(super) fn register_provider_account_registration(
 }
 
 // Has the switch follow the current account of `marked`'s provider for `device` on a task of its
-// own, which the removal's answer never waits for, recording the removed account's home once more
-// first, then publishes the account the removal made current, where it made one, so every window
-// draws the mark where it moved; a failed read is logged, since the removal is answered as it went.
+// own, which the removal's answer never waits for, then publishes the account the removal made
+// current, where it made one, so every window draws the mark where it moved; a failed read is
+// logged, since the removal is answered as it went.
 async fn follow_marked_removal(
     sources: &ProviderAccountMethodSources,
     method: &'static str,
     device: &DeviceId,
-    request: &ProviderAccountDeleteRequest,
     marked: MarkedRemoval,
 ) {
     // The moves land whole on their own task.
-    drop(sources.account_switch.follow_removal(
-        request.account_id.clone(),
-        &marked,
-        device.clone(),
-    ));
+    drop(
+        sources
+            .account_switch
+            .follow_current_account(marked.provider, device.clone()),
+    );
     let Some(new_current) = marked.new_current else {
         return;
     };

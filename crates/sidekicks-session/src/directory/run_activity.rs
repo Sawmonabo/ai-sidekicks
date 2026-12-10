@@ -68,6 +68,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::AgentChildrenStopped
         | SessionEventType::AgentTurnFailed
         | SessionEventType::AgentRunWorkerShuttingDown
+        | SessionEventType::AgentRunContextWindowExceeded
         | SessionEventType::AgentRunStepLimitReached
         | SessionEventType::AgentRunTokenLimitReached
         | SessionEventType::AgentRunRecoveryStepsAdded
@@ -102,6 +103,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::AgentInterventionExpired
         | SessionEventType::AgentInterventionFailed
         | SessionEventType::UserMessageSent
+        | SessionEventType::UserMessageMoved
         | SessionEventType::QuestionAsked
         | SessionEventType::QuestionOpened
         | SessionEventType::QuestionCanceled

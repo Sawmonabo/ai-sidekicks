@@ -8,6 +8,7 @@ use std::io;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_std::file::BlockingStepError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::writer::WriteError;
 use tokio::task::JoinError;
@@ -90,6 +91,18 @@ impl From<ProviderAccountRegistryError> for HandlerError {
             | ProviderAccountRegistryError::Query(_)
             | ProviderAccountRegistryError::Write(_)
             | ProviderAccountRegistryError::TaskEnded(_)) => Self::Internal(Box::new(error)),
+        }
+    }
+}
+
+impl From<BlockingStepError> for ProviderAccountRegistryError {
+    /// A failed step in an account's home as [`ProviderAccountRegistryError::CredentialHome`], and
+    /// a step whose task ended before it answered as [`ProviderAccountRegistryError::TaskEnded`],
+    /// the daemon's own failure.
+    fn from(failure: BlockingStepError) -> Self {
+        match failure {
+            BlockingStepError::Step(error) => Self::CredentialHome(error),
+            BlockingStepError::Ended(ended) => Self::TaskEnded(ended),
         }
     }
 }

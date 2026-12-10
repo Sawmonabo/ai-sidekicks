@@ -50,8 +50,8 @@ pub(crate) struct ProviderAccountMethodSources {
     pub(crate) providers: Arc<ProviderRegistry>,
     /// The broker of each provider's own sign-in.
     pub(crate) sign_in: Arc<ProviderSignInBroker>,
-    /// The accounts with a sign-in, a switch onto them or a home's reset in flight, whose home a
-    /// reset leaves alone.
+    /// The accounts with a sign-in, a switch onto them, a session's start on them or a home's reset
+    /// in flight, whose home a reset leaves alone.
     pub(crate) accounts_in_flight: Arc<AccountsInFlight>,
     /// The custody of each pasted token.
     pub(crate) token_custody: Arc<ProviderTokenCustody>,
