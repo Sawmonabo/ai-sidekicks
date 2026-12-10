@@ -67,7 +67,8 @@ export class SessionStoreRegistry {
 
   /**
    * Marks an open session shown on one screen until the returned call; a session no mark holds
-   * keeps a bounded share of its log. Throws a `RefusalError` for a session that is not open.
+   * keeps a bounded share of its log and drops its failed sends' lines. Throws a `RefusalError`
+   * for a session that is not open.
    */
   public markOnScreen(sessionId: string): Unsubscribe {
     const entry = this.#entriesBySessionId.get(sessionId);

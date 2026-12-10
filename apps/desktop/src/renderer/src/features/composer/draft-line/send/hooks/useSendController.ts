@@ -189,14 +189,14 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           rejection,
           CALL_REJECTED_FALLBACK,
         );
-        const label = sendFailedLabel(refusal, readProviderName());
+        const failure = {
+          key,
+          label: sendFailedLabel(refusal, readProviderName()),
+          failedAt: instantOf(clock),
+          afterEventId: selectTranscript(sessionStore.snapshot()).at(-1)?.id,
+        };
         if (undoEdit === undefined) {
-          sentMessages.fail({
-            key,
-            label,
-            failedAt: instantOf(clock),
-            afterEventId: selectTranscript(sessionStore.snapshot()).at(-1)?.id,
-          });
+          sentMessages.fail(failure);
         } else {
           // A refused edit leaves the waiting message as it was, in its own words.
           undoEdit();
@@ -211,10 +211,8 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         }
         const saveRefusal = await handedBack;
         if (saveRefusal !== undefined && undoEdit === undefined) {
-          sentMessages.relabel(
-            key,
-            `${label} · ${refusalCause(saveRefusal.code, saveRefusal.reason, saveRefusal.detail)}`,
-          );
+          const saveCause = refusalCause(saveRefusal.code, saveRefusal.reason, saveRefusal.detail);
+          sentMessages.relabel({ ...failure, label: `${failure.label} · ${saveCause}` });
         }
       }
     },

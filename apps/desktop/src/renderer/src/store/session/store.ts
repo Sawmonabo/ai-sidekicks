@@ -130,7 +130,7 @@ export class SessionStore {
   public readonly rememberedRowHeights: RememberedRowHeights = new RememberedRowHeights();
   /** Whether entering this session has put the caret in its message box yet. */
   public readonly entryCaret: EntryCaret = new EntryCaret();
-  /** What this window sent into the session, and the sends that failed, while the store lives. */
+  /** What this window sent into the session, and the sends that failed while its view is open. */
   public readonly sentMessages: SentMessages = new SentMessages();
   /** What the transcript asks of the session's composer. */
   public readonly composerRequests: ComposerRequests = new ComposerRequests();

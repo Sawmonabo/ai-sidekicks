@@ -1,10 +1,13 @@
 // The messages this window sent into one session, from the press until the transcript lets them
 // go, and the sends that failed. A message is in the transcript from the press, under the key its
 // send carries, and keeps that key once the service has it, so its row never mounts twice; a
-// failed send's row leaves and one line saying why stands where it stood, for the store's life. A
-// send the service has reported, by its queue item or its logged message, waits only while the
-// service says it waits, and is let go once no row reads its key. Held with the session store, so
-// a transcript mounted again draws them as they were, and none is written anywhere.
+// failed send's row leaves and one line saying why stands where it stood while the session's view
+// is open. The view's close takes every such line away, and a send that fails after its view
+// closed, until a view opens again, leaves none, so a reopen shows no line; a refused save of its
+// words is said all the same. A send the service has reported, by its queue item
+// or its logged message, waits only while the service says it waits, and is let go once no row
+// reads its key. Held with the session store, so a transcript mounted again draws the sends as
+// they were, and none is written anywhere.
 
 import { Emitter } from "#renderer/lib/emitter.js";
 
@@ -50,6 +53,7 @@ export type SentMessageEntry = SentMessage | FailedSend;
 export class SentMessages {
   readonly #changes = new Emitter<void>("sent messages");
   #entries: readonly SentMessageEntry[] = [];
+  #hasViewClosed = false;
 
   /** The entries as they stand, one array between changes. */
   public snapshot = (): readonly SentMessageEntry[] => this.#entries;
@@ -108,8 +112,15 @@ export class SentMessages {
     this.#publish(this.#entries.filter((entry) => entry.kind === "failed" || !keys.has(entry.key)));
   }
 
-  /** The send pressed under its key failed: its row leaves and the line stands in its place. */
+  /**
+   * The send pressed under its key failed: its row leaves and the line stands in its place, or,
+   * while the session's view is closed, its row leaves with no line.
+   */
   public fail(failed: Omit<FailedSend, "kind">): void {
+    if (this.#hasViewClosed) {
+      this.#publish(this.#entries.filter((entry) => entry.key !== failed.key));
+      return;
+    }
     this.#publish(
       this.#entries.map((entry) =>
         entry.kind === "sent" && entry.key === failed.key ? { kind: "failed", ...failed } : entry,
@@ -117,13 +128,32 @@ export class SentMessages {
     );
   }
 
-  /** The failed send's line under `key` reads `label` from now on. */
-  public relabel(key: string, label: string): void {
+  /**
+   * The failed send's line under its key reads `failed.label` from now on, standing again where
+   * its view closed over it, since a refused save of its words is said whatever the view did.
+   */
+  public relabel(failed: Omit<FailedSend, "kind">): void {
+    const relabeled: FailedSend = { kind: "failed", ...failed };
     this.#publish(
-      this.#entries.map((entry) =>
-        entry.kind === "failed" && entry.key === key ? { ...entry, label } : entry,
-      ),
+      this.#entries.some((entry) => entry.kind === "failed" && entry.key === failed.key)
+        ? this.#entries.map((entry) =>
+            entry.kind === "failed" && entry.key === failed.key ? relabeled : entry,
+          )
+        : [...this.#entries, relabeled],
     );
+  }
+
+  /** A view of the session opened: a send that fails from now on leaves its line. */
+  public openView(): void {
+    this.#hasViewClosed = false;
+  }
+
+  /** The session's last view closed: every failed send's line goes, so a reopen shows none. */
+  public closeView(): void {
+    this.#hasViewClosed = true;
+    if (this.#entries.some((entry) => entry.kind === "failed")) {
+      this.#publish(this.#entries.filter((entry) => entry.kind === "sent"));
+    }
   }
 
   #publish(entries: readonly SentMessageEntry[]): void {

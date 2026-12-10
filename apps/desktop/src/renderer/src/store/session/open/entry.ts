@@ -27,7 +27,8 @@
 // entities alone and memory stays flat however long the session runs. A transcript shown again
 // reads what was let go forward from the kept edge. The entry applies the bound after every write
 // it makes and when the last screen showing the session lets it go, so it also holds for a session
-// opened and never shown.
+// opened and never shown. The last screen's going also closes the session's view, which takes the
+// failed sends' lines with it.
 //
 // The subscriber reports when the stream cannot be followed: a frame marking it far behind, or a
 // position the stream refused. The window is then marked degraded and its one repair read asked
@@ -295,9 +296,12 @@ export class OpenSessionEntry {
 
   /**
    * Marks the session shown on one screen until the returned call, which ends exactly this mark;
-   * once no mark stands, the window keeps the off-screen bound.
+   * once no mark stands, the session's view is closed and the window keeps the off-screen bound.
    */
   public markOnScreen(): Unsubscribe {
+    if (this.#onScreenCount === 0) {
+      this.store.sentMessages.openView();
+    }
     this.#onScreenCount += 1;
     let isEnded = false;
     return () => {
@@ -306,6 +310,9 @@ export class OpenSessionEntry {
       }
       isEnded = true;
       this.#onScreenCount -= 1;
+      if (this.#onScreenCount === 0) {
+        this.store.sentMessages.closeView();
+      }
       this.#boundOffScreenWindow();
     };
   }
