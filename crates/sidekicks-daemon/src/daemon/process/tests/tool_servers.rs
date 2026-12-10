@@ -92,7 +92,7 @@ async fn a_started_daemon_lists_the_tools_it_answers_on_both_routes() {
     if !CAN_BIND_A_SOCKET_LISTENER {
         return;
     }
-    let home = TestHome::new();
+    let home = TestHome::new().with_provider_registrations(PROVIDER_REGISTRATIONS);
     let process = home
         .start(CancellationToken::new())
         .await
