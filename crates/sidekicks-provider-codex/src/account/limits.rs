@@ -206,7 +206,10 @@ async fn judge_renewal(
 const CODEX_SIGN_IN_REFUSED_STATUS: &str = "failed: 401 Unauthorized;";
 
 // Codex's refusal of a limits read for a sign-in it reads no limits for, an API key among them,
-// where its provider names no usage address.
+// where its provider names no usage address, as `get_account_rate_limits_response` in
+// `codex-rs/app-server/src/request_processors/account_processor.rs` words it at `rust-v0.175.0`.
+// Matched on its words: its code is the invalid-request code its other refusals share, and it
+// carries no reason. Reworded, it falls to the other refusals' path.
 const CODEX_NO_LIMITS_SIGN_IN_REFUSAL: &str = "chatgpt authentication required to read rate limits";
 
 // Reads the account's limits on `service`, started, through `rate_limits` and the account that
