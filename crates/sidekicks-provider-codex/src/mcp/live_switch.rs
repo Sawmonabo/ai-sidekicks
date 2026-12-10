@@ -141,7 +141,7 @@ pub(crate) fn report_codex_servers_switched_off(record: &CodexSessionRecord) {
                 server_name: server_name.clone(),
                 reading: McpServerReading::SwitchedOff,
                 failure_text: None,
-                tool_names: None,
+                tools: None,
             });
         }
     }

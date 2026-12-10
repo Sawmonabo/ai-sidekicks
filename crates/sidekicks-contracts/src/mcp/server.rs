@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::provider::driver::length_limits::{
-    PROVIDER_MCP_SERVER_NAME_MAX_LEN, PROVIDER_TOOL_NAME_MAX_LEN,
+    PROVIDER_MCP_SERVER_NAME_MAX_LEN, PROVIDER_TOOL_DESCRIPTION_MAX_LEN, PROVIDER_TOOL_NAME_MAX_LEN,
 };
 use crate::provider::id::ProviderId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -94,6 +94,9 @@ pub type McpServerName = FreeFormText<PROVIDER_MCP_SERVER_NAME_MAX_LEN>;
 
 /// A tool's name as an override and a reading carry it.
 pub type McpToolName = FreeFormText<PROVIDER_TOOL_NAME_MAX_LEN>;
+
+/// A tool's description as its server lists it and a reading carries it.
+pub type McpToolDescription = FreeFormText<PROVIDER_TOOL_DESCRIPTION_MAX_LEN>;
 
 pattern_text! {
     /// The id of a server binding, the same on its `mcp.server.list` entry and on every status

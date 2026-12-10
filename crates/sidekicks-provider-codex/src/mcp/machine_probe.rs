@@ -477,7 +477,7 @@ async fn read_server(
             binding: server.binding.clone(),
             reading: McpServerReading::SwitchedOff,
             failure_text: None,
-            tool_names: Vec::new(),
+            tools: Vec::new(),
         });
     }
     let name = server.binding.server_name();
@@ -485,9 +485,9 @@ async fn read_server(
         .await?
         .into_iter()
         .find(|emission| emission.server_name == *name);
-    let tool_names = listed
+    let tools = listed
         .as_ref()
-        .and_then(|emission| emission.tool_names.clone())
+        .and_then(|emission| emission.tools.clone())
         .unwrap_or_default();
     let (reading, failure_text) = match (startup, listed) {
         (Some(emission), _listed) => (emission.reading, emission.failure_text),
@@ -504,7 +504,7 @@ async fn read_server(
         binding: server.binding.clone(),
         reading,
         failure_text,
-        tool_names,
+        tools,
     })
 }
 

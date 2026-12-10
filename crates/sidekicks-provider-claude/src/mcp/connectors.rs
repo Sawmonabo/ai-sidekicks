@@ -283,7 +283,7 @@ fn read_row_reading(
         binding: binding.clone(),
         reading: emission.reading,
         failure_text: emission.failure_text.clone(),
-        tool_names: emission.tool_names.clone().unwrap_or_default(),
+        tools: emission.tools.clone().unwrap_or_default(),
     })
 }
 

@@ -14,7 +14,7 @@ use sidekicks_contracts::mcp::server::{
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 
-use crate::driver::mcp_server::status::McpServerReading;
+use crate::driver::mcp_server::status::{McpListedTool, McpServerReading};
 
 /// What the daemon asks a driver to read about its provider's MCP servers.
 #[derive(Clone, Debug, PartialEq)]
@@ -234,8 +234,8 @@ pub struct McpProbeReading {
     pub reading: McpServerReading,
     /// The provider's error text for the server, sanitized and cut to a bound.
     pub failure_text: Option<String>,
-    /// The names of the server's tools.
-    pub tool_names: Vec<McpToolName>,
+    /// The server's tools.
+    pub tools: Vec<McpListedTool>,
 }
 
 impl McpProbeScope {

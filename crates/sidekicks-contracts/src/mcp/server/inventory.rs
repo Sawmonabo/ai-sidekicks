@@ -9,7 +9,8 @@ use strum::{IntoStaticStr, VariantArray};
 use crate::error::ERROR_MESSAGE_MAX_LEN;
 use crate::mcp::server::config::McpServerConfigView;
 use crate::mcp::server::{
-    McpApprovalMode, McpServerBindingId, McpServerStatus, McpToolName, binding_addressed,
+    McpApprovalMode, McpServerBindingId, McpServerStatus, McpToolDescription, McpToolName,
+    binding_addressed,
 };
 use crate::place::PlacedPath;
 use crate::provider::driver::runtime_binding::RuntimeBindingId;
@@ -276,6 +277,16 @@ pub enum McpToolSetting<OverrideValue, ServerValue> {
 pub struct McpToolReading {
     /// The tool.
     pub tool_name: McpToolName,
+    /// The tool's description in its server's words, from the newest list of the server's tools,
+    /// cut to its cap; absent where the server gives none or only blank text, or where that list
+    /// does not name the tool.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpToolDescription")]
+    pub description: Option<McpToolDescription>,
     /// Whether it is on.
     pub enabled: McpToolSetting<bool, bool>,
     /// Its approval mode.

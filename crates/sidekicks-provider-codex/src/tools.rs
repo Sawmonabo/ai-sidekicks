@@ -10,11 +10,11 @@
 //! arms.
 
 use serde_json::Value;
-use sidekicks_contracts::mcp::server::{McpServerStatus, McpToolName};
+use sidekicks_contracts::mcp::server::McpServerStatus;
 use sidekicks_contracts::provider::driver::tools::{IdempotencyClass, ProviderToolMetadata};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
+    McpListedTool, McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
     bound_mcp_server_status_emission,
 };
 
@@ -108,7 +108,8 @@ pub(crate) fn codex_tool_metadata() -> Vec<ProviderToolMetadata> {
 /// one rejection, and each row that is not an object another. A `null` `runtimeStatus` reads
 /// `NeedsAuth` only for `authStatus` `notLoggedIn`, else `Unknown`. A row carries no error text
 /// for its status (its `toolsError` is about its tools); its `tools` map, where it sends one, gives
-/// the names of its tools, each that passes the wire bound.
+/// its tools, each whose name passes the wire bound, with its description where that passes its
+/// own.
 pub(crate) fn normalize_codex_mcp_server_status_list(
     raw_rows: &Value,
 ) -> McpServerStatusIngestResult {
@@ -142,8 +143,13 @@ pub(crate) fn normalize_codex_mcp_server_status_list(
             row.get("tools").and_then(Value::as_object).map(|tools| {
                 tools
                     .values()
-                    .filter_map(|tool| tool.get("name").and_then(Value::as_str))
-                    .filter_map(|tool_name| McpToolName::new(tool_name.to_owned()).ok())
+                    .filter_map(|tool| {
+                        let text_of = |member: &str| tool.get(member).and_then(Value::as_str);
+                        McpListedTool::bound(
+                            text_of("name")?.to_owned(),
+                            text_of("description").map(str::to_owned),
+                        )
+                    })
                     .collect()
             }),
         );
@@ -217,10 +223,53 @@ fn ingest_mcp_server_status(
     server_name: &Value,
     reading: McpServerReading,
     raw_failure_text: &Value,
-    tool_names: Option<Vec<McpToolName>>,
+    tools: Option<Vec<McpListedTool>>,
 ) {
-    match bound_mcp_server_status_emission(server_name, reading, raw_failure_text, tool_names) {
+    match bound_mcp_server_status_emission(server_name, reading, raw_failure_text, tools) {
         Ok(emission) => result.emissions.push(emission),
         Err(rejection) => result.rejections.push(rejection),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use sidekicks_contracts::mcp::server::McpToolDescription;
+
+    use super::normalize_codex_mcp_server_status_list;
+
+    // A status row's tools each read their own description, and a tool with none reads none.
+    // Killed by the description read dropped and by one tool's description given to another.
+    #[test]
+    fn a_status_rows_tools_each_read_their_own_description() {
+        let listed = normalize_codex_mcp_server_status_list(&json!([{
+            "name": "docs",
+            "runtimeStatus": "connected",
+            "tools": {
+                "search": {"name": "search", "description": "Searches the docs", "inputSchema": {}},
+                "delete": {"name": "delete", "inputSchema": {}}
+            }
+        }]));
+
+        let [emission] = listed.emissions.as_slice() else {
+            panic!("one reading: {listed:?}");
+        };
+        let mut tools: Vec<(&str, Option<&str>)> = emission
+            .tools
+            .iter()
+            .flatten()
+            .map(|tool| {
+                (
+                    tool.name.as_str(),
+                    tool.description.as_ref().map(McpToolDescription::as_str),
+                )
+            })
+            .collect();
+        // The map's order is no order of Codex's.
+        tools.sort_unstable();
+        assert_eq!(
+            tools,
+            [("delete", None), ("search", Some("Searches the docs"))]
+        );
     }
 }

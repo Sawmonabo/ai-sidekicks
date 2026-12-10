@@ -6,11 +6,15 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
-use sidekicks_contracts::mcp::server::{McpServerName, McpServerStatus, McpToolName};
+use sidekicks_contracts::mcp::server::{
+    McpServerName, McpServerStatus, McpToolDescription, McpToolName,
+};
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_DESCRIPTION_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, is_ecmascript_whitespace};
 use sidekicks_ipc::redaction::sanitize_failure_reason;
+use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::driver::mcp_server::project_servers::ReportedToolServer;
 
@@ -28,9 +32,19 @@ pub enum McpServerReading {
     SwitchedOff,
 }
 
+/// One tool as a server lists it: its name, and its description in the server's words where the
+/// server gives one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpListedTool {
+    /// The tool's name.
+    pub name: McpToolName,
+    /// The server's description of the tool, as sent; `None` where it gives none.
+    pub description: Option<McpToolDescription>,
+}
+
 /// What a driver reports for one MCP server: its name, bounded where the driver read it from
-/// provider output, its reading, the provider's own error text and the server's tool names where
-/// the report lists them. It carries no leg identity:
+/// provider output, its reading, the provider's own error text and the server's tools where the
+/// report lists them. It carries no leg identity:
 /// the producer it goes to is bound to the leg at spawn, so a driver cannot report for another leg.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServerStatusEmission {
@@ -41,9 +55,9 @@ pub struct McpServerStatusEmission {
     /// The provider's error text for the server, untrusted, sanitized before it was cut to a
     /// bound: its credentials, URL queries and paths outside a web address replaced.
     pub failure_text: Option<String>,
-    /// The names of the server's tools; `None` where the report carries no list, which is no
-    /// claim that the server has none.
-    pub tool_names: Option<Vec<McpToolName>>,
+    /// The server's tools; `None` where the report carries no list, which is no claim that the
+    /// server has none.
+    pub tools: Option<Vec<McpListedTool>>,
 }
 
 /// One server's reading as the daemon reads it, stamped with the leg the producer was bound to.
@@ -61,8 +75,8 @@ pub struct McpServerStatusUpdate {
     pub reading: McpServerReading,
     /// The provider's error text for the server, untrusted, sanitized and cut to a bound.
     pub failure_text: Option<String>,
-    /// The names of the server's tools; `None` where the report carries no list.
-    pub tool_names: Option<Vec<McpToolName>>,
+    /// The server's tools; `None` where the report carries no list.
+    pub tools: Option<Vec<McpListedTool>>,
 }
 
 /// The status sink the daemon hands a driver, bound to the leg at spawn. Neither method returns
@@ -102,6 +116,23 @@ pub struct McpServerStatusIngestResult {
     pub rejections: Vec<McpServerStatusIngestRejection>,
 }
 
+impl McpListedTool {
+    /// Bounds one tool a provider's report lists: `None` where its name is blank, holds a NUL or
+    /// passes its cap. Its description is the server's text cut to its cap at a whole character,
+    /// with any NUL, which wire text cannot hold, left out; a blank one reads none.
+    pub fn bound(name: String, description: Option<String>) -> Option<Self> {
+        Some(Self {
+            name: McpToolName::new(name).ok()?,
+            description: description.and_then(|text| {
+                let text = text.replace('\0', "");
+                let cut = cut_to_code_points(&text, PROVIDER_TOOL_DESCRIPTION_MAX_LEN);
+                // Past the NUL and the cut, only a blank text is refused.
+                McpToolDescription::new(cut.to_owned()).ok()
+            }),
+        })
+    }
+}
+
 impl McpServerStatusEmission {
     /// The server's name, which the daemon attributes to the binding a session serves it from.
     pub fn server_name(&self) -> &McpServerName {
@@ -115,13 +146,13 @@ impl McpServerStatusEmission {
         server_name: McpServerName,
         reading: McpServerReading,
         failure_text: Option<String>,
-        tool_names: Option<Vec<McpToolName>>,
+        tools: Option<Vec<McpListedTool>>,
     ) -> Self {
         Self {
             server_name,
             reading,
             failure_text,
-            tool_names,
+            tools,
         }
     }
 }
@@ -140,13 +171,13 @@ impl McpServerStatusUpdate {
             server_name: emission.server_name,
             reading: emission.reading,
             failure_text: emission.failure_text,
-            tool_names: emission.tool_names,
+            tools: emission.tools,
         }
     }
 }
 
-/// Bounds one reported server: its name, its reading and its raw error text, carrying the tool
-/// names the report lists, `None` where it lists none. The name is untrusted provider output: one
+/// Bounds one reported server: its name, its reading and its raw error text, carrying the tools
+/// the report lists, `None` where it lists none. The name is untrusted provider output: one
 /// that is not text, is blank, holds a NUL or passes its length bound comes back as a rejection
 /// instead of reaching the leg's producer. The error text has its credentials scrubbed, its URL
 /// queries stripped and its paths outside a web address redacted whole, so a cut cannot split one
@@ -156,7 +187,7 @@ pub fn bound_mcp_server_status_emission(
     server_name: &Value,
     reading: McpServerReading,
     raw_failure_text: &Value,
-    tool_names: Option<Vec<McpToolName>>,
+    tools: Option<Vec<McpListedTool>>,
 ) -> Result<McpServerStatusEmission, McpServerStatusIngestRejection> {
     let Some(server_name) = server_name.as_str() else {
         return Err(McpServerStatusIngestRejection {
@@ -174,7 +205,7 @@ pub fn bound_mcp_server_status_emission(
             server_name,
             reading,
             failure_text,
-            tool_names,
+            tools,
         })
         .map_err(|text_failure| McpServerStatusIngestRejection {
             reason: format!(

@@ -103,8 +103,9 @@ pub(crate) fn normalize_claude_mcp_server_init_census(
 }
 
 /// Reads an `mcp_status` answer's rows as one reading per server, each with its sanitized error
-/// text and the names of its tools where the row lists them; `None` for an answer that carries no
-/// list. A row whose name fails the wire bound is one rejection; the rest are emitted.
+/// text and its tools, with their descriptions, where the row lists them; `None` for an answer
+/// that carries no list. A row whose name fails the wire bound is one rejection; the rest are
+/// emitted.
 pub(crate) fn normalize_claude_mcp_status_reply(
     reply: &ClaudeMcpStatusReply,
 ) -> Option<McpServerStatusIngestResult> {
@@ -116,7 +117,7 @@ pub(crate) fn normalize_claude_mcp_status_reply(
             &text_of(&row.name),
             claude_mcp_server_reading(row.status),
             &text_of(&row.error),
-            row.tools.is_some().then(|| row.tool_names()),
+            row.tools.is_some().then(|| row.listed_tools()),
         ) {
             Ok(emission) => result.emissions.push(emission),
             Err(rejection) => result.rejections.push(rejection),

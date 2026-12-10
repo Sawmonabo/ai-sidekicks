@@ -292,6 +292,7 @@ type McpToolSettingSource = McpToolSetting<unknown>["source"];
 type McpAssignableIdempotencyClass = "idempotent" | "compensable"; // the classes a person assigns; manualReconcileOnly is the floor a clear returns to, never set
 interface McpToolReading {
   toolName: string;
+  description?: string; // the server's own text from its newest tool list (a live session's, else the machine probe's), cut to PROVIDER_TOOL_DESCRIPTION_MAX_LEN code points; absent where the server gives none or only blank text, or where that list does not name the tool
   enabled: McpToolSetting<boolean>; // with no override: the provider config (for Codex, the preserved native baseline)
   approvalMode: McpToolSetting<McpApprovalMode>; // with no override: the provider default, in the normalized vocabulary
   idempotencyClass: McpToolSetting<McpAssignableIdempotencyClass, "manualReconcileOnly">; // with no override: the manualReconcileOnly floor, the only class a server's own reading holds

@@ -1,5 +1,5 @@
 //! The `mcp_status` answer: each MCP server's name, status, error text, scope, source, transport,
-//! configuration and tool names as a Claude Code process reports them, the configuration read
+//! configuration and tools as a Claude Code process reports them, the configuration read
 //! down to its transport, its stripped address and its program, and the error text's credentials
 //! scrubbed.
 
@@ -8,10 +8,10 @@ use std::fmt;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_provider::driver::mcp_server::address::{ServerAddressReading, read_server_address};
+use sidekicks_provider::driver::mcp_server::status::McpListedTool;
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 
@@ -28,7 +28,7 @@ pub(crate) struct ClaudeMcpStatusReply {
 }
 
 /// One MCP server's row in an `mcp_status` answer: its name, status, error text, scope, source,
-/// transport, stripped configuration and tool names; every other member is left unread.
+/// transport, stripped configuration and tools; every other member is left unread.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeMcpServerStatusRow {
     /// The server's name as configured.
@@ -55,18 +55,21 @@ pub(crate) struct ClaudeMcpServerStatusRow {
     /// The server's configuration, its address stripped and folded as it is read.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) config: Option<ClaudeMcpServerStatusConfig>,
-    /// The server's tools, each by name; sent while it is connected.
+    /// The server's tools, each by name with its description; sent while it is connected.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) tools: Option<LenientList<ClaudeMcpServerTool>>,
 }
 
-/// One tool of an `mcp_status` row, by name; its description, annotations and metadata are left
-/// unread.
+/// One tool of an `mcp_status` row: its name and its server's description; its annotations and
+/// metadata are left unread.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeMcpServerTool {
     /// The tool's name.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) name: Option<String>,
+    /// The server's description of the tool, as sent.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) description: Option<String>,
 }
 
 /// A row's `config` as read: its transport word, a connector's id, a remote server's address
@@ -144,12 +147,13 @@ impl ClaudeMcpServerStatusRow {
         self.source.as_deref().or(self.scope.as_deref())
     }
 
-    /// The names of the row's tools that pass the wire bound; empty where it sends none.
-    pub(crate) fn tool_names(&self) -> Vec<McpToolName> {
+    /// The row's tools whose names pass the wire bound, each with its description where it passes
+    /// its own; empty where the row sends none.
+    pub(crate) fn listed_tools(&self) -> Vec<McpListedTool> {
         self.tools
             .iter()
             .flat_map(|tools| &tools.0)
-            .filter_map(|tool| McpToolName::new(tool.name.clone()?).ok())
+            .filter_map(|tool| McpListedTool::bound(tool.name.clone()?, tool.description.clone()))
             .collect()
     }
 }

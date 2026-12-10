@@ -5,6 +5,7 @@
 //! page's read also asks each driver for its provider's own verdict on each plugin that declares a
 //! server, which that read alone draws over the tracker's reading and never records.
 
+use std::mem;
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -17,7 +18,7 @@ use sidekicks_contracts::mcp::server::inventory::{
 use sidekicks_contracts::mcp::server::requests::{
     McpProviderReadFailure, McpRootReadFailure, McpServerListRequest, McpServerListResponse,
 };
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus, McpToolName};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus, McpToolDescription};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -37,7 +38,7 @@ use sidekicks_provider::driver::mcp_server::read::{
     McpFailedRoot, McpPluginVerdict, McpProbeReading, McpProbeScope, McpServerDeclaration,
     McpServerToolDefaults, McpServersReadRequest,
 };
-use sidekicks_provider::driver::mcp_server::status::McpServerReading;
+use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpServerReading};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_workspace::project::records::{ProjectReadError, ProjectRecords};
@@ -512,7 +513,7 @@ impl McpInventoryService {
                 .map_or_default(|stored| stored.local_bindings.clone()),
         };
         let stamp = self.sources.attribution.stamp_read();
-        let reading =
+        let mut reading =
             driver
                 .read_mcp_servers(request)
                 .await
@@ -530,7 +531,9 @@ impl McpInventoryService {
             // Asked once the table holds this read, so each reply resolves against it.
             driver.reread_live_mcp_statuses().await;
         }
-        self.keep_probe_readings(&reading.probe_readings);
+        // Moved, not copied: the tracker keeps each probed server's tools and nothing below reads
+        // the probe's readings.
+        self.keep_probe_readings(mem::take(&mut reading.probe_readings));
         let rows: Vec<(McpBindingKey, McpBindingRow)> =
             resolve_binding_rows(&reading, stored.as_ref())
                 .into_iter()
@@ -544,15 +547,15 @@ impl McpInventoryService {
     }
 
     /// Records in the status tracker each probe reading that observed its server, with its error
-    /// text and tool names; a switched-off reading leaves the binding's newest reading as it was.
-    fn keep_probe_readings(&self, readings: &[McpProbeReading]) {
+    /// text and tools; a switched-off reading leaves the binding's newest reading as it was.
+    fn keep_probe_readings(&self, readings: Vec<McpProbeReading>) {
         for reading in readings {
             match reading.reading {
                 McpServerReading::Observed(status) => self.sources.tracker.record_probe(
                     &reading.binding,
                     status,
-                    reading.failure_text.clone(),
-                    reading.tool_names.clone(),
+                    reading.failure_text,
+                    reading.tools,
                 ),
                 McpServerReading::SwitchedOff => {}
             }
@@ -642,7 +645,7 @@ impl McpInventoryService {
                 .collect(),
         );
         let tools = tool_readings(
-            status_reading.tool_names,
+            &status_reading.tools,
             &declaration.tool_defaults,
             &stored.tool_overrides,
         );
@@ -771,40 +774,47 @@ fn unique_places(
     UniqueList::new(unique)
 }
 
-/// Each tool of a server with its settings in force: the tools its newest reading names, then each
-/// tool an override names that the reading does not, so a person's setting on a tool the server
-/// stopped offering still shows. A facet an override sets reads its value with the server's own
-/// beside it; every other facet reads the server's own.
+/// Each tool of a server with its settings in force: the tools its newest reading lists, each with
+/// the server's description where it gives one, then each tool an override names that the reading
+/// does not, with none, so a person's setting on a tool the server stopped offering still shows. A
+/// facet an override sets reads its value with the server's own beside it; every other facet
+/// reads the server's own.
 fn tool_readings(
-    mut tool_names: Vec<McpToolName>,
+    tools: &[McpListedTool],
     defaults: &McpServerToolDefaults,
     overrides: &[McpToolOverride],
 ) -> Vec<McpToolReading> {
-    for tool_override in overrides {
-        if !tool_names.contains(&tool_override.tool_name) {
-            tool_names.push(tool_override.tool_name.clone());
-        }
-    }
-    tool_names
-        .into_iter()
-        .map(|tool_name| {
+    let override_only = overrides
+        .iter()
+        .filter(|tool_override| {
+            !tools
+                .iter()
+                .any(|tool| tool.name == tool_override.tool_name)
+        })
+        .map(|tool_override| (&tool_override.tool_name, None::<&McpToolDescription>));
+    tools
+        .iter()
+        .map(|tool| (&tool.name, tool.description.as_ref()))
+        .chain(override_only)
+        .map(|(tool_name, description)| {
             let tool_override = overrides
                 .iter()
-                .find(|tool_override| tool_override.tool_name == tool_name);
+                .find(|tool_override| tool_override.tool_name == *tool_name);
             McpToolReading {
+                tool_name: tool_name.clone(),
+                description: description.cloned(),
                 enabled: setting(
                     tool_override.and_then(|tool_override| tool_override.enabled),
-                    defaults.is_tool_enabled(&tool_name),
+                    defaults.is_tool_enabled(tool_name),
                 ),
                 approval_mode: setting(
                     tool_override.and_then(|tool_override| tool_override.approval_mode),
-                    defaults.tool_approval_mode(&tool_name),
+                    defaults.tool_approval_mode(tool_name),
                 ),
                 idempotency_class: setting(
                     tool_override.and_then(|tool_override| tool_override.idempotency_class),
                     McpServerIdempotencyClass::Value,
                 ),
-                tool_name,
             }
         })
         .collect()

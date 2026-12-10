@@ -220,7 +220,7 @@ pub(crate) async fn read_claude_mcp_servers(
             binding: target.binding,
             reading: McpServerReading::Observed(McpServerStatus::Unknown),
             failure_text: account_failure.clone(),
-            tool_names: Vec::new(),
+            tools: Vec::new(),
         }));
     } else {
         for ((account, targets), environment) in

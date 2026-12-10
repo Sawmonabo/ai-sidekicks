@@ -6,12 +6,13 @@ use futures::future::{BoxFuture, ready};
 use rusqlite::params;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::inventory::{
-    McpAnsweredInventoryEntry, McpServerIdempotencyClass, McpServerInventoryEntry, McpToolReading,
-    McpToolSetting,
+    McpAnsweredInventoryEntry, McpServerIdempotencyClass, McpServerInventoryEntry, McpToolOverride,
+    McpToolReading, McpToolSetting,
 };
 use sidekicks_contracts::mcp::server::requests::McpServerListRequest;
 use sidekicks_contracts::mcp::server::{
-    McpApprovalMode, McpServerBindingRef, McpServerName, McpServerStatus, McpToolName,
+    McpApprovalMode, McpServerBindingRef, McpServerName, McpServerStatus, McpToolDescription,
+    McpToolName,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -20,7 +21,7 @@ use sidekicks_provider::driver::mcp_server::read::{
     McpProbeReading, McpProbeScope, McpServerDeclaration, McpServerPolicy, McpServerToolDefaults,
     McpServersReadRequest, ProviderMcpServersReading,
 };
-use sidekicks_provider::driver::mcp_server::status::McpServerReading;
+use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpServerReading};
 use sidekicks_provider::driver::test_registry::registry_of_first_providers;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -28,7 +29,7 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use tokio::sync::oneshot;
 
-use super::McpInventoryService;
+use super::{McpInventoryService, tool_readings};
 use crate::schema::schema_parts;
 use crate::status::machine_probe::McpMachineProbeGate;
 use crate::status::notices::McpNoticeBoard;
@@ -43,6 +44,9 @@ const WAIT_BOUND: Duration = Duration::from_secs(10);
 const REFRESH: McpServerListRequest = McpServerListRequest {
     refresh: Some(true),
 };
+
+/// The description the probe lists for the `search` tool; it lists none for `delete`.
+const SEARCH_DESCRIPTION: &str = "Searches the docs by keyword";
 
 /// What a test's driver answers a read with, given the registry's provider and the request.
 type DriverAnswer = Box<
@@ -66,8 +70,9 @@ struct TestInventory {
 }
 
 /// Two refreshes of one provider start one probe: the second waits for the first's and reads
-/// what it recorded, so both answer the probe's reading. Killed by the gate dropped, which sends
-/// a second probe and never leaves the second refresh waiting.
+/// what it recorded, so both answer the probe's reading, each tool with the description the probe
+/// listed for it or none. Killed by the gate dropped, which sends a second probe and never leaves
+/// the second refresh waiting, and by a description dropped or given to the other tool.
 #[tokio::test]
 async fn two_refreshes_of_one_provider_start_one_probe_and_both_answer_its_reading() {
     let (release, released) = oneshot::channel::<()>();
@@ -109,8 +114,38 @@ async fn two_refreshes_of_one_provider_start_one_probe_and_both_answer_its_readi
         let (status, tools) =
             docs_entry(entries.expect("the inventory lists on a refresh").servers);
         assert_eq!(status, McpServerStatus::Connected);
-        assert_eq!(tools, [server_tool("search"), server_tool("delete")]);
+        assert_eq!(
+            tools,
+            [
+                server_tool("search", Some(SEARCH_DESCRIPTION)),
+                server_tool("delete", None)
+            ]
+        );
     }
+}
+
+/// A tool only an override names still reads, with no description, beside a listed tool that has
+/// one. Killed by the override-only tool dropped and by a listed tool's description given to it.
+#[test]
+fn an_override_only_tool_reads_no_description() {
+    let overrides = [McpToolOverride {
+        tool_name: tool("archive"),
+        enabled: Some(false),
+        approval_mode: None,
+        idempotency_class: None,
+    }];
+
+    let readings = tool_readings(
+        &[listed("search", Some(SEARCH_DESCRIPTION))],
+        &McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
+        &overrides,
+    );
+
+    let archive = readings
+        .iter()
+        .find(|reading| reading.tool_name.as_str() == "archive")
+        .expect("the override-only tool reads");
+    assert_eq!(archive.description, None);
 }
 
 async fn open_inventory(answer: DriverAnswer) -> TestInventory {
@@ -191,6 +226,18 @@ fn tool(name: &str) -> McpToolName {
     McpToolName::new(name.to_owned()).expect("a tool name")
 }
 
+fn tool_description(text: &str) -> McpToolDescription {
+    McpToolDescription::new(text.to_owned()).expect("a tool description")
+}
+
+/// A tool as its server lists it, with `description` where it gives one.
+fn listed(name: &str, description: Option<&str>) -> McpListedTool {
+    McpListedTool {
+        name: tool(name),
+        description: description.map(tool_description),
+    }
+}
+
 fn docs_binding(provider: &ProviderId) -> McpServerBindingRef {
     McpServerBindingRef::User {
         provider: provider.clone(),
@@ -199,7 +246,7 @@ fn docs_binding(provider: &ProviderId) -> McpServerBindingRef {
 }
 
 /// The driver's reading: one `user` server, which the probe, where the request asks for one,
-/// reads connected with two tools.
+/// reads connected with two tools, the first described and the second not.
 fn reading_of(provider: &ProviderId, request: &McpServersReadRequest) -> ProviderMcpServersReading {
     let binding = docs_binding(provider);
     let probe_readings = if request.probe == McpProbeScope::EveryBinding {
@@ -207,7 +254,10 @@ fn reading_of(provider: &ProviderId, request: &McpServersReadRequest) -> Provide
             binding: binding.clone(),
             reading: McpServerReading::Observed(McpServerStatus::Connected),
             failure_text: None,
-            tool_names: vec![tool("search"), tool("delete")],
+            tools: vec![
+                listed("search", Some(SEARCH_DESCRIPTION)),
+                listed("delete", None),
+            ],
         }]
     } else {
         Vec::new()
@@ -260,10 +310,11 @@ fn answered_status_and_tools(
     (status, tools)
 }
 
-/// A tool the server offers, every facet the server's own.
-fn server_tool(tool_name: &str) -> McpToolReading {
+/// A tool the server offers with `description` where it gives one, every facet the server's own.
+fn server_tool(tool_name: &str, description: Option<&str>) -> McpToolReading {
     McpToolReading {
         tool_name: tool(tool_name),
+        description: description.map(tool_description),
         enabled: McpToolSetting::Server { value: true },
         approval_mode: McpToolSetting::Server {
             value: McpApprovalMode::Auto,

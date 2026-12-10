@@ -1,5 +1,5 @@
-//! Caps on what a provider sends, in code points. A value past its cap is refused, never cut, so
-//! unbounded provider output stays out of the daemon's tables.
+//! Caps on what a provider sends, in code points. A value past its cap is refused unless its cap
+//! says it is cut, so unbounded provider output stays out of the daemon's tables.
 
 use crate::typescript::{TypeScriptModule, ts_constants};
 
@@ -8,7 +8,7 @@ ts_constants! {
     /// that resolves against a declaration always fits.
     pub const PROVIDER_TOOL_NAME_MAX_LEN: usize = 128;
     /// The longest tool description; generous because a tool server's description can embed its
-    /// parameters' docs past 8 KiB.
+    /// parameters' docs past 8 KiB. A tool server's listed description past it is cut to it.
     pub const PROVIDER_TOOL_DESCRIPTION_MAX_LEN: usize = 16384;
     /// The longest `fallbackAction` on an intervention's or a fork move's result.
     pub const PROVIDER_FALLBACK_ACTION_MAX_LEN: usize = 128;
@@ -35,8 +35,8 @@ ts_constants! {
 /// The TypeScript module of the caps on provider output.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "provider/driver/length-limits",
-    doc: "Caps on what a provider sends, in code points. A value past its cap is refused, never \
-          cut, so unbounded provider output stays out of the daemon's tables.",
+    doc: "Caps on what a provider sends, in code points. A value past its cap is refused unless \
+          its cap says it is cut, so unbounded provider output stays out of the daemon's tables.",
     definitions: &[],
     constants: TS_CONSTANTS,
     method_tables: &[],

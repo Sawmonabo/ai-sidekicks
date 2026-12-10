@@ -21,9 +21,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::mcp::server::{
-    McpServerBindingRef, McpServerName, McpServerStatus, McpToolName,
-};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -31,7 +29,7 @@ use sidekicks_provider::driver::mcp_server::read::{
     McpProbeReading, McpProbeStart, McpProbeTarget,
 };
 use sidekicks_provider::driver::mcp_server::status::{
-    McpServerReading, bound_mcp_server_status_emission,
+    McpListedTool, McpServerReading, bound_mcp_server_status_emission,
 };
 use tokio::time::Instant;
 
@@ -131,12 +129,12 @@ struct ProbeBatch<'targets> {
 }
 
 // What the probe read for one server: its reading, its scrubbed and bounded error text, its
-// tools' names, and whether it was read before the status answers (the set's errors or its
-// plugin's refusal), which no later status changes.
+// tools, and whether it was read before the status answers (the set's errors or its plugin's
+// refusal), which no later status changes.
 struct ProbeStatus {
     reading: McpServerReading,
     failure_text: Option<String>,
-    tool_names: Vec<McpToolName>,
+    tools: Vec<McpListedTool>,
     is_final: bool,
 }
 
@@ -183,7 +181,7 @@ pub(crate) fn plan_claude_probe(
             binding: binding.clone(),
             reading,
             failure_text: None,
-            tool_names: Vec::new(),
+            tools: Vec::new(),
         }))
     };
     match binding {
@@ -296,7 +294,7 @@ pub(crate) async fn probe_claude_mcp_servers(
                                     binding: target.binding.clone(),
                                     reading: McpServerReading::Observed(McpServerStatus::Failed),
                                     failure_text: Some(MANAGED_MCP_FILE_TEXT.to_owned()),
-                                    tool_names: Vec::new(),
+                                    tools: Vec::new(),
                                 });
                                 continue;
                             }
@@ -324,7 +322,7 @@ pub(crate) async fn probe_claude_mcp_servers(
                         binding: target.binding.clone(),
                         reading: McpServerReading::Observed(McpServerStatus::Unknown),
                         failure_text: None,
-                        tool_names: Vec::new(),
+                        tools: Vec::new(),
                     });
                     continue;
                 }
@@ -415,14 +413,14 @@ fn read_target(target: &McpProbeTarget, status: Option<ProbeStatus>) -> McpProbe
     let status = status.unwrap_or(ProbeStatus {
         reading: McpServerReading::Observed(McpServerStatus::Starting),
         failure_text: None,
-        tool_names: Vec::new(),
+        tools: Vec::new(),
         is_final: false,
     });
     McpProbeReading {
         binding: target.binding.clone(),
         reading: status.reading,
         failure_text: status.failure_text,
-        tool_names: status.tool_names,
+        tools: status.tools,
     }
 }
 
@@ -560,7 +558,7 @@ async fn read_probe_statuses(
                 ProbeStatus {
                     reading: McpServerReading::Observed(McpServerStatus::Failed),
                     failure_text,
-                    tool_names: Vec::new(),
+                    tools: Vec::new(),
                     is_final: true,
                 },
             );
@@ -602,7 +600,7 @@ fn failed_status(failure_text: String) -> ProbeStatus {
     ProbeStatus {
         reading: McpServerReading::Observed(McpServerStatus::Failed),
         failure_text: Some(failure_text),
-        tool_names: Vec::new(),
+        tools: Vec::new(),
         is_final: true,
     }
 }
@@ -635,7 +633,7 @@ fn record_status_reply(
             ProbeStatus {
                 reading: emission.reading,
                 failure_text: emission.failure_text,
-                tool_names: emission.tool_names.unwrap_or_default(),
+                tools: emission.tools.unwrap_or_default(),
                 is_final: false,
             },
         );

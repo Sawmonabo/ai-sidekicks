@@ -11,9 +11,7 @@ use sidekicks_contracts::mcp::governance::{
     McpServerStatusChangedNotice, McpServerStatusChangedType,
 };
 use sidekicks_contracts::mcp::server::inventory::McpServerLegStatus;
-use sidekicks_contracts::mcp::server::{
-    McpServerBindingRef, McpServerName, McpServerStatus, McpToolName,
-};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -21,7 +19,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
 use sidekicks_ipc::stream::latest_value::KeyedLatestValueOutlet;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpServerReading, McpServerStatusEmission, McpServerStatusUpdate,
+    McpListedTool, McpServerReading, McpServerStatusEmission, McpServerStatusUpdate,
 };
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::broadcast;
@@ -56,9 +54,9 @@ pub(crate) struct McpBindingStatusReading {
     pub(crate) legs: Vec<McpServerLegStatus>,
     /// When the newest leg in the aggregate, else the probe, observed it.
     pub(crate) observed_at: Option<WireInstant>,
-    /// The names of the server's tools in the newest list a live leg in the aggregate reported,
-    /// else the machine probe's; empty where none is held.
-    pub(crate) tool_names: Vec<McpToolName>,
+    /// The server's tools in the newest list a live leg in the aggregate reported, else the
+    /// machine probe's, shared with the register rather than copied; empty where none is held.
+    pub(crate) tools: Arc<[McpListedTool]>,
     /// The machine probe's newest failure reason, where its reading decides a `failed` status.
     pub(crate) probe_failure_reason: Option<String>,
 }
@@ -170,7 +168,7 @@ impl McpServerStatusTracker {
         }
     }
 
-    /// Stores the machine probe's newest reading of `binding` with its server's `tool_names`; its
+    /// Stores the machine probe's newest reading of `binding` with its server's `tools`; its
     /// status stands for the binding while no live leg holds one, a `machineProbe` notice goes
     /// out when the probe's own status changed, and the binding goes to the drain as a leg's
     /// reading does.
@@ -179,11 +177,11 @@ impl McpServerStatusTracker {
         binding: &McpServerBindingRef,
         status: McpServerStatus,
         failure_text: Option<String>,
-        tool_names: Vec<McpToolName>,
+        tools: Vec<McpListedTool>,
     ) {
         let observed_at = WireInstant::now();
         let mut legs = lock(&self.legs);
-        let outcome = legs.record_probe(binding, status, failure_text, tool_names, observed_at);
+        let outcome = legs.record_probe(binding, status, failure_text, tools, observed_at);
         self.apply(outcome);
     }
 

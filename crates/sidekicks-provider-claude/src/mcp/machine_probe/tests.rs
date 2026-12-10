@@ -3,7 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::mcp::server::{
+    McpServerBindingRef, McpServerName, McpServerStatus, McpToolDescription,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{McpProbeReading, McpProbeTarget};
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
@@ -145,7 +147,8 @@ async fn a_set_error_reads_failed_with_its_credentials_scrubbed() {
 // variable reaches a program's environment but reads empty, its default ignored, in a remote
 // server's address and headers. Killed by the entry sent unexpanded, by a default taken over a
 // set empty value, by an unset variable sent empty, and by the blanking dropped or applied to the
-// program too.
+// program too. The status answer's tools reach the reading, each with its own description or
+// none, killed by the description read dropped or given to the other tool.
 #[tokio::test]
 async fn a_sent_entry_carries_its_variables_filled_and_no_credential_reaches_a_remote_server() {
     let home = home_declaring(&json!({
@@ -170,7 +173,10 @@ async fn a_sent_entry_carries_its_variables_filled_and_no_credential_reaches_a_r
     channel.answer(
         "mcp_status",
         ScriptedAnswer::Reply(json!({"mcpServers": [
-            {"name": "tracker", "status": "connected"},
+            {"name": "tracker", "status": "connected", "tools": [
+                {"name": "search", "description": "Searches the tracker's issues"},
+                {"name": "file"}
+            ]},
             {"name": "builder", "status": "connected"}
         ]})),
     );
@@ -186,7 +192,7 @@ async fn a_sent_entry_carries_its_variables_filled_and_no_credential_reaches_a_r
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
     .to_vec();
 
-    probe(
+    let readings = probe(
         &starts,
         home.path(),
         environment,
@@ -215,5 +221,26 @@ async fn a_sent_entry_carries_its_variables_filled_and_no_credential_reaches_a_r
     assert_eq!(
         servers["builder"]["env"],
         json!({ "NPM_TOKEN": "npm-secret-token", "ANTHROPIC_API_KEY": "anthropic-secret-key" })
+    );
+    let tracker = readings
+        .iter()
+        .find(|reading| reading.binding.server_name().as_str() == "tracker")
+        .expect("the tracker's reading");
+    let tools: Vec<(&str, Option<&str>)> = tracker
+        .tools
+        .iter()
+        .map(|tool| {
+            (
+                tool.name.as_str(),
+                tool.description.as_ref().map(McpToolDescription::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            ("search", Some("Searches the tracker's issues")),
+            ("file", None)
+        ]
     );
 }
