@@ -88,6 +88,10 @@ export type QueueItemNotDeliveredReason =
        * Why it failed.
        */
       cause: QueueItemDeliveryFailureCause;
+      /**
+       * The provider's own words for the failure, unchanged, where it gave any.
+       */
+      providerFailureDetail?: string;
     }
   | {
       kind: "refusedByHook";

@@ -275,6 +275,7 @@ impl RunQueue {
                 );
                 Some(failed_delivery(
                     QueueItemDeliveryFailureCause::CompactionCallFailed,
+                    Some(&error as &(dyn Error + 'static)),
                 ))
             }
         };
@@ -361,7 +362,9 @@ impl RunQueue {
     // run's own start opens it, so one that ended is brought back; one this daemon holds open is
     // only read, and a session that never ran opens nothing, answered `noConversation`. Answers
     // the compaction's answer or failure, with the driver's signal of the session's next turn
-    // change, taken before the call so a change during it still wakes; fails as the open fails.
+    // change, taken before the call so a change during it still wakes, or at once where the
+    // process the queue held open is gone, forgotten so the next ask opens it; fails as the open
+    // or the forget fails.
     async fn compact_opened(
         &self,
         session_id: SessionId,
@@ -384,7 +387,20 @@ impl RunQueue {
         let answered = self.call_compaction(session_id, driver.as_ref()).await;
         let changed = match &answered {
             Err(QueueError::Driver(error)) if is_session_process_unavailable(error) => {
-                when_process_settles(driver, session_id, process_before)
+                let is_gone = matches!(
+                    driver.session_process_state(&session_id),
+                    SessionProcessState::Down
+                );
+                if is_gone && self.provider_sessions.is_opened(session_id) {
+                    // A process that went before the queue forgot it is forgotten here, so the
+                    // next ask opens it again rather than waiting on a change already raised.
+                    self.provider_sessions
+                        .forget_gone_process(session_id)
+                        .await?;
+                    futures::future::ready(()).boxed()
+                } else {
+                    when_process_settles(driver, session_id, process_before)
+                }
             }
             Ok(_) | Err(_) => turn_changed,
         };

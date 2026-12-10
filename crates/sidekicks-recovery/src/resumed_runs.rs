@@ -559,6 +559,7 @@ mod tests {
         RecordedQueueItemState::NotDelivered {
             reason: QueueItemNotDeliveredReason::Failed {
                 cause: QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+                provider_failure_detail: None,
             },
         },
         "interrupted",
@@ -707,6 +708,7 @@ mod tests {
             RecordedQueueItemState::NotDelivered {
                 reason: QueueItemNotDeliveredReason::Failed {
                     cause: QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+                    provider_failure_detail: None,
                 },
             }
         );

@@ -100,6 +100,7 @@ impl From<ClaudeEstablishmentError> for DriverError {
                     &DESCRIPTOR.provider_id(),
                     "A service the Claude Code process needs is not ready",
                     RefusalCode::ProviderUnavailable,
+                    None,
                     error,
                 ))
             }

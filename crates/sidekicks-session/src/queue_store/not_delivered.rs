@@ -1,7 +1,8 @@
 //! How a not-delivered item's reason is kept in its row: its kind in `not_delivered_reason`, a
-//! failed delivery's cause in `not_delivered_cause`, a hook's words in `not_delivered_words`, and a held compaction's own refusal or failure in `not_compacted` as
-//! its JSON; and the read that pairs them back, refusing a row whose columns do not pair, as the
-//! table's checks refuse to write one.
+//! failed delivery's cause in `not_delivered_cause`, a hook's words or a failed delivery's provider
+//! words in `not_delivered_words`, and a held compaction's own refusal or failure in
+//! `not_compacted` as its JSON; and the read that pairs them back, refusing a row whose columns do
+//! not pair, as the table's checks refuse to write one.
 
 use std::borrow::Cow;
 
@@ -29,9 +30,14 @@ pub(super) fn reason_bindings(
 ) -> [(Cow<'static, str>, SqlValue); 4] {
     let kind = reason.map(|reason| <&'static str>::from(QueueItemNotDeliveredKind::from(reason)));
     let (cause, words, compaction) = match reason {
-        Some(QueueItemNotDeliveredReason::Failed { cause }) => {
-            (Some(<&'static str>::from(*cause)), None, None)
-        }
+        Some(QueueItemNotDeliveredReason::Failed {
+            cause,
+            provider_failure_detail,
+        }) => (
+            Some(<&'static str>::from(*cause)),
+            provider_failure_detail.as_ref().map(FreeFormText::as_str),
+            None,
+        ),
         Some(QueueItemNotDeliveredReason::RefusedByHook { words }) => {
             (None, Some(words.as_str()), None)
         }
@@ -67,8 +73,11 @@ pub(super) fn read_reason(row: &Row<'_>) -> rusqlite::Result<Option<QueueItemNot
         (Some(QueueItemNotDeliveredKind::TimedOut), None, None, None) => {
             Some(QueueItemNotDeliveredReason::TimedOut {})
         }
-        (Some(QueueItemNotDeliveredKind::Failed), Some(cause), None, None) => {
-            Some(QueueItemNotDeliveredReason::Failed { cause })
+        (Some(QueueItemNotDeliveredKind::Failed), Some(cause), provider_failure_detail, None) => {
+            Some(QueueItemNotDeliveredReason::Failed {
+                cause,
+                provider_failure_detail,
+            })
         }
         (Some(QueueItemNotDeliveredKind::RefusedByHook), None, Some(words), None) => {
             Some(QueueItemNotDeliveredReason::RefusedByHook { words })

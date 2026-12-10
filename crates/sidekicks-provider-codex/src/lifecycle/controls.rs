@@ -297,9 +297,12 @@ impl CodexDriver {
                 // A transient service runs the build the program resolves to now.
                 Err(DriverError::Internal(error))
                     if service.kind() != CodexServiceKind::Transient
-                        && error
-                            .downcast_ref::<CodexError>()
-                            .is_some_and(CodexError::asks_for_restart) =>
+                        && std::iter::successors(
+                            Some(&*error as &(dyn std::error::Error + 'static)),
+                            |&current| current.source(),
+                        )
+                        .find_map(|current| current.downcast_ref::<CodexError>())
+                        .is_some_and(CodexError::asks_for_restart) =>
                 {
                     self.parts()?
                         .recovery

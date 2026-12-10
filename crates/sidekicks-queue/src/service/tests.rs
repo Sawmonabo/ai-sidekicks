@@ -4,6 +4,7 @@
 //! failed lead continue, the interrupts' queue and an interrupt's late return to the draft, a plan
 //! message's withdrawal, an undo and a compaction held behind a turn in the modules below.
 
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,10 +16,12 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
-    AgentQueueItemCreateRequest, MessageText, QueueItemId, QueuedSkillPick,
+    AgentQueueItemCreateRequest, MessageText, QueueItemDeliveryFailureCause, QueueItemId,
+    QueueItemNotDeliveredReason, QueuedSkillPick,
 };
 use sidekicks_contracts::session::cost::TokensPerRun;
 use sidekicks_contracts::session::id::SessionId;
@@ -27,6 +30,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
@@ -34,7 +38,9 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     RunOpeningItem, SessionProcessState,
 };
+use sidekicks_provider::driver::error_causes::provider_failure_refusal;
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::registry::test_provider;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, ResumeRunOutcome,
     SteerTurnEndedError, WithdrawQueuedMessageResult,
@@ -164,6 +170,23 @@ impl DriverCalls {
 }
 
 // Takes one from `left` when any is left.
+/// The provider's own words for a start the stand-in provider refuses.
+const PROVIDER_START_WORDS: &str = "the provider's own words for the refused start";
+
+/// The daemon's own words beneath a refused start, which never reach the item's reason.
+const DAEMON_START_WORDS: &str = "the daemon's wrapper around the refused start";
+
+/// How an item whose start the stand-in provider refused reads: failed, with the provider's own
+/// words and none of the daemon's.
+fn start_failed() -> RecordedQueueItemState {
+    RecordedQueueItemState::NotDelivered {
+        reason: QueueItemNotDeliveredReason::Failed {
+            cause: QueueItemDeliveryFailureCause::StartFailed,
+            provider_failure_detail: FreeFormText::new(PROVIDER_START_WORDS.to_owned()).ok(),
+        },
+    }
+}
+
 fn take_one(left: &AtomicUsize) -> bool {
     left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
         left.checked_sub(1)
@@ -226,7 +249,13 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
             lock(&calls.starts).push((params.run_id, params.opening.message_id));
             lock(&calls.opening_items).push(params.opening.item);
             if take_one(&calls.start_failures_left) {
-                return Err(DriverError::Internal("the test's start fails".into()));
+                return Err(DriverError::from(provider_failure_refusal(
+                    &test_provider(),
+                    "The provider refused the start",
+                    RefusalCode::ProviderUnavailable,
+                    Some(PROVIDER_START_WORDS),
+                    io::Error::other(DAEMON_START_WORDS),
+                )));
             }
             Ok(())
         }

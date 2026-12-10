@@ -84,6 +84,7 @@ async fn a_withdraw_past_its_deadline_reads_not_delivered_and_reaches_no_driver(
         RecordedQueueItemState::NotDelivered {
             reason: QueueItemNotDeliveredReason::Failed {
                 cause: QueueItemDeliveryFailureCause::NotReturned,
+                provider_failure_detail: None,
             }
         }
     );

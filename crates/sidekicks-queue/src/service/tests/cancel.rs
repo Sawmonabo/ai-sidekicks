@@ -130,7 +130,7 @@ async fn a_removal_answers_by_what_the_item_reads(
             assert_eq!(
                 fixture.stored_state(item_id),
                 RecordedQueueItemState::NotDelivered {
-                    reason: failed_delivery_reason(QueueItemDeliveryFailureCause::HandFailed),
+                    reason: failed_delivery_reason(QueueItemDeliveryFailureCause::HandFailed, None),
                 }
             );
             assert_eq!(canceled_events, 0);
@@ -162,7 +162,7 @@ impl Fixture {
             .recorder
             .record_outcome(
                 &self.stored_item(item_id),
-                failed_delivery(QueueItemDeliveryFailureCause::HandFailed),
+                failed_delivery(QueueItemDeliveryFailureCause::HandFailed, None),
                 &WireInstant::now(),
             )
             .await

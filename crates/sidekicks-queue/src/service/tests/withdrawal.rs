@@ -7,23 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use sidekicks_contracts::plan::PlanId;
-use sidekicks_contracts::run::queue::{
-    MessageText, PlanMessageKind, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason,
-};
+use sidekicks_contracts::run::queue::{MessageText, PlanMessageKind};
 use sidekicks_provider::driver::ports::MessageTakenListener as _;
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use tokio::time::timeout;
 
 use super::sends::{PLAN_MESSAGE_TEXT, new_plan_id, queue_item_id_of};
-use super::{DriverCalls, Fixture, WAIT, client_key, fixture, recording_driver};
+use super::{DriverCalls, Fixture, WAIT, client_key, fixture, recording_driver, start_failed};
 use crate::service::withdrawal::CancelOutcome;
-
-/// The reason a seed whose run failed to start reads not delivered.
-const START_FAILED: RecordedQueueItemState = RecordedQueueItemState::NotDelivered {
-    reason: QueueItemNotDeliveredReason::Failed {
-        cause: QueueItemDeliveryFailureCause::StartFailed,
-    },
-};
 
 // A seed waiting behind a running turn is taken back and reads canceled, its cancel recorded,
 // while a person's message waiting beside it stays queued. Killed by a waiting seed left for a
@@ -91,7 +82,7 @@ async fn a_seed_sent_again_by_its_retry_is_found_by_its_plan() {
         .expect("the retry is queued");
     fixture.queue.stop().await;
     let retried_id = queue_item_id_of(&retried);
-    assert_eq!(fixture.stored_state(retried_id), START_FAILED);
+    assert_eq!(fixture.stored_state(retried_id), start_failed());
 
     let withdrawn = fixture.withdraw_seed(plan_id).await;
     let run_id = fixture

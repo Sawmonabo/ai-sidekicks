@@ -18,8 +18,8 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::error_causes::{
-    ProviderAxis, ProviderAxisInvalid, RequestUnanswered, UNSPECIFIED_PROVIDER_FAILURE_DETAIL,
-    provider_failure_refusal,
+    ProviderAxis, ProviderAxisInvalid, ProviderFailureWords, RequestUnanswered,
+    UNSPECIFIED_PROVIDER_FAILURE_DETAIL, provider_failure_refusal,
 };
 use sidekicks_provider::driver::registry::provider_capability_refused;
 use sidekicks_std::error_description::describe_error;
@@ -203,12 +203,18 @@ impl ClaudeSessionError {
         message: &str,
     ) -> Result<DomainError, Self> {
         match self {
-            Self::ControlRequestRefused { .. } => Ok(provider_failure_refusal(
-                &DESCRIPTOR.provider_id(),
-                message,
-                code,
-                self,
-            )),
+            Self::ControlRequestRefused {
+                ref provider_error, ..
+            } => {
+                let words = provider_error.clone();
+                Ok(provider_failure_refusal(
+                    &DESCRIPTOR.provider_id(),
+                    message,
+                    code,
+                    Some(&words),
+                    self,
+                ))
+            }
             error @ (Self::Unavailable { .. }
             | Self::InputUnwritable(_)
             | Self::Unanswered { .. }
@@ -222,13 +228,14 @@ impl From<ClaudeSessionError> for DriverError {
     /// A session's turn held by another turn answers the provider-neutral turn-in-flight refusal,
     /// which the run engine reads to give way; any other unavailable session and an unwritable
     /// input answer `provider.unavailable` and a refused sign-in
-    /// `provider.account.notAuthenticated`, each with the failure's words bounded as
-    /// `providerFailureDetail`; a request with no answer is `Unanswered`, `provider.timeout` past
-    /// its deadline and `provider.unavailable` otherwise; a refused `cancel_async_message`,
-    /// `mcp_set_servers` or `rewind_conversation` means the build lacks it, answered
-    /// `provider.capability.unsupported` on the steer, tool-server or rollback flag with Claude
-    /// Code's words; a model refused at the start answers `agent.providerAxisInvalid` naming the
-    /// agent and the model; every other refusal and a held slot are internal failures.
+    /// `provider.account.notAuthenticated`, none with words of Claude Code's own; a request with no
+    /// answer is `Unanswered`, `provider.timeout` past its deadline and `provider.unavailable`
+    /// otherwise; a refused `cancel_async_message`, `mcp_set_servers` or `rewind_conversation`
+    /// means the build lacks it, answered `provider.capability.unsupported` on the steer,
+    /// tool-server or rollback flag with Claude Code's words; a model refused at the start answers
+    /// `agent.providerAxisInvalid` naming the agent and the model; every other refusal and a held
+    /// slot are internal failures, a refusal carrying Claude Code's words as
+    /// [`ProviderFailureWords`].
     fn from(error: ClaudeSessionError) -> Self {
         let provider = DESCRIPTOR.provider_id();
         match &error {
@@ -244,6 +251,7 @@ impl From<ClaudeSessionError> for DriverError {
                     &provider,
                     "The Claude Code process is unavailable",
                     RefusalCode::ProviderUnavailable,
+                    None,
                     error,
                 ))
             }
@@ -259,24 +267,25 @@ impl From<ClaudeSessionError> for DriverError {
                     ),
                 };
                 Self::from(RequestUnanswered {
-                    refusal: provider_failure_refusal(&provider, message, code, error),
+                    refusal: provider_failure_refusal(&provider, message, code, None, error),
                 })
             }
             ClaudeSessionError::ControlRequestRefused {
                 subtype,
                 provider_error,
-            } => match missing_capability(*subtype) {
-                Some(flag) => {
-                    let detail = bound_failure_detail(
-                        provider_error,
-                        UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-                    );
+            } => {
+                let words = provider_error.clone();
+                if let Some(flag) = missing_capability(*subtype) {
+                    let detail =
+                        bound_failure_detail(&words, UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone());
                     Self::from(
-                        provider_capability_refused(&provider, flag, &detail).with_source(error),
+                        provider_capability_refused(&provider, flag, &detail)
+                            .with_source(ProviderFailureWords::over(&words, error)),
                     )
+                } else {
+                    Self::Internal(ProviderFailureWords::over(&words, error))
                 }
-                None => Self::Internal(Box::new(error)),
-            },
+            }
             ClaudeSessionError::ModelNotOffered {
                 agent_id, model, ..
             } => Self::from(ProviderAxisInvalid {

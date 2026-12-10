@@ -17,7 +17,6 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -27,7 +26,7 @@ use sidekicks_store::database::writer::test_file::test_envelope;
 use sidekicks_store::events::session::followers::CommittedEvent;
 use tokio::time::{sleep, timeout};
 
-use super::{DriverCalls, Fixture, HELD_WATCH, WAIT, fixture, recording_driver};
+use super::{DriverCalls, Fixture, HELD_WATCH, WAIT, fixture, recording_driver, start_failed};
 /// How the session's lead runs stand when one of them ends with a message waiting.
 #[derive(Clone, Copy, Debug)]
 enum EndedRun {
@@ -113,9 +112,10 @@ async fn a_runs_end_moves_its_waiting_message_on(#[case] ended: EndedRun) {
     }
 }
 
-// A queued run whose start failed leaves its opening not delivered and its other message waiting
-// for a next run, which starts with it. Killed by dropping the opening's not-delivered write, so
-// the next run opens with the failed message again.
+// A queued run whose start failed leaves its opening not delivered, with the provider's own words
+// for the refusal and none of the daemon's, and its other message waiting for a next run, which
+// starts with it. Killed by dropping the opening's not-delivered write, so the next run opens with
+// the failed message again, and by the reason carrying the daemon's wrapper sentence.
 #[tokio::test]
 async fn a_failed_start_leaves_its_opening_not_delivered_and_the_rest_to_a_next_run() {
     let calls = Arc::new(DriverCalls::default());
@@ -130,14 +130,7 @@ async fn a_failed_start_leaves_its_opening_not_delivered_and_the_rest_to_a_next_
         .await
         .expect("the failed start settles");
 
-    assert_eq!(
-        fixture.stored_state(opening),
-        RecordedQueueItemState::NotDelivered {
-            reason: QueueItemNotDeliveredReason::Failed {
-                cause: QueueItemDeliveryFailureCause::StartFailed,
-            }
-        }
-    );
+    assert_eq!(fixture.stored_state(opening), start_failed());
     let rest_item = fixture.stored_item(rest);
     assert_eq!(rest_item.state, RecordedQueueItemState::Admitted);
     let next_run_id = rest_item.target_run_id.expect("the rest went to a run");

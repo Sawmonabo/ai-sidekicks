@@ -19,6 +19,7 @@ use sidekicks_contracts::run::queue::{
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_session::draft_store::returned_messages_statement;
 use sidekicks_session::queue_store::hand_back::hand_back_admitted_statement;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemRecord};
@@ -29,18 +30,28 @@ use crate::delivery::is_lead_message;
 use crate::error::QueueError;
 use crate::recorder::outcome_draft_of;
 
-/// The outcome of a waiting item whose delivery failed for `cause`.
-pub(crate) fn failed_delivery(cause: QueueItemDeliveryFailureCause) -> QueueItemOutcome {
+/// The outcome of a waiting item whose delivery failed for `cause`, with `error` where one was
+/// raised.
+pub(crate) fn failed_delivery(
+    cause: QueueItemDeliveryFailureCause,
+    error: Option<&(dyn Error + 'static)>,
+) -> QueueItemOutcome {
     QueueItemOutcome::NotDelivered {
-        reason: failed_delivery_reason(cause),
+        reason: failed_delivery_reason(cause, error),
     }
 }
 
-/// The reason a waiting item whose delivery failed for `cause` reads not delivered.
+/// The reason a waiting item whose delivery failed for `cause` reads not delivered: the cause, and
+/// the provider's own words where `error`'s chain carries them.
 pub(crate) fn failed_delivery_reason(
     cause: QueueItemDeliveryFailureCause,
+    error: Option<&(dyn Error + 'static)>,
 ) -> QueueItemNotDeliveredReason {
-    QueueItemNotDeliveredReason::Failed { cause }
+    let provider_failure_detail = error.and_then(read_provider_failure_words).cloned();
+    QueueItemNotDeliveredReason::Failed {
+        cause,
+        provider_failure_detail,
+    }
 }
 
 /// How `item`, waiting, ends once its delivery failed for `cause` with `error`: a person's
@@ -59,7 +70,7 @@ pub(crate) fn failed_delivery_outcome(
             reason: QueueItemHandBackReason::MessageTooLarge { length },
         };
     }
-    failed_delivery(cause)
+    failed_delivery(cause, Some(error))
 }
 
 /// The moves of `items`, messages their run took that the provider refused, to handed back for
@@ -138,7 +149,10 @@ pub(crate) fn not_delivered_ends(
     items: &[QueueItemRecord],
     now: &WireInstant,
 ) -> Result<RunWriteCompanions, SessionEventDraftError> {
-    let failed = failed_delivery(QueueItemDeliveryFailureCause::ProviderRecordUnreadable);
+    let failed = failed_delivery(
+        QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+        None,
+    );
     outcome_companions(items.iter().map(|item| (item, &failed)), now)
 }
 
@@ -195,7 +209,7 @@ fn returned_message_outcome(item: &QueueItemRecord) -> QueueItemOutcome {
         | QueueItemBody::Review { .. }
         | QueueItemBody::Compaction {}
         | QueueItemBody::PlanMessage { .. } => {
-            failed_delivery(QueueItemDeliveryFailureCause::RunStopped)
+            failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None)
         }
     }
 }

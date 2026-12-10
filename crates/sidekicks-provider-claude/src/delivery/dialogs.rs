@@ -765,6 +765,7 @@ fn unanswered_write(cause: io::Error) -> DriverError {
             &DESCRIPTOR.provider_id(),
             "The Claude Code process may not have read the answer",
             RefusalCode::ProviderUnavailable,
+            None,
             cause,
         ),
     })

@@ -363,7 +363,7 @@ impl QueueDelivery {
             .await?
             .is_some_and(|current| current.state == RecordedQueueItemState::Queued);
         if is_waiting {
-            let failed = failed_delivery(QueueItemDeliveryFailureCause::NotReturned);
+            let failed = failed_delivery(QueueItemDeliveryFailureCause::NotReturned, None);
             self.record_failed(item, failed).await?;
         }
         Ok(())

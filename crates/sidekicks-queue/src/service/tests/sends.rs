@@ -19,8 +19,7 @@ use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCancelRequest, AgentQueueItemCreateRequest, AgentQueueItemCreateResponse,
-    MessageText, PlanMessage, PlanMessageKind, QueueItemDeliveryFailureCause, QueueItemId,
-    QueueItemNotDeliveredReason,
+    MessageText, PlanMessage, PlanMessageKind, QueueItemId,
 };
 use sidekicks_contracts::session::controls::methods::{
     SessionCodeReviewStartRequest, SessionContextCompactRequest, SessionReviewTarget,
@@ -39,6 +38,7 @@ use tokio::time::{sleep, timeout};
 
 use super::{
     DriverCalls, Fixture, HELD_WATCH, WAIT, client_key, fixture, queue_over, recording_driver,
+    start_failed,
 };
 use crate::error::QueueError;
 use crate::provider_session::test_opening::record_first_provider_capabilities;
@@ -144,14 +144,7 @@ async fn a_review_not_delivered_is_sent_again_as_the_same_review() {
     let fixture = fixture(recording_driver(&calls)).await;
     let failed_id = fixture.queue_review(client_key()).await;
     fixture.queue.stop().await;
-    assert_eq!(
-        fixture.stored_state(failed_id),
-        RecordedQueueItemState::NotDelivered {
-            reason: QueueItemNotDeliveredReason::Failed {
-                cause: QueueItemDeliveryFailureCause::StartFailed,
-            }
-        }
-    );
+    assert_eq!(fixture.stored_state(failed_id), start_failed());
 
     let retried = fixture
         .replace_item(failed_id)

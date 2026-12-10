@@ -729,19 +729,21 @@ fn unanswered(
             explanation: words("additionalDetails").as_deref().map(failure_detail),
             safety_category: wire_handle(&kind),
         });
-    match refusal {
-        Some(cause) => CodexError::Driver(DriverError::from(side_question_refusal(
+    if let Some(cause) = refusal {
+        return CodexError::Driver(DriverError::from(side_question_refusal(
             session_id,
             side_question_id,
             &cause,
-        ))),
-        None => CodexError::Driver(DriverError::from(provider_failure_refusal(
-            &DESCRIPTOR.provider_id(),
-            "Codex gave the side question no answer",
-            RefusalCode::ProviderUnavailable,
-            CopyTurnFailure::of(error),
-        ))),
+        )));
     }
+    let failure = CopyTurnFailure::of(error);
+    CodexError::Driver(DriverError::from(provider_failure_refusal(
+        &DESCRIPTOR.provider_id(),
+        "Codex gave the side question no answer",
+        RefusalCode::ProviderUnavailable,
+        failure.provider_words().as_deref(),
+        failure,
+    )))
 }
 
 fn failure_detail(words: &str) -> FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN> {

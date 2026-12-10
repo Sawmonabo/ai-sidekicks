@@ -293,8 +293,10 @@ impl QueueDelivery {
     async fn fail_waiting(&self, item_id: QueueItemId) -> Result<(), DeliveryError> {
         match self.read_item(item_id).await? {
             Some(item) if item.state == RecordedQueueItemState::Queued => {
-                let unread =
-                    failed_delivery(QueueItemDeliveryFailureCause::ProviderRecordUnreadable);
+                let unread = failed_delivery(
+                    QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+                    None,
+                );
                 let failed = self.record_failed(&item, unread).await;
                 self.forget_hand(item_id);
                 failed

@@ -9,6 +9,7 @@
 //! what is left waiting for it opens a next run of its own.
 
 use std::borrow::Borrow;
+use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -235,7 +236,10 @@ impl QueueAdmission {
             .mark_waiting_undelivered(
                 &hold,
                 run_id,
-                failed_delivery_reason(QueueItemDeliveryFailureCause::ContinueFailed),
+                failed_delivery_reason(
+                    QueueItemDeliveryFailureCause::ContinueFailed,
+                    Some(&error as &(dyn Error + 'static)),
+                ),
             )
             .await;
         if let Err(mark) = marked {

@@ -27,8 +27,8 @@ pub(super) enum Placed {
 
 impl QueueAdmission {
     // Puts `run_id` in the gate's line and waits for its turn within the delivery timeout, or with
-    // no limit while a held compaction is first among its lead items. The gate weighs a process start on `provider_account_id`, the account the run is admitted
-    // against.
+    // no limit while a held compaction is first among its lead items. The gate weighs a process
+    // start on `provider_account_id`, the account the run is admitted against.
     pub(super) async fn take_place(
         &self,
         provider: &ProviderId,

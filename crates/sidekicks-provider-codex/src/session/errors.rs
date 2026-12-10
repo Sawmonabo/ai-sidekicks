@@ -21,7 +21,8 @@ use sidekicks_provider::driver::contract::error::{
     session_turn_in_flight_refusal,
 };
 use sidekicks_provider::driver::error_causes::{
-    RequestUnanswered, UNSPECIFIED_PROVIDER_FAILURE_DETAIL, provider_failure_refusal,
+    ProviderFailureWords, RequestUnanswered, UNSPECIFIED_PROVIDER_FAILURE_DETAIL,
+    provider_failure_refusal,
 };
 use sidekicks_provider::driver::registry::provider_capability_refused;
 use sidekicks_provider::driver::run_control::DaemonTurnBindingError;
@@ -414,13 +415,14 @@ impl CodexError {
     /// refusal `code` in `message` with Codex's words bounded as its failure detail; any other
     /// error is returned unchanged.
     pub(crate) fn refused_as(self, code: RefusalCode, message: &str) -> Self {
-        if self.provider_refusal_words().is_none() {
+        let Some(words) = self.provider_refusal_words().map(str::to_owned) else {
             return self;
-        }
+        };
         Self::Driver(DriverError::from(provider_failure_refusal(
             &DESCRIPTOR.provider_id(),
             message,
             code,
+            Some(&words),
             self,
         )))
     }
@@ -464,11 +466,12 @@ impl From<CodexError> for DriverError {
     /// A transport failure, an over-large request, and the service's overloaded (`-32001`) and
     /// draining answers refuse `provider.unavailable`; a written request with no answer is
     /// `Unanswered`, `provider.timeout` past its deadline and `provider.unavailable` once the
-    /// connection closed; each carries the failure's words bounded as `providerFailureDetail`; a
-    /// failure already in the driver's shape is passed on as it is; a
+    /// connection closed; only the overloaded and draining answers carry Codex's own words as
+    /// `providerFailureDetail`; a failure already in the driver's shape is passed on as it is; a
     /// refused fork boundary answers `provider.capability.unsupported` on the rollback flag with
     /// Codex's refusal bounded as `providerFailureDetail`, and a session closed under a wait
-    /// `session.alreadyClosed`; the rest are internal failures.
+    /// `session.alreadyClosed`; the rest are internal failures, any other answer of Codex's
+    /// carrying its words as [`ProviderFailureWords`].
     fn from(error: CodexError) -> Self {
         if let CodexError::Driver(error) = error {
             return error;
@@ -478,24 +481,28 @@ impl From<CodexError> for DriverError {
                 &DESCRIPTOR.provider_id(),
                 "The Codex service failed",
                 RefusalCode::ProviderUnavailable,
+                None,
                 error,
             )),
             CodexError::MachinePolicyUnreadable { .. } => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
                 "Codex's machine policy cannot be read, so Codex would not start",
                 RefusalCode::ProviderUnavailable,
+                None,
                 error,
             )),
             CodexError::ConfigUnreadable(_) => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
                 "Codex's configuration folder cannot be read",
                 RefusalCode::ProviderUnavailable,
+                None,
                 error,
             )),
             CodexError::RequestTooLarge { .. } => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
                 "The request is larger than the Codex service takes in one message",
                 RefusalCode::ProviderUnavailable,
+                None,
                 error,
             )),
             CodexError::Unanswered { cause, .. } => {
@@ -514,24 +521,32 @@ impl From<CodexError> for DriverError {
                         &DESCRIPTOR.provider_id(),
                         message,
                         code,
+                        None,
                         error,
                     ),
                 })
             }
             CodexError::ProviderRequest {
                 code: CODEX_OVERLOADED_CODE,
+                message: words,
                 ..
-            } => Self::from(provider_failure_refusal(
-                &DESCRIPTOR.provider_id(),
-                "The Codex service is overloaded and did not take the request",
-                RefusalCode::ProviderUnavailable,
-                error,
-            )),
-            CodexError::ProviderRequest { .. } if error.is_service_draining() => {
+            } => {
+                let words = words.clone();
+                Self::from(provider_failure_refusal(
+                    &DESCRIPTOR.provider_id(),
+                    "The Codex service is overloaded and did not take the request",
+                    RefusalCode::ProviderUnavailable,
+                    Some(&words),
+                    error,
+                ))
+            }
+            CodexError::ProviderRequest { message: words, .. } if error.is_service_draining() => {
+                let words = words.clone();
                 Self::from(provider_failure_refusal(
                     &DESCRIPTOR.provider_id(),
                     "The Codex service is shutting down and takes no new work",
                     RefusalCode::ProviderUnavailable,
+                    Some(&words),
                     error,
                 ))
             }
@@ -576,8 +591,11 @@ impl From<CodexError> for DriverError {
                         .with_source(error),
                 )
             }
-            CodexError::ProviderRequest { .. }
-            | CodexError::SessionAlreadyLive { .. }
+            CodexError::ProviderRequest { message: words, .. } => {
+                let words = words.clone();
+                Self::Internal(ProviderFailureWords::over(&words, error))
+            }
+            CodexError::SessionAlreadyLive { .. }
             | CodexError::TurnWithdrawn { .. }
             | CodexError::PortFailed { .. }
             | CodexError::Driver(_)

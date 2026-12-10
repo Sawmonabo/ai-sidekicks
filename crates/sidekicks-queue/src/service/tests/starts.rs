@@ -67,6 +67,7 @@ async fn a_process_that_never_settles_fails_the_start_after_the_delivery_timeout
         RecordedQueueItemState::NotDelivered {
             reason: QueueItemNotDeliveredReason::Failed {
                 cause: QueueItemDeliveryFailureCause::StartFailed,
+                provider_failure_detail: None,
             }
         }
     );

@@ -118,6 +118,14 @@ pub enum QueueItemNotDeliveredReason {
     Failed {
         /// Why it failed.
         cause: QueueItemDeliveryFailureCause,
+        /// The provider's own words for the failure, unchanged, where it gave any.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+        provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// The person's own `UserPromptSubmit` hook refused it.
     RefusedByHook {

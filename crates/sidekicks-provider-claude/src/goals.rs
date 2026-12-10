@@ -473,6 +473,7 @@ fn read_back_failure(message: &str, code: RefusalCode, detail: String) -> Driver
             &DESCRIPTOR.provider_id(),
             message,
             code,
+            None,
             io::Error::other(detail),
         ),
     })

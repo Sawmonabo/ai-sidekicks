@@ -314,8 +314,7 @@ pub(crate) async fn read_codex_sign_in_entry(
 impl From<CodexSignInError> for DriverError {
     /// A login that ended in time with Codex's reason, an unreadable reply, a timeout or no saved
     /// sign-in is the sign-in's failure of that kind; a service that closed before the login ended
-    /// answers `provider.unavailable` with how it closed bounded as `providerFailureDetail`; every
-    /// other failure is the daemon's own.
+    /// answers `provider.unavailable`; every other failure is the daemon's own.
     fn from(error: CodexSignInError) -> Self {
         match error {
             CodexSignInError::Failed { failure } => Self::SignInFailed(failure),
@@ -333,6 +332,7 @@ impl From<CodexSignInError> for DriverError {
                     &DESCRIPTOR.provider_id(),
                     "The Codex service running the MCP sign-in closed before the sign-in finished",
                     RefusalCode::ProviderUnavailable,
+                    None,
                     closed,
                 ))
             }

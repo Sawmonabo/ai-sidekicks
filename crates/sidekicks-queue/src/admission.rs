@@ -604,7 +604,10 @@ impl QueueAdmission {
         let hold = self.deps.session_lock.hold_session(session_id).await;
         let ended = match self.read_waiting(run_id).await {
             Ok(waiting) => {
-                let reason = failed_delivery_reason(QueueItemDeliveryFailureCause::StartFailed);
+                let reason = failed_delivery_reason(
+                    QueueItemDeliveryFailureCause::StartFailed,
+                    Some(&error as &(dyn Error + 'static)),
+                );
                 self.end_waiting_undelivered(&hold, run_id, waiting, reason, detail)
                     .await
             }

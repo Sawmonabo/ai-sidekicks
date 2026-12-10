@@ -142,7 +142,8 @@ pub(crate) enum CodexTurnStartOutcome {
 /// Lets a session whose turn's start had an unknown outcome go, its conversation unsubscribed so
 /// nothing of a turn Codex may have accepted runs on unseen; the service stays.
 pub(crate) trait CodexSessionDisposal: Send + Sync {
-    /// Lets `session_id`'s record go, off the caller's task.
+    /// Lets `session_id`'s record go, off the caller's task, and tells the queue its process is
+    /// gone.
     fn dispose(&self, session_id: SessionId);
 }
 

@@ -250,6 +250,7 @@ impl Ended {
             Self::Failed => RecordedQueueItemState::NotDelivered {
                 reason: QueueItemNotDeliveredReason::Failed {
                     cause: QueueItemDeliveryFailureCause::RunStopped,
+                    provider_failure_detail: None,
                 },
             },
         }
