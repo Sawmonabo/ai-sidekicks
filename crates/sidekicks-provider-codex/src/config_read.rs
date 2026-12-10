@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::app_server_protocol::{CONFIG_READ_METHOD, ConfigReadParams};
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object, unreadable_reply};
 
 pub(crate) mod permission_profiles;
 
@@ -179,10 +179,7 @@ pub(crate) async fn read_codex_config<Config: DeserializeOwned>(
 /// The failure of a `config/read` reply the driver cannot read or that holds what Codex never
 /// sends, a `CodexError::Transport`.
 pub(crate) fn unreadable_config_reply() -> CodexError {
-    CodexError::Transport {
-        detail: format!("Codex's \"{CONFIG_READ_METHOD}\" reply could not be read."),
-        cause: None,
-    }
+    unreadable_reply(CONFIG_READ_METHOD)
 }
 
 /// The table of the `config.toml` at `path`, `None` where there is no file. Fails with

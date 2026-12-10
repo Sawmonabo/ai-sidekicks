@@ -1,4 +1,3 @@
-use super::revoke_codex_standing_rule;
 use super::test_machine::{CAT_CALL, LS_CALL, Machine, home_scope};
 use crate::rules::CodexRulesError;
 
@@ -17,7 +16,7 @@ async fn a_system_rule_is_refused_and_its_file_left_as_it_was() {
         .expect("the system ls rule is listed")
         .rule_id;
 
-    let refused = revoke_codex_standing_rule(&machine.sources(), &system_rule).await;
+    let refused = machine.revoke(&system_rule).await;
 
     assert!(
         matches!(refused, Err(CodexRulesError::RuleInUneditedFile { .. })),
@@ -48,7 +47,7 @@ async fn a_revoke_that_would_leave_an_unloadable_file_is_refused_and_writes_noth
             .expect("home a's rule is listed")
             .rule_id;
 
-        let refused = revoke_codex_standing_rule(&machine.sources(), &revoked).await;
+        let refused = machine.revoke(&revoked).await;
 
         assert!(
             matches!(refused, Err(CodexRulesError::RevokeRefused { .. })),

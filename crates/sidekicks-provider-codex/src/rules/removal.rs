@@ -10,10 +10,8 @@ use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_std::file::atomic_write::rewrite_file_in_place;
 
 use super::evaluator::EvaluatedRuleFile;
-use super::{
-    CODEX_RULE_FILE_MODE, CodexRuleSources, CodexRulesError, evaluate_rule_files,
-    read_rule_file_texts, rule_lines,
-};
+use super::loading::{evaluate_rule_files, read_rule_file_texts};
+use super::{CODEX_RULE_FILE_MODE, CodexRuleSources, CodexRulesError, rule_lines};
 
 /// One rule file's edit: the file, its text as read under its hold, and the places of the calls
 /// taken out of it.

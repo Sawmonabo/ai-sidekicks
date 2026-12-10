@@ -13,6 +13,7 @@ use sidekicks_provider::project_rule_folders::write_into_project_folders;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::Notify;
 
+use super::loading::{CodexRuleFolder, RuleFileOrigin};
 use super::{
     CodexProjectRule, CodexProjectRuleFiles, CodexProjectRuleWrite, CodexRuleSources,
     CodexRulesError, RULE_EVALUATION_TIME_LIMIT, RULE_FILE_LOCK, hold_codex_project_rule_files,
@@ -282,7 +283,8 @@ async fn a_file_that_runs_past_the_time_limit_drops_every_rule() {
         "for i in range(2000000000):\n    for j in range(2000000000):\n        pass\n",
     );
 
-    let outcome = tokio::time::timeout(Duration::from_secs(10), places.read(true))
+    let rule_folders = places.rule_folders();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), places.read(&rule_folders))
         .await
         .expect("the read stops at the time limit");
 
@@ -297,24 +299,24 @@ async fn a_file_that_runs_past_the_time_limit_drops_every_rule() {
 }
 
 #[tokio::test]
-async fn a_broken_system_or_persons_file_drops_project_rules_and_an_untrusted_project_has_none() {
+async fn a_broken_system_or_persons_file_drops_project_rules() {
     let places = Places::new();
+    let rule_folders = places.rule_folders();
     places.write(
         "project/.codex/rules/a.rules",
         "prefix_rule(pattern = [\"ls\"])\n",
     );
-    assert_eq!(places.read(false).await.expect("nothing is read"), []);
 
     let broken = places.write("home/rules/default.rules", "prefix_rule(pattern = [])\n");
     assert!(matches!(
-        places.read(false).await,
+        places.read(&rule_folders).await,
         Err(CodexRulesError::Unloadable { path, .. }) if path == broken
     ));
     fs::remove_file(&broken).expect("the broken file goes");
 
     let broken = places.write("system/rules/base.rules", "prefix_rule(pattern = [])\n");
     assert!(matches!(
-        places.read(true).await,
+        places.read(&rule_folders).await,
         Err(CodexRulesError::Unloadable { path, .. }) if path == broken
     ));
 }
@@ -327,8 +329,8 @@ struct Places {
     evaluation_time_limit: Duration,
 }
 
-// The system folder, the Codex home, the project folder and the person's home folder.
-type SourcePaths = (PathBuf, PathBuf, PathBuf, PathBuf);
+// The Codex home, the project folder and the person's home folder.
+type SourcePaths = (PathBuf, PathBuf, PathBuf);
 
 impl Places {
     fn new() -> Self {
@@ -357,42 +359,52 @@ impl Places {
         path
     }
 
-    // The sources of the project's sessions, run on the Codex home at `codex_home`.
+    // The sources of the project's sessions, with `rule_folders` as the folders Codex reported.
     fn sources<'a>(
         &self,
         paths: &'a SourcePaths,
-        is_project_trusted: bool,
+        rule_folders: &'a [CodexRuleFolder],
     ) -> CodexRuleSources<'a> {
         CodexRuleSources {
-            system_folder: &paths.0,
-            codex_home: &paths.1,
-            project_folder: &paths.2,
-            home_folder: &paths.3,
-            is_project_trusted,
+            rule_folders,
+            project_folder: &paths.1,
+            home_folder: &paths.2,
             path_rules: PathRules::Posix,
             evaluation_time_limit: self.evaluation_time_limit,
         }
     }
 
-    fn paths(&self, codex_home: &str, project_folder: &str) -> SourcePaths {
-        (
-            self.path("system"),
-            self.path(codex_home),
-            self.path(project_folder),
-            self.path("person"),
-        )
+    fn paths(&self) -> SourcePaths {
+        (self.path("home"), self.path("project"), self.path("person"))
+    }
+
+    // The folders Codex reports for the project's sessions, low to high: the system's, the home's
+    // and the project's `.codex`.
+    fn rule_folders(&self) -> Vec<CodexRuleFolder> {
+        [
+            ("system", RuleFileOrigin::System),
+            ("home", RuleFileOrigin::Home),
+            ("project/.codex", RuleFileOrigin::Project),
+        ]
+        .into_iter()
+        .map(|(folder, origin)| CodexRuleFolder {
+            folder: self.path(folder),
+            origin,
+        })
+        .collect()
     }
 
     async fn read(
         &self,
-        is_project_trusted: bool,
+        rule_folders: &[CodexRuleFolder],
     ) -> Result<Vec<CodexProjectRule>, CodexRulesError> {
-        let paths = self.paths("home", "project");
-        read_codex_project_rules(&self.sources(&paths, is_project_trusted)).await
+        let paths = self.paths();
+        read_codex_project_rules(&self.sources(&paths, rule_folders)).await
     }
 
     async fn read_rules(&self) -> Vec<ProviderAskRule> {
-        let read = self.read(true).await.expect("the rules read");
+        let rule_folders = self.rule_folders();
+        let read = self.read(&rule_folders).await.expect("the rules read");
         read.into_iter().map(|kept| kept.rule).collect()
     }
 
@@ -401,15 +413,16 @@ impl Places {
         git_folder: Option<&Path>,
         rule: &ProviderAskRule,
     ) -> Result<CodexProjectRuleWrite, CodexRulesError> {
-        let paths = self.paths("home", "project");
-        let holds = hold_codex_project_rule_files(std::slice::from_ref(&paths.2)).await?;
-        let hold = holds.hold(&paths.2);
-        write_codex_project_rule(&self.sources(&paths, true), git_folder, rule, &hold).await
+        let (codex_home, project, _) = self.paths();
+        let holds = hold_codex_project_rule_files(std::slice::from_ref(&project)).await?;
+        let hold = holds.hold(&project);
+        write_codex_project_rule(&codex_home, &project, git_folder, rule, &hold).await
     }
 
     async fn remove_rule(&self, rule: &ProviderAskRule) -> Result<(), CodexRulesError> {
-        let paths = self.paths("home", "project");
-        remove_codex_project_rule(&self.sources(&paths, true), rule).await
+        let paths = self.paths();
+        let rule_folders = self.rule_folders();
+        remove_codex_project_rule(&paths.0, &self.sources(&paths, &rule_folders), rule).await
     }
 }
 

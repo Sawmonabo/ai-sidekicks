@@ -13,23 +13,20 @@
 )]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use sidekicks_contracts::provider::settings::rules::ProviderProtectedPath;
 use sidekicks_platforms::PathRules;
 
-use super::listing::{CodexRuleListingSources, CodexRuleProject, listable_path, listable_text};
+use super::listing::{
+    CodexRuleListingSources, CodexRuleProject, HomeReplies, listable_path, listable_text, read_home,
+};
 use super::{CodexRulesError, ListingSource};
 use crate::config_read::permission_profiles::{
     CodexPermissionConfig, resolve_filesystem_entries, selects_permission_profiles,
 };
-use crate::config_read::{
-    CodexConfigLayerSource, CodexConfigRead, read_codex_config, unreadable_config_reply,
-};
+use crate::config_read::{CodexConfigLayerSource, CodexConfigRead, unreadable_config_reply};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
-use crate::service::supervisor::CodexService;
-use crate::session::errors::CodexError;
 
 // The access word a filesystem entry denies with.
 const DENY_ACCESS: &str = "deny";
@@ -48,12 +45,6 @@ struct DenyEntry {
     source: DenySource,
 }
 
-// One home's replies: its own settings for no folder, then each attached project's, in order.
-struct HomeReplies {
-    home: CodexConfigRead<CodexPermissionConfig>,
-    projects: Vec<CodexConfigRead<CodexPermissionConfig>>,
-}
-
 /// The paths Codex's permission profiles deny, read through `config/read` on each home's service,
 /// each account's home and then the person's own Codex folder, one home at a time: the denies the
 /// home's own settings set, read for no folder, are the home's rows, `Global` where a file sets
@@ -70,38 +61,18 @@ pub(crate) async fn read_codex_protected_paths(
     for home in sources.account_homes {
         let replies = registry
             .read_on_account_home(&home.account_id, |service| {
-                read_home(service, sources.projects)
+                read_home::<CodexPermissionConfig>(service, sources.projects)
             })
             .await?;
         list_home_rows(&mut rows, sources, &replies)?;
     }
     let replies = registry
         .read_on_personal_folder(PersonalFolderRead::Config, |service| {
-            read_home(service, sources.projects)
+            read_home::<CodexPermissionConfig>(service, sources.projects)
         })
         .await?;
     list_home_rows(&mut rows, sources, &replies)?;
     Ok(rows)
-}
-
-// Codex's settings on `service`'s home for no folder, then with each project's folder as the
-// working folder. Fails as a read fails.
-async fn read_home(
-    service: Arc<CodexService>,
-    projects: &[CodexRuleProject],
-) -> Result<HomeReplies, CodexError> {
-    let connection = service.connection()?;
-    let home = read_codex_config(&connection, None, true).await?;
-    let mut project_replies = Vec::with_capacity(projects.len());
-    for project in projects {
-        let reply =
-            read_codex_config(&connection, Some(project.project_folder.as_path()), true).await?;
-        project_replies.push(reply);
-    }
-    Ok(HomeReplies {
-        home,
-        projects: project_replies,
-    })
 }
 
 // Adds the rows `replies` give: each deny the home's own settings set, from its reply for no folder,
@@ -110,7 +81,7 @@ async fn read_home(
 fn list_home_rows(
     rows: &mut Vec<ProviderProtectedPath>,
     sources: &CodexRuleListingSources<'_>,
-    replies: &HomeReplies,
+    replies: &HomeReplies<CodexPermissionConfig>,
 ) -> Result<(), CodexRulesError> {
     let home_denies = read_denies(&replies.home, sources.path_rules)?;
     for deny in &home_denies {

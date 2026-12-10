@@ -85,12 +85,11 @@ pub(crate) struct CodexAskOwners {
     pub(crate) questions: Arc<PortRegistration<Arc<dyn QuestionPort>>>,
 }
 
-/// Writes a project's rule into one of the project's working folders, reading the rule files Codex
-/// reads there, or takes back what it wrote.
+/// Writes a project's rule into one of the project's working folders, or takes back what it wrote.
 pub(crate) trait CodexProjectRules: Send + Sync {
-    /// Writes `rule` into `project_folder`'s own rule file, whose edit lock `hold` holds, read
-    /// beside the rules of `codex_home`, the session's, answering what the write changed. Fails as
-    /// the write fails or Codex would refuse the rule.
+    /// Writes `rule` into `project_folder`'s own rule file, whose edit lock `hold` holds, answering
+    /// what the write changed. Fails as the write fails, as Codex would refuse the rule, and where
+    /// the project's `.codex` folder is `codex_home`, the session's.
     fn write<'call>(
         &'call self,
         codex_home: &'call Path,

@@ -8,16 +8,19 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::settings::PROVIDER_RULE_TEXT_MAX_LEN;
 use sidekicks_contracts::provider::settings::rules::{
-    ProviderStandingRule, ProviderStandingRuleScope,
+    ProviderStandingRule, ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome,
+    ProviderStandingRuleScope,
 };
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
 
 use super::{
-    CodexRuleAccountHome, CodexRuleListingSources, CodexRuleProject, list_codex_standing_rules,
+    CodexRuleAccountHome, CodexRuleListingSources, CodexRuleProject, HomeRuleFolders, list_rules,
+    revoke_listed_rule,
 };
-use crate::rules::RULE_EVALUATION_TIME_LIMIT;
+use crate::rules::loading::{CodexRuleFolder, RuleFileOrigin};
+use crate::rules::{CodexRulesError, RULE_EVALUATION_TIME_LIMIT};
 
 /// A call written across lines with a comment inside and odd spacing, which a rendering would not
 /// give back as written.
@@ -31,19 +34,18 @@ pub(crate) const CAT_CALL: &str = "prefix_rule(pattern = [\"cat\"], decision = \
 /// An allow of `npm test`.
 pub(crate) const NPM_CALL: &str =
     "prefix_rule(pattern = [\"npm\", \"test\"], decision = \"allow\")";
-const RM_CALL: &str = "prefix_rule(pattern = [\"rm\"], decision = \"forbidden\")";
 
 /// The trusted project's mount.
 pub(crate) const TRUSTED_MOUNT: &str = "01920000-0000-7000-8000-000000000001";
-const UNTRUSTED_MOUNT: &str = "01920000-0000-7000-8000-000000000002";
 
-/// A system folder, two account homes and two projects, the first trusted, all under one scratch
-/// folder.
+/// A system folder, two account homes and one trusted project, all under one scratch folder, with
+/// the rule folders each home's service would report: the system's and the home's for no working
+/// folder, and the project's `.codex` above them for the project.
 pub(crate) struct Machine {
     scratch: tempfile::TempDir,
-    system_folder: PathBuf,
     account_homes: Vec<CodexRuleAccountHome>,
     projects: Vec<CodexRuleProject>,
+    rule_folders: Vec<HomeRuleFolders>,
 }
 
 impl Machine {
@@ -56,35 +58,42 @@ impl Machine {
             "home-a/codex/rules",
             "home-b/codex/rules",
             "trusted/.codex/rules",
-            "untrusted/.codex/rules",
         ] {
             fs::create_dir_all(root.join(folder)).expect("the folder is made");
         }
-        let account_homes = ["a", "b"]
+        let account_homes: Vec<CodexRuleAccountHome> = ["a", "b"]
             .into_iter()
             .map(|name| CodexRuleAccountHome {
                 account_id: account(name),
-                codex_home: root.join(format!("home-{name}/codex")),
                 home_folder: root.join(format!("home-{name}")),
             })
             .collect();
-        let projects = vec![
-            CodexRuleProject {
-                repo_mount_id: mount(TRUSTED_MOUNT),
-                project_folder: root.join("trusted"),
-                is_trusted: true,
-            },
-            CodexRuleProject {
-                repo_mount_id: mount(UNTRUSTED_MOUNT),
-                project_folder: root.join("untrusted"),
-                is_trusted: false,
-            },
-        ];
+        let projects = vec![CodexRuleProject {
+            repo_mount_id: mount(TRUSTED_MOUNT),
+            project_folder: root.join("trusted"),
+        }];
+        let folder = |folder: PathBuf, origin| CodexRuleFolder { folder, origin };
+        let rule_folders = account_homes
+            .iter()
+            .map(|home| {
+                let home_layers = vec![
+                    folder(root.join("system"), RuleFileOrigin::System),
+                    folder(home.home_folder.join("codex"), RuleFileOrigin::Home),
+                ];
+                let mut project_layers = home_layers.clone();
+                let project_dot_codex = root.join("trusted/.codex");
+                project_layers.push(folder(project_dot_codex, RuleFileOrigin::Project));
+                HomeRuleFolders {
+                    home: home_layers,
+                    projects: vec![project_layers],
+                }
+            })
+            .collect();
         Self {
-            system_folder: root.join("system"),
             scratch,
             account_homes,
             projects,
+            rule_folders,
         }
     }
 
@@ -105,10 +114,9 @@ impl Machine {
         fs::read_to_string(self.path(file)).expect("the file is read")
     }
 
-    /// The machine's folders as the listing reads them.
+    /// The machine's homes and projects as the listing reads them.
     pub(crate) fn sources(&self) -> CodexRuleListingSources<'_> {
         CodexRuleListingSources {
-            system_folder: &self.system_folder,
             account_homes: &self.account_homes,
             projects: &self.projects,
             place: None,
@@ -118,7 +126,7 @@ impl Machine {
     }
 
     /// A rule file in each layer: the system's holding the commented call and `ls`, each home's
-    /// `ls`, the trusted project's `npm test` and the untrusted one's `rm`.
+    /// `ls` and the trusted project's `npm test`.
     pub(crate) fn write_rule_files(&self) {
         self.write(
             "system/rules/system.rules",
@@ -127,14 +135,24 @@ impl Machine {
         self.write("home-a/codex/rules/default.rules", &format!("{LS_CALL}\n"));
         self.write("home-b/codex/rules/default.rules", &format!("{LS_CALL}\n"));
         self.write("trusted/.codex/rules/team.rules", &format!("{NPM_CALL}\n"));
-        self.write("untrusted/.codex/rules/team.rules", &format!("{RM_CALL}\n"));
     }
 
     /// The machine's standing rules.
     pub(crate) async fn list(&self) -> Vec<ProviderStandingRule> {
-        list_codex_standing_rules(&self.sources())
+        list_rules(&self.sources(), &self.rule_folders)
             .await
             .expect("the rules list")
+            .into_iter()
+            .map(|listed| listed.rule)
+            .collect()
+    }
+
+    /// The revoke of the rule `rule_id` names over the machine's rule folders.
+    pub(crate) async fn revoke(
+        &self,
+        rule_id: &ProviderStandingRuleId,
+    ) -> Result<ProviderStandingRuleRevokeOutcome, CodexRulesError> {
+        revoke_listed_rule(&self.sources(), &self.rule_folders, rule_id).await
     }
 }
 

@@ -27,10 +27,8 @@ async fn lists_the_selected_profiles_denies_over_its_parents_each_named_by_its_l
     let projects = [CodexRuleProject {
         repo_mount_id: mount(TRUSTED_MOUNT),
         project_folder: PathBuf::from(PROJECT_FOLDER),
-        is_trusted: true,
     }];
     let sources = CodexRuleListingSources {
-        system_folder: Path::new("/etc/codex"),
         account_homes: &[],
         projects: &projects,
         place: None,

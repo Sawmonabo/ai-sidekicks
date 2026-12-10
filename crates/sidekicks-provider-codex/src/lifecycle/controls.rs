@@ -51,8 +51,8 @@ use crate::mcp::read_codex_mcp_servers;
 use crate::mcp::requirements::CodexRequirementsSources;
 use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
+use crate::rules::read_codex_rule_folders;
 use crate::service::home::CodexServiceKind;
-use crate::service::registry::CodexHomeResolver;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
@@ -172,28 +172,36 @@ impl CodexDriver {
         .await)
     }
 
-    /// Takes a revoked project rule out of the project's own rule file, read beside the rules of
-    /// the account home the session runs on: its live conversation's, else its stored leg's. A
-    /// rule the session made needs nothing here: the call checks read each revocation at the next
-    /// call it covers. A session that never ran has no home to read. Fails as the stored leg or
-    /// the home cannot be read, or the file cannot be edited.
+    /// Takes a revoked project rule out of every rule file Codex loads for the project folder on
+    /// the account home the session runs on, the folders read from Codex's own `config/read` on
+    /// the live conversation's service, else on the stored leg's account's service as
+    /// `read_on_account_home` holds one. A rule the session made needs nothing here: the call
+    /// checks read each revocation at the next call it covers. A session that never ran has no
+    /// home to read. Fails as the stored leg cannot be read, as the service cannot be held or its
+    /// read fails, and as a file cannot be edited.
     pub(crate) async fn revoke_rule(&self, params: RevokeRuleParams) -> Result<(), DriverError> {
         let Some(project_folder) = &params.project_folder else {
             return Ok(());
         };
-        let codex_home = if let Some(conversation) = self.views.conversation(params.session_id) {
-            conversation.service.home().codex_home.clone()
-        } else {
-            let Some(leg) = self.read_session_leg(params.session_id).await? else {
-                return Ok(());
-            };
-            self.homes
-                .codex_home_for(&leg.spawn_config.provider_account_id)
-                .await?
-                .codex_home
+        // The home the service runs on and the rule folders Codex reports there for the folder.
+        let read = |service: Arc<CodexService>| async move {
+            let connection = service.connection()?;
+            let cwd = Some(project_folder.as_path());
+            let rule_folders = read_codex_rule_folders(&connection, cwd).await?;
+            Ok::<_, DriverError>((service.home().codex_home.clone(), rule_folders))
         };
+        let (codex_home, rule_folders) =
+            if let Some(conversation) = self.views.conversation(params.session_id) {
+                read(conversation.service).await?
+            } else {
+                let Some(leg) = self.read_session_leg(params.session_id).await? else {
+                    return Ok(());
+                };
+                let account = &leg.spawn_config.provider_account_id;
+                Box::pin(self.registry.read_on_account_home(account, read)).await?
+            };
         self.project_rules
-            .revoke(&codex_home, project_folder, &params.rule)
+            .revoke(&rule_folders, &codex_home, project_folder, &params.rule)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))
     }

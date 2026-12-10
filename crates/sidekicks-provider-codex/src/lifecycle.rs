@@ -136,8 +136,6 @@ pub(crate) struct CodexDriver {
     command_channel_root: PathBuf,
     /// The expiry of Codex's log rows in its account homes.
     pub(super) log_expiry: AccountHomeLogExpiry,
-    // Each account's Codex home, read without starting its service.
-    homes: Arc<CodexHomes>,
     /// The Codex service of each credential home.
     pub(super) registry: Arc<CodexServiceRegistry>,
     release: Arc<CodexConversationRelease>,
@@ -325,7 +323,7 @@ impl CodexDriver {
             raw_messages: Arc::clone(&services.ports.raw_provider_messages),
         });
         let registry = Arc::new(CodexServiceRegistry::new(
-            Arc::clone(&homes) as _,
+            homes as _,
             Arc::clone(&dependencies),
         ));
         // One filing, so the account legs' reads and the services' pushes share what was filed.
@@ -399,7 +397,6 @@ impl CodexDriver {
                 repositories: Arc::clone(&services.ports.repositories),
             }),
             log_expiry: AccountHomeLogExpiry::default(),
-            homes,
             registry,
             release,
             session_servers: Arc::new(CodexSessionServerSwitch {
