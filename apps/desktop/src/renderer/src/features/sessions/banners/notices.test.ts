@@ -1,6 +1,5 @@
-// What each standing notice draws under the session header: the crash loop's four forms, the
-// ignored-settings banner's shapes, a lost folder's two, the restart that takes a crash loop's
-// banner away until the next loop, and the re-attach that ends a lost folder's.
+// The token an ignored-settings banner opens its file by: the one the frame carried for the file's
+// full path, and none where the frame carried none.
 
 import { describe, expect, it } from "vitest";
 
