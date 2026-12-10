@@ -42,8 +42,9 @@ impl SessionIdleSleep {
     }
 
     // Waits for a resume slot, then resumes `session_id` while it still sleeps with a live
-    // recurring job and no deferral, holding the slot until its process is up or failed. A session
-    // woken, forgotten or deferred meanwhile is left as it is.
+    // recurring job, no deferral and no wait after a failed resume, holding the slot until its
+    // process is up or failed. A session woken, forgotten or deferred meanwhile, or whose resume
+    // failed meanwhile, is left as it is, for a later check.
     async fn run_queued_resume(&self, session_id: SessionId) {
         // The slots close at the daemon's stop, which drops every resume still queued.
         let Ok(_slot) = self.resume_slots.acquire().await else {
@@ -58,6 +59,7 @@ impl SessionIdleSleep {
             let is_due = was_queued
                 && matches!(entry.phase, SleepPhase::Asleep)
                 && entry.deferred_runs.is_none()
+                && !entry.resume_retry.is_waiting()
                 && holds_recurring_job(&entry.kept_schedules);
             if is_due {
                 entry.enter_waking(Vec::new());
@@ -77,6 +79,12 @@ impl ResumeRetry {
         self.failures = self.failures.saturating_add(1);
         let spacing = (1_u32 << (self.failures - 1).min(4)).min(LONGEST_RETRY_SPACING);
         self.checks_to_skip = spacing - 1;
+    }
+
+    // Whether a wait after a failed resume still runs, which a resume queued before that failure
+    // keeps to as a check does.
+    fn is_waiting(&self) -> bool {
+        self.checks_to_skip > 0
     }
 
     // Whether this check may try the resume, counting down a wait it does not.
