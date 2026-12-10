@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -229,6 +230,9 @@ pub(crate) struct LiveClaudeSession {
     pub(crate) messaging_socket: Option<PathBuf>,
     /// The last reading of each MCP server the process reported, and whether its leg ended.
     pub(crate) mcp_server_readings: Mutex<ClaudeMcpServerReadings>,
+    /// Set once a turn Claude Code started by itself was interrupted for want of a run, until that
+    /// turn's `result` or its command's end, so the turn's later starting frames interrupt no more.
+    pub(crate) is_self_started_turn_interrupted: AtomicBool,
 }
 
 /// A slot's transition in flight, set once its slot write is made or the transition ends without

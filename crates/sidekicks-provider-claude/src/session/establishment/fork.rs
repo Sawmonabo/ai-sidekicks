@@ -9,7 +9,6 @@ use std::error::Error;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use serde_json::Map;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -126,6 +125,8 @@ impl ClaudeSessionEstablishment {
             resume_handle: resume_handle.to_owned(),
             left_conversations: left,
         };
+        // The fork runs on the predecessor's environment, so both conversations share one home.
+        let conversation_home = predecessor.spawn_bound_legs.conversation_home_record();
         let mut superseded_lead = None;
         let adopted = self
             .bring_up_and(start, async |_live| {
@@ -136,7 +137,7 @@ impl ClaudeSessionEstablishment {
                         session_id,
                         provider_account_id: predecessor.admitted_provider_account_id(),
                         conversation_id: predecessor.provider_session_id.clone(),
-                        runtime_metadata: Map::new(),
+                        runtime_metadata: conversation_home.clone(),
                     }],
                 ))
                 .await?;
@@ -161,7 +162,7 @@ impl ClaudeSessionEstablishment {
                             session_id,
                             provider_account_id: predecessor.admitted_provider_account_id(),
                             conversation_id: forked_provider_session_id.clone(),
-                            runtime_metadata: Map::new(),
+                            runtime_metadata: conversation_home,
                         }],
                     ))
                     .await;

@@ -13,7 +13,7 @@ import {
 import { ManualClock } from "#renderer/lib/clock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { TransportReconnectSignal } from "#renderer/services/transport/reconnect.js";
-import { useMachineSettings } from "#renderer/features/settings/machine/hooks/useMachineSettings.js";
+import { useMachineSettings } from "../../machine/hooks/useMachineSettings.js";
 import { BrowserPage } from "./BrowserPage.js";
 
 /** A settings file whose feed delivers `settings` and whose writes answer the file as written. */

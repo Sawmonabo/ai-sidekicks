@@ -4,7 +4,7 @@
 
 import { readRunState } from "#renderer/services/daemon/wire/identifiers.js";
 import type { StoredEntity } from "#renderer/store/session/entities/vocabulary.js";
-import type { ComposerTarget } from "#renderer/features/composer/target.js";
+import type { ComposerTarget } from "../../target.js";
 import type { RunControlCommandRun } from "./contributions/commands.js";
 
 /**

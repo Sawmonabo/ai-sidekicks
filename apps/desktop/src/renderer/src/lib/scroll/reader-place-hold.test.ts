@@ -5,9 +5,9 @@
 import { describe, expect, it } from "vitest";
 
 import { ManualClock } from "#renderer/lib/clock.js";
-import { ScrollController } from "#renderer/lib/scroll/chokepoint.js";
-import { createCountingScrollContainer } from "#renderer/lib/scroll/container.test-support.js";
-import { ReaderPlaceHold } from "#renderer/lib/scroll/reader-place-hold.js";
+import { ScrollController } from "./chokepoint.js";
+import { createCountingScrollContainer } from "./container.test-support.js";
+import { ReaderPlaceHold } from "./reader-place-hold.js";
 
 describe("the reader's place held inside a row", () => {
   it("moves the scroller once per pass, by the sum of the pass's changes", async () => {

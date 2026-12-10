@@ -12,7 +12,7 @@ import {
   type TranscriptWindowModel,
 } from "../window/transcript-window.js";
 import { runEntitiesOf } from "#test/helpers/transcript/run-facts.js";
-import { fixtureProviderNameOf } from "#renderer/features/transcript/system-messages/provider-names.test-support.js";
+import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
 
 const SESSION_ID = "session-run-group-cap";
 const RUN_ID = "019b793b-7b60-740e-8110-d1a4c1150111";

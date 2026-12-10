@@ -4,6 +4,7 @@
 //! undone.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sidekicks_contracts::session::controls::methods::SessionMode;
@@ -312,6 +313,7 @@ impl ClaudeSessionEstablishment {
             served_bindings: Mutex::default(),
             messaging_socket,
             mcp_server_readings: Mutex::default(),
+            is_self_started_turn_interrupted: AtomicBool::new(false),
             spawned_version: started.spawned_version.clone(),
             resumed_binding_id,
             requested_spawn,

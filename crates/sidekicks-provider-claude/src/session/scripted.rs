@@ -4,6 +4,7 @@
 //! routing, queue, session task, stream, requests and interventions.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -220,6 +221,7 @@ pub(crate) fn scripted_live_session(
         served_bindings: Mutex::default(),
         messaging_socket: None,
         mcp_server_readings: Mutex::default(),
+        is_self_started_turn_interrupted: AtomicBool::new(false),
     }
 }
 

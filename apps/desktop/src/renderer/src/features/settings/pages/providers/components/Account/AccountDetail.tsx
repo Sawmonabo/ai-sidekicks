@@ -10,10 +10,7 @@ import {
   formatZonedDateTime,
 } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import {
-  DefinitionGrid,
-  type DefinitionGridEntry,
-} from "#renderer/features/settings/pages/providers/components/DefinitionGrid.js";
+import { DefinitionGrid, type DefinitionGridEntry } from "../DefinitionGrid.js";
 import { estimatedReloginDaysAfterSignIn } from "../../quota-rows.js";
 
 /**

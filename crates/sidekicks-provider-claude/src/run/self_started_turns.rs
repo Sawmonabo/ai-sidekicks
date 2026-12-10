@@ -11,8 +11,10 @@
 //! turn itself, since its pause stops that turn again. A turn whose run cannot open, as one Claude
 //! Code starts while a lead run of the session waits on the person, is interrupted, so no turn
 //! runs with no run; a run of the daemon's that has not reached Claude Code gives way to the turn
-//! instead, so it is never the reason for the interrupt.
+//! instead, so it is never the reason for the interrupt. A turn is interrupted once: its later
+//! starting frames, as its `system/init` after a command's `started`, try no open until it ends.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -29,6 +31,7 @@ use sidekicks_std::mutex_lock::lock;
 use crate::DESCRIPTOR;
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
+use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::intervention::send_claude_interrupt;
 use crate::run::routes::{ClaudeRunRoutes, ClaudeTurnOpener};
@@ -69,7 +72,8 @@ impl ClaudeSelfStartedTurns {
     /// go, to the command waiting under it. A run that cannot open, as while a lead run of the
     /// session waits on the person, is recorded, and the turn interrupted unless a run started
     /// meanwhile holds it or the process is not the session's live one, the interrupt's failure
-    /// recorded too.
+    /// recorded too; a turn so interrupted opens nothing more until its `result` or its command's
+    /// end.
     pub(crate) async fn open_for_frame(
         &self,
         live: &Arc<LiveClaudeSession>,
@@ -80,7 +84,15 @@ impl ClaudeSelfStartedTurns {
     ) {
         let session_id = live.session_id;
         let routes = &self.start.routes;
-        if !self.is_turn_start(session_id, stream, frame_kind, text)
+        if is_claude_result_frame_kind(frame_kind) {
+            live.is_self_started_turn_interrupted
+                .store(false, Ordering::Relaxed);
+            return;
+        }
+        if !self.is_turn_start(live, stream, frame_kind, text)
+            || live
+                .is_self_started_turn_interrupted
+                .load(Ordering::Relaxed)
             || self.start.slots.is_released_predecessor(live)
             || is_run_held_at_read
             || routes.is_turn_held_by_run(session_id)
@@ -122,23 +134,27 @@ impl ClaudeSelfStartedTurns {
         if routes.is_turn_held_by_run(session_id) || !self.start.is_live(live) {
             return;
         }
-        if let Err(error) = send_claude_interrupt(live, false).await {
-            report(
+        match send_claude_interrupt(live, false).await {
+            Ok(_) => live
+                .is_self_started_turn_interrupted
+                .store(true, Ordering::Relaxed),
+            Err(error) => report(
                 live,
                 frame_kind,
                 "its interrupt failed",
                 &describe_error(&error),
-            );
+            ),
         }
     }
 
     // Whether a lead frame starts a turn of Claude Code's: a command's `started` the daemon wrote
     // no message for, or one written for the next turn, or a `system/init` that is no helper's
     // aside and that `stream` does not read as opening the session's own `/compact`'s turn. A
-    // review's `started` is noted as the opening of the turn it starts, whatever run takes it.
+    // review's `started` is noted as the opening of the turn it starts, whatever run takes it, and
+    // a command's end clears the mark of a turn interrupted for want of a run.
     fn is_turn_start(
         &self,
-        session_id: SessionId,
+        live: &LiveClaudeSession,
         stream: &ClaudeSessionStream,
         frame_kind: &str,
         text: &str,
@@ -148,6 +164,7 @@ impl ClaudeSelfStartedTurns {
                 let members = serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default();
                 match read_claude_command_lifecycle(&members) {
                     Some(ClaudeCommandLifecycle::Started { command_uuid }) => {
+                        let session_id = live.session_id;
                         let mut prompts = lock(&self.start.prompts);
                         // Whichever run takes the turn starting now, a review opens it.
                         prompts.note_review_turn_start(session_id, command_uuid);
@@ -157,8 +174,12 @@ impl ClaudeSelfStartedTurns {
                     Some(
                         ClaudeCommandLifecycle::Completed { .. }
                         | ClaudeCommandLifecycle::Dropped { .. },
-                    )
-                    | None => false,
+                    ) => {
+                        live.is_self_started_turn_interrupted
+                            .store(false, Ordering::Relaxed);
+                        false
+                    }
+                    None => false,
                 }
             }
             CLAUDE_TURN_START_FRAME_KIND => {
