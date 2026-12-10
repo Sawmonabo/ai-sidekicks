@@ -266,6 +266,9 @@ refusal_codes! {
     /// can reach any session through a project, a mount, a workspace or a tree, or any call while
     /// the local store is unavailable.
     DaemonWriteRefused = "daemon.writeRefused" (Unavailable, 503);
+    /// `device.statement.list`'s `after` is no statement of the caller's chain the control plane
+    /// keeps.
+    DeviceStatementNotFound = "device.statement.notFound" (NotFound, 404);
     /// A Generate, `git.commitMessage.generate` or `git.changeRequest.text.generate`, failed
     /// upstream for a passing cause (overloaded, rate-limited, a server error, a dropped stream,
     /// retries spent, the picked model gone, no valid structured output), in the provider's own

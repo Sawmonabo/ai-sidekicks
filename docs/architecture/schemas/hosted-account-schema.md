@@ -265,6 +265,10 @@ CREATE TABLE trust_statements (
   received_at      INTEGER NOT NULL DEFAULT (unixepoch()),
   UNIQUE(user_id, previous_hash)                  -- one chain per account: no statement has two successors
 ) STRICT;
+
+-- One opening per account: SQLite's UNIQUE(user_id, previous_hash) admits any number of NULL openings
+CREATE UNIQUE INDEX idx_trust_statements_opening ON trust_statements(user_id)
+  WHERE previous_hash IS NULL;
 ```
 
 **Append-only.** A statement is never updated or deleted while the account exists; a forgotten device's `devices` row goes, and its `device.revoked` stays in the chain. Every channel open carries the chain head each side holds, and a machine that sees a newer head fetches the missing statements, so a control plane that withholds a statement from one machine is caught at the next connection of any honest device. For one person with a few machines and devices the chain stays under a hundred statements a year, about 30 KB.

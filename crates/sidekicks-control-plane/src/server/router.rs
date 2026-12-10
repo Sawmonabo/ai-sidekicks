@@ -121,6 +121,14 @@ impl ControlPlaneRefusal {
         })
     }
 
+    /// The refusal of a chain read whose starting statement is not in the caller's chain.
+    pub(crate) fn refuse_unknown_statement() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::DeviceStatementNotFound,
+            message: "The statement is not in the account's chain.".to_owned(),
+        })
+    }
+
     /// The refusal of a body with no JSON content type, or one that does not parse.
     pub(crate) fn refuse_envelope() -> Self {
         Self::Plain(PlainRefusal {

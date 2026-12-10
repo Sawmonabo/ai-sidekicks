@@ -73,7 +73,7 @@ The control-plane procedures that keep the person's devices, passkeys and trust 
 | `device.rename` | `mutation` | `DeviceRenameRequest` | `EmptyPayload` (`{}`) — posts the `device.renamed` statement (Plan-025 Phase 5) |
 | `device.revoke` | `mutation` | `DeviceRevokeRequest` | `EmptyPayload` (`{}`) — posts the `device.revoked` statement (Plan-025 Phase 5) |
 | `device.forget` | `mutation` | `DeviceForgetRequest` | `EmptyPayload` (`{}`) — removes a revoked device's row; its `device.revoked` stays in the chain (Plan-025 Phase 5) |
-| `device.statement.list` | `query` | `DeviceStatementListRequest` `{after}` | `DeviceStatementListResponse` — the account's statements after the given head (Plan-025 Phase 2) |
+| `device.statement.list` | `query` | `DeviceStatementListRequest` `{after}` | `DeviceStatementListResponse` — the caller's account's statements after `after` in chain order, from the chain's opening when `after` is `null`; an `after` that is no statement of the account's chain is refused `device.statement.notFound` (404); served to a signed-in caller by `crates/sidekicks-control-plane/src/account/statement_chain.rs` (`list_statements`), not counted against a rate limit (Plan-025 Phase 2) |
 | `device.pushAddress.update` | `mutation` | `DevicePushAddressUpdateRequest` `{platform: "apns" \| "webPush", address}` | `EmptyPayload` (`{}`) — stored as `devices.push_address`, dropped at revoke (Plan-025 Phase 5) |
 | `device.push.send` | `mutation` | `DevicePushSendRequest` | `EmptyPayload` (`{}`) — **daemon-called**: the machine hands over a notice it sealed, and the control plane delivers it through the person's own APNs or VAPID credentials, storing nothing about it; every push expires after 24 hours (Plan-025 Phase 5) |
 

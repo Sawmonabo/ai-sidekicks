@@ -5,7 +5,10 @@
 
 use std::future::Future;
 
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_with::serde_as;
+use sidekicks_contracts::trust_statement::{TrustStatement, TrustStatementHash};
 
 /// The whole schema, every table the account keeps. Times are Unix seconds, except the sign-in
 /// routes' counted requests, whose window frees to the millisecond.
@@ -160,6 +163,10 @@ CREATE TABLE trust_statements (
   UNIQUE(user_id, previous_hash)
 ) STRICT;
 
+-- The unique pair above admits any number of NULL openings, so this keeps one per account.
+CREATE UNIQUE INDEX idx_trust_statements_opening ON trust_statements(user_id)
+  WHERE previous_hash IS NULL;
+
 -- One row per request a sign-in route counted, kept until it leaves its window.
 CREATE TABLE counted_requests (
   endpoint_group   TEXT NOT NULL,
@@ -273,6 +280,117 @@ pub(crate) fn apply_schema<S: AccountStore>(store: &S) -> Result<(), AccountStor
         }
         store.run_script(SCHEMA)
     })
+}
+
+/// The newest statement of `user_id`'s chain, the last one the walk from its opening reaches, or
+/// `None` when the account's chain is not opened yet.
+#[expect(
+    dead_code,
+    reason = "the chain's write route and the code grant read the head before they append"
+)]
+pub(crate) fn read_chain_head<S: AccountStore>(
+    store: &S,
+    user_id: &str,
+) -> Result<Option<TrustStatementHash>, AccountStoreError> {
+    #[derive(Deserialize)]
+    struct Head {
+        statement_hash: TrustStatementHash,
+    }
+
+    let heads: Vec<Head> = store.query(
+        "WITH RECURSIVE chain(statement_hash, position) AS (\
+           SELECT statement_hash, 0 FROM trust_statements \
+           WHERE user_id = ?1 AND previous_hash IS NULL \
+           UNION ALL \
+           SELECT next.statement_hash, chain.position + 1 \
+           FROM chain JOIN trust_statements AS next \
+           ON next.user_id = ?1 AND next.previous_hash = chain.statement_hash) \
+         SELECT statement_hash FROM chain ORDER BY position DESC LIMIT 1",
+        &[SqlValue::Text(user_id.to_owned())],
+    )?;
+    Ok(heads
+        .into_iter()
+        .next()
+        .map(|Head { statement_hash }| statement_hash))
+}
+
+/// Every statement of `user_id`'s chain in chain order, from its opening; empty when the chain is
+/// not opened yet.
+pub(crate) fn list_chain<S: AccountStore>(
+    store: &S,
+    user_id: &str,
+) -> Result<Vec<TrustStatement>, AccountStoreError> {
+    read_chain_statements(
+        store,
+        "WITH RECURSIVE chain(statement_hash, statement, position) AS (\
+           SELECT statement_hash, statement, 0 FROM trust_statements \
+           WHERE user_id = ?1 AND previous_hash IS NULL \
+           UNION ALL \
+           SELECT next.statement_hash, next.statement, chain.position + 1 \
+           FROM chain JOIN trust_statements AS next \
+           ON next.user_id = ?1 AND next.previous_hash = chain.statement_hash) \
+         SELECT statement FROM chain ORDER BY position",
+        &[SqlValue::Text(user_id.to_owned())],
+    )
+}
+
+/// The statements of `user_id`'s chain after `after`, in chain order; empty when `after` is the
+/// head, and `None` when `after` is no statement of this account's chain.
+pub(crate) fn list_statements_after<S: AccountStore>(
+    store: &S,
+    user_id: &str,
+    after: &TrustStatementHash,
+) -> Result<Option<Vec<TrustStatement>>, AccountStoreError> {
+    #[derive(Deserialize)]
+    struct Present {
+        present: i64,
+    }
+
+    let user = SqlValue::Text(user_id.to_owned());
+    let hash = SqlValue::Text(after.as_str().to_owned());
+    let found: Vec<Present> = store.query(
+        "SELECT COUNT(*) AS present FROM trust_statements \
+         WHERE user_id = ?1 AND statement_hash = ?2",
+        &[user.clone(), hash.clone()],
+    )?;
+    if !found.iter().any(|row| row.present > 0) {
+        return Ok(None);
+    }
+    read_chain_statements(
+        store,
+        "WITH RECURSIVE chain(statement_hash, statement, position) AS (\
+           SELECT statement_hash, statement, 1 FROM trust_statements \
+           WHERE user_id = ?1 AND previous_hash = ?2 \
+           UNION ALL \
+           SELECT next.statement_hash, next.statement, chain.position + 1 \
+           FROM chain JOIN trust_statements AS next \
+           ON next.user_id = ?1 AND next.previous_hash = chain.statement_hash) \
+         SELECT statement FROM chain ORDER BY position",
+        &[user, hash],
+    )
+    .map(Some)
+}
+
+// Runs a chain walk whose rows hold each statement's bytes as its signer wrote them, and reads
+// each as the statement it is.
+fn read_chain_statements<S: AccountStore>(
+    store: &S,
+    query: &str,
+    parameters: &[SqlValue],
+) -> Result<Vec<TrustStatement>, AccountStoreError> {
+    #[serde_as]
+    #[derive(Deserialize)]
+    struct StoredStatement {
+        #[serde_as(as = "serde_with::Bytes")]
+        statement: Vec<u8>,
+    }
+
+    let rows: Vec<StoredStatement> = store.query(query, parameters)?;
+    rows.into_iter()
+        .map(|StoredStatement { statement }| {
+            serde_json::from_slice(&statement).map_err(AccountStoreError::from)
+        })
+        .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -11,6 +11,7 @@ use axum::Router;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{MethodFilter, post};
 use sidekicks_contracts::account::sign_in::AccountDelete;
+use sidekicks_contracts::device::DeviceStatementList;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::webauthn::ceremony::{
     WebAuthnAuthenticationOptionsIssue, WebAuthnAuthenticationVerify,
@@ -38,6 +39,7 @@ pub(crate) mod client_metadata;
 mod delete;
 mod oauth;
 pub mod settings;
+mod statement_chain;
 pub mod token;
 pub(crate) mod user_record;
 pub mod webauthn;
@@ -109,8 +111,9 @@ impl<S, V, L> AccountRoutes<S, V, L> {
 }
 
 /// Builds the account's routes over `routes`, the four ceremony routes and the three OAuth routes
-/// counted by `admission` in the sign-in group; the host adds the refusal fallbacks after every
-/// route it serves.
+/// counted by `admission` in the sign-in group, and the signed-in routes it does not count: the
+/// passkey revoke, the account's delete and the statement chain's read. The host adds the refusal
+/// fallbacks after every route it serves.
 pub fn build_account_router<S, V, L, A>(routes: AccountRoutes<S, V, L>, admission: A) -> Router
 where
     S: SharedAccountStore,
@@ -134,6 +137,7 @@ where
         (_, token_request),
         (_, revoke_request),
         (_, account_delete),
+        (_, statement_list),
     ] = list_account_route_paths();
     let router = Router::new()
         .route(
@@ -168,7 +172,11 @@ where
             &revoke_request,
             post(oauth::revoke::revoke_token::<S, V, L>).route_layer(count()),
         )
-        .route(&account_delete, post(delete::delete_account::<S, V, L>));
+        .route(&account_delete, post(delete::delete_account::<S, V, L>))
+        .route(
+            &statement_list,
+            post(statement_chain::list_statements::<S, V, L>),
+        );
     router.with_state(routes)
 }
 
@@ -184,8 +192,9 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
 
 /// The method and path of each account route, in the order [`build_account_router`] serves them:
 /// the registration options and verify, the sign-in options and verify, the passkey revoke, the
-/// pushed request, the token, the token revoke and the account's delete.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 9] {
+/// pushed request, the token, the token revoke, the account's delete and the statement chain's
+/// read.
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 10] {
     [
         (
             MethodFilter::POST,
@@ -208,6 +217,7 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 9] {
         (MethodFilter::POST, OAUTH_TOKEN_PATH.to_owned()),
         (MethodFilter::POST, OAUTH_REVOKE_PATH.to_owned()),
         (MethodFilter::POST, route_path::<AccountDelete>()),
+        (MethodFilter::POST, route_path::<DeviceStatementList>()),
     ]
 }
 

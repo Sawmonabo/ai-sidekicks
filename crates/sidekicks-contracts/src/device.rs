@@ -505,7 +505,7 @@ methods! {
             mutating: false,
             params: DeviceStatementListRequest,
             result: DeviceStatementListResponse,
-            refusals: [],
+            refusals: [DeviceStatementNotFound],
         },
         /// Sets the calling device's push address.
         DevicePushAddressUpdate = mutation "device.pushAddress.update" {
