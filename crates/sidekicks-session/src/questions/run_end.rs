@@ -82,6 +82,7 @@ pub(crate) async fn settle_held_requests_at_run_end(
             question.session_id,
             question.question_id,
             question_reason,
+            None,
         )?);
     }
     for plan in plans {

@@ -7,7 +7,7 @@
 //! `CronDelete`, a `CronList` or a turn end's list that leaves it out, or a process that comes up
 //! at or after its expiry, which Claude Code's resume leaves out; a list with an entry that does
 //! not read changes nothing. Each change of the fires kept has the idle sleep store them.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use jiff::{SignedDuration, Timestamp};
@@ -56,8 +56,9 @@ pub(crate) struct ClaudeIdleSleep {
 struct SessionSleep {
     // When each pending wake-up fires.
     wakeups: Vec<Timestamp>,
-    // The jobs the session keeps, by their key.
-    jobs: HashMap<JobKey, KeptJob>,
+    // The jobs the session keeps, in their key's order, so the same set always reads alike and
+    // its stored rows are not rewritten.
+    jobs: BTreeMap<JobKey, KeptJob>,
     // The calls whose result has not come yet, by their tool-use id.
     pending_calls: HashMap<String, PendingScheduleCall>,
     // The side questions running.
@@ -80,8 +81,9 @@ struct UnreadableList {
     is_first: bool,
 }
 
-// A job's key: its Claude Code id, or its place in the stored schedules where no id was kept.
-#[derive(PartialEq, Eq, Hash)]
+// A job's key: its Claude Code id, or its place in the stored schedules where no id was kept;
+// ordered by id, then by place.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum JobKey {
     ClaudeCodeId(String),
     StoredPlace(usize),
@@ -487,7 +489,7 @@ impl SessionSleep {
     // time and that the session never kept, such as a wake-up, which its own result holds by its
     // time, is no job here. A job a list leaves out is gone.
     fn replace_jobs(&mut self, listed: Vec<ListedJob<'_>>) -> bool {
-        let jobs: HashMap<JobKey, KeptJob> = listed
+        let jobs: BTreeMap<JobKey, KeptJob> = listed
             .into_iter()
             .filter_map(|listed_job| {
                 let key = JobKey::ClaudeCodeId(listed_job.id.to_owned());

@@ -24,6 +24,18 @@ impl HandedMark {
     /// set the mark, false once another caller took it and for a key no row holds. Fails as the
     /// write fails.
     pub async fn claim(&self, writer: &DatabaseWriter, key: &str) -> Result<bool, WriteError> {
+        self.claim_while(writer, key, "TRUE").await
+    }
+
+    /// Takes the hand of the row `key` names through `writer` as [`Self::claim`] does, only while
+    /// `condition`, SQL over the row's columns, also holds, so a hand another mark rules out is
+    /// never taken beside it: false where the condition does not hold. Fails as the write fails.
+    pub async fn claim_while(
+        &self,
+        writer: &DatabaseWriter,
+        key: &str,
+        condition: &str,
+    ) -> Result<bool, WriteError> {
         let Self {
             table,
             key_column,
@@ -32,7 +44,7 @@ impl HandedMark {
         let claim = WriteStatement {
             sql: Cow::Owned(format!(
                 "UPDATE {table} SET {mark_column} = {DATABASE_NOW_SQL}
-                  WHERE {key_column} = @key AND {mark_column} IS NULL"
+                  WHERE {key_column} = @key AND {mark_column} IS NULL AND ({condition})"
             )),
             bindings: StatementBindings::Named(vec![text_binding("@key", key)]),
             expected_row_count: Some(1),

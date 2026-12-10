@@ -180,7 +180,7 @@ impl QuestionsService {
     ) -> Result<(), QuestionError> {
         self.appender
             .append(
-                canceled_event(session_id, question_id, reason)?,
+                canceled_event(session_id, question_id, reason, None)?,
                 SessionEventLinkage {
                     transactional_prelude: vec![settle_question_statement(
                         &question_id,

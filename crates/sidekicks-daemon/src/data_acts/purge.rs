@@ -76,9 +76,7 @@ use sidekicks_session::checkpoints::volume_folders::{
 use sidekicks_session::conversations::purge::{ConversationPurge, ConversationPurgeError};
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::questions::service::QuestionsService;
-use sidekicks_session::readings::context::ContextReadings;
-use sidekicks_session::readings::tool_call_status::ToolCallStatuses;
-use sidekicks_session::readings::turn::TurnReadings;
+use sidekicks_session::readings::OpenSessions;
 use sidekicks_session::related::ranking::SessionRelatedRanking;
 use sidekicks_session::service::SessionService;
 use sidekicks_shell::table::ShellTable;
@@ -246,15 +244,9 @@ pub(crate) struct SessionPurgeDeps {
     pub(crate) recovery: Arc<RecoveryStatusTracker>,
     /// The session reads, which let go of the block cuts they kept for a purged session.
     pub(crate) sessions: Arc<SessionService>,
-    /// The latest context readings, which let go what a purged session held and drop anything
-    /// published for it afterwards.
-    pub(crate) context_readings: Arc<ContextReadings>,
-    /// The latest turn readings, which let go what a purged session held and drop anything
-    /// published for it afterwards.
-    pub(crate) turn_readings: Arc<TurnReadings>,
-    /// The tool calls' status lines, which let go what a purged session held and drop anything
-    /// published for it afterwards.
-    pub(crate) tool_call_statuses: Arc<ToolCallStatuses>,
+    /// The sessions the latest readings hold, which let go everything held for a purged session
+    /// and drop anything published for it afterwards.
+    pub(crate) reading_sessions: Arc<OpenSessions>,
     /// The runs' postures, which forget the level moves they kept for a purged session.
     pub(crate) execution_postures: Arc<ExecutionPostureService>,
     /// The questions, which forget the secret answers they kept in memory for a purged session.
@@ -401,9 +393,7 @@ impl SessionPurge {
             );
         }
         deps.sessions.forget_session_block_cuts(&session_id);
-        deps.context_readings.forget_purged_session(session_id);
-        deps.turn_readings.forget_purged_session(session_id);
-        deps.tool_call_statuses.forget_purged_session(session_id);
+        deps.reading_sessions.forget_purged_session(session_id);
         deps.execution_postures.forget_session(&session_id);
         deps.questions.forget_purged_session(session_id);
         deps.list_feed.refresh([session_id]);

@@ -16,8 +16,9 @@ use crate::questions::service::test_fixture::{Fixture, choice_page};
 // claim leaves the question asked again its answer, and once given back the continue owes it no
 // longer, the question asked again having taken it. Killed by the old refusal kept, by the claim
 // left unwritten (the third ask is answered too), by the run left waiting, by a continue's claim
-// that also takes the call's hand (the question asked again records a question), and by the
-// continue still owing an answer the question asked again took.
+// that also takes the call's hand (the question asked again records a question), by the
+// continue still owing an answer the question asked again took, and by a continue's claim that
+// takes it all the same.
 #[tokio::test]
 async fn an_answer_no_held_request_takes_is_orphaned_and_answers_the_question_asked_again_once() {
     let fixture = Fixture::new().await;
@@ -89,6 +90,13 @@ async fn an_answer_no_held_request_takes_is_orphaned_and_answers_the_question_as
             .expect("the owed continues read"),
         Vec::new()
     );
+    assert!(
+        !fixture
+            .questions
+            .claim_continue(question_id)
+            .await
+            .expect("the continue's claim is written")
+    );
 
     let asked_third = fixture.ask("request-3", json!([choice_page()]), true).await;
 
@@ -99,8 +107,9 @@ async fn an_answer_no_held_request_takes_is_orphaned_and_answers_the_question_as
 }
 
 // A secret answer given while no request holds its question writes no orphaned row and is answered
-// to the question asked again from memory; the continue reads it answered secretly. Killed by the
-// secret written to the row.
+// to the question asked again from memory; the continue reads it answered secretly, and once the
+// question asked again took it no continue claims it. Killed by the secret written to the row, and
+// by a continue's claim of an answer the question asked again took.
 #[tokio::test]
 async fn a_secret_answer_is_kept_in_memory_only() {
     let fixture = Fixture::new().await;
@@ -140,6 +149,13 @@ async fn a_secret_answer_is_kept_in_memory_only() {
             [QuestionAnswer::Secret { value }] if value.as_str() == SECRET
         )
     ));
+    assert!(
+        !fixture
+            .questions
+            .claim_continue(question_id)
+            .await
+            .expect("the continue's claim is written")
+    );
 }
 
 impl Fixture {

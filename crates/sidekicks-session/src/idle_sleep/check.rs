@@ -1,8 +1,9 @@
 //! The idle sleep's check, a job on the program's scheduler every five minutes: each followed
 //! session closed or deleted since is forgotten, each sleeping one that keeps a live recurring job
-//! has its resume begun again unless its driver deferred it twice and its live runs have not
-//! changed since, and each awake one idle past the limit with nothing holding it has its stop
-//! begun. Its reads are metered against its processor budget.
+//! has its resume queued again unless its driver deferred it twice and its live runs have not
+//! changed since, or the wait after its last failed resume still runs, and each awake one idle
+//! past the limit with nothing holding it has its stop begun. Its reads are metered against its
+//! processor budget.
 
 use std::error::Error;
 use std::time::Duration;
@@ -87,8 +88,9 @@ impl SessionIdleSleep {
     }
 
     /// The check: every followed session closed or deleted since is forgotten, each sleeping one
-    /// that keeps a live recurring job is resumed, its expired jobs dropped first, unless its
-    /// driver deferred its last resume twice and its live runs have not changed since, and each
+    /// that keeps a live recurring job has its resume queued, its expired jobs dropped first,
+    /// unless its driver deferred its last resume twice and its live runs have not changed since,
+    /// or the wait after its last failed resume still runs, and each
     /// awake one idle past the limit with nothing holding it is stopped under its lock. A session
     /// whose check fails is written to the log and checked again next time. Answers how many
     /// sessions it looked at.
@@ -132,8 +134,8 @@ impl SessionIdleSleep {
             Some(SessionState::Provisioning | SessionState::Active | SessionState::Archived) => {}
         }
         self.release_changed_deferral(session_id).await?;
-        // A resume that failed is tried again here, as long as the session keeps a live job and
-        // no deferral of its driver stands.
+        // A resume that failed is tried again here, as long as the session keeps a live job, no
+        // deferral of its driver stands and the wait after the failure has passed.
         let unstored = {
             let mut sessions = lock(&self.sessions);
             match sessions.get_mut(&session_id) {

@@ -502,6 +502,9 @@ pub(crate) async fn register_method_inputs(
             .expect("the clock reads after year 0000"),
     })
     .await;
+    // Before the drivers' ports, the socket and the recovery pass, so every session open now is
+    // held before a driver can publish for it and no create or close races the read.
+    session.open_sessions.take_in_stored(&reads).await?;
     let mcp_client = Arc::new(McpClient::new(
         Arc::clone(&providers.ports.questions),
         version.clone(),

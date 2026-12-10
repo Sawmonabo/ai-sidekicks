@@ -5,7 +5,7 @@
 //! the session's last write failed is written again, so a follow after a restart answers the
 //! session's latest reading at once, until its provider's process publishes again; whether a
 //! compaction runs is live only and never kept. A session's reading, held and kept, and that state
-//! go once the session closes or is purged, and one published after either is dropped.
+//! go once the session is no longer open, and one published after that is dropped.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,7 @@ use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::number::Percent;
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_provider::port::context_reading_publisher::ContextReadingPublisher;
+use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -30,13 +31,9 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::database::writer::messages::WriteJob;
 use sidekicks_store::database::writer::{DatabaseWriter, PendingWrite, WriteError};
-use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 
 use super::latest::LatestReadings;
-use super::{
-    ClosedSessions, ReadingFollowError, detach_if_attached, follow_closed_sessions,
-    refuse_unknown_session,
-};
+use super::{OpenSessions, ReadingFollowError, detach_if_attached, is_session_ended};
 
 const SELECT_KEPT_READING_SQL: &str = "SELECT window_tokens, bound_percent, top_stop_percent,
     bottom_stop_percent, session_override, usage
@@ -76,9 +73,7 @@ pub struct ContextReadings {
     compacting: Arc<Mutex<HashSet<SessionId>>>,
     // The sessions whose newest write of their kept row is in flight or failed.
     kept_writes: Arc<Mutex<KeptWrites>>,
-    closed: Arc<ClosedSessions>,
-    // Lets a session's reading go once it closes; dropped with the readings.
-    _session_closes: FollowerAttachment,
+    open_sessions: Arc<OpenSessions>,
 }
 
 /// The newest write of each session's kept row while it is in flight or failed, numbered so only
@@ -100,50 +95,43 @@ struct KeptWrite {
     write: u64,
     /// Whether it failed, so the next reading is written whether or not it changed.
     has_failed: bool,
+    /// The session's failed writes since the last that went through, so a run of them is logged
+    /// once; carried from write to write until one goes through.
+    failures: FailureEpisode,
 }
 
 impl ContextReadings {
     /// Readings that hold none in memory until a driver publishes one or a follow loads the one
     /// kept, reading sessions and kept readings on `pool`, keeping each changed reading through
-    /// `writer`, and letting what a session holds go once `followers` hears the session closed.
+    /// `writer`, holding readings only for the sessions `open_sessions` holds and letting what a
+    /// session holds go as it leaves it.
     pub fn new(
         pool: Arc<DatabaseReadPool>,
         writer: Arc<DatabaseWriter>,
-        followers: &Arc<SessionEventFollowers>,
+        open_sessions: &Arc<OpenSessions>,
     ) -> Self {
         let readings = Arc::new(LatestReadings::default());
         let compacting = Arc::new(Mutex::new(HashSet::new()));
         let kept_writes = Arc::new(Mutex::new(KeptWrites::default()));
-        let closed = Arc::new(ClosedSessions::new({
+        open_sessions.register_release({
             let readings = Arc::clone(&readings);
             let compacting = Arc::clone(&compacting);
             let kept_writes = Arc::clone(&kept_writes);
             move |session_id| release_session(&readings, &compacting, &kept_writes, session_id)
-        }));
-        let session_closes = follow_closed_sessions(followers, &closed);
+        });
         Self {
             pool,
             writer,
             readings,
             compacting,
             kept_writes,
-            closed,
-            _session_closes: session_closes,
+            open_sessions: Arc::clone(open_sessions),
         }
-    }
-
-    /// Lets go what `session_id`, which was purged, held, as its close does, and drops any reading
-    /// published for it afterwards.
-    pub fn forget_purged_session(&self, session_id: SessionId) {
-        // A session purged straight from archived never closed, so this is its only close: a
-        // reading a driver was still composing is dropped, and a follow already under way holds
-        // no kept reading and its stream ends.
-        self.closed.close(session_id);
     }
 
     /// Sends `session_id`'s held reading through `outlet` at once, if there is one, then each newer
     /// one, until the answered detach runs or the session closes or is purged, and ends at once for
-    /// a session whose close or purge was heard. A session with none held loads the kept one, held
+    /// a session not open. A session with none held loads the kept one, held
     /// only while no reading was published meanwhile; a kept row that does not read back as its
     /// type is logged and deleted, unless a reading was published meanwhile, whose own write
     /// replaces it, and the follow goes on with nothing held. Refused `session.notFound` for a
@@ -155,28 +143,29 @@ impl ContextReadings {
         outlet: LatestValueOutlet<SessionContextReading>,
     ) -> Result<impl FnOnce() + Send + use<>, ReadingFollowError> {
         let is_held = self.readings.is_held(&session_id);
-        let kept = self
+        let (is_ended, kept) = self
             .pool
             .read(
                 ReadLength::Short,
-                // `None` where there is nothing to load: no row, or a reading already held.
+                // `None` where there is nothing to load: no row, a reading already held, or a
+                // session that ended.
                 move |reader| -> Result<
-                    Option<Result<SessionContextReading, DamagedKeptRow>>,
+                    (bool, Option<Result<SessionContextReading, DamagedKeptRow>>),
                     ReadingFollowError,
                 > {
-                    refuse_unknown_session(reader, &session_id)?;
-                    if is_held {
-                        return Ok(None);
+                    let is_ended = is_session_ended(reader, &session_id)?;
+                    if is_ended || is_held {
+                        return Ok((is_ended, None));
                     }
                     match read_kept_reading(reader, session_id) {
-                        Ok(kept) => Ok(kept.map(Ok)),
+                        Ok(kept) => Ok((false, kept.map(Ok))),
                         Err(fault) if is_stored_value_fault(&fault) => {
                             tracing::warn!(
                                 session_id = %session_id,
                                 error = &fault as &(dyn Error + 'static),
                                 "a session's kept context reading does not read as its type"
                             );
-                            Ok(Some(Err(DamagedKeptRow)))
+                            Ok((false, Some(Err(DamagedKeptRow))))
                         }
                         Err(refused) => Err(refused.into()),
                     }
@@ -186,16 +175,21 @@ impl ContextReadings {
         if matches!(kept, Some(Err(DamagedKeptRow))) {
             self.delete_damaged_row(session_id);
         }
-        // The kept reading is held and the subscriber attached under one closed gate, so neither
-        // outlives a close or purge heard meanwhile.
-        let detach = self.closed.attach_unless_closed(session_id, || {
-            if let Some(Ok(mut kept)) = kept {
-                let compacting = lock(&self.compacting);
-                kept.is_compacting = compacting.contains(&session_id);
-                self.readings.publish_unless_held(session_id, kept);
-            }
-            self.readings.follow(session_id, outlet)
-        });
+        // The kept reading is held and the subscriber attached under the open sessions' lock, so
+        // neither outlives a close or purge heard meanwhile; an ended session's outlet drops
+        // unattached.
+        let detach = if is_ended {
+            None
+        } else {
+            self.open_sessions.attach_if_open(session_id, || {
+                if let Some(Ok(mut kept)) = kept {
+                    let compacting = lock(&self.compacting);
+                    kept.is_compacting = compacting.contains(&session_id);
+                    self.readings.publish_unless_held(session_id, kept);
+                }
+                self.readings.follow(session_id, outlet)
+            })
+        };
         Ok(detach_if_attached(detach))
     }
 
@@ -204,7 +198,7 @@ impl ContextReadings {
     // a later publish's write lands after it.
     fn delete_damaged_row(&self, session_id: SessionId) {
         let mut queued = None;
-        self.closed.publish_unless_closed(session_id, || {
+        self.open_sessions.publish_if_open(session_id, || {
             let _compacting = lock(&self.compacting);
             if self.readings.is_held(&session_id) {
                 return;
@@ -245,7 +239,7 @@ impl ContextReadingPublisher for ContextReadings {
     fn publish_context_reading(&self, mut reading: SessionContextReading) {
         let session_id = reading.session_id;
         let mut queued = None;
-        self.closed.publish_unless_closed(session_id, || {
+        self.open_sessions.publish_if_open(session_id, || {
             let compacting = lock(&self.compacting);
             reading.is_compacting = compacting.contains(&session_id);
             let replaced = self.readings.publish(session_id, reading.clone());
@@ -276,7 +270,7 @@ impl ContextReadingPublisher for ContextReadings {
 
     // A session with no held reading keeps the state for its first one.
     fn publish_compacting(&self, session_id: SessionId, is_compacting: bool) {
-        self.closed.publish_unless_closed(session_id, || {
+        self.open_sessions.publish_if_open(session_id, || {
             let mut compacting = lock(&self.compacting);
             let is_changed = if is_compacting {
                 compacting.insert(session_id)
@@ -304,30 +298,37 @@ impl KeptWrites {
     fn start(&mut self, session_id: SessionId) -> u64 {
         let write = self.next_write;
         self.next_write += 1;
+        let failures = match self.by_session.remove(&session_id) {
+            Some(newest) => newest.failures,
+            None => FailureEpisode::default(),
+        };
         self.by_session.insert(
             session_id,
             KeptWrite {
                 write,
                 has_failed: false,
+                failures,
             },
         );
         write
     }
 
-    /// Records how `session_id`'s write numbered `write` ended, where it is still the newest: a
-    /// failure is kept, a success lets the session go.
-    fn settle(&mut self, session_id: SessionId, write: u64, has_failed: bool) {
+    /// Records how `session_id`'s write numbered `write` ended: a failure is kept where it is
+    /// still the newest, and its success lets the session go. Answers whether a failure begins a
+    /// run of the session's failures, which is logged.
+    fn settle(&mut self, session_id: SessionId, write: u64, has_failed: bool) -> bool {
         let Some(newest) = self.by_session.get_mut(&session_id) else {
-            return;
+            return has_failed;
         };
-        if newest.write != write {
-            return;
+        let is_newest = newest.write == write;
+        if !has_failed {
+            if is_newest {
+                self.by_session.remove(&session_id);
+            }
+            return false;
         }
-        if has_failed {
-            newest.has_failed = true;
-        } else {
-            self.by_session.remove(&session_id);
-        }
+        newest.has_failed |= is_newest;
+        newest.failures.is_first_failure()
     }
 }
 
@@ -408,7 +409,7 @@ fn keep_reading_statement(reading: &SessionContextReading) -> WriteStatement {
 }
 
 // Awaits the write `queued`, numbered `write`, keeping `session_id`'s reading, records how it
-// ended in `kept_writes`, and logs it where it was not kept.
+// ended in `kept_writes`, and logs a failure that begins a run of the session's failures.
 async fn settle_kept_write(
     kept_writes: Arc<Mutex<KeptWrites>>,
     session_id: SessionId,
@@ -419,12 +420,15 @@ async fn settle_kept_write(
         Ok(pending) => pending.await.err(),
         Err(refused) => Some(refused),
     };
-    lock(&kept_writes).settle(session_id, write, failure.is_some());
-    if let Some(error) = failure {
+    let is_first_failure = lock(&kept_writes).settle(session_id, write, failure.is_some());
+    if let Some(error) = failure
+        && is_first_failure
+    {
         tracing::warn!(
             session_id = %session_id,
             error = &error as &(dyn Error + 'static),
-            "a session's context reading could not be kept"
+            "a session's context reading could not be kept; each later reading is written \
+             again, and logged again only after one is kept"
         );
     }
 }
@@ -547,15 +551,25 @@ mod tests {
         ));
         let published = reading(session_id);
 
+        let open_sessions = OpenSessions::new(&log.followers);
+        open_sessions
+            .take_in_stored(&pool)
+            .await
+            .expect("the open sessions read");
         let readings =
-            ContextReadings::new(Arc::clone(&pool), Arc::clone(&log.writer), &log.followers);
+            ContextReadings::new(Arc::clone(&pool), Arc::clone(&log.writer), &open_sessions);
         readings.publish_compacting(session_id, true);
         readings.publish_context_reading(published.clone());
         log.writer.flush().await;
         // As at a restart: nothing the first readings held in memory is left.
         drop(readings);
 
-        let restarted = ContextReadings::new(pool, Arc::clone(&log.writer), &log.followers);
+        let reopened = OpenSessions::new(&log.followers);
+        reopened
+            .take_in_stored(&pool)
+            .await
+            .expect("the open sessions read");
+        let restarted = ContextReadings::new(pool, Arc::clone(&log.writer), &reopened);
         let following = &restarted;
         let mut feed = LatestValueFeed::open(|outlet| async move {
             Ok(following.follow(session_id, outlet).await?)

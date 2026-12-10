@@ -129,7 +129,7 @@ pub(super) fn build_recovery_services(
         Arc::clone(&writer),
         Arc::clone(&session.sessions),
         Arc::clone(&database.damage),
-        rebuild_projections(),
+        rebuild_projections(&session.open_sessions),
     ));
     let restart_settle = Arc::new(RestartSettle::new(RestartSettleDeps {
         reads: Arc::clone(reads),

@@ -79,8 +79,8 @@ pub enum ContinueAnswer {
 
 impl HeldRunContinue {
     /// The continue of `lead_run_id` with `entries`, naming each of the session's
-    /// `kept_schedules` whose fire, as the provider stated it, is already past at `now`, a job's
-    /// final run after its expiry included, since the provider makes every fire it states; a
+    /// `kept_schedules` whose fire, as the provider last stated it, is at or before `now`: no
+    /// process of the session ran while the restart held the lead, so that fire never ran. A
     /// recurring job the provider named no time for has no run known to have come due.
     pub fn new(
         lead_run_id: RunId,
