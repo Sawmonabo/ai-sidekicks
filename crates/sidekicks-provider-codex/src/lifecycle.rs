@@ -48,6 +48,7 @@ use crate::lifecycle::effects::{CodexDriverEffects, CodexDriverLink};
 use crate::lifecycle::intake::CodexSessionIntake;
 use crate::lifecycle::service_events::CodexDriverServiceEvents;
 use crate::lifecycle::views::CodexSessionViews;
+use crate::mcp::live_switch::CodexSessionServerSwitch;
 use crate::model_windows::CodexModelWindowCache;
 use crate::pricing::compose_codex_live_pricing;
 use crate::rate_limits::CodexRateLimitFiling;
@@ -137,6 +138,8 @@ pub(crate) struct CodexDriver {
     pub(super) slots: Arc<CodexSessionSlots>,
     run_routes: Arc<CodexRunRoutes>,
     config_forks: Arc<CodexConfigForks>,
+    /// The switch of each session's own set of tool servers.
+    pub(super) session_servers: Arc<CodexSessionServerSwitch>,
     /// Each session's listing of Codex's commands, which its replies are composed from.
     pub(super) provider_commands: Arc<CodexProviderCommandCache>,
     /// The project rule files the daemon edits, with the person's home folder.
@@ -329,6 +332,7 @@ impl CodexDriver {
             Arc::clone(&services.ports.account_home_lock),
         );
         let slots = Arc::new(CodexSessionSlots::new());
+        let config_forks = Arc::new(CodexConfigForks::new(Arc::clone(&slots), tasks.clone()));
         let views = Arc::new(CodexSessionViews::default());
         let source_views = Arc::clone(&views);
         let provider_commands = CodexProviderCommandCache::new(
@@ -375,7 +379,12 @@ impl CodexDriver {
             homes,
             registry,
             release,
-            config_forks: Arc::new(CodexConfigForks::new(Arc::clone(&slots), tasks.clone())),
+            session_servers: Arc::new(CodexSessionServerSwitch {
+                runtime_bindings: Arc::clone(&services.runtime_bindings),
+                slots: Arc::clone(&slots),
+                config_forks: Arc::clone(&config_forks),
+            }),
+            config_forks,
             slots,
             run_routes: Arc::new(CodexRunRoutes::default()),
             provider_commands,

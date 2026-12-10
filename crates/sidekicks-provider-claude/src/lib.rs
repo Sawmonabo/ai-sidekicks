@@ -20,7 +20,6 @@ use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup
 use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
@@ -46,11 +45,11 @@ use sidekicks_provider::driver::contract::sign_in::{
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
+use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::resources::McpResourceSource;
-use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
@@ -72,9 +71,9 @@ use sidekicks_provider::driver::session_control::{
     EndKeptTurnsParams, ExportHandoverBriefParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionCommandAnswer, SessionToolServer, SetSessionGoalParams, SettleHeldToolCallsParams,
-    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    SessionCommandAnswer, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording, compose_waiting_on_text,
@@ -171,6 +170,10 @@ pub fn helper_mode_account_legs(services: &HelperModeServices) -> Arc<dyn Helper
 impl ProviderDriver for ClaudeDriver {
     fn request_pricer(&self) -> Option<Arc<dyn RequestPricer>> {
         Some(Arc::new(pricing::ClaudeRequestPricer))
+    }
+
+    fn project_mcp_servers(&self) -> Option<Arc<dyn ProjectMcpServers>> {
+        Some(Arc::clone(&self.project_servers) as _)
     }
 
     fn telemetry_export_reader(&self) -> Option<Arc<dyn TelemetryExportReader>> {
@@ -540,16 +543,6 @@ impl ProviderDriver for ClaudeDriver {
         server_name: McpServerName,
     ) -> BoxFuture<'_, Result<McpResourceSource, DriverError>> {
         self.list_mcp_resources(session_id, server_name).boxed()
-    }
-
-    fn switch_session_mcp_servers(
-        &self,
-        _session_id: SessionId,
-        run_id: RunId,
-        tool_servers: Vec<SessionToolServer>,
-    ) -> BoxFuture<'_, Result<McpSessionSwitch, DriverError>> {
-        self.switch_session_mcp_servers(run_id, tool_servers)
-            .boxed()
     }
 
     fn compact_context(

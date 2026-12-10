@@ -49,6 +49,8 @@ use crate::output_validation::{
     ProviderOutputValidationError, check_contract_version, check_resume_handle,
 };
 
+pub mod reported_tool_servers;
+
 /// The statements the binding reads prepare on a read connection: one binding, many runs', the
 /// newest resumable one of many runs, and every resumable one.
 pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 4;

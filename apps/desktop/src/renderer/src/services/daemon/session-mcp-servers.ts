@@ -1,9 +1,10 @@
 // A session's tool servers as the daemon reports them, followed through
-// `session.mcpServer.subscribe`, which delivers the whole list now and again after each change,
-// and the session-level switch sent through `session.mcpServer.enabled.update`. A refused stream
-// is handed on as the list being lost.
+// `session.mcpServer.subscribe`, which delivers the whole list now and again after each change
+// with whom a switch reaches, and the switch sent through `session.mcpServer.enabled.update`. A
+// refused stream is handed on as the list being lost.
 
 import type {
+  McpServerSwitchScope,
   SessionMcpServer,
   SessionMcpServerEnabledUpdateResponse,
   SessionMcpServerList,
@@ -16,9 +17,16 @@ import { callDaemon, type DaemonReply } from "./reply.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { openReopeningSubscription } from "../transport/reopening-subscription.js";
 
-/** One delivery: the session's tool servers, or word that the list could not be read. */
+/**
+ * One delivery: the session's tool servers and whom a switch reaches, or word that the list could
+ * not be read.
+ */
 export type SessionMcpServerFrame =
-  | { readonly kind: "listed"; readonly servers: readonly SessionMcpServer[] }
+  | {
+      readonly kind: "listed";
+      readonly servers: readonly SessionMcpServer[];
+      readonly switchScope: McpServerSwitchScope;
+    }
   | { readonly kind: "lost" };
 
 /** Follow one session's tool servers, handing each frame on, until the handle releases it. */
@@ -34,7 +42,8 @@ export function followSessionMcpServers(
     open: (deliver, onEnded) =>
       bridge.daemon.subscribe(SESSION_MCP_SERVER_STREAM, { sessionId }, deliver, onEnded),
     onFrame: (payload: unknown) => {
-      onFrame({ kind: "listed", servers: (payload as SessionMcpServerList).servers });
+      const list = payload as SessionMcpServerList;
+      onFrame({ kind: "listed", servers: list.servers, switchScope: list.switchScope });
     },
     onReopenRefusal: (refusal) => {
       if (refusal !== undefined) {
@@ -44,7 +53,7 @@ export function followSessionMcpServers(
   });
 }
 
-/** Switch one tool server on or off for this session alone, from its next turn. */
+/** Switch one tool server on or off, for the session alone or for its project as the list says. */
 export async function updateSessionMcpServerEnabled(
   bridge: PlatformBridge,
   sessionId: SessionId,

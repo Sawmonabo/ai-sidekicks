@@ -18,7 +18,6 @@ use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_store::data_folder::plugin_home;
 use tokio::time::Instant;
 
-use super::compose::NO_SWITCH_WORDS;
 use super::edit::{ClaudeEditTarget, edit_claude_mcp_entry, refused_by_daemon};
 use super::observe::observe_claude_mcp_server;
 use super::project_key::resolve_claude_config_project_key;
@@ -117,9 +116,11 @@ impl ClaudeDriver {
         let (binding, change) = match write {
             McpServerWrite::Upsert { binding, entry } => (binding, ClaudeMcpChange::Edit(entry)),
             McpServerWrite::Remove { binding } => (binding, ClaudeMcpChange::Remove),
+            // No switch is sent here: a project's goes through Claude Code's own project switch,
+            // and one for every project stays the daemon's, so this refusal carries no words.
             McpServerWrite::SetEnabled { .. } => {
                 return McpServerWriteOutcome::Refused(McpServerWriteRefusal::Provider {
-                    words: provider_words_without_values(NO_SWITCH_WORDS),
+                    words: String::new(),
                 });
             }
         };

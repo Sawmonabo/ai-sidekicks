@@ -162,6 +162,10 @@ pub enum DriverDiagnosticKind {
     /// switch-offs from could not be read, so the process starts without what it holds; details
     /// name the file and the cause.
     ToolServerConfigUnread,
+    /// The servers the person switched off for a project could not be written into the account
+    /// home a session process of that project starts on, so the process starts with the home's
+    /// own list; details name the file and the outcome.
+    ToolServerSwitchOffsUnwritten,
     /// A live process of a project's session did not take its permissions resent with a project
     /// rule an answer made; the rule stands, and the process takes it with its session's next send
     /// or launch.
@@ -228,6 +232,7 @@ impl DriverDiagnosticKind {
             Self::PlanNotRecorded => "driver.plan.notRecorded",
             Self::TelemetryRecordRefused => "driver.telemetry.recordRefused",
             Self::ToolServerConfigUnread => "driver.toolServers.configUnread",
+            Self::ToolServerSwitchOffsUnwritten => "driver.toolServers.switchOffsUnwritten",
             Self::ProjectRuleResendFailed => "driver.projectRule.resendFailed",
         }
     }

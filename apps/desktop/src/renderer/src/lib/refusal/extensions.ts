@@ -55,7 +55,10 @@ export interface RefusalExtensions {
   readonly retry?: WireRetryHint;
   /** Registered by `wire/rejection.ts`: the way back the refusal named for its account. */
   readonly remedy?: WireRefusalRemedy;
-  /** Registered by `wire/rejection.ts`: the one word saying why, such as a keychain's state. */
+  /**
+   * Registered by `wire/rejection.ts`: why, in the refusing side's words: one word such as a
+   * keychain's state, or a provider's own words where it gave any.
+   */
   readonly cause?: string;
   /**
    * Registered by `wire/rejection.ts`: which of the code's listed reasons applies, such as

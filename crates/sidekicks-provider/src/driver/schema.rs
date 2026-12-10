@@ -65,6 +65,10 @@ CREATE TABLE runtime_bindings (
   -- resume request. Function legs are re-injected, never stored.
   spawn_config        TEXT NOT NULL DEFAULT '{{}}',
   runtime_metadata    TEXT NOT NULL DEFAULT '{{}}', -- JSON: provider-specific recovery data
+  -- JSON: the tool servers the binding's process last reported, which a session with no process
+  -- lists. Written only by a driver whose switch of a tool server is the project's; NULL for every
+  -- other driver's binding and until the process first reports.
+  reported_tool_servers TEXT,
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
 ) STRICT;

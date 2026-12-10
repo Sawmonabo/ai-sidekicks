@@ -1,10 +1,13 @@
 //! The switch of a binding: in the provider's own config where the provider keeps it, settled as
-//! every write to that config is, else in the daemon's store, committed with its receipt and no
-//! provider call, its config-changed notice sent once the commit lands.
+//! every write to that config is; for a project, where the provider keeps a project's switch of
+//! the person's own servers, through the provider's own switch, read back; else in the daemon's
+//! store, committed with its receipt and no provider call, its config-changed notice sent once the
+//! commit lands.
 
 use std::error::Error;
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::inventory::{
     McpAnsweredInventoryEntry, McpOverrideOrigin, McpServerInventoryEntry,
 };
@@ -17,16 +20,19 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
 use sidekicks_provider::driver::mcp_server::write::McpServerWrite;
 
 use super::{
     McpMutationParts, McpMutationService, McpMutationStart, McpOperation, McpReceiptOperation,
-    ROW_UNREAD_BEFORE_WRITE_WORDS, before_digest, bindings_of, observe_before, response_of,
-    response_value,
+    ROW_UNREAD_BEFORE_WRITE_WORDS, ROW_UNREAD_WORDS, before_digest, bindings_of, observe_before,
+    response_of, response_value,
 };
 use crate::binding::store::{
     McpBindingKey, PROJECT_SWITCH_SCOPES, enabled_override_statement, project_switch_statements,
 };
+use crate::binding::{declared_root, root_folder};
 use crate::errors::McpRefusal;
 use crate::mutation::preflight::{McpMutationCheck, check_mutation};
 use crate::mutation::receipts::McpIntentReceipt;
@@ -49,10 +55,13 @@ enum McpDaemonSwitch {
 }
 
 impl McpMutationService {
-    /// Switches `request`'s binding on or off: in the provider's config where it keeps the switch,
-    /// else in the daemon's own store with no provider call. Refuses as [`Self::delete`] does, and
-    /// with [`McpRefusal::ProjectNotFound`] where a per-project switch names a root no attached
-    /// project is at.
+    /// Switches `request`'s binding on or off: in the provider's config where it keeps the switch;
+    /// for a project, the root the request names or the one the binding is declared at, through
+    /// the provider's own switch where it keeps a project's switch of the person's servers; else
+    /// in the daemon's own store with no provider call. Refuses as [`Self::delete`] does, with the
+    /// provider's refusal where its project switch did not land, and with
+    /// [`McpRefusal::ProjectNotFound`] where a per-project switch names a root no attached project
+    /// is at.
     pub async fn set_enabled(
         &self,
         request: McpServerEnabledUpdateRequest,
@@ -93,6 +102,18 @@ impl McpMutationService {
             after_digest: None,
             wanted_enabled: Some(wanted),
         };
+        let driver = self.parts.driver(&binding)?;
+        if let Some(project_servers) = driver.project_mcp_servers()
+            && let Some(root) = project_root.clone().or_else(|| declared_root(&binding))
+        {
+            // Only an attached project's root is switched, as the daemon's own switch requires.
+            self.parts.attached_project_at(&binding, &root).await?;
+            let answer = self
+                .parts
+                .commit_provider_project_switch(&intent, &binding, wanted, &root, &*project_servers)
+                .await?;
+            return response_of(answer);
+        }
         let daemon_switch = match project_root {
             Some(root) => Some(McpDaemonSwitch::Project {
                 project_id: self.parts.attached_project_at(&binding, &root).await?,
@@ -112,7 +133,6 @@ impl McpMutationService {
                 .await?;
             return response_of(answer);
         }
-        let driver = self.parts.driver(&binding)?;
         let before = observe_before(driver, &binding).await?;
         intent.before_digest = before_digest(
             &receipt_key,
@@ -135,11 +155,15 @@ impl McpMutationService {
 
 impl McpMutationParts {
     /// Whether the daemon keeps the switch `intent` changes: a provider's own server switched per
-    /// project, or a binding its declaration says so of; `None` where the declarations cannot be
+    /// project where its provider keeps no project's switch itself, or a binding its declaration
+    /// says so of; `None` where the provider is not registered or the declarations cannot be
     /// read. A binding no longer declared reads as not, so the observe tells it is gone.
     pub(super) async fn is_switch_kept_by_daemon(&self, intent: &McpIntentReceipt) -> Option<bool> {
+        // A provider that keeps a project's switch itself took it, never the daemon.
         if PROJECT_SWITCH_SCOPES.contains(&intent.binding.scope) {
-            return Some(true);
+            return self
+                .driver_of_intent(intent)
+                .map(|driver| driver.project_mcp_servers().is_none());
         }
         match self
             .inventory
@@ -179,6 +203,53 @@ impl McpMutationParts {
             .ok_or_else(|| McpRefusal::ProjectNotFound {
                 binding: Box::new(binding.clone()),
             })
+    }
+
+    // Switches `binding` for the project at `root` through the provider's own switch, read back,
+    // then commits `intent` with the row as it now reads and no switch row of the daemon's, and
+    // sends the binding's config-changed notice. The provider's switch runs before the receipt
+    // begins, so a switch that did not land leaves no receipt and a retry runs it again; a receipt
+    // the store does not keep is logged and the row answered all the same, since the switch is in
+    // force.
+    async fn commit_provider_project_switch(
+        &self,
+        intent: &McpIntentReceipt,
+        binding: &McpServerBindingRef,
+        wanted: bool,
+        root: &PlacedPath,
+        project_servers: &dyn ProjectMcpServers,
+    ) -> Result<Value, DomainError> {
+        project_servers
+            .switch_in_config(binding.clone(), root_folder(root), wanted)
+            .await
+            .map_err(|error| project_switch_refusal(binding, error))?;
+        let server = self.read_row(binding, None, ROW_UNREAD_WORDS).await?;
+        let response = response_value(&McpServerMutationResponse {
+            server,
+            applied: McpApplicationGrade::NextRun,
+            live_results: None,
+            reload_failure: None,
+        });
+        let saved = saved_value(&McpSavedAnswer::Served {
+            response: response.clone(),
+        });
+        let kept = match self.receipts.begin(intent).await {
+            Ok(()) => {
+                self.receipts
+                    .commit(&intent.idempotency_key, &saved, Vec::new())
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = kept {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                provider = binding.provider().as_str(),
+                "a project switch the provider took has no receipt, so a retry switches again"
+            );
+        }
+        self.board.send_config_changed(binding);
+        Ok(response)
     }
 
     // Begins and commits `intent`, a switch the daemon keeps, with its switch rows and the row
@@ -224,6 +295,26 @@ impl McpMutationParts {
         self.board.send_config_changed(binding);
         Ok(response)
     }
+}
+
+// The answer to a provider's project switch of `binding` that failed: the provider's own
+// refusal, which carries its words where it gave any; else `provider.unavailable` with no cause,
+// since none of the daemon's words stand in for the provider's, the failure logged.
+fn project_switch_refusal(binding: &McpServerBindingRef, error: DriverError) -> DomainError {
+    if let DriverError::Refused(refusal) = error {
+        return *refusal;
+    }
+    let provider = binding.provider();
+    tracing::warn!(
+        error = &error as &(dyn Error + 'static),
+        provider = provider.as_str(),
+        "a provider's project switch of an MCP server could not be carried out"
+    );
+    DomainError::new(
+        "the provider did not switch the tool server",
+        RefusalCode::ProviderUnavailable,
+    )
+    .with_detail(json!({ "providerId": provider.as_str() }))
 }
 
 // A switch request's key, wanted state and, for a provider's own server, the project it applies
@@ -359,6 +450,7 @@ mod tests {
         let binding: McpServerBindingRef =
             serde_json::from_value(connector.clone()).expect("a connector binding");
         let mut driver = MockProviderDriver::new();
+        driver.expect_project_mcp_servers().returning(|| None);
         let declared = binding.clone();
         driver.expect_read_mcp_servers().returning(move |_request| {
             Box::pin(ready(Ok(ProviderMcpServersReading {

@@ -24,6 +24,11 @@ export type PermissionLevel = "readonly" | "ask" | "reviewed" | "sandboxed" | "y
  */
 export type SessionMode = "build" | "plan";
 /**
+ * Whom a session's switch of a tool server reaches: the session alone, or its whole project,
+ * every later session of it starting with the switch, as the session's provider keeps it.
+ */
+export type McpServerSwitchScope = "session" | "project";
+/**
  * The daemon-minted id of one side question, echoed on its answer.
  */
 export type SideQuestionId = string & { readonly __brand: "SideQuestionId" };
@@ -145,10 +150,11 @@ export interface SessionAutoCompactUpdateResponse {
   sessionOverride: boolean;
 }
 /**
- * One tool server this session was started with. `enabled` is the session's own switch, off
- * too where every live leg reporting the server had its provider switch it off;
- * `pendingUntilNextTurn` says a switch flipped mid-turn waits for the next turn. `reason` is
- * the failure or sign-in reason, carried for a server that is not working.
+ * One tool server of this session. `enabled` is whether it is on: for a session whose switch is
+ * its own, its own switch, off too where every live leg reporting the server had its provider
+ * switch it off; for one whose switch is the project's, the provider's own report.
+ * `pendingUntilNextTurn` says a switch flipped mid-turn waits for the next turn. `reason` is the
+ * failure or sign-in reason, carried for a server that is not working.
  */
 export interface SessionMcpServer {
   /**
@@ -165,7 +171,8 @@ export interface SessionMcpServer {
   reason?: string;
   /**
    * Whether the server is on: the session's own switch, unless every live leg reporting it
-   * had its provider switch it off.
+   * had its provider switch it off, or the provider's own report where the switch is the
+   * project's.
    */
   enabled: boolean;
   /**
@@ -185,9 +192,14 @@ export interface SessionMcpServerList {
    * Its servers.
    */
   servers: SessionMcpServer[];
+  /**
+   * Whom a switch of one of them reaches.
+   */
+  switchScope: McpServerSwitchScope;
 }
 /**
- * Turns one server on or off for this session only.
+ * Turns one server on or off: for the session alone, or for its project where the list's
+ * `switchScope` says the switch is the project's.
  */
 export interface SessionMcpServerEnabledUpdateRequest {
   /**

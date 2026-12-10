@@ -104,9 +104,6 @@ pub(crate) struct ClaudeSpawnSettings {
     /// No exporter headers helper, written with the telemetry switches.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) otel_headers_helper: Option<NoOtelHeadersHelper>,
-    /// The tool servers kept out of a session process in every scope, by name, never spawned.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) denied_mcp_servers: Vec<ClaudeDeniedMcpServer>,
     /// The project `.mcp.json` servers kept out of a session process, by name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) disabled_mcpjson_servers: Vec<String>,
@@ -122,12 +119,33 @@ pub(crate) struct ClaudeSpawnSettings {
     pub(crate) sandbox: Option<ClaudeSandboxSettings>,
 }
 
-/// One entry of `deniedMcpServers`, which keeps a server of that name out of the process.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// The `--settings` document a process starts with: the daemon's own, or the config switch's.
+#[derive(Debug)]
+pub(crate) enum ClaudeLaunchSettings {
+    /// The daemon's own document, the telemetry switches put in at the start.
+    Daemon(Box<ClaudeSpawnSettings>),
+    /// The config switch's document, nothing else written.
+    ConfigSwitch(ClaudeConfigSwitchSettings),
+}
+
+/// The config switch's document, a process on the person's own config folder: every hook of the
+/// person's off, and the cleanup period, so Claude Code's own default cleanup, which the person's
+/// unread settings would otherwise set, never runs on the person's conversations.
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ClaudeDeniedMcpServer {
-    /// The server's name.
-    pub(crate) server_name: String,
+pub(crate) struct ClaudeConfigSwitchSettings {
+    cleanup_period_days: u32,
+    disable_all_hooks: bool,
+}
+
+impl ClaudeConfigSwitchSettings {
+    /// The one document every config switch starts with.
+    pub(crate) const fn new() -> Self {
+        Self {
+            cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
+            disable_all_hooks: true,
+        }
+    }
 }
 
 impl ClaudeSpawnSettings {
@@ -144,7 +162,6 @@ impl ClaudeSpawnSettings {
             disable_all_hooks: are_hooks_off,
             env: compose_app_variables(),
             otel_headers_helper: None,
-            denied_mcp_servers: Vec::new(),
             disabled_mcpjson_servers: Vec::new(),
             allowed_mcp_servers: None,
             permissions: None,
@@ -163,20 +180,9 @@ impl ClaudeSpawnSettings {
         self.otel_headers_helper = Some(NoOtelHeadersHelper);
     }
 
-    /// Keeps the servers named `denied` out of the process in every scope and the project
-    /// `.mcp.json` servers named `disabled_mcpjson` out of it, each name once.
-    pub(crate) fn keep_out_tool_servers(&mut self, denied: &[String], disabled_mcpjson: &[String]) {
-        for name in denied {
-            if !self
-                .denied_mcp_servers
-                .iter()
-                .any(|kept| kept.server_name == *name)
-            {
-                self.denied_mcp_servers.push(ClaudeDeniedMcpServer {
-                    server_name: name.clone(),
-                });
-            }
-        }
+    /// Keeps the project `.mcp.json` servers named `disabled_mcpjson` out of the process, each
+    /// name once.
+    pub(crate) fn keep_out_mcpjson_servers(&mut self, disabled_mcpjson: &[String]) {
         for name in disabled_mcpjson {
             if !self.disabled_mcpjson_servers.contains(name) {
                 self.disabled_mcpjson_servers.push(name.clone());
@@ -318,7 +324,6 @@ impl fmt::Debug for ClaudeSpawnSettings {
             .field("disable_all_hooks", &self.disable_all_hooks)
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("otel_headers_helper", &self.otel_headers_helper)
-            .field("denied_mcp_servers", &self.denied_mcp_servers)
             .field("disabled_mcpjson_servers", &self.disabled_mcpjson_servers)
             .field("allowed_mcp_servers", &self.allowed_mcp_servers)
             .field("permissions", &self.permissions)
@@ -386,7 +391,6 @@ pub(crate) fn compose_claude_spawn_settings(
         disable_all_hooks: false,
         env,
         otel_headers_helper: None,
-        denied_mcp_servers: Vec::new(),
         disabled_mcpjson_servers: Vec::new(),
         allowed_mcp_servers: None,
         permissions: None,

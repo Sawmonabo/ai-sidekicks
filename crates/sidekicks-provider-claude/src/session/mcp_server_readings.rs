@@ -2,15 +2,19 @@
 //! to. Claude Code pushes no status of its own, so they come from the `system/init` list and from
 //! `mcp_status`, asked at a turn's end while a server still starts or reads unknown (servers set
 //! up from `--mcp-config` may still be starting as the first turn runs) and on a refresh; never on
-//! a timer. The process's end ends its leg once.
+//! a timer. The process's end ends its leg once. Each read's whole list of the person's own
+//! servers, the driver's in-process servers left out, is what the session lists, and each change
+//! of it is kept on the leg's binding for the session to list while no process runs.
 
 use std::collections::HashMap;
 
 use serde_json::json;
 use sidekicks_contracts::mcp::server::McpServerStatus;
+use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
+use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusIngestResult,
 };
@@ -23,11 +27,13 @@ use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
 use crate::tools::normalize_claude_mcp_status_reply;
 
-/// What one process's leg holds: the last reading of each server it reported, by name, and
-/// whether the leg has ended. Its lock is never held across an await.
+/// What one process's leg holds: the last reading of each server it reported, by name, the
+/// person's own servers of the last read in its order, `None` before the first, and whether the
+/// leg has ended. Its lock is never held across an await.
 #[derive(Debug, Default)]
 pub(crate) struct ClaudeMcpServerReadings {
     last_readings: HashMap<String, McpServerReading>,
+    reported_servers: Option<Vec<ReportedToolServer>>,
     is_ended: bool,
 }
 
@@ -66,6 +72,52 @@ impl LiveClaudeSession {
         for emission in &read.emissions {
             sink.report_status(emission.clone());
         }
+        let in_process_names = self
+            .tool_servers
+            .as_ref()
+            .map_or_else(Vec::new, |servers| servers.server_names());
+        let reported: Vec<ReportedToolServer> = read
+            .emissions
+            .iter()
+            .filter(|emission| {
+                !in_process_names
+                    .iter()
+                    .any(|name| name == emission.server_name.as_str())
+            })
+            .map(|emission| {
+                let status = match emission.reading {
+                    McpServerReading::Observed(status) => Some(status),
+                    McpServerReading::SwitchedOff => None,
+                };
+                let is_not_working = matches!(
+                    status,
+                    Some(McpServerStatus::Failed | McpServerStatus::NeedsAuth)
+                );
+                ReportedToolServer {
+                    server_name: emission.server_name.clone(),
+                    status,
+                    reason: emission
+                        .failure_text
+                        .clone()
+                        .filter(|_| is_not_working)
+                        .and_then(ComposedText::new),
+                }
+            })
+            .collect();
+        if readings.reported_servers.as_ref() != Some(&reported) {
+            sink.keep_reported_servers(reported.clone());
+            readings.reported_servers = Some(reported);
+        }
+    }
+
+    /// The person's own servers the process's last read listed, in its order; `None` before its
+    /// first read, once its leg ended, and for a process whose spawn was bound to no sink.
+    pub(crate) fn reported_tool_servers(&self) -> Option<Vec<ReportedToolServer>> {
+        let readings = lock(&self.mcp_server_readings);
+        if readings.is_ended {
+            return None;
+        }
+        readings.reported_servers.clone()
     }
 
     /// Whether a turn's end asks for the servers' status: while the leg is live and any server it
@@ -127,6 +179,7 @@ impl LiveClaudeSession {
             return;
         }
         readings.last_readings.clear();
+        readings.reported_servers = None;
         sink.end_leg();
     }
 }

@@ -19,7 +19,7 @@ use super::{
 };
 use crate::session::control_requests::ClaudeControlRequests;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
-use crate::spawn::settings::ClaudeSpawnSettings;
+use crate::spawn::settings::{ClaudeLaunchSettings, ClaudeSpawnSettings};
 
 /// The nonce the recording records hand every child.
 const NONCE: &str = "claude-child-nonce";
@@ -67,7 +67,7 @@ async fn a_stop_with_a_deadline_kills_a_process_that_ignores_its_input_and_its_s
                 nonce_file.display()
             ),
         ],
-        settings: ClaudeSpawnSettings::short_process(false),
+        settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process(false))),
         project_tool_servers: None,
         environment: vec![("PATH".to_owned(), "/bin:/usr/bin".to_owned())],
         working_folder: folder.path().to_owned(),

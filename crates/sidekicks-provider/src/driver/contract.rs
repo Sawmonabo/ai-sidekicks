@@ -25,7 +25,6 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
 use sidekicks_contracts::session::id::SessionId;
@@ -51,9 +50,10 @@ use crate::driver::contract::sign_in::{
 };
 use crate::driver::daemon_stop::DaemonStopIntent;
 use crate::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
+use crate::driver::mcp_server::project_servers::ProjectMcpServers;
 use crate::driver::mcp_server::read::{McpServersReadRequest, ProviderMcpServersReading};
 use crate::driver::mcp_server::resources::McpResourceSource;
-use crate::driver::mcp_server::session_switch::McpSessionSwitch;
+use crate::driver::mcp_server::session_switch::SessionMcpServers;
 use crate::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
@@ -75,9 +75,9 @@ use crate::driver::session_control::{
     EndKeptTurnsParams, ExportHandoverBriefParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionCommandAnswer, SessionToolServer, SetSessionGoalParams, SettleHeldToolCallsParams,
-    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    SessionCommandAnswer, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams,
 };
 use crate::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording,
@@ -510,18 +510,17 @@ pub trait ProviderDriver: Send + Sync {
         server_name: McpServerName,
     ) -> BoxFuture<'_, Result<McpResourceSource, DriverError>>;
 
-    /// Switches `session_id`'s tool servers to `tool_servers`, the whole set with each server's
-    /// switch: written first to the stored set of run `run_id`'s leg, which a relaunch reads, then
-    /// carried to the live conversation, answering when the provider takes it; nothing another
-    /// session reads changes. Fails only as the stored write fails, with nothing applied; once the
-    /// set is stored, a live apply that cannot land now answers that the switch waits for the next
-    /// turn, or the next start once closed.
-    fn switch_session_mcp_servers(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        tool_servers: Vec<SessionToolServer>,
-    ) -> BoxFuture<'_, Result<McpSessionSwitch, DriverError>>;
+    /// The switch of a session's own set of tool servers, where the driver starts each session
+    /// with one; `None` where it does not.
+    fn session_mcp_servers(&self) -> Option<Arc<dyn SessionMcpServers>> {
+        None
+    }
+
+    /// The list and switch of the person's own tool servers, where the provider's sessions load
+    /// them themselves and its switch of one is the project's; `None` where it is not.
+    fn project_mcp_servers(&self) -> Option<Arc<dyn ProjectMcpServers>> {
+        None
+    }
 
     /// Compacts the session's conversation on the person's request (gated on
     /// `contextCompaction`), whether a run is live or the session is at rest. Fails with

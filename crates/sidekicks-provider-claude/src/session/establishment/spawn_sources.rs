@@ -28,7 +28,8 @@ use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
 use crate::session::settings_file::ClaudeSettingsSources;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome, claude_config_folder,
-    compose_claude_environment_without_home, compose_claude_process_environment,
+    compose_claude_environment_without_home, compose_claude_person_config_environment,
+    compose_claude_process_environment,
 };
 
 /// The daemon's services a spawn reads where it builds its legs and context.
@@ -92,6 +93,20 @@ impl ClaudeSpawnSources {
                 data_folder: &data_folder,
             },
             &[],
+        )
+        .map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
+    /// The environment a process that switches a server in the person's own config starts with,
+    /// signed in nowhere through the empty `credential_store_folder`. Fails as the environment
+    /// cannot be composed.
+    pub(crate) fn person_config_environment(
+        &self,
+        credential_store_folder: &Path,
+    ) -> Result<Vec<(String, String)>, DriverError> {
+        compose_claude_person_config_environment(
+            self.session_environment(&[], &[]),
+            credential_store_folder,
         )
         .map_err(|error| DriverError::Internal(Box::new(error)))
     }

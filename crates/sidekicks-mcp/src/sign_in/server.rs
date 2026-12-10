@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -21,7 +20,6 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfigView};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::DistributionPath;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
@@ -35,6 +33,7 @@ use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use sidekicks_workspace::project::records::{AttachedProjectRoot, ProjectRecords};
 
 use crate::binding::resolver::{attached_root_path, detached_root_path};
+use crate::binding::{declared_root, root_folder};
 use crate::errors::McpRefusal;
 use crate::inventory_service::McpInventoryService;
 use crate::sign_in::service::{
@@ -172,7 +171,7 @@ impl SignInTargetReads {
             ));
         }
         let provider_accounts = self.read_provider_accounts().await?;
-        let root_folder = root_folder_of(binding);
+        let root_folder = declared_root(binding).as_ref().map(root_folder);
         let (server, scopes, every_project_rows, project_rows) = match declaration.config {
             McpServerConfigView::Stdio { .. } => {
                 (SignInServer::Stdio, Vec::new(), Vec::new(), Vec::new())
@@ -394,7 +393,9 @@ impl SignInTargetReads {
                     rows.rows_of(&self.projects, &declaration.binding).await?;
                 requests.push(McpServerAddressRead {
                     provider_account_id: provider_accounts.get(&provider).cloned(),
-                    root_folder: root_folder_of(&declaration.binding),
+                    root_folder: declared_root(&declaration.binding)
+                        .as_ref()
+                        .map(root_folder),
                     binding: declaration.binding,
                     every_project_rows,
                     project_rows,
@@ -440,7 +441,7 @@ impl SignInTargetReads {
             .read_mcp_server_addresses(vec![McpServerAddressRead {
                 binding: binding.clone(),
                 provider_account_id: provider_accounts.get(binding.provider()).cloned(),
-                root_folder: root_folder_of(binding),
+                root_folder: declared_root(binding).as_ref().map(root_folder),
                 every_project_rows,
                 project_rows,
             }])
@@ -488,7 +489,7 @@ impl OwnerClientSecretReads for SignInTargetReads {
                 .read_mcp_owner_client_secret(McpServerAddressRead {
                     binding: binding.clone(),
                     provider_account_id: provider_accounts.get(binding.provider()).cloned(),
-                    root_folder: root_folder_of(binding),
+                    root_folder: declared_root(binding).as_ref().map(root_folder),
                     every_project_rows,
                     project_rows,
                 })
@@ -597,30 +598,6 @@ fn owner_client_of(
         client_secret: None,
         callback,
     }))
-}
-
-// The folder on this computer a `project` or `local` binding's root is read at: its `scopeRef`,
-// or in a WSL distribution that folder's Windows form; `None` for every other scope.
-fn root_folder_of(binding: &McpServerBindingRef) -> Option<PathBuf> {
-    match binding {
-        McpServerBindingRef::Project {
-            scope_ref, place, ..
-        }
-        | McpServerBindingRef::Local {
-            scope_ref, place, ..
-        } => Some(match place {
-            Some(place) => DistributionPath {
-                distro: place.distro.as_str().to_owned(),
-                linux_path: scope_ref.as_str().to_owned(),
-            }
-            .windows_path(),
-            None => PathBuf::from(scope_ref.as_str()),
-        }),
-        McpServerBindingRef::User { .. }
-        | McpServerBindingRef::Plugin { .. }
-        | McpServerBindingRef::Connector { .. }
-        | McpServerBindingRef::Managed { .. } => None,
-    }
 }
 
 #[cfg(test)]

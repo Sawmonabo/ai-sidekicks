@@ -31,7 +31,7 @@ use crate::session::transport::control::{ClaudeContextUsageDetail, ClaudeControl
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::session::transport::readings::ClaudeModelCatalogReading;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
-use crate::spawn::settings::ClaudeSpawnSettings;
+use crate::spawn::settings::{ClaudeLaunchSettings, ClaudeSpawnSettings};
 use crate::spawn::system_prompt::claude_appended_system_prompt_arguments;
 
 /// The command line every short process starts with: stream-json both ways, each frame written.
@@ -202,7 +202,9 @@ impl ClaudeShortProcess {
         let launch = ClaudeProcessLaunch {
             start: executable.start.clone(),
             arguments,
-            settings: ClaudeSpawnSettings::short_process(are_hooks_off),
+            settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process(
+                are_hooks_off,
+            ))),
             project_tool_servers: None,
             environment: executable.environment.clone(),
             working_folder,
@@ -230,7 +232,9 @@ impl ClaudeShortProcess {
         let launch = ClaudeProcessLaunch {
             start: executable.start.clone(),
             arguments,
-            settings: ClaudeSpawnSettings::short_process(true),
+            settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process(
+                true,
+            ))),
             project_tool_servers: None,
             environment: executable.environment.clone(),
             working_folder,
@@ -242,8 +246,9 @@ impl ClaudeShortProcess {
         Self::launch(launcher, launch).await
     }
 
-    // Starts `launch`, its stream's frames kept for the reads that wait on them.
-    async fn launch(
+    /// Starts `launch` as it is composed, its stream's frames kept for the reads that wait on them.
+    /// Fails as the launcher's start does.
+    pub(crate) async fn launch(
         launcher: &ClaudeProcessLauncher,
         launch: ClaudeProcessLaunch,
     ) -> Result<Self, ClaudeLaunchError> {

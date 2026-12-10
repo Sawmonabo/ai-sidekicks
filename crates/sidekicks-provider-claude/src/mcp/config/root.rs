@@ -133,7 +133,6 @@ pub(super) async fn read_claude_mcp_root(
         kept_out_server_names,
         switched_off_server_names: project_entry
             .map_or_default(|entry| read_names(&entry.disabled_mcp_servers)),
-        project_key: project_key.ok(),
         read,
     })
 }

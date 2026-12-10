@@ -184,10 +184,11 @@ pub struct SessionAutoCompactUpdateResponse {
     pub session_override: bool,
 }
 
-/// One tool server this session was started with. `enabled` is the session's own switch, off
-/// too where every live leg reporting the server had its provider switch it off;
-/// `pendingUntilNextTurn` says a switch flipped mid-turn waits for the next turn. `reason` is
-/// the failure or sign-in reason, carried for a server that is not working.
+/// One tool server of this session. `enabled` is whether it is on: for a session whose switch is
+/// its own, its own switch, off too where every live leg reporting the server had its provider
+/// switch it off; for one whose switch is the project's, the provider's own report.
+/// `pendingUntilNextTurn` says a switch flipped mid-turn waits for the next turn. `reason` is the
+/// failure or sign-in reason, carried for a server that is not working.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionMcpServer {
@@ -204,10 +205,22 @@ pub struct SessionMcpServer {
     #[schemars(with = "ComposedText")]
     pub reason: Option<ComposedText>,
     /// Whether the server is on: the session's own switch, unless every live leg reporting it
-    /// had its provider switch it off.
+    /// had its provider switch it off, or the provider's own report where the switch is the
+    /// project's.
     pub enabled: bool,
     /// Whether a switch flipped mid-turn waits for the next turn.
     pub pending_until_next_turn: bool,
+}
+
+/// Whom a session's switch of a tool server reaches: the session alone, or its whole project,
+/// every later session of it starting with the switch, as the session's provider keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum McpServerSwitchScope {
+    /// The session alone.
+    Session,
+    /// The session's project.
+    Project,
 }
 
 /// The session's whole server list, sent again on every change.
@@ -219,9 +232,12 @@ pub struct SessionMcpServerList {
     pub session_id: SessionId,
     /// Its servers.
     pub servers: Vec<SessionMcpServer>,
+    /// Whom a switch of one of them reaches.
+    pub switch_scope: McpServerSwitchScope,
 }
 
-/// Turns one server on or off for this session only.
+/// Turns one server on or off: for the session alone, or for its project where the list's
+/// `switchScope` says the switch is the project's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -750,6 +766,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionAutoCompactUpdateRequest>(),
         Definition::read::<SessionAutoCompactUpdateResponse>(),
         Definition::read::<SessionMcpServer>(),
+        Definition::read::<McpServerSwitchScope>(),
         Definition::read::<SessionMcpServerList>(),
         Definition::read::<SessionMcpServerEnabledUpdateRequest>(),
         Definition::read::<SessionMcpServerEnabledUpdateResponse>(),

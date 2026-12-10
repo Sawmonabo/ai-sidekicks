@@ -460,7 +460,6 @@ mod tests {
             McpServersReadRequest {
                 attached_roots: Vec::new(),
                 provider_account_ids: Vec::new(),
-                config_file_account_ids: Vec::new(),
                 is_refresh: false,
                 asks_plugin_verdicts: true,
                 probe: McpProbeScope::EveryBinding,

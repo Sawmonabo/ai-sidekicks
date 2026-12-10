@@ -29,13 +29,10 @@ use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use tokio::sync::oneshot;
 
 use super::McpInventoryService;
-use crate::binding::resolver::McpAttributionTable;
 use crate::schema::schema_parts;
 use crate::status::machine_probe::McpMachineProbeGate;
 use crate::status::notices::McpNoticeBoard;
 use crate::test_inventory::open_test_inventory;
-
-mod session_tool_servers;
 
 /// The statements a read connection keeps prepared: the store's, the accounts' and the roots'.
 const READ_STATEMENT_CAPACITY: usize = 8;
@@ -59,10 +56,10 @@ type DriverAnswer = Box<
 /// An inventory over one provider whose driver answers through a test's closure, with the real
 /// store, tracker, gate and attribution table, and the binding `docs`'s row stored.
 struct TestInventory {
-    database: TestDatabase,
+    /// Held so the database file outlives the inventory reading it.
+    _database: TestDatabase,
     provider: ProviderId,
     service: Arc<McpInventoryService>,
-    attribution: Arc<McpAttributionTable>,
     gate: Arc<McpMachineProbeGate>,
     /// The probe scope of each read the driver was asked, in order.
     probes: Arc<Mutex<Vec<McpProbeScope>>>,
@@ -182,10 +179,9 @@ async fn open_inventory_over(answers: Vec<DriverAnswer>) -> TestInventory {
     )
     .await;
     TestInventory {
-        database,
+        _database: database,
         provider,
         service: inventory.service,
-        attribution: inventory.attribution,
         gate: inventory.probe_gate,
         probes,
     }

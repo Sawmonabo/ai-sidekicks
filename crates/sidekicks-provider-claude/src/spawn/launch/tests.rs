@@ -35,8 +35,8 @@ use crate::session::process::{
 };
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::spawn::launch::session_listing::read_claude_session_listing;
-use crate::spawn::settings::ClaudeSpawnSettings;
 use crate::spawn::settings::private_file::compose_claude_private_files_folder;
+use crate::spawn::settings::{ClaudeLaunchSettings, ClaudeSpawnSettings};
 
 /// The token sealed for the test's account.
 const SEALED_TOKEN: &str = "sk-ant-oat01-sealed-test-token-5d2e8b";
@@ -415,7 +415,7 @@ fn compose_launch(folder: &Path, program: PathBuf) -> ClaudeProcessLaunch {
             leading_arguments: Vec::new(),
         },
         arguments: Vec::new(),
-        settings: ClaudeSpawnSettings::short_process(false),
+        settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process(false))),
         project_tool_servers: None,
         environment: vec![
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),

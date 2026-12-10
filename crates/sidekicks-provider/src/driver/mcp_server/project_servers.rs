@@ -1,0 +1,80 @@
+//! The tool servers of a provider whose sessions load the person's own servers themselves and
+//! switch one for the whole project: the list a session shows, from the provider's own report,
+//! and the switch a click moves, which the provider keeps for the project, not the session.
+
+use std::path::PathBuf;
+
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::ComposedText;
+
+use crate::driver::contract::error::DriverError;
+
+/// One server a session's process last reported, as its binding keeps it while no process runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportedToolServer {
+    /// The server's name, as the provider reported it.
+    pub server_name: McpServerName,
+    /// Its last status; `None` where the provider reported it switched off.
+    pub status: Option<McpServerStatus>,
+    /// The provider's own words on why it is not working, sanitized, where it failed or waits
+    /// for a sign-in and gave any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ComposedText>,
+}
+
+/// One row of a session's list: a server, its status and whether it is on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectToolServer {
+    /// The server's name, as the provider reported it.
+    pub server_name: McpServerName,
+    /// Its status; `unknown` for a server switched off.
+    pub status: McpServerStatus,
+    /// The provider's own words on why it is not working, where it is on and gave any.
+    pub reason: Option<ComposedText>,
+    /// Whether it is on.
+    pub enabled: bool,
+}
+
+/// The list and switch of a provider whose switch of a tool server is the project's.
+#[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
+pub trait ProjectMcpServers: Send + Sync {
+    /// The servers `session_id` shows: its live process's last report, each on unless the
+    /// provider reported it switched off; else `kept`, the servers its binding kept from its last
+    /// report, each on unless the provider's own config switches it off for the project of
+    /// `working_folder`; `None` where neither is, or where only `kept` is and no folder is in
+    /// place. Fails as the provider's config cannot be read.
+    fn read(
+        &self,
+        session_id: SessionId,
+        working_folder: Option<PathBuf>,
+        kept: Option<Vec<ReportedToolServer>>,
+    ) -> BoxFuture<'_, Result<Option<Vec<ProjectToolServer>>, DriverError>>;
+
+    /// Switches `server_name` on or off for the project of `working_folder`, which every later
+    /// session of the project starts with: in `session_id`'s live process at once, then in the
+    /// provider's own config, read back; with no process, in the config alone. A config write that
+    /// does not land puts the live process back and fails with the provider's own words where it
+    /// gave any; fails too as the live process refuses the switch.
+    fn switch(
+        &self,
+        session_id: SessionId,
+        working_folder: PathBuf,
+        server_name: McpServerName,
+        enabled: bool,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Switches `binding`'s server on or off in the provider's own config for the project of
+    /// `working_folder`, read back, which every session of the project started later takes; a
+    /// running session keeps what it has. Fails with the provider's own words where the switch
+    /// did not land, and as the config cannot be read.
+    fn switch_in_config(
+        &self,
+        binding: McpServerBindingRef,
+        working_folder: PathBuf,
+        enabled: bool,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+}

@@ -50,6 +50,7 @@ use crate::inbox::address::ClaudeRegisteredPlacesAddresser;
 use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::intervention::ClaudeInterventions;
 use crate::mcp::connectors::organization_mark::ClaudeOrganizationMarks;
+use crate::mcp::project_servers::ClaudeProjectServers;
 use crate::plugin_list::ClaudePluginList;
 use crate::pricing::{ClaudeOneTurnPricing, ClaudeRequestPricer};
 use crate::rate_limit_windows::ClaudeUsageProbeModels;
@@ -126,7 +127,9 @@ pub(crate) struct ClaudeDriver {
     // The windows and notes of every session's commands, which the command channels pair each
     // line with and every compose of the session pieces shares.
     command_windows: Arc<ClaudeCommandWindows>,
-    parts: OnceLock<Arc<ClaudeSessionParts>>,
+    /// Each session's list of the person's own tool servers and its switch of one.
+    pub(crate) project_servers: Arc<ClaudeProjectServers>,
+    parts: Arc<OnceLock<Arc<ClaudeSessionParts>>>,
 }
 
 /// What every session shares once the daemon's run engine is registered.
@@ -264,7 +267,13 @@ impl ClaudeDriver {
             )),
             ports: Arc::clone(&services.ports),
         });
+        let parts = Arc::new(OnceLock::new());
         Self {
+            project_servers: Arc::new(ClaudeProjectServers::new(
+                Arc::clone(&sources),
+                Arc::clone(&launcher),
+                Arc::clone(&parts),
+            )),
             figures: Arc::new(ClaudeHeldFigures::new(
                 Arc::clone(&starts),
                 PathRules::NATIVE,
@@ -305,7 +314,7 @@ impl ClaudeDriver {
             )),
             agent_sdk,
             command_windows,
-            parts: OnceLock::new(),
+            parts,
         }
     }
 

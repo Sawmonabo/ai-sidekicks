@@ -117,6 +117,15 @@ pub(crate) enum ClaudeControlRequest {
     /// Reads the status of each MCP server the process holds, answered by a
     /// [`ClaudeMcpStatusReply`](super::mcp_status::ClaudeMcpStatusReply).
     McpStatus {},
+    /// Switches one of the person's servers on or off for the project, in the process and in the
+    /// project's `disabledMcpServers` list of the config the process runs on.
+    McpToggle {
+        /// The server, named as `mcp_status` names it.
+        #[serde(rename = "serverName")]
+        server_name: String,
+        /// Whether it is on.
+        enabled: bool,
+    },
     /// Reloads the process's plugins from disk, answered with the plugins it loaded.
     ReloadPlugins {},
     /// Cuts the conversation back to before one message.
@@ -214,6 +223,8 @@ pub(crate) enum ClaudeControlSubtype {
     GetHooksListing,
     /// `mcp_status`.
     McpStatus,
+    /// `mcp_toggle`.
+    McpToggle,
     /// `reload_plugins`.
     ReloadPlugins,
     /// `rewind_conversation`.
@@ -672,6 +683,7 @@ impl ClaudeControlRequest {
             Self::GetSettings {} => ClaudeControlSubtype::GetSettings,
             Self::GetHooksListing {} => ClaudeControlSubtype::GetHooksListing,
             Self::McpStatus {} => ClaudeControlSubtype::McpStatus,
+            Self::McpToggle { .. } => ClaudeControlSubtype::McpToggle,
             Self::ReloadPlugins {} => ClaudeControlSubtype::ReloadPlugins,
             Self::RewindConversation { .. } => ClaudeControlSubtype::RewindConversation,
             Self::CancelAsyncMessage { .. } => ClaudeControlSubtype::CancelAsyncMessage,
@@ -704,6 +716,7 @@ impl ClaudeControlSubtype {
             Self::GetSettings => "get_settings",
             Self::GetHooksListing => "get_hooks_listing",
             Self::McpStatus => "mcp_status",
+            Self::McpToggle => "mcp_toggle",
             Self::ReloadPlugins => "reload_plugins",
             Self::RewindConversation => "rewind_conversation",
             Self::CancelAsyncMessage => "cancel_async_message",

@@ -141,7 +141,12 @@ pub(crate) fn rank_claude_mcp_servers(
             .collect(),
         is_read_only: !is_writable(&server.binding),
         sign_in_settings: server.sign_in_settings.clone(),
-        is_switch_kept_by_daemon: true,
+        // A project's switch is Claude Code's own; only a switch for every project at once, which
+        // Claude Code does not keep, stays the daemon's.
+        is_switch_kept_by_daemon: matches!(
+            server.binding,
+            McpServerBindingRef::User { .. } | McpServerBindingRef::Plugin { .. }
+        ),
         tool_defaults: McpServerToolDefaults::with_approval_mode(CLAUDE_TOOL_APPROVAL_MODE),
         organization_managed: server.organization_managed,
         plugin_verdict: server

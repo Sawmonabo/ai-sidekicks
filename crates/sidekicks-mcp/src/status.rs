@@ -24,6 +24,7 @@ use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusEmission, McpServerStatusUpdate,
 };
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::broadcast;
 
 use self::legs::{ChangeOrigin, LegId, McpLegs, ObservationOutcome, StatusChange};
 use self::notices::{McpNoticeBoard, McpNoticeKey, McpNoticeKind, McpNoticeOrigin};
@@ -33,6 +34,18 @@ mod legs;
 pub mod machine_probe;
 pub mod normalizer;
 pub mod notices;
+
+/// What one live leg of a session last read of one server it reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpSessionServerReading {
+    /// The server's name, as the session reports it.
+    pub server_name: McpServerName,
+    /// Its status, or that the provider switched the server off for the leg.
+    pub reading: McpServerReading,
+    /// The provider's words on why the server is not working, sanitized, where it failed or waits
+    /// for a sign-in and gave any.
+    pub failure_reason: Option<String>,
+}
 
 /// A binding's status as the inventory reads it.
 pub(crate) struct McpBindingStatusReading {
@@ -50,6 +63,10 @@ pub(crate) struct McpBindingStatusReading {
     pub(crate) probe_failure_reason: Option<String>,
 }
 
+/// How many changed lists a session's server feed may fall behind before it reads its list again
+/// at once, as it does on any lag.
+const REPORTED_LISTS_HELD: usize = 64;
+
 /// The one keeper of every binding's MCP status. Its state sits behind two locks, `legs` then
 /// `first_observations`, neither held across an await: each call applies its change and sends its
 /// notice synchronously, so a reader of the board sees changes in the order they were applied.
@@ -60,6 +77,9 @@ pub struct McpServerStatusTracker {
     /// which bindings it has recorded, so one whose write failed is tried again at its next
     /// reading. `None` once the daemon's stop ended the drain. Locked after `legs`, never before.
     first_observations: Mutex<Option<KeyedLatestValueOutlet<McpBindingKey, McpServerBindingRef>>>,
+    /// Each session whose process reported a changed list of its servers, whatever the names
+    /// resolve to, so each open list of the session is read again.
+    reported_lists: broadcast::Sender<SessionId>,
 }
 
 /// What one leg's producer reports through. A retired leg is remembered while any of its sinks is
@@ -81,7 +101,20 @@ impl McpServerStatusTracker {
             legs: Mutex::new(McpLegs::new()),
             board,
             first_observations: Mutex::new(Some(first_observations)),
+            reported_lists: broadcast::Sender::new(REPORTED_LISTS_HELD),
         }
+    }
+
+    /// Notes that `session_id`'s process reported a changed list of its servers.
+    pub fn note_reported_list(&self, session_id: SessionId) {
+        // A send fails only when no feed follows, and then no list is owed.
+        let _unheard = self.reported_lists.send(session_id);
+    }
+
+    /// A receiver of each session whose process reported a changed list of its servers from now
+    /// on; one that lags has missed some.
+    pub fn follow_reported_lists(&self) -> broadcast::Receiver<SessionId> {
+        self.reported_lists.subscribe()
     }
 
     /// The board the tracker sends its status notices on, which a session's server feed follows.
@@ -167,12 +200,28 @@ impl McpServerStatusTracker {
     }
 
     /// What each live leg of `session_id` last read of each server it reports, by the server's
-    /// name: its status, or that the provider switched the server off for the leg.
-    pub fn session_server_readings(
-        &self,
-        session_id: SessionId,
-    ) -> Vec<(McpServerName, McpServerReading)> {
-        lock(&self.legs).session_server_readings(session_id)
+    /// name: its status, or that the provider switched the server off for the leg, with the
+    /// provider's words on why a server that failed or waits for a sign-in is not working.
+    pub fn session_server_readings(&self, session_id: SessionId) -> Vec<McpSessionServerReading> {
+        lock(&self.legs)
+            .session_server_readings(session_id)
+            .into_iter()
+            .map(|(server_name, reading, failure_text)| {
+                let is_not_working = matches!(
+                    reading,
+                    McpServerReading::Observed(
+                        McpServerStatus::Failed | McpServerStatus::NeedsAuth
+                    )
+                );
+                McpSessionServerReading {
+                    server_name,
+                    reading,
+                    failure_reason: failure_text
+                        .filter(|_| is_not_working)
+                        .map(|text| sanitize_failure_reason(&text, ERROR_MESSAGE_MAX_LEN)),
+                }
+            })
+            .collect()
     }
 
     /// Hands the reading's binding to the drain and sends its changes; called under the state

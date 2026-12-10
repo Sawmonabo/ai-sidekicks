@@ -98,10 +98,17 @@
 }
 
 .meridian-composer-tool-server__state,
-.meridian-composer-tool-server__pending {
+.meridian-composer-tool-server__pending,
+.meridian-composer-tool-server__scope {
   color: var(--meridian-text-faint);
 }
 
-.meridian-composer-tool-server__pending {
+.meridian-composer-tool-server__failure {
+  color: var(--meridian-red-text);
+}
+
+.meridian-composer-tool-server__pending,
+.meridian-composer-tool-server__scope,
+.meridian-composer-tool-server__failure {
   flex-basis: 100%;
 }

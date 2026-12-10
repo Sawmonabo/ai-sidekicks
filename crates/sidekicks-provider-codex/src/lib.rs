@@ -23,7 +23,6 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
 use sidekicks_contracts::session::id::SessionId;
@@ -54,7 +53,7 @@ use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::resources::McpResourceSource;
-use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
+use sidekicks_provider::driver::mcp_server::session_switch::SessionMcpServers;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
@@ -76,9 +75,9 @@ use sidekicks_provider::driver::session_control::{
     EndKeptTurnsParams, ExportHandoverBriefParams, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionCommandAnswer, SessionToolServer, SetSessionGoalParams, SettleHeldToolCallsParams,
-    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    SessionCommandAnswer, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording, compose_waiting_on_text,
@@ -535,18 +534,6 @@ impl ProviderDriver for CodexDriver {
         self.list_mcp_resources(session_id, server_name).boxed()
     }
 
-    fn switch_session_mcp_servers(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        tool_servers: Vec<SessionToolServer>,
-    ) -> BoxFuture<'_, Result<McpSessionSwitch, DriverError>> {
-        // Each start, resume and fork switches each server the set switches on by name over
-        // Codex's own `enabled = false`, so the switch's fork alone clears it.
-        self.switch_session_mcp_servers(session_id, run_id, tool_servers)
-            .boxed()
-    }
-
     fn compact_context(
         &self,
         params: CompactContextParams,
@@ -827,6 +814,10 @@ impl ProviderDriver for CodexDriver {
 
     fn telemetry_export_reader(&self) -> Option<Arc<dyn TelemetryExportReader>> {
         Some(Arc::clone(&self.exports) as _)
+    }
+
+    fn session_mcp_servers(&self) -> Option<Arc<dyn SessionMcpServers>> {
+        Some(Arc::clone(&self.session_servers) as _)
     }
 
     fn read_mcp_server_addresses(

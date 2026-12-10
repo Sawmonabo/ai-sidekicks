@@ -14,7 +14,7 @@ CREATE TABLE mcp_server_bindings (
   scope_place        TEXT NOT NULL DEFAULT '',  -- the WSL 2 distribution a project or local root is in; '' for a root outside one and for every other scope
   server_name        TEXT NOT NULL,
   enabled_override   INTEGER
-                     CHECK(enabled_override IS NULL OR enabled_override IN (0, 1)),  -- the daemon's own switch for a binding whose provider keeps none: Claude bindings, every plugin binding and a Codex `local` binding the daemon emulates — Claude user scope has no enabled field, a plugin's declaration is the plugin's, and an emulated `local` add's receipt carries the switch its config asks (on for a new server asking nothing), which the landed commit writes; Codex's other bindings use its native `enabled` config field; NULL = no overlay
+                     CHECK(enabled_override IS NULL OR enabled_override IN (0, 1)),  -- the daemon's own switch for a binding whose provider keeps none: Claude user and plugin bindings switched with no project, every plugin binding and a Codex `local` binding the daemon emulates — Claude user scope has no enabled field, a plugin's declaration is the plugin's, and an emulated `local` add's receipt carries the switch its config asks (on for a new server asking nothing), which the landed commit writes; Codex's other bindings use its native `enabled` config field; NULL = no overlay
   native_tool_baseline_json TEXT,        -- pre-governance snapshot of the binding's native override-projection fields (enabled_tools / disabled_tools / tools.<t>.approval_mode), captured at the first facet materialization, held while any facet is materialized, dropped once facet-free; Codex-materialized bindings only (Claude facets are daemon-enforced — no native writes, no baseline). mcp.toolOverride.clear restores from it (Spec-024 §Tool-Level Overrides) — without it, restore-on-clear would invent values
   last_declared_address_digest TEXT,  -- the server address digest of the address the binding's whole address last read as, written at each read that declares one; a removal whose address no longer reads (a variable lost its value) signs this one out, a remaining binding whose address no longer reads keeps its sign-in, and a read at another address owes this one's sign-out; NULL until one has read. Never the address, whose user name, password and query are credentials
   first_observed_at  TEXT NOT NULL,
@@ -107,12 +107,13 @@ CREATE TABLE mcp_receipt_key_pin (
 
 ```sql
 -- Owner: Plan-022 (T22.2.12)
--- The daemon's own per-project switch for a server a provider brings itself (Claude Code's claude.ai
--- connectors and the servers an administrator layer declares): one row per such server switched off for one project, deleted when it is switched
--- back on and with the project. The row names the project by its id, so the switch follows the project when
--- its folder moves or is re-attached, and the inventory lists it under the root the project's attached mount
--- is at now. Claude Code's own `disabledMcpServers` is read, never written; a server named there is off for
--- that project as well.
+-- The daemon's own per-project switch for a server a provider brings itself (its account's connectors and
+-- the servers an administrator layer declares) where the provider keeps no switch of its own for a project:
+-- one row per such server switched off for one project, deleted when it is switched back on and with the
+-- project. The row names the project by its id, so the switch follows the project when its folder moves or
+-- is re-attached, and the inventory lists it under the root the project's attached mount is at now. Claude
+-- Code keeps its own, the project's `disabledMcpServers`, which its switch writes, so no Claude Code server
+-- has a row here.
 CREATE TABLE mcp_project_server_switches (
   provider      TEXT NOT NULL,  -- the provider's open id, as in mcp_server_bindings
   scope         TEXT NOT NULL CHECK(scope IN ('connector', 'managed')),

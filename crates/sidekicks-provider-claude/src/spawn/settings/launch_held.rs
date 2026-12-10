@@ -61,12 +61,14 @@ pub(crate) struct ClaudeLaunchHeld {
     owed: Mutex<ClaudeOwedRelaunch>,
 }
 
-// Whether the relaunch is owed, whether the process holds the file tools to the working
-// directories, which a send turns on and only its end turns off, and each change that waits for
-// the relaunch, oldest first.
+// Whether the relaunch is owed, and whether it is owed before the next turn even while background
+// work runs, since the process may run looser than the session shows; whether the process holds
+// the file tools to the working directories, which a send turns on and only its end turns off;
+// and each change that waits for the relaunch, oldest first.
 #[derive(Debug, Default)]
 struct ClaudeOwedRelaunch {
     is_owed: bool,
+    is_owed_before_next_turn: bool,
     blocks_writes_outside: bool,
     waiting: Vec<ClaudeWaitingChange>,
 }
@@ -141,7 +143,8 @@ impl ClaudeLaunchHeld {
             .is_some();
         let blocks_below_sandboxed =
             owed.blocks_writes_outside && level != Some(PermissionLevel::Sandboxed);
-        owed.is_owed = !missing.is_empty()
+        owed.is_owed = owed.is_owed_before_next_turn
+            || !missing.is_empty()
             || keeps_out_below_sandboxed
             || blocks_below_sandboxed
             || is_kept_out_in_place;
@@ -231,14 +234,30 @@ impl ClaudeLaunchHeld {
         self.rules.sandbox.is_some()
     }
 
-    /// Takes the owed relaunch where `is_busy` answers `false`, no turn and no background work of
-    /// the process running; it is asked only while one is owed. Answers whether it was taken; one
-    /// not taken stays owed.
-    pub(crate) fn take_due(&self, is_busy: impl FnOnce() -> bool) -> bool {
+    /// Records that a level move left the process at a mode or rules the session may not show,
+    /// which only a relaunch at the session's level settles: owed before the next turn, even while
+    /// background work runs, since the process may run looser than the session shows.
+    pub(crate) fn record_unsettled_level(&self) {
         let mut owed = lock(&self.owed);
-        let is_due = owed.is_owed && !is_busy();
+        owed.is_owed = true;
+        owed.is_owed_before_next_turn = true;
+    }
+
+    /// Takes the owed relaunch where it is due: never while `is_turn_held` answers `true`, and
+    /// while `has_background_work` does only where it is owed before the next turn. Each is asked
+    /// only while a relaunch is owed. Answers whether it was taken; one not taken stays owed.
+    pub(crate) fn take_due(
+        &self,
+        is_turn_held: impl FnOnce() -> bool,
+        has_background_work: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut owed = lock(&self.owed);
+        let is_due = owed.is_owed
+            && !is_turn_held()
+            && (owed.is_owed_before_next_turn || !has_background_work());
         if is_due {
             owed.is_owed = false;
+            owed.is_owed_before_next_turn = false;
         }
         is_due
     }

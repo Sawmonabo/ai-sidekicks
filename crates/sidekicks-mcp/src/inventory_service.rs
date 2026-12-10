@@ -302,13 +302,11 @@ impl McpInventoryService {
     }
 
     /// Fills the attribution table from one read per provider of what it loads at each attached
-    /// root, reading each stored account's config file but asking no account for its servers,
-    /// with no probe and no refresh, so a leg that reports before any list resolves its servers
-    /// and keeps out what any account switched off; the status tracker's readings stay as they
-    /// are. A provider whose read fails, or one of whose stored accounts has an id that is not
-    /// one, keeps the table as it was, is logged and is recorded as a failed fill; a failed read of
-    /// the attached roots or the accounts fills nothing, is logged and records every provider's
-    /// fill as failed.
+    /// root, asking no account for its servers, with no probe and no refresh, so a leg that
+    /// reports before any list resolves its servers; the status tracker's readings stay as they
+    /// are. A provider whose read fails keeps the table as it was, is logged and is recorded as a
+    /// failed fill; a failed read of the attached roots or the accounts fills nothing, is logged
+    /// and records every provider's fill as failed.
     pub async fn fill_attribution(&self) {
         let context = match self.read_context().await {
             Ok(context) => context,
@@ -326,26 +324,11 @@ impl McpInventoryService {
         };
         let attached_roots = context.attached_roots();
         join_all(self.sources.providers.drivers().map(|(provider, driver)| {
-            let config_file_account_ids = provider_account_ids(provider, &context);
             let attached_roots = Vec::clone(&attached_roots);
             async move {
-                let config_file_account_ids = match config_file_account_ids {
-                    Ok(config_file_account_ids) => config_file_account_ids,
-                    Err(error) => {
-                        tracing::warn!(
-                            error = &error as &(dyn std::error::Error + 'static),
-                            provider = provider.as_str(),
-                            "a stored account of the provider has no account id, so its MCP \
-                             server names resolve as the last read left them"
-                        );
-                        self.sources.attribution.record_failed_fill(provider);
-                        return;
-                    }
-                };
                 let request = McpServersReadRequest {
                     attached_roots,
                     provider_account_ids: Vec::new(),
-                    config_file_account_ids,
                     is_refresh: false,
                     asks_plugin_verdicts: false,
                     probe: McpProbeScope::None,
@@ -520,7 +503,6 @@ impl McpInventoryService {
             });
         let request = McpServersReadRequest {
             attached_roots: context.attached_roots(),
-            config_file_account_ids: Vec::clone(&provider_account_ids),
             provider_account_ids,
             is_refresh,
             asks_plugin_verdicts,

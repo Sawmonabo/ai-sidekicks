@@ -38,7 +38,6 @@ use crate::session::settings_file::{
     read_claude_settings_file,
 };
 
-mod account_switch_offs;
 mod compose;
 mod edit;
 mod entry;
@@ -50,11 +49,12 @@ mod root;
 mod session_tool_servers;
 mod write;
 
-pub(crate) use self::account_switch_offs::add_claude_switch_offs;
 pub(crate) use self::compose::compose_claude_mcp_entry;
 pub(crate) use self::entry::{ClaudeDeclaredEntry, ClaudePluginFolders, ClaudeServerEntryReader};
+pub(crate) use self::project_key::resolve_claude_config_project_key;
 pub(crate) use self::session_tool_servers::{
-    ClaudeProjectToolServers, list_claude_session_config_homes, read_claude_session_tool_servers,
+    ClaudeProjectToolServers, list_claude_session_config_homes, mirror_claude_switch_offs,
+    read_claude_project_switch_offs, read_claude_session_tool_servers,
 };
 
 // The settings key naming a project's `.mcp.json` servers its sessions refuse.
@@ -79,6 +79,10 @@ pub(crate) const MCP_SERVERS_MEMBER: &str = "mcpServers";
 /// The member of the person's config that holds each project's own settings, by the key
 /// [`project_key::resolve_claude_config_project_key`] finds for its root.
 pub(crate) const PROJECTS_MEMBER: &str = "projects";
+
+/// The member of a project's entry in Claude Code's config listing the servers switched off for
+/// the project.
+pub(crate) const DISABLED_MCP_SERVERS_MEMBER: &str = "disabledMcpServers";
 
 /// The member of a server entry naming the address an `http` or `sse` entry reaches.
 pub(crate) const URL_MEMBER: &str = "url";
@@ -220,11 +224,6 @@ pub(crate) struct ClaudeMcpRootConfig {
     pub(crate) kept_out_server_names: Vec<McpServerName>,
     /// The names Claude Code's own per-project switch turns off at the root.
     pub(crate) switched_off_server_names: Vec<McpServerName>,
-    /// The key `.claude.json` files the root under, as
-    /// [`project_key::resolve_claude_config_project_key`] finds it; `None` where it could not be
-    /// worked out, so no entry there, with its `local` servers and its lists of names, is read for
-    /// the root.
-    pub(crate) project_key: Option<String>,
     /// Whether the read took all of the root's config.
     pub(crate) read: ClaudeRootRead,
 }

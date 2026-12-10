@@ -19,7 +19,6 @@ use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBindingGroup, ProviderCommandEntry,
 };
 use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -33,13 +32,12 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
-use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::driver::session_control::auth_probe::{
     DriverAuthProbeResult, DriverAuthProbeStatus, build_auth_probe_result,
 };
 use sidekicks_provider::driver::session_control::{
-    AskSideQuestionParams, RevokeRuleParams, SessionToolServer, StartingLevel, StartingLevelParams,
+    AskSideQuestionParams, RevokeRuleParams, StartingLevel, StartingLevelParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 
@@ -90,54 +88,6 @@ impl CodexDriver {
         })
         .await??;
         Ok(())
-    }
-
-    /// Switches the session's tool servers to `tool_servers`: the set is written to run `run_id`'s
-    /// stored leg first, then put on the live record, which owes a fork onto it. Answers
-    /// `AtNextStart` with no live record or once the session closed before the fork, `Applied` once
-    /// an idle session moved onto the fork, and `AtNextTurn` while a turn holds the fork back or
-    /// once the fork failed: the set is kept and the fork still owed, its failure reported on its
-    /// own, so the next turn forks first. Fails as the stored write fails, with nothing applied.
-    pub(crate) async fn switch_session_mcp_servers(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        tool_servers: Vec<SessionToolServer>,
-    ) -> Result<McpSessionSwitch, DriverError> {
-        self.runtime_bindings
-            .replace_tool_servers(run_id, tool_servers.clone())
-            .await
-            .map_err(DriverError::Internal)?;
-        self.config_forks.join(session_id).await;
-        // A session at rest has no conversation to move; its next start or resume reads the set.
-        let Ok((inbound, turn)) = self.slots.require_live_settled(session_id).await else {
-            return Ok(McpSessionSwitch::AtNextStart);
-        };
-        // A task that let its record go meanwhile left the session at rest.
-        let Ok(switched) =
-            call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::SwitchToolServers {
-                tool_servers,
-                reply,
-            })
-            .await
-        else {
-            return Ok(McpSessionSwitch::AtNextStart);
-        };
-        if switched != McpSessionSwitch::Applied {
-            return Ok(switched);
-        }
-        // The idle session's fork is in flight and waits on the turn held here, so this joins it.
-        let fork = self.config_forks.fork(session_id, &inbound);
-        drop(turn);
-        match fork.await {
-            Ok(true) => Ok(McpSessionSwitch::Applied),
-            Err(error) if matches!(*error, CodexError::SessionClosed { .. }) => {
-                Ok(McpSessionSwitch::AtNextStart)
-            }
-            // A turn began before the fork ran, whose end runs it; or the fork failed, reported on
-            // its own path, and stays owed to the next turn.
-            Ok(false) | Err(_) => Ok(McpSessionSwitch::AtNextTurn),
-        }
     }
 
     /// Moves the live conversation between Build and Plan from its next turn. Fails as the level's

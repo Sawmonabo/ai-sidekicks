@@ -19,7 +19,9 @@ use sidekicks_provider::spawn_environment::{
 };
 
 use crate::DESCRIPTOR;
-use crate::account::credentials::{CONFIG_FOLDER_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE};
+use crate::account::credentials::{
+    API_KEY_VARIABLE, CONFIG_FOLDER_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
+};
 use crate::spawn::settings::telemetry_switches::CLAUDE_TELEMETRY_VARIABLES;
 
 // The person's telemetry settings no Claude Code process inherits, so its exports reach only the
@@ -60,6 +62,13 @@ const CLAUDE_RESUME_INTERRUPTED_TURN_KEYS: [&str; 4] = [
     CLAUDE_RESUME_PROMPT_KEY,
     CLAUDE_RESUME_MAX_AGE_KEY,
 ];
+
+// The key and token a shell signs Claude Code in with, beside the withheld sign-in token.
+const CLAUDE_SIGN_IN_VARIABLES: [&str; 2] = [API_KEY_VARIABLE, "ANTHROPIC_AUTH_TOKEN"];
+
+// The switch that keeps Anthropic's nonessential traffic off, set on.
+const CLAUDE_NONESSENTIAL_TRAFFIC_OFF: (&str, &str) =
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
 
 /// The variable naming the descriptor of the pipe a pasted token is handed on, which only the
 /// daemon's start sets.
@@ -247,6 +256,34 @@ pub(crate) fn compose_claude_environment_without_home(
             credential_homes: &[],
         },
         &[],
+        CLAUDE_TELEMETRY_WITHHELD,
+    )
+}
+
+/// The environment of a process that switches a server in the person's own config: the person's
+/// home and config folder as the daemon's environment names them, the names
+/// [`compose_claude_process_environment`] withholds withheld, signed in nowhere, with no key or
+/// token of the person's shell and the empty credential store `credential_store_folder`, an
+/// absolute path, and Anthropic's nonessential traffic off. Fails as
+/// `build_provider_process_environment` does: a relative or empty folder.
+pub(crate) fn compose_claude_person_config_environment(
+    session: SessionEnvironment<'_>,
+    credential_store_folder: &Path,
+) -> Result<Vec<(String, String)>, SpawnEnvironmentError> {
+    build_provider_process_environment(
+        &ProviderEnvironmentRequest {
+            session,
+            descriptor: &DESCRIPTOR,
+            deny_env_vars: &CLAUDE_SIGN_IN_VARIABLES,
+            credential_homes: &[(
+                SECURE_STORAGE_FOLDER_VARIABLE.to_owned(),
+                credential_store_folder.to_string_lossy().into_owned(),
+            )],
+        },
+        &[(
+            CLAUDE_NONESSENTIAL_TRAFFIC_OFF.0.to_owned(),
+            CLAUDE_NONESSENTIAL_TRAFFIC_OFF.1.to_owned(),
+        )],
         CLAUDE_TELEMETRY_WITHHELD,
     )
 }

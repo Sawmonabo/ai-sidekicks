@@ -1,0 +1,256 @@
+//! The switch of one server in the person's own Claude Code config, for the project: a short
+//! process on the person's own config folder that starts none of the person's servers, runs none
+//! of their hooks, plugins, key helper or status line and signs in nowhere, holding only a
+//! stand-in of the server at a closed loopback port, sends Claude Code's own `mcp_toggle` and is
+//! closed. Whether the switch landed is read back from the config, never from the reply, which is
+//! the stand-in's refused connection whether or not the switch landed, so the reply's words are
+//! never a failure's cause; a process that exits before it answers gives its error output.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+use sidekicks_contracts::run::control::ProcessExit;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_platforms::ProgramStart;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_std::output_tail::NO_OUTPUT;
+
+use super::refuse_switch;
+use crate::mcp::config::read_claude_project_switch_offs;
+use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::session::process::account::ClaudeProcessAccount;
+use crate::session::process::{ClaudeCodeProcess, ClaudeProcessLaunch};
+use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::control::ClaudeControlRequest;
+use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
+use crate::spawn::launch::ClaudeProcessLauncher;
+use crate::spawn::launch::control_only::{CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess};
+use crate::spawn::launch::installed_build::resolve_claude_build;
+use crate::spawn::settings::{ClaudeConfigSwitchSettings, ClaudeLaunchSettings};
+
+// The data folder's empty folder the switch's process takes as its credential store, so it signs
+// in nowhere.
+const CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER: &str = "claude-config-switch-store";
+
+// The address the stand-in server is declared at: the discard port on the loopback, where nothing
+// answers, so no connection the switch makes reaches anything.
+const STAND_IN_SERVER_ADDRESS: &str = "http://127.0.0.1:9";
+
+/// One switch of a server in the person's own config.
+pub(crate) struct ClaudeConfigSwitch<'a> {
+    /// The server, named as Claude Code names it.
+    pub(crate) server_name: &'a str,
+    /// Whether it is switched on.
+    pub(crate) enabled: bool,
+    /// The project's folder, which the process runs in.
+    pub(crate) working_folder: &'a Path,
+    /// The person's config file, which the switch is read back from.
+    pub(crate) person_config: &'a Path,
+    /// The project's key in it.
+    pub(crate) project_key: &'a str,
+}
+
+/// Switches `switch`'s server in the person's own config through a short process on it, and reads
+/// the project's list back. Fails with `provider.unavailable` where the list does not read as
+/// switched, its cause the process's error output where it exited before it answered; fails as
+/// the process cannot be started, or the config cannot be read back.
+pub(crate) async fn write_claude_config_switch(
+    sources: &ClaudeSpawnSources,
+    launcher: &ClaudeProcessLauncher,
+    switch: ClaudeConfigSwitch<'_>,
+) -> Result<(), DriverError> {
+    let credential_store_folder = sources
+        .data_folder
+        .join(CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER);
+    tokio::fs::create_dir_all(&credential_store_folder)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let environment = sources.person_config_environment(&credential_store_folder)?;
+    let executable =
+        resolve_claude_build(&sources.command_search, &sources.home_folder, environment).await?;
+    let launch = compose_config_switch_launch(
+        executable.start.clone(),
+        executable.environment.clone(),
+        switch.working_folder.to_path_buf(),
+        switch.server_name,
+    );
+    let short = ClaudeShortProcess::launch(launcher, launch)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let answer = match short.initialize().await {
+        Ok(_reply) => short
+            .process
+            .send_control_request(ClaudeControlRequest::McpToggle {
+                server_name: switch.server_name.to_owned(),
+                enabled: switch.enabled,
+            })
+            .await
+            .map(drop),
+        Err(error) => Err(error),
+    };
+    let exit_words = match &answer {
+        Err(ClaudeSessionError::Unavailable {
+            reason: ClaudeSessionUnavailableReason::ProcessExited,
+            ..
+        }) => read_exit_words(&short.process).await,
+        _ => None,
+    };
+    short.close().await;
+    let switched_off = read_claude_project_switch_offs(switch.person_config, switch.project_key)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let is_off = switched_off.iter().any(|name| name == switch.server_name);
+    if is_off != switch.enabled {
+        return Ok(());
+    }
+    Err(refuse_switch(exit_words.as_deref(), answer.err()))
+}
+
+// The error output of `process`, which exited before it answered: Claude Code's own words on why
+// it could not run, `None` where it wrote none.
+async fn read_exit_words(process: &ClaudeCodeProcess) -> Option<String> {
+    let output_tail = match process.exited().await.ok()? {
+        ProcessExit::Code(exit) => exit.output_tail,
+        ProcessExit::Signal(exit) => exit.output_tail,
+        ProcessExit::Silent(_) => return None,
+    };
+    let words = output_tail.as_str();
+    (words != NO_OUTPUT).then(|| words.to_owned())
+}
+
+// The short process of one switch of `server_name`, started from `start` in `environment`, the
+// person's own config environment, in `working_folder`: no setting source of the person's read,
+// a settings document of every hook off and the cleanup period alone, only the stand-in of the
+// server loaded, signed in nowhere.
+fn compose_config_switch_launch(
+    start: ProgramStart,
+    environment: Vec<(String, String)>,
+    working_folder: PathBuf,
+    server_name: &str,
+) -> ClaudeProcessLaunch {
+    let stand_in = json!({
+        "mcpServers": { server_name: { "type": "http", "url": STAND_IN_SERVER_ADDRESS } }
+    });
+    let mut arguments: Vec<String> = CLAUDE_CONTROL_ONLY_ARGUMENTS.map(str::to_owned).to_vec();
+    arguments.extend([
+        "--setting-sources".to_owned(),
+        String::new(),
+        CLAUDE_NO_MCP_SERVERS.to_owned(),
+        "--mcp-config".to_owned(),
+        stand_in.to_string(),
+    ]);
+    ClaudeProcessLaunch {
+        start,
+        arguments,
+        settings: ClaudeLaunchSettings::ConfigSwitch(ClaudeConfigSwitchSettings::new()),
+        project_tool_servers: None,
+        environment,
+        working_folder,
+        provider_session_id: mint_uuid_v7().to_string(),
+        account: ClaudeProcessAccount::new(None),
+        token: None,
+        telemetry_target: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use serde_json::json;
+    use sidekicks_platforms::{PathRules, ProgramStart};
+    use sidekicks_provider::spawn_environment::{ReservedEnvironmentNames, SessionEnvironment};
+
+    use super::compose_config_switch_launch;
+    use crate::spawn::environment::compose_claude_person_config_environment;
+    use crate::spawn::settings::{CLAUDE_CLEANUP_PERIOD_DAYS, ClaudeLaunchSettings};
+
+    #[test]
+    fn the_config_switch_runs_none_of_the_persons_own_and_signs_in_nowhere() {
+        let base: Vec<(String, String)> = [
+            ("HOME", "/home/person"),
+            ("PATH", "/usr/bin"),
+            ("ANTHROPIC_API_KEY", "sk-person"),
+            ("ANTHROPIC_AUTH_TOKEN", "person-token"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .to_vec();
+        let reserved_names = ReservedEnvironmentNames::of_providers(&[]);
+        let environment = compose_claude_person_config_environment(
+            SessionEnvironment {
+                base: &base,
+                every_project_rows: &[],
+                project_rows: &[],
+                reserved_names: &reserved_names,
+                rules: PathRules::Posix,
+            },
+            Path::new("/data/claude-config-switch-store"),
+        )
+        .expect("an absolute credential store composes");
+        let launch = compose_config_switch_launch(
+            ProgramStart {
+                program: PathBuf::from("/usr/bin/claude"),
+                leading_arguments: Vec::new(),
+            },
+            environment,
+            PathBuf::from("/work/project"),
+            "claude.ai Claude Docs",
+        );
+        let value = |name: &str| {
+            launch
+                .environment
+                .iter()
+                .find(|(variable, _value)| variable == name)
+                .map(|(_variable, value)| value.as_str())
+        };
+        let flag = |name: &str| {
+            launch
+                .arguments
+                .iter()
+                .position(|argument| argument == name)
+                .map(|at| launch.arguments[at + 1].as_str())
+        };
+        // Deleting a guard lets one of the person's hooks, plugins, servers, key helper or status
+        // line run, signs the process in, or points it at another config than the person's.
+        // The process runs on the person's own config folder as their terminal does: a
+        // `CLAUDE_CONFIG_DIR` in the daemon's own environment passes through, and the read-back
+        // resolves on the same base.
+        assert_eq!(value("HOME"), Some("/home/person"));
+        assert_eq!(
+            value("CLAUDE_SECURESTORAGE_CONFIG_DIR"),
+            Some("/data/claude-config-switch-store")
+        );
+        assert_eq!(value("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), Some("1"));
+        assert_eq!(value("ANTHROPIC_API_KEY"), None);
+        assert_eq!(value("ANTHROPIC_AUTH_TOKEN"), None);
+        assert_eq!(value("OTEL_EXPORTER_OTLP_ENDPOINT"), None);
+        assert_eq!(flag("--setting-sources"), Some(""));
+        assert!(launch.arguments.contains(&"--strict-mcp-config".to_owned()));
+        assert!(
+            launch
+                .arguments
+                .contains(&"--no-session-persistence".to_owned())
+        );
+        assert_eq!(
+            flag("--mcp-config"),
+            Some(concat!(
+                r#"{"mcpServers":{"claude.ai Claude Docs":"#,
+                r#"{"type":"http","url":"http://127.0.0.1:9"}}}"#
+            ))
+        );
+        let ClaudeLaunchSettings::ConfigSwitch(settings) = &launch.settings else {
+            panic!(
+                "the switch starts with its own document: {:?}",
+                launch.settings
+            );
+        };
+        assert_eq!(
+            serde_json::to_value(settings).expect("the document serializes"),
+            json!({"cleanupPeriodDays": CLAUDE_CLEANUP_PERIOD_DAYS, "disableAllHooks": true})
+        );
+        assert!(launch.project_tool_servers.is_none());
+        assert!(launch.account.read().is_none() && launch.token.is_none());
+    }
+}

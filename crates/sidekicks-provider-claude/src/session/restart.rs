@@ -317,8 +317,9 @@ impl ClaudeSessionRestarts {
 
     /// Relaunches `session_id`'s live process before a turn that starts on it where the relaunch
     /// its launch owes the session is due, no turn and no background work running; while
-    /// background work runs the turn goes ahead under the held values. Answers whether it
-    /// relaunched; fails as [`Self::relaunch_for_start_change`].
+    /// background work runs the turn goes ahead under the held values, unless the relaunch is
+    /// owed before the next turn. Answers whether it relaunched; fails as
+    /// [`Self::relaunch_for_start_change`].
     pub(crate) async fn relaunch_owed_before_turn(
         &self,
         session_id: SessionId,
@@ -817,17 +818,18 @@ impl Drop for ClaudeRelaunchMark<'_> {
 }
 
 impl ClaudeSessionRestarts {
-    // Takes the relaunch `live`'s launch owes where it is due: never while a turn or the process's
-    // background work runs.
+    // Takes the relaunch `live`'s launch owes where it is due: never while a turn runs, and while
+    // the process's background work runs only where it is owed before the next turn.
     fn take_due_relaunch(&self, live: &LiveClaudeSession) -> bool {
-        live.launch_held.take_due(|| {
-            self.routes.is_turn_held(live.session_id)
-                || self
-                    .establishment
+        live.launch_held.take_due(
+            || self.routes.is_turn_held(live.session_id),
+            || {
+                self.establishment
                     .upgrade()
                     .and_then(|establishment| establishment.streams.get(live.session_id))
                     .is_some_and(|stream| stream.has_background_work())
-        })
+            },
+        )
     }
 
     // Marks the session relaunching until the mark drops.

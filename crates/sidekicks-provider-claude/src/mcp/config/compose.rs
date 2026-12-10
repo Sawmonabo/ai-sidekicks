@@ -36,9 +36,9 @@ const PROGRAM_MEMBERS: [&str; 3] = [COMMAND_MEMBER, ARGS_MEMBER, ENV_MEMBER];
 /// The members only an entry that reaches an address holds, removed when it moves to a program.
 const ADDRESS_MEMBERS: [&str; 2] = [URL_MEMBER, HEADERS_MEMBER];
 
-/// The words a write of a switch, or over one, answers with: Claude Code's switch is the daemon's
-/// own.
-pub(super) const NO_SWITCH_WORDS: &str = "Claude Code keeps no switch for a server in its config.";
+/// The words an entry written over a switch answers with: Claude Code keeps a server's switch per
+/// project, never in its entry.
+const SWITCH_NOT_IN_ENTRY_WORDS: &str = "Claude Code keeps a server's switch per project.";
 
 /// What one declaration submits, by the names of Claude Code's entry.
 struct SubmittedMembers {
@@ -98,7 +98,7 @@ pub(crate) fn compose_claude_mcp_entry(
         .collect(),
         McpServerObservedEntry::Switch(_) => {
             return Err(McpServerWriteRefusal::Provider {
-                words: provider_words_without_values(NO_SWITCH_WORDS),
+                words: provider_words_without_values(SWITCH_NOT_IN_ENTRY_WORDS),
             });
         }
     };

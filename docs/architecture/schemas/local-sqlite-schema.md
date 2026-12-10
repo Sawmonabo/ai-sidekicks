@@ -385,8 +385,7 @@ CREATE INDEX idx_command_receipts_inflight ON command_receipts(run_id)
 -- DB CHECK layer bounds the SQLite-expressible part (length + NUL-rejection);
 -- semver-shape validation is NOT expressible as a pure-SQLite CHECK and is
 -- enforced at the write seam's garde check (T2.2 runtime_bindings) using the
--- `semver` crate. The 4096/64 length literals are the canonical bounds that
--- the T2.2 write-path guard reuses, so the two layers stay consistent.
+-- `semver` crate. The 4096/64 length literals are the canonical bounds the T2.2 write-path guard reuses.
 CREATE TABLE runtime_bindings (
   id                  TEXT PRIMARY KEY,
   run_id              TEXT NOT NULL,
@@ -401,6 +400,7 @@ CREATE TABLE runtime_bindings (
                       CHECK (resume_handle IS NULL OR (length(resume_handle) > 0 AND length(resume_handle) <= 4096 AND instr(resume_handle, char(0)) = 0)),
   spawn_config        TEXT NOT NULL DEFAULT '{}', -- JSON: daemon-owned record of the spawn-bound configuration realized at process spawn (executionPosture / callbackTools / outputSchema plus providerAccountId, maxStepsPerTurn and resolvedExecutablePath — each valued by Plan-003 T3.45 / T3.18 / T3.23); written at every spawn — the durable source recovery re-reads to reconstruct ResumeSessionParams' data legs without the original client request (function legs re-injected fresh, never stored). Daemon-constructed, so no provider-string CHECK — same trust class as runtime_metadata below
   runtime_metadata    TEXT NOT NULL DEFAULT '{}', -- JSON: provider-specific recovery data
+  reported_tool_servers TEXT,                   -- JSON: the tool servers the binding's process last reported, each name, status and failure reason, which a session with no process lists; written only by a driver whose switch of a tool server is the project's, NULL for every other driver's binding and until the process first reports
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
 ) STRICT;

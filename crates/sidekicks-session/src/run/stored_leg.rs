@@ -1,9 +1,12 @@
 //! A session's stored leg, the newest binding of its runs with a conversation to resume, the same
-//! for one agent's runs, and every binding of its runs, read by session id with no live record.
+//! for one agent's runs, every binding of its runs, and the tool servers its processes last
+//! reported, read by session id with no live record.
 
 use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
+use sidekicks_provider::runtime_binding::store::reported_tool_servers::read_newest_reported_tool_servers_of_runs;
 use sidekicks_provider::runtime_binding::store::{
     RuntimeBinding, RuntimeBindingStoreError, read_bindings_of_runs,
     read_newest_resumable_binding_of_runs,
@@ -22,6 +25,22 @@ pub async fn read_session_leg(
 ) -> Result<Option<RuntimeBinding>, RuntimeBindingStoreError> {
     pool.read(ReadLength::Short, move |reader| {
         Ok(read_newest_resumable_binding_of_runs(
+            reader,
+            &read_session_run_ids(reader, &session_id)?,
+        )?)
+    })
+    .await
+}
+
+/// The tool servers `session_id`'s newest process to report a whole list last reported, kept on
+/// its binding, read through `pool`; `None` where none was kept, as for a provider whose sessions
+/// keep none. Fails as the pool or SQLite fails, or the kept list does not read.
+pub async fn read_session_reported_tool_servers(
+    pool: &DatabaseReadPool,
+    session_id: SessionId,
+) -> Result<Option<Vec<ReportedToolServer>>, RuntimeBindingStoreError> {
+    pool.read(ReadLength::Short, move |reader| {
+        Ok(read_newest_reported_tool_servers_of_runs(
             reader,
             &read_session_run_ids(reader, &session_id)?,
         )?)

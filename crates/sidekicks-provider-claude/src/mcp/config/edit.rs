@@ -26,7 +26,9 @@ use sidekicks_std::file::real_location::resolve_real_location;
 
 use super::lock::{ClaudeConfigLock, ClaudeConfigLockError, log_unremoved};
 use super::observe::observed_entry;
-use super::{MCP_SERVERS_MEMBER, PROJECTS_MEMBER, value_at};
+use super::{
+    DISABLED_MCP_SERVERS_MEMBER, MCP_SERVERS_MEMBER, PROJECTS_MEMBER, read_json_value, value_at,
+};
 
 /// The mode the person's config is made with where it is not there yet, as Claude Code makes it:
 /// read and written by its owner alone.
@@ -87,7 +89,53 @@ pub(super) async fn edit_claude_mcp_entry(
     edit_entry(target, server_name, entry, before, deadline, || ()).await
 }
 
-// The edit, with `on_rename_due` called on each try just before its unchanged check.
+/// Sets the project `project_key`'s list of servers switched off, `disabledMcpServers`, in the
+/// Claude Code config at `path` to `server_names`, under Claude Code's lock until `deadline`,
+/// writing only that member: an absent list reads as empty, so an equal list writes nothing, and
+/// a project with no entry gets one holding only the list. Answers as
+/// [`edit_claude_mcp_entry`] does, a file another writer changed meanwhile tried again a few times.
+pub(super) async fn edit_claude_project_switch_offs(
+    path: &Path,
+    project_key: &str,
+    server_names: &[String],
+    deadline: tokio::time::Instant,
+) -> McpServerWriteOutcome {
+    let keys = [
+        PROJECTS_MEMBER.to_owned(),
+        project_key.to_owned(),
+        DISABLED_MCP_SERVERS_MEMBER.to_owned(),
+    ];
+    let edited = Value::from(server_names.to_vec());
+    let target = ClaudeEditTarget::PersonConfig {
+        path: path.to_path_buf(),
+        project_key: Some(project_key.to_owned()),
+    };
+    for _try in 0..SERVERS_FILE_TRIES {
+        let held = match read_json_value(path).await {
+            Ok(config) => config,
+            Err(failure) => {
+                return refused_by_daemon("Claude Code's config could not be read", &failure);
+            }
+        };
+        let held_names = held.as_ref().and_then(|config| value_at(config, &keys));
+        if held_names.map_or(server_names.is_empty(), |held_names| *held_names == edited) {
+            return McpServerWriteOutcome::Applied {
+                reload_failure: None,
+            };
+        }
+        let outcome = edit_at(target.clone(), &keys, edited.clone(), None, deadline, || ()).await;
+        if !matches!(
+            outcome,
+            McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged)
+        ) {
+            return outcome;
+        }
+    }
+    McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged)
+}
+
+// The edit of one server's entry, with `on_rename_due` called on each try just before its
+// unchanged check.
 async fn edit_entry<RenameDue>(
     target: ClaudeEditTarget,
     server_name: &McpServerName,
@@ -99,9 +147,9 @@ async fn edit_entry<RenameDue>(
 where
     RenameDue: FnOnce() + Clone + Send + 'static,
 {
-    let (path, project_key) = match &target {
-        ClaudeEditTarget::PersonConfig { path, project_key } => (path, project_key.as_deref()),
-        ClaudeEditTarget::ProjectServersFile { path } => (path, None),
+    let project_key = match &target {
+        ClaudeEditTarget::PersonConfig { project_key, .. } => project_key.as_deref(),
+        ClaudeEditTarget::ProjectServersFile { .. } => None,
     };
     let mut keys: Vec<String> = project_key
         .map_or_default(|project_key| vec![PROJECTS_MEMBER.to_owned(), project_key.to_owned()]);
@@ -109,6 +157,28 @@ where
         MCP_SERVERS_MEMBER.to_owned(),
         server_name.as_str().to_owned(),
     ]);
+    let edited = Value::Object(entry.members().clone());
+    edit_at(target, &keys, edited, Some(before), deadline, on_rename_due).await
+}
+
+// Writes `edited` at `keys` in `target`, only while the value there is still observed as
+// `before` where one is given, with `on_rename_due` called on each try just before its unchanged
+// check.
+async fn edit_at<RenameDue>(
+    target: ClaudeEditTarget,
+    keys: &[String],
+    edited: Value,
+    before: Option<&McpServerObservedEntry>,
+    deadline: tokio::time::Instant,
+    on_rename_due: RenameDue,
+) -> McpServerWriteOutcome
+where
+    RenameDue: FnOnce() + Clone + Send + 'static,
+{
+    let path = match &target {
+        ClaudeEditTarget::PersonConfig { path, .. }
+        | ClaudeEditTarget::ProjectServersFile { path } => path,
+    };
     // Claude Code writes through a link to its config, so the edit goes to the link's target.
     let file = match resolve_real_location(path).await {
         Ok(file) => file,
@@ -129,8 +199,8 @@ where
             };
             match edit_once(
                 &file,
-                &keys,
-                entry,
+                keys,
+                edited,
                 before,
                 PERSON_CONFIG_MODE,
                 Some(lock),
@@ -148,8 +218,8 @@ where
             for _try in 0..SERVERS_FILE_TRIES {
                 if let EditTry::Ended(outcome) = edit_once(
                     &file,
-                    &keys,
-                    entry,
+                    keys,
+                    edited.clone(),
                     before,
                     SERVERS_FILE_MODE,
                     None,
@@ -172,8 +242,8 @@ where
 async fn edit_once<RenameDue>(
     file: &Path,
     keys: &[String],
-    entry: &McpServerEntry,
-    before: &McpServerObservedEntry,
+    edited: Value,
+    before: Option<&McpServerObservedEntry>,
     new_file_mode: u32,
     lock: Option<ClaudeConfigLock>,
     on_rename_due: RenameDue,
@@ -181,18 +251,13 @@ async fn edit_once<RenameDue>(
 where
     RenameDue: FnOnce() + Send + 'static,
 {
-    let (file, keys, edited, before) = (
-        file.to_path_buf(),
-        keys.to_vec(),
-        Value::Object(entry.members().clone()),
-        before.clone(),
-    );
+    let (file, keys, before) = (file.to_path_buf(), keys.to_vec(), before.cloned());
     match tokio::task::spawn_blocking(move || {
         let tried = edit_file(
             &file,
             &keys,
             edited,
-            &before,
+            before.as_ref(),
             new_file_mode,
             lock.as_ref().map(|_held| LOCK_HOLD_MAX),
             on_rename_due,
@@ -224,7 +289,7 @@ fn edit_file(
     file: &Path,
     keys: &[String],
     edited: Value,
-    before: &McpServerObservedEntry,
+    before: Option<&McpServerObservedEntry>,
     new_file_mode: u32,
     hold_max: Option<Duration>,
     on_rename_due: impl FnOnce(),
@@ -261,7 +326,7 @@ fn edit_file(
         }
     };
     let held = value_at(&config, keys);
-    if observed_entry(held) != *before {
+    if before.is_some_and(|before| observed_entry(held) != *before) {
         return EditTry::Ended(McpServerWriteOutcome::Refused(
             McpServerWriteRefusal::EntryChanged,
         ));
@@ -271,15 +336,15 @@ fn edit_file(
             reload_failure: None,
         });
     }
-    let (server_name, containers) = keys
+    let (member, containers) = keys
         .split_last()
-        .expect("an entry's place ends with its server's name");
-    let Some(servers) = servers_object(&mut config, containers) else {
+        .expect("an edited value's place ends with its own member's name");
+    let Some(container) = containers_object(&mut config, containers) else {
         return config_file_invalid(
-            "a member holding the server in Claude Code's config is not a JSON object",
+            "a member on the way to the edited value in Claude Code's config is not a JSON object",
         );
     };
-    servers.insert(server_name.clone(), edited);
+    container.insert(member.clone(), edited);
     // Two-space indentation and no closing newline, as Claude Code writes its config.
     let rendered = match serde_json::to_string_pretty(&config) {
         Ok(rendered) => rendered,
@@ -366,7 +431,7 @@ fn create_config_file(file: &Path, contents: &[u8], mode: u32) -> EditTry {
 
 // The object at `keys` in `config`, each missing member on the way made an empty object; `None`
 // where a member on the way is something other than an object.
-fn servers_object<'config>(
+fn containers_object<'config>(
     config: &'config mut Value,
     keys: &[String],
 ) -> Option<&'config mut Map<String, Value>> {

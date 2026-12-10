@@ -2,6 +2,12 @@
 //! each provider's reading into binding rows and keeps which binding a server name a session
 //! reports resolves to, and the set of tool servers a session opens with.
 
+use std::path::PathBuf;
+
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::place::PlacedPath;
+use sidekicks_platforms::DistributionPath;
+
 pub mod resolver;
 pub mod session_tool_servers;
 pub mod store;
@@ -75,3 +81,35 @@ macro_rules! binding_arm {
     };
 }
 pub(crate) use binding_arm;
+
+/// The root a `project` or `local` binding is declared at; `None` for every other scope.
+pub(crate) fn declared_root(binding: &McpServerBindingRef) -> Option<PlacedPath> {
+    match binding {
+        McpServerBindingRef::Project {
+            scope_ref, place, ..
+        }
+        | McpServerBindingRef::Local {
+            scope_ref, place, ..
+        } => Some(PlacedPath {
+            path: scope_ref.clone(),
+            place: place.clone(),
+        }),
+        McpServerBindingRef::User { .. }
+        | McpServerBindingRef::Plugin { .. }
+        | McpServerBindingRef::Connector { .. }
+        | McpServerBindingRef::Managed { .. } => None,
+    }
+}
+
+/// The folder on this computer `root` is at: its path, or in a WSL distribution that folder's
+/// Windows form.
+pub(crate) fn root_folder(root: &PlacedPath) -> PathBuf {
+    match &root.place {
+        Some(place) => DistributionPath {
+            distro: place.distro.as_str().to_owned(),
+            linux_path: root.path.as_str().to_owned(),
+        }
+        .windows_path(),
+        None => PathBuf::from(root.path.as_str()),
+    }
+}

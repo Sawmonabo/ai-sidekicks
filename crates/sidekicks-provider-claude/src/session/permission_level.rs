@@ -187,11 +187,13 @@ pub(crate) fn can_run_claude_level(
 /// off where the process holds one from its launch, then the posture it runs at. A move onto
 /// Sandboxed in a process launched below it keeps out every stdio server Claude Code reports, in
 /// place, and a move off it lets them in again; what the process holds that the session no longer
-/// gives, or keeps out in place, is recorded as an owed relaunch. Refused before anything
-/// is sent for a level the model or system cannot run. A move that follows a mode Claude Code
-/// reported running sends no mode and is never refused, since Claude Code runs it already; it takes
-/// that mode as the one the process runs, and at Sandboxed where the sandbox cannot start it
-/// answers `sandbox_unavailable`.
+/// gives, or keeps out in place, is recorded as an owed relaunch. A move that fails after its mode
+/// went out sends the mode back, and one that cannot, or whose rules went out unanswered, owes the
+/// relaunch at the session's level before the next turn. Refused before anything is sent for a
+/// level the model or system cannot run. A move that follows a mode Claude Code reported running
+/// sends no mode and is never refused, since Claude Code runs it already; it takes that mode as
+/// the one the process runs, and at Sandboxed where the sandbox cannot start it answers
+/// `sandbox_unavailable`.
 pub(crate) async fn move_claude_permission_level(
     live: &LiveClaudeSession,
     params: &UpdatePermissionLevelParams,
@@ -235,16 +237,27 @@ pub(crate) async fn move_claude_permission_level(
         path_rules,
     )
     .map_err(ClaudePermissionsError::Compose)?;
+    let mut mode_before = None;
     // A planning session stays in plan mode; the level's own mode returns when it builds again.
     if session_mode == SessionMode::Build && !params.is_provider_reported {
         let mode = claude_permission_mode_for(Some(level));
-        // Held until the reply, so the report the send causes is known as the daemon's own.
+        let running = live.permission_mode.running();
+        // Held until the reply, and past a send back, so the report the send causes is known as
+        // the daemon's own.
         let send = live.permission_mode.begin_send(mode);
-        live.channel
+        if let Err(error) = live
+            .channel
             .send_control_request(ClaudeControlRequest::SetPermissionMode { mode })
             .await
-            .map_err(level_request_failure)?;
+        {
+            if may_have_applied(&error) {
+                settle_partial_level_move(live, Some(running), false).await;
+            }
+            drop(send);
+            return Err(level_request_failure(error));
+        }
         send.acknowledge();
+        mode_before = Some(running);
     }
     let sandbox = if level == PermissionLevel::Sandboxed {
         ClaudeSandboxSend::On(compose_claude_sandbox_settings(
@@ -259,7 +272,8 @@ pub(crate) async fn move_claude_permission_level(
         // Removed, a sandbox the person's own settings turn on is left to Claude Code.
         ClaudeSandboxSend::Removed
     };
-    live.channel
+    let rules_sent = live
+        .channel
         .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
             settings: ClaudeFlagSettings {
                 permissions: Some(permissions.clone()),
@@ -274,8 +288,11 @@ pub(crate) async fn move_claude_permission_level(
                 ..ClaudeFlagSettings::default()
             },
         })
-        .await
-        .map_err(level_request_failure)?;
+        .await;
+    if let Err(error) = rules_sent {
+        settle_partial_level_move(live, mode_before, may_have_applied(&error)).await;
+        return Err(level_request_failure(error));
+    }
     launch_held.set_stdio_servers_kept_out_in_place(stdio_servers_kept_out);
     launch_held.record_owed(&permissions, Some(level), &ClaudeRulesChange::LevelMoved);
     lock(&live.settings).execution_posture = Some(posture.clone());
@@ -289,6 +306,50 @@ pub(crate) async fn move_claude_permission_level(
     Ok(ClaudeLevelMoved {
         sandbox_unavailable: level == PermissionLevel::Sandboxed && !can_run_sandbox,
     })
+}
+
+// Leaves a move that failed partway at the level the session shows: sends the process back to
+// `mode_before`, the mode it ran before the move's mode went out, and owes the relaunch at the
+// session's level before the next turn where that send fails or `are_rules_unsettled`, the rules
+// having gone out unanswered, since the process may then run looser than the session shows.
+async fn settle_partial_level_move(
+    live: &LiveClaudeSession,
+    mode_before: Option<ClaudePermissionMode>,
+    are_rules_unsettled: bool,
+) {
+    let is_mode_back = match mode_before {
+        None => true,
+        Some(mode) => {
+            let send = live.permission_mode.begin_send(mode);
+            match live
+                .channel
+                .send_control_request(ClaudeControlRequest::SetPermissionMode { mode })
+                .await
+            {
+                Ok(_) => {
+                    send.acknowledge();
+                    true
+                }
+                Err(error) => {
+                    record_unheard_claude_failure(
+                        DriverDiagnosticKind::ProcessReportFailed,
+                        live.session_id,
+                        "the permission mode's send back after a failed level move",
+                        &error,
+                    );
+                    false
+                }
+            }
+        }
+    };
+    if are_rules_unsettled || !is_mode_back {
+        live.launch_held.record_unsettled_level();
+    }
+}
+
+// Whether a failed send may still have reached the process: one that went out unanswered.
+fn may_have_applied(error: &ClaudeSessionError) -> bool {
+    matches!(error, ClaudeSessionError::Unanswered { .. })
 }
 
 // The stdio servers a move onto Sandboxed keeps out in place: `kept_out` and each server Claude

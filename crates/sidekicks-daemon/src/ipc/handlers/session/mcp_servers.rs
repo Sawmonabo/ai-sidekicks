@@ -1,13 +1,18 @@
-//! A session's own tool servers: `session.mcpServer.subscribe`, the live list of the servers the
-//! session was started with, each with its status and whether it is on for the session, sent whole
-//! on every change; `session.mcpServer.enabled.update`, the session's switch of one of them, kept
-//! with the session's stored leg and carried to its live conversation by its driver; and
+//! A session's own tool servers: `session.mcpServer.subscribe`, the live list of its servers, each
+//! with its status and whether it is on, sent whole on every change, with whom a switch reaches;
+//! `session.mcpServer.enabled.update`, the switch of one of them; and
 //! `mcp.resource.list`, what one working server offers to attach: the list its provider reads for
 //! the daemon, or the daemon's own read over a connection made for the call, a second copy of a
 //! program server or the server at its address. A server the session does not read as working is
-//! refused before the provider is asked anything.
+//! refused before the provider is asked anything. Where the session's driver lists and switches the
+//! person's own servers for the project, the list is the driver's, from the provider's own report,
+//! and a switch is the driver's, which the provider applies at once; where the driver starts each
+//! session with a set of its own, the list is that stored set, and a switch is kept with the
+//! session's stored leg and carried to its live conversation by the driver. A driver that does
+//! neither lists its stored set and switches none of it.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
@@ -20,11 +25,13 @@ use sidekicks_contracts::mcp::governance::McpServerStatusChangedNotice;
 use sidekicks_contracts::mcp::server::McpServerStatus;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{
-    McpResourceList, McpResourceListRequest, McpResourceListResponse, SessionAddressedRequest,
-    SessionMcpServer, SessionMcpServerEnabledUpdate, SessionMcpServerEnabledUpdateRequest,
-    SessionMcpServerEnabledUpdateResponse, SessionMcpServerList, SessionMcpServerSubscribe,
+    McpResourceList, McpResourceListRequest, McpResourceListResponse, McpServerSwitchScope,
+    SessionAddressedRequest, SessionMcpServer, SessionMcpServerEnabledUpdate,
+    SessionMcpServerEnabledUpdateRequest, SessionMcpServerEnabledUpdateResponse,
+    SessionMcpServerList, SessionMcpServerSubscribe,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
@@ -32,18 +39,21 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_mcp::client::McpClient;
 use sidekicks_mcp::client::resources::McpServerResources;
-use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_mcp::status::notices::McpNoticeFeed;
+use sidekicks_mcp::status::{McpServerStatusTracker, McpSessionServerReading};
 use sidekicks_platforms::Spawner;
+use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
 use sidekicks_provider::driver::mcp_server::resources::{McpResourceSource, not_a_session_server};
 use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::session_control::SessionToolServer;
-use sidekicks_session::run::stored_leg::read_session_leg;
+use sidekicks_session::run::stored_leg::{read_session_leg, read_session_reported_tool_servers};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
-use tokio::sync::watch;
+use sidekicks_workspace::working_folder::read_working_folder;
+use tokio::sync::{broadcast, watch};
 
 use crate::ipc::handlers::driver::DriverMethodSources;
 
@@ -83,12 +93,15 @@ struct SessionMcpSwitchState {
 }
 
 /// One open `session.mcpServer.subscribe`: the session's list, sent first and again after each
-/// status notice of one of the session's legs and each switch of the session.
+/// status notice of one of the session's legs, each changed list its process reports and each
+/// switch of the session.
 struct SessionMcpServerFeed {
     session_id: SessionId,
     methods: Arc<McpServerMethods>,
     switches: Arc<SessionMcpSwitches>,
     notices: McpNoticeFeed,
+    /// Each session whose process reported a changed list.
+    reported: broadcast::Receiver<SessionId>,
     /// `None` only once the feed dropped.
     switched: Option<watch::Receiver<()>>,
     /// Whether a list is owed: at the start and after each change.
@@ -96,9 +109,12 @@ struct SessionMcpServerFeed {
 }
 
 /// What woke a session's feed: a notice from the status board, whether it names the session, or
-/// `None` once the board stopped; or a switch, `false` once the switches stopped.
+/// `None` once the board stopped; a changed list a process reported, whether it is the session's
+/// or some were missed, or `None` once the tracker stopped; or a switch, `false` once the switches
+/// stopped.
 enum SessionMcpChange {
     Notice(Option<bool>),
+    Reported(Option<bool>),
     Switched(bool),
 }
 
@@ -150,22 +166,26 @@ async fn follow_session_servers(
 ) -> Result<SessionMcpServerFeed, HandlerError> {
     methods.sources.resolve_driver(session_id).await?;
     let notices = methods.statuses.notice_board().follow().await?;
+    let reported = methods.statuses.follow_reported_lists();
     let switched = Some(switches.follow(session_id));
     Ok(SessionMcpServerFeed {
         session_id,
         methods,
         switches,
         notices,
+        reported,
         switched,
         is_list_owed: true,
     })
 }
 
-// Switches `server_name` on or off for the session alone: refused `session.notFound` for a
-// session the daemon does not hold and `mcp.server.notRunning` for a server its stored set does
-// not hold, the switch only narrowing that set; the state the row shows changes nothing; another
-// goes to the driver with the whole set and the stored leg's run, and the session's feeds send
-// again.
+// Switches `server_name` on or off: refused `session.notFound` for a session the daemon does not
+// hold. Where the driver switches the person's own servers for the project, the switch goes to it
+// with the session's folder, refused `mcp.server.notRunning` for a session with no folder in
+// place, and the session's feeds send again. Otherwise it is the session's alone: refused
+// `mcp.server.notRunning` for a server its stored set does not hold, or where the driver switches
+// no session's own set; the state the row shows changes nothing; another goes to the driver with
+// the whole set and the stored leg's run, and the session's feeds send again.
 async fn switch_session_server(
     methods: &McpServerMethods,
     switches: &SessionMcpSwitches,
@@ -178,6 +198,25 @@ async fn switch_session_server(
     } = request;
     let (_, driver) = methods.sources.resolve_driver(session_id).await?;
     let _turn = switches.turns.acquire(session_id).await;
+    if let Some(project_servers) = driver.project_mcp_servers() {
+        let working_folder = read_project_folder(methods, session_id)
+            .await?
+            .ok_or_else(|| not_a_session_server(&server_name))?;
+        let answer = project_servers
+            .switch(session_id, working_folder, server_name.clone(), enabled)
+            .await;
+        // A switch the live process took and the config write then put back reads again either way.
+        switches.note_project_switched(session_id);
+        answer?;
+        return Ok(SessionMcpServerEnabledUpdateResponse {
+            session_id,
+            server_name,
+            enabled,
+        });
+    }
+    let session_servers = driver
+        .session_mcp_servers()
+        .ok_or_else(|| not_a_session_server(&server_name))?;
     let (run_id, mut tool_servers) = read_session_tool_servers(methods, session_id)
         .await?
         .ok_or_else(|| not_a_session_server(&server_name))?;
@@ -189,13 +228,13 @@ async fn switch_session_server(
         .statuses
         .session_server_readings(session_id)
         .into_iter()
-        .filter(|(name, _)| name == &server_name)
-        .map(|(_, reading)| reading)
+        .filter(|read| read.server_name == server_name)
+        .map(|read| read.reading)
         .collect();
     if is_shown_enabled(switched, &legs) != enabled {
         switched.is_enabled = enabled;
-        let answer = driver
-            .switch_session_mcp_servers(session_id, run_id, tool_servers)
+        let answer = session_servers
+            .switch(session_id, run_id, tool_servers)
             .await;
         // A failed apply may follow a stored write, so the feeds read the set again either way.
         switches.note_switched(session_id, answer.as_ref().ok().copied());
@@ -224,9 +263,9 @@ async fn list_resources(
         .statuses
         .session_server_readings(session_id)
         .iter()
-        .any(|(name, reading)| {
-            name == &server_name
-                && *reading == McpServerReading::Observed(McpServerStatus::Connected)
+        .any(|read| {
+            read.server_name == server_name
+                && read.reading == McpServerReading::Observed(McpServerStatus::Connected)
         });
     if !is_working {
         return Err(DomainError::new(
@@ -337,6 +376,15 @@ impl SessionMcpSwitches {
         Self::forget_idle(&mut sessions, session_id);
     }
 
+    /// Wakes `session_id`'s feeds after a switch of the project's, which never waits for a turn.
+    fn note_project_switched(&self, session_id: SessionId) {
+        let mut sessions = lock(&self.sessions);
+        if let Some(state) = sessions.get(&session_id) {
+            state.switched.send_replace(());
+        }
+        Self::forget_idle(&mut sessions, session_id);
+    }
+
     /// Whether the driver's last answer for `session_id` left its switch waiting.
     fn is_waiting(&self, session_id: SessionId) -> bool {
         lock(&self.sessions)
@@ -392,13 +440,21 @@ impl Feed for SessionMcpServerFeed {
                     notice = self.notices.recv() => SessionMcpChange::Notice(
                         notice?.map(|notice| names_session(&notice, session_id)),
                     ),
+                    reported = self.reported.recv() => SessionMcpChange::Reported(match reported {
+                        Ok(reported) => Some(reported == session_id),
+                        Err(broadcast::error::RecvError::Lagged(_missed)) => Some(true),
+                        Err(broadcast::error::RecvError::Closed) => None,
+                    }),
                     is_open = switched.changed() => SessionMcpChange::Switched(is_open.is_ok()),
                 };
                 match change {
-                    SessionMcpChange::Notice(None) | SessionMcpChange::Switched(false) => {
+                    SessionMcpChange::Notice(None)
+                    | SessionMcpChange::Reported(None)
+                    | SessionMcpChange::Switched(false) => {
                         return Ok(None);
                     }
-                    SessionMcpChange::Notice(Some(is_this_session)) => {
+                    SessionMcpChange::Notice(Some(is_this_session))
+                    | SessionMcpChange::Reported(Some(is_this_session)) => {
                         self.is_list_owed = is_this_session;
                     }
                     SessionMcpChange::Switched(true) => self.is_list_owed = true,
@@ -424,16 +480,22 @@ impl Drop for SessionMcpServerFeed {
     }
 }
 
-/// The session's list: one row per server of its stored set, its status folded over the legs
-/// that report it by severity, `unknown` where none does; off where the session's switch is off
-/// or every live leg reporting it switched it off; and waiting while the driver's last answer left
-/// the switch for a next turn or start and the legs still disagree with it. Fails as the stored
-/// leg's read fails.
+/// The session's list. Where its driver lists the person's own servers for the project, the
+/// driver's rows, none for a session with no folder in place, none waiting. Otherwise one row per
+/// server of its stored set, its status folded over the legs that report it by severity, `unknown`
+/// where none does; off where the session's switch is off or every live leg reporting it switched
+/// it off; and waiting while the driver's last answer left the switch for a next turn or start and
+/// the legs still disagree with it. Fails `session.notFound` for a session the daemon does not
+/// hold, and as the stored reads or the driver's list fail.
 async fn compose_session_servers(
     methods: &McpServerMethods,
     switches: &SessionMcpSwitches,
     session_id: SessionId,
 ) -> Result<SessionMcpServerList, HandlerError> {
+    let (_, driver) = methods.sources.resolve_driver(session_id).await?;
+    if let Some(project_servers) = driver.project_mcp_servers() {
+        return compose_project_servers(methods, &*project_servers, session_id).await;
+    }
     let tool_servers = read_session_tool_servers(methods, session_id)
         .await?
         .map_or_default(|(_, tool_servers)| tool_servers);
@@ -443,11 +505,11 @@ async fn compose_session_servers(
         .iter()
         .map(|tool_server| {
             let server_name = tool_server.binding.server_name();
-            let legs: Vec<McpServerReading> = readings
+            let reads: Vec<&McpSessionServerReading> = readings
                 .iter()
-                .filter(|(name, _)| name == server_name)
-                .map(|(_, reading)| *reading)
+                .filter(|read| read.server_name == *server_name)
                 .collect();
+            let legs: Vec<McpServerReading> = reads.iter().map(|read| read.reading).collect();
             // A leg reports a status only while the server runs on it.
             let statuses = legs.iter().filter_map(|reading| match reading {
                 McpServerReading::Observed(status) => Some(*status),
@@ -456,10 +518,16 @@ async fn compose_session_servers(
             let is_running = statuses.clone().next().is_some();
             let status = McpServerStatus::most_severe(statuses).unwrap_or(McpServerStatus::Unknown);
             let enabled = is_shown_enabled(tool_server, &legs);
+            // The words of a leg whose reading decides the row's status.
+            let reason = reads
+                .iter()
+                .filter(|read| read.reading == McpServerReading::Observed(status))
+                .find_map(|read| read.failure_reason.clone())
+                .and_then(ComposedText::new);
             SessionMcpServer {
                 server_name: server_name.clone(),
                 status,
-                reason: None,
+                reason,
                 enabled,
                 pending_until_next_turn: is_waiting && is_running != enabled,
             }
@@ -471,7 +539,57 @@ async fn compose_session_servers(
     Ok(SessionMcpServerList {
         session_id,
         servers,
+        switch_scope: McpServerSwitchScope::Session,
     })
+}
+
+// The rows `project_servers` lists for `session_id` from its live process or the report its
+// binding kept, none with no folder in place; a provider's switch applies at once, so none waits.
+async fn compose_project_servers(
+    methods: &McpServerMethods,
+    project_servers: &dyn ProjectMcpServers,
+    session_id: SessionId,
+) -> Result<SessionMcpServerList, HandlerError> {
+    let working_folder = read_project_folder(methods, session_id).await?;
+    let kept = read_session_reported_tool_servers(&methods.sources.pool, session_id)
+        .await
+        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    // No report yet reads as none; the list moves once the process reports.
+    let servers: Vec<SessionMcpServer> = project_servers
+        .read(session_id, working_folder, kept)
+        .await?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|server| SessionMcpServer {
+            server_name: server.server_name,
+            status: server.status,
+            reason: server.reason,
+            enabled: server.enabled,
+            pending_until_next_turn: false,
+        })
+        .collect();
+    Ok(SessionMcpServerList {
+        session_id,
+        servers,
+        switch_scope: McpServerSwitchScope::Project,
+    })
+}
+
+// The folder `session_id` works in, `None` while none is in place. Fails as the read fails.
+async fn read_project_folder(
+    methods: &McpServerMethods,
+    session_id: SessionId,
+) -> Result<Option<PathBuf>, HandlerError> {
+    let folder = methods
+        .sources
+        .pool
+        .read(ReadLength::Short, move |reader| {
+            Ok::<_, DatabaseReadError>(read_working_folder(reader, &session_id))
+        })
+        .await
+        .map_err(|error| HandlerError::Internal(Box::new(error)))?
+        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    Ok(folder.working_folder)
 }
 
 /// The tool servers `session_id`'s stored leg holds, each with its switch, with the leg's run;

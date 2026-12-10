@@ -184,8 +184,8 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     mcp_server_names: CLAUDE_MCP_SERVER_NAMES,
     // It keeps a project's `local` servers in its own config.
     is_mcp_local_scope_emulated: false,
-    // A session process loads the person's servers as Claude Code does; a session's own switch
-    // will be Claude Code's per-project one, which is not built, so no set is composed for it.
+    // A session process loads the person's servers as Claude Code does, and its switch is Claude
+    // Code's per-project one, so no set is composed for it.
     takes_session_tool_servers: false,
     skill_name_max_length: None,
     written_name_forms: &CLAUDE_WRITTEN_NAME_FORMS,

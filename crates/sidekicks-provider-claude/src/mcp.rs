@@ -25,8 +25,8 @@ use sidekicks_store::data_folder::plugin_home;
 use tokio::sync::mpsc;
 
 use self::config::{
-    ClaudeMcpConfigReading, ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudePersonConfigFiles,
-    ClaudeRootRead, add_claude_switch_offs, read_claude_mcp_config, read_installed_plugin_roots,
+    ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudePersonConfigFiles, ClaudeRootRead,
+    read_claude_mcp_config, read_installed_plugin_roots,
 };
 use self::machine_probe::{
     ClaudeMcpProbeSources, ClaudeProbePlan, plan_claude_probe, probe_claude_mcp_servers,
@@ -42,10 +42,10 @@ use crate::spawn::launch::control_only::{ClaudeShortProcess, ClaudeShortProcessA
 
 pub(crate) mod config;
 pub(crate) mod connectors;
-mod live_switch;
 pub(crate) mod machine_probe;
 pub(crate) mod organization;
 pub(crate) mod precedence;
+pub(crate) mod project_servers;
 mod resources;
 pub(crate) mod server_name;
 pub(crate) mod sign_in;
@@ -131,9 +131,7 @@ pub(crate) async fn read_claude_mcp_servers(
         account_reads,
         plugin_verdicts
     );
-    let mut reading = reading.map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let config_environments =
-        add_account_switch_offs(driver, &mut reading, &request.config_file_account_ids).await?;
+    let reading = reading.map_err(|error| DriverError::Internal(Box::new(error)))?;
     let mut account_failure = None;
     let mut accounts: Vec<ClaudeMcpAccountServers> = Vec::new();
     for read in account_reads {
@@ -157,20 +155,11 @@ pub(crate) async fn read_claude_mcp_servers(
     }
     let mut environments = Vec::with_capacity(accounts.len());
     for account in &accounts {
-        let composed = config_environments
-            .iter()
-            .find(|(provider_account_id, _environment)| {
-                *provider_account_id == account.provider_account_id
-            })
-            .map(|(_provider_account_id, environment)| environment.clone());
-        environments.push(match composed {
-            Some(environment) => environment,
-            None => {
-                sources
-                    .account_environment(&account.provider_account_id)
-                    .await?
-            }
-        });
+        environments.push(
+            sources
+                .account_environment(&account.provider_account_id)
+                .await?,
+        );
     }
     let ranking =
         rank_claude_mcp_servers(&reading, &accounts, has_managed_mcp_file, &plugin_verdicts);
@@ -296,30 +285,6 @@ impl From<ClaudeShortProcess> for ClaudeMcpProcess {
             arrivals: arrivals.into_inner(),
         }
     }
-}
-
-/// Adds to each root of `reading` the servers the config file of each of `accounts`, the one a
-/// process on its home reads, switches off there, and answers each account's process environment.
-/// An account that is gone, or whose home is, has no such file and adds none. Fails as an
-/// account's folders cannot be read, its environment composed or its file read.
-async fn add_account_switch_offs(
-    driver: &ClaudeDriver,
-    reading: &mut ClaudeMcpConfigReading,
-    accounts: &[ProviderAccountId],
-) -> Result<Vec<(ProviderAccountId, Vec<(String, String)>)>, DriverError> {
-    let mut environments = Vec::with_capacity(accounts.len());
-    for provider_account_id in accounts {
-        let Some((files, environment)) =
-            resolve_account_config_files(&driver.sources, provider_account_id).await?
-        else {
-            continue;
-        };
-        add_claude_switch_offs(reading, &files.person_config)
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        environments.push((provider_account_id.clone(), environment));
-    }
-    Ok(environments)
 }
 
 // The config files a process on `provider_account_id`'s home reads, with the environment it starts

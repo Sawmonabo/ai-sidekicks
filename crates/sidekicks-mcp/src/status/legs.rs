@@ -440,11 +440,12 @@ impl McpLegs {
     }
 
     /// What each live leg of `session_id` last read of each server, by name: its status, or that
-    /// the provider switched the server off for the leg. A retired leg is left out.
+    /// the provider switched the server off for the leg, with the provider's raw error text. A
+    /// retired leg is left out.
     pub(super) fn session_server_readings(
         &self,
         session_id: SessionId,
-    ) -> Vec<(McpServerName, McpServerReading)> {
+    ) -> Vec<(McpServerName, McpServerReading, Option<String>)> {
         self.legs
             .iter()
             .filter(|(leg_id, leg)| leg_id.session_id == session_id && !leg.is_retired)
@@ -455,7 +456,7 @@ impl McpLegs {
                     } else {
                         McpServerReading::Observed(server.status?)
                     };
-                    Some((name.clone(), reading))
+                    Some((name.clone(), reading, server.failure_text.clone()))
                 })
             })
             .collect()

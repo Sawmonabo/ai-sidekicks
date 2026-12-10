@@ -3,17 +3,26 @@
 //! tool servers sent, else at the session's project root, or for a session in no root among the
 //! provider's root-free bindings. One composer serves a session's opening, with the set it opens
 //! with, and each relaunch a driver starts on its own or that keeps its binding, with the set the
-//! session's leg stored.
+//! session's leg stored. The producer also keeps each whole list a process reports, where its
+//! driver hands one, on the process's binding.
 
-use std::sync::Arc;
+use std::error::Error;
+use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_status_producer};
+use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
+use sidekicks_provider::driver::mcp_server::status::{
+    McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink,
+};
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
+use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
 use sidekicks_workspace::project::records::AttachedProjectRoot;
+use tokio::sync::watch;
 
 use super::{SessionDirectoryProviderPort, SessionDirectoryProviderPortError};
 use crate::run::stored_leg::read_session_leg;
@@ -21,6 +30,20 @@ use crate::run::stored_leg::read_session_leg;
 /// Hands each binding a session's process runs under the function legs bound to it.
 pub type SessionFunctionLegsFor =
     Arc<dyn Fn(&RuntimeBindingId) -> ResumeFunctionLegs + Send + Sync>;
+
+// A leg's status producer that keeps each whole list the leg's process reports on its binding, one
+// write at a time, the newest list replacing one not yet written, and tells the tracker once each
+// is written, so the session's open lists are read again whatever the names resolve to. The writer
+// starts at the first list, so a driver that hands none starts nothing, and ends once the producer
+// is let go.
+struct ReportedToolServerKeeper {
+    producer: McpServerStatusProducer,
+    tracker: Arc<McpServerStatusTracker>,
+    session_id: SessionId,
+    store: Arc<RuntimeBindingStore>,
+    binding_id: RuntimeBindingId,
+    kept: OnceLock<watch::Sender<Vec<ReportedToolServer>>>,
+}
 
 impl SessionDirectoryProviderPort {
     /// The function legs of each binding of `session_id`, whose processes run on `provider` at
@@ -44,13 +67,21 @@ impl SessionDirectoryProviderPort {
         )
         .map_err(SessionDirectoryProviderPortError::McpRootPath)?;
         let tracker = Arc::clone(&self.deps.mcp_status);
+        let store = Arc::clone(self.deps.binding_cursors.binding_store());
         Ok(Arc::new(move |binding_id| ResumeFunctionLegs {
-            on_mcp_server_status: Some(open_mcp_leg_status_producer(
-                &tracker,
-                attribution.clone(),
+            on_mcp_server_status: Some(Arc::new(ReportedToolServerKeeper {
+                producer: open_mcp_leg_status_producer(
+                    &tracker,
+                    attribution.clone(),
+                    session_id,
+                    binding_id.clone(),
+                ),
+                tracker: Arc::clone(&tracker),
                 session_id,
-                binding_id.clone(),
-            )),
+                store: Arc::clone(&store),
+                binding_id: binding_id.clone(),
+                kept: OnceLock::new(),
+            })),
         }))
     }
 
@@ -105,5 +136,44 @@ impl SessionDirectoryProviderPort {
             root.as_ref(),
             leg.spawn_config.tool_servers.as_deref().unwrap_or_default(),
         )?))
+    }
+}
+
+impl McpServerStatusSink for ReportedToolServerKeeper {
+    fn report_status(&self, emission: McpServerStatusEmission) {
+        self.producer.report_status(emission);
+    }
+
+    fn end_leg(&self) {
+        self.producer.end_leg();
+    }
+
+    // A failed write is logged and the next list tries again; the list a session at rest shows is
+    // then the one kept before, while a live one reads its process.
+    fn keep_reported_servers(&self, servers: Vec<ReportedToolServer>) {
+        let kept = self.kept.get_or_init(|| {
+            let (kept, mut pending) = watch::channel(Vec::new());
+            let store = Arc::clone(&self.store);
+            let tracker = Arc::clone(&self.tracker);
+            let (session_id, binding_id) = (self.session_id, self.binding_id.clone());
+            tokio::spawn(async move {
+                while pending.changed().await.is_ok() {
+                    let servers = pending.borrow_and_update().clone();
+                    if let Err(error) = store
+                        .keep_reported_tool_servers(&binding_id, &servers)
+                        .await
+                    {
+                        tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            binding_id = binding_id.as_str(),
+                            "the tool servers a session's process reported were not kept"
+                        );
+                    }
+                    tracker.note_reported_list(session_id);
+                }
+            });
+            kept
+        });
+        kept.send_replace(servers);
     }
 }

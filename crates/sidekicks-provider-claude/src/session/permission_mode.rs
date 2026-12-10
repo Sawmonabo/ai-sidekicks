@@ -97,6 +97,11 @@ impl ClaudePermissionModeRecord {
         }
     }
 
+    /// The mode the process runs, as last acknowledged or followed.
+    pub(crate) fn running(&self) -> ClaudePermissionMode {
+        lock(&self.sends).running
+    }
+
     /// Takes `mode`, which Claude Code reported running and the daemon followed, as the mode the
     /// process runs, so that report no longer reads as Claude Code's own.
     pub(crate) fn adopt_report(&self, mode: ClaudePermissionMode) {

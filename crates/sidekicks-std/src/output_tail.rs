@@ -16,8 +16,9 @@ use crate::utf8_stream::Utf8StreamDecoder;
 /// small however much the child prints.
 pub const OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
 
-// What a tail reads when the process printed nothing but whitespace, since the wire refuses blank.
-const NO_OUTPUT: &str = "(no output)";
+/// What a tail reads when the process printed nothing but whitespace, since the wire refuses
+/// blank; a reader that shows only a process's own words leaves it out.
+pub const NO_OUTPUT: &str = "(no output)";
 
 /// The last `CAP` code points of what a child's output shows on a terminal, fed chunk by chunk:
 /// bytes are held until they make a whole UTF-8 sequence and each invalid one reads as U+FFFD once,

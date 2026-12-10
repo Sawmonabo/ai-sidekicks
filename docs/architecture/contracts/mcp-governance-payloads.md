@@ -51,8 +51,8 @@ type McpWritableBindingRef =
 // are that claude.ai account's own) and its serverName the display name Claude Code reports
 // (`claude.ai Slack`); and an organization's server, from `managedMcpServers` or `managed-mcp.json`,
 // with no scopeRef and its address served as the host only. upsertServer and removeServer refuse both,
-// and the tool overrides apply to both; setEnabled takes them with a projectRoot, the daemon's own
-// per-project switch.
+// and the tool overrides apply to both; setEnabled takes them with a projectRoot, the switch for
+// that project.
 type McpReadOnlyBindingRef =
   | { provider: ProviderId; scope: "connector"; scopeRef: string; serverName: string }
   | { provider: ProviderId; scope: "managed"; serverName: string };
@@ -261,7 +261,7 @@ type McpServerInventoryEntry = McpServerBindingRef & {
   observedAt?: string; // ISO-8601 of the newest status observation backing `status`; where the provider's verdict on the server's plugin decides `status`, the time of this read
   failureReason?: string; // why the server reads `failed` where a read outside every session decided it: the machine probe's newest failure text, or the provider's own reason for not loading the plugin that declares the server, read with its plugin list (on Claude Code, the `errors` of the plugin's row in `claude plugin list --json`, run with no session on each `mcp.server.list` and `mcp.server.read`); at most `ERROR_MESSAGE_MAX_LEN` code points, sanitized (no credential, address query or file path); present only while one of those decides a `failed` status
   supersededIn?: McpOverrideOrigin[]; // unique entries, each a `{path, place?}` (`place` the WSL 2 distribution a path is in) or a `{managedLayer}`: each a project root where another binding of this provider is the effective one, by the provider's order (a project's `local` binding over its `project` one, either over the `user` one, matched by serverName; on Claude Code a plugin's server or a connector also matched when it points at the same address or command), or, on Codex, the settings file (the person's or a project's) or the administrator's layer written in no file (`deviceManagement` for a device-management profile, `organizationCloud` for the policy the provider fetches for the organization) whose entry overrides a lower layer's server field by field; the daemon already resolves this to send each session its effective set (Spec-024 §Status Observation and Events), so it serves the answer rather than the page working it out. The page reads a project root as `Not used in <project>: its own <name> takes its place.` and a settings file or a managed layer as `Overridden by <file or layer>`. Absent where the binding is used wherever it applies; never empty
-  disabledIn?: McpOverrideOrigin[]; // unique entries, each a `{path, place?}` (`place` the WSL 2 distribution a root is in) or a `{managedLayer}`. Claude Code: the project roots where this server is switched off — by `disabledMcpServers` in the person's own `~/.claude.json`, which Claude Code's own `/mcp` writes, or, on a `connector` or `managed` binding, by the daemon's per-project switch; the server stays out of those projects' sessions and the page reads `Off in <project>` beside its state, dimmed, once per project. Codex: the settings file or the administrator's layer written in no file whose entry switches the server off. Absent where nothing switched it off; never empty
+  disabledIn?: McpOverrideOrigin[]; // unique entries, each a `{path, place?}` (`place` the WSL 2 distribution a root is in) or a `{managedLayer}`. Claude Code: the project roots where this server is switched off — by `disabledMcpServers` in the person's own `~/.claude.json`, which Claude Code's own `/mcp`, a session's switch and this page's switch for a project write; the server stays out of those projects' sessions and the page reads `Off in <project>` beside its state, dimmed, once per project. Codex: the settings file or the administrator's layer written in no file whose entry switches the server off. Absent where nothing switched it off; never empty
   organizationManaged?: boolean; // whether the account's organization manages the connector's sign-in, as the provider's own connector list reads it. Present only on a connector whose list was read; absent on every other row and where the list could not be read, which a client renders as unknown, never as not managed
   isSignedIn?: boolean; // whether the daemon holds a sign-in for the server's address, so the page offers `Sign out of this server` only where it does. Present on a binding reached at an address; absent on a server run as a local command
   keptOutBy?: McpPolicyKeepOut[]; // unique entries, each a policy a provider applies that keeps this server out of its sessions, with where it is set and, where it reaches one project or one account only, which; the page reads it as the dimmed `Off by policy` marker beside the state word, which stays one of the five. Absent where no policy keeps the server out; never empty
@@ -440,9 +440,13 @@ interface McpLiveApplicationResult {
 // McpApplicationGrade, liveResults?: McpLiveApplicationResult[], reloadFailure?: string} //
 // projectRoot required on a
 // `connector` or `managed` binding and refused on every other, with `place`, the WSL 2 distribution
-// the root is in, its path in Linux form there: the daemon's own switch for that one project, never
-// Claude Code's `disabledMcpServers`, kept under the project at that root so it follows the
-// project's folder; a root no attached project is at is refused `project.notFound`
+// the root is in, its path in Linux form there. Where the provider keeps a project's switch of the
+// person's servers (Claude Code), a switch for a project — that root, or the root a `project` or
+// `local` binding is declared at — is the provider's own, written to its config and read back
+// (`disabledMcpServers` in the person's `~/.claude.json`), refused `provider.unavailable` where it
+// did not land; elsewhere a `connector` or `managed` switch is the daemon's own for that one
+// project, kept under the project at that root so it follows the project's folder, and a root no
+// attached project is at is refused `project.notFound`
 //   mcp.toolOverride.update   McpServerBindingRef & {clientIdempotencyKey: string, override:
 // McpToolOverride} → {server: McpServerInventoryEntry, applied: McpToolOverrideApplication}
 //   mcp.toolOverride.clear McpServerBindingRef & {clientIdempotencyKey: string, toolName: string,
@@ -508,13 +512,17 @@ interface McpLiveApplicationResult {
 // tool servers), in the session.* namespace; none emits a governance event:
 // `serverName` is the server's name in the session's own list, the name each provider starts the
 // session's servers by.
-//   session.mcpServer.subscribe   {sessionId} → a live list of the servers the session was started
-// with, each row the server's name, binding, status with its reason, whether it is on for the
-// session, and whether a switch waits for the next turn — names and statuses only, never a config
-// value
-//   session.mcpServer.enabled.update {sessionId, serverName, enabled} // narrows only: off stops
-// the session offering that server's tools; kept with the session, applied at the next turn and
-// sent again after each resume; a new session starts with every server on
+//   session.mcpServer.subscribe   {sessionId} → {sessionId, servers, switchScope}: a live list of
+// the session's servers, each row the server's name, status with its reason, whether it is on,
+// and whether a session switch waits for the next turn — names and statuses only, never a config
+// value; switchScope `session` where the switch is the session's own (Codex), `project` where it
+// is the provider's per-project switch (Claude Code), whose rows are the provider's own report
+//   session.mcpServer.enabled.update {sessionId, serverName, enabled} // off stops the session
+// offering that server's tools. `session`: narrows only, kept with the session, applied at the
+// next turn and sent again after each resume; a new session starts with every server on.
+// `project`: the provider's own switch, at once in the live process and in the person's config,
+// which every later session of the project starts with; a config write that does not land puts
+// the live process back and is refused `provider.unavailable` with the provider's words
 //   mcp.resource.list {sessionId, serverName} → {serverName, resources, complete} // what a working
 // server offers, for the composer's attachment row; refused for a server that is off or not working
 // Scope applicability is per operation (Spec-024 §Configuration Mutation), never a blanket rule.

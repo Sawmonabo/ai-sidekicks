@@ -23,7 +23,9 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use crate::DESCRIPTOR;
 use crate::hooks::registration::compose_claude_initialize_request;
-use crate::mcp::config::{list_claude_session_config_homes, read_claude_session_tool_servers};
+use crate::mcp::config::{
+    list_claude_session_config_homes, mirror_claude_switch_offs, read_claude_session_tool_servers,
+};
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, read_claude_attached_advisor};
 use crate::session::errors::ClaudeSessionError;
@@ -51,8 +53,8 @@ use crate::spawn::arguments::{
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher, initialize_reply};
 use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::spawn::settings::{
-    ClaudePermissionsRequest, ClaudePreApprovals, ClaudeSessionAdvisor, ClaudeSpawnSettings,
-    compose_claude_spawn_settings, compose_claude_start_permissions,
+    ClaudeLaunchSettings, ClaudePermissionsRequest, ClaudePreApprovals, ClaudeSessionAdvisor,
+    ClaudeSpawnSettings, compose_claude_spawn_settings, compose_claude_start_permissions,
 };
 
 /// What every process of one session is spawned from.
@@ -129,7 +131,8 @@ pub(crate) struct ClaudeBroughtUp {
 /// Brings one session process up on `executable`, the build resolved at this spawn, so a relaunch
 /// runs whatever the command names now, in the request's mode where given and else its level's
 /// own. A process given config sources has the person's own tool servers, as Claude Code loads
-/// them in its folder, less every name kept out, read fresh at each start; under an
+/// them in its folder, the servers the person switched off for the project mirrored into its
+/// account home and the `.mcp.json` names kept out, read fresh at each start; under an
 /// administrator's MCP file it loads only what that file and the daemon give. Fails with the
 /// settings' composition error, the start's error, or a request's failure or refusal, the process
 /// then terminated; a config file that cannot be read fails nothing.
@@ -154,10 +157,10 @@ pub(crate) async fn bring_up_claude_process(
             let homes = list_claude_session_config_homes(sources, &legs.spawn_environment).await;
             let read = persons_servers
                 .insert(read_claude_session_tool_servers(&homes, &legs.working_directory).await);
-            settings.keep_out_tool_servers(
-                &read.denied_server_names,
-                &read.disabled_mcpjson_server_names,
-            );
+            if let Some(switch_offs) = &read.switch_offs {
+                mirror_claude_switch_offs(&homes, switch_offs, request.account.read()).await;
+            }
+            settings.keep_out_mcpjson_servers(&read.disabled_mcpjson_server_names);
             ClaudeToolServerSources::Persons {
                 person_config: read.person_config.as_deref(),
             }
@@ -196,7 +199,7 @@ pub(crate) async fn bring_up_claude_process(
             ClaudeProcessLaunch {
                 start: executable.start.clone(),
                 arguments,
-                settings,
+                settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
                 project_tool_servers: persons_servers.and_then(|read| read.project_servers),
                 environment: executable.environment.clone(),
                 working_folder: legs.working_directory.clone(),
@@ -566,8 +569,9 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
     }
 
     // Killed by the strict flag left on, by the person's config or the project's own servers not
-    // handed over or handed in the wrong order, by a switched-off name of any source left out of
-    // the keep-outs or one of the process's own home's put in, by the project's servers on the
+    // handed over or handed in the wrong order, by the person's switch-offs not mirrored into the
+    // process's own home or merged with its list, by another home's switch-offs written over, by
+    // a `.mcp.json` name of any source left out of the keep-outs, by the project's servers on the
     // command line, and by their file left readable to others or left after the process. A process
     // that continues an interrupted turn starts it before `initialize` answers: killed by its deny
     // rules or sandbox left off its launch settings, by an allow rule put on, or by either put on a
@@ -781,14 +785,19 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             };
             assert_eq!(read(&servers), json!({"mcpServers": project_servers}));
             let settings = read(Path::new(settings));
+            let switch_offs = |name: &str| {
+                read(
+                    &account_folders(name)
+                        .configuration_folder
+                        .join(".claude.json"),
+                )["projects"][&project_key]["disabledMcpServers"]
+                    .clone()
+            };
             assert_eq!(
-                settings["deniedMcpServers"],
-                json!([
-                    {"serverName": "person-off"},
-                    {"serverName": "claude.ai Claude Docs"},
-                    {"serverName": "other-off"},
-                ])
+                switch_offs("own"),
+                json!(["person-off", "claude.ai Claude Docs"])
             );
+            assert_eq!(switch_offs("other"), json!(["other-off"]));
             assert_eq!(
                 settings["disabledMcpjsonServers"],
                 json!([

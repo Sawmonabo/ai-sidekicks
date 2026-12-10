@@ -745,6 +745,9 @@ impl ClaudeSessionEstablishment {
         );
         self.account_servers
             .read_at_session_start(&live.admitted_provider_account_id());
+        // Claude Code's own report of its servers, so the session's list reads from its start.
+        let reported = Arc::clone(&live);
+        tokio::spawn(async move { reported.read_mcp_status().await });
         Ok(started.spawned_version)
     }
 

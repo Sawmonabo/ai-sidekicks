@@ -146,19 +146,31 @@ impl ClaudeDriver {
                 );
                 let session_rules = session_rules.map_err(DriverError::Internal)?;
                 if params.is_provider_reported {
-                    parts
+                    let followed = parts
                         .session_controls
                         .follow_reported_level(&live, params, can_run_sandbox, &session_rules)
-                        .await?;
+                        .await;
+                    if followed.is_err() {
+                        // Claude Code runs a mode the session does not show, which only a relaunch
+                        // at the session's level settles.
+                        live.launch_held.record_unsettled_level();
+                        parts.restarts.start_owed_relaunch(&live);
+                    }
+                    followed?;
                 } else {
-                    move_claude_permission_level(
+                    let moved = move_claude_permission_level(
                         &live,
                         params,
                         can_run_sandbox,
                         &session_rules,
                         PathRules::NATIVE,
                     )
-                    .await?;
+                    .await;
+                    if moved.is_err() {
+                        // A move that failed partway may owe the relaunch at the session's level.
+                        parts.restarts.start_owed_relaunch(&live);
+                    }
+                    moved?;
                 }
                 parts.restarts.waiting_changes().report(&live).await;
                 parts.restarts.start_owed_relaunch(&live);

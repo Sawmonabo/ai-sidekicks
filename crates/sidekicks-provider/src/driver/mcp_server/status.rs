@@ -12,6 +12,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, is_ecmascript_whitespace};
 use sidekicks_ipc::redaction::sanitize_failure_reason;
 
+use crate::driver::mcp_server::project_servers::ReportedToolServer;
+
 /// The most code points of a provider's error text a reading keeps: room past the error-message
 /// cap a notice applies when it sends the text.
 pub const FAILURE_TEXT_MAX_CODE_POINTS: usize = 4 * ERROR_MESSAGE_MAX_LEN;
@@ -72,6 +74,11 @@ pub trait McpServerStatusSink: Send + Sync {
     /// Ends the sink's leg: the driver calls it once, as the leg's provider process ends, and the
     /// daemon retires the leg's rows.
     fn end_leg(&self);
+
+    /// Keeps `servers`, the whole list the leg's process last reported, for its session to list
+    /// while no process runs; a driver whose switch of a tool server is the project's calls it as
+    /// the list changes. A sink that keeps nothing drops it.
+    fn keep_reported_servers(&self, _servers: Vec<ReportedToolServer>) {}
 }
 
 /// The status sink a driver's carriers hold, shared between the readers of one leg.

@@ -1,18 +1,102 @@
-//! A Codex session's own switch of its tool servers on its live conversation: Codex takes a
-//! changed server table only through a start, resume or fork, so the record takes the set and owes
-//! a fork onto it, which runs at once while the session is idle and once its running turn settles
-//! otherwise.
+//! A Codex session's own switch of its tool servers, stored first and then carried to its live
+//! conversation: Codex takes a changed server table only through a start, resume or fork, so the
+//! record takes the set and owes a fork onto it, which runs at once while the session is idle and
+//! once its running turn settles otherwise.
 
 use std::sync::Arc;
 
-use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::session_switch::{McpSessionSwitch, SessionMcpServers};
 use sidekicks_provider::driver::mcp_server::status::{McpServerReading, McpServerStatusEmission};
 use sidekicks_provider::driver::session_control::SessionToolServer;
+use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 
 use crate::mcp::session_table::is_run_by_codex_table;
 use crate::permission_level::codex_repository_root;
+use crate::session::errors::CodexError;
 use crate::session::fork::config_change::CodexConfigForks;
+use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
+use crate::session::slots::CodexSessionSlots;
 use crate::session::state::CodexSessionRecord;
+
+/// The switch of a Codex session's own set of tool servers: the stored set first, then the live
+/// conversation, which takes it through a fork.
+pub(crate) struct CodexSessionServerSwitch {
+    /// The binding writes, which keep the set a relaunch reads.
+    pub(crate) runtime_bindings: Arc<dyn RuntimeBindingWriter>,
+    /// Every session's slot.
+    pub(crate) slots: Arc<CodexSessionSlots>,
+    /// The forks a changed set owes.
+    pub(crate) config_forks: Arc<CodexConfigForks>,
+}
+
+impl CodexSessionServerSwitch {
+    // Switches the session's tool servers to `tool_servers`: the set is written to run `run_id`'s
+    // stored leg first, then put on the live record, which owes a fork onto it. Answers
+    // `AtNextStart` with no live record or once the session closed before the fork, `Applied` once
+    // an idle session moved onto the fork, and `AtNextTurn` while a turn holds the fork back or
+    // once the fork failed: the set is kept and the fork still owed, its failure reported on its
+    // own, so the next turn forks first. Fails as the stored write fails, with nothing applied.
+    async fn switch_servers(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        tool_servers: Vec<SessionToolServer>,
+    ) -> Result<McpSessionSwitch, DriverError> {
+        self.runtime_bindings
+            .replace_tool_servers(run_id, tool_servers.clone())
+            .await
+            .map_err(DriverError::Internal)?;
+        self.config_forks.join(session_id).await;
+        // A session at rest has no conversation to move; its next start or resume reads the set.
+        let Ok((inbound, turn)) = self.slots.require_live_settled(session_id).await else {
+            return Ok(McpSessionSwitch::AtNextStart);
+        };
+        // A task that let its record go meanwhile left the session at rest.
+        let Ok(switched) =
+            call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::SwitchToolServers {
+                tool_servers,
+                reply,
+            })
+            .await
+        else {
+            return Ok(McpSessionSwitch::AtNextStart);
+        };
+        if switched != McpSessionSwitch::Applied {
+            return Ok(switched);
+        }
+        // The idle session's fork is in flight and waits on the turn held here, so this joins it.
+        let fork = self.config_forks.fork(session_id, &inbound);
+        drop(turn);
+        match fork.await {
+            Ok(true) => Ok(McpSessionSwitch::Applied),
+            Err(error) if matches!(*error, CodexError::SessionClosed { .. }) => {
+                Ok(McpSessionSwitch::AtNextStart)
+            }
+            // A turn began before the fork ran, whose end runs it; or the fork failed, reported on
+            // its own path, and stays owed to the next turn.
+            Ok(false) | Err(_) => Ok(McpSessionSwitch::AtNextTurn),
+        }
+    }
+}
+
+impl SessionMcpServers for CodexSessionServerSwitch {
+    // Each start, resume and fork switches each server the set switches on by name over Codex's
+    // own `enabled = false`, so the switch's fork alone clears it.
+    fn switch(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        tool_servers: Vec<SessionToolServer>,
+    ) -> BoxFuture<'_, Result<McpSessionSwitch, DriverError>> {
+        self.switch_servers(session_id, run_id, tool_servers)
+            .boxed()
+    }
+}
 
 /// Puts `tool_servers` on `record`, which every resume and fork composes its table from, and owes
 /// the fork onto it through `config_forks`. Answers `Applied` when the session is idle, the fork

@@ -59,7 +59,7 @@ use crate::spawn::arguments::{CLAUDE_MCP_CONFIG_FLAG, CLAUDE_SETTINGS_FLAG};
 use crate::spawn::command::compose_claude_command;
 use crate::spawn::environment::CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE;
 use crate::spawn::launch::ClaudeLaunchError;
-use crate::spawn::settings::ClaudeSpawnSettings;
+use crate::spawn::settings::ClaudeLaunchSettings;
 use crate::spawn::settings::private_file::ClaudePrivateFile;
 use crate::telemetry::{ClaudeExportRegistration, ClaudeExports};
 
@@ -89,7 +89,7 @@ pub(crate) struct ClaudeProcessLaunch {
     /// document are named by their files.
     pub(crate) arguments: Vec<String>,
     /// The settings document, which the process reads from a file of its own.
-    pub(crate) settings: ClaudeSpawnSettings,
+    pub(crate) settings: ClaudeLaunchSettings,
     /// The working folder's own servers from the person's config, which the process reads from a
     /// file of its own, after the person's file; `None` where there are none to hand over.
     pub(crate) project_tool_servers: Option<ClaudeProjectToolServers>,
@@ -252,7 +252,6 @@ impl ClaudeCodeProcess {
     ) -> Result<Self, ClaudeLaunchError> {
         // Drawn before the settings file, so the token names the process the registry maps.
         let spawn_sequence = registry.mint_spawn_sequence();
-        let mut settings = launch.settings;
         let telemetry = launch
             .telemetry_target
             .map(|target| {
@@ -267,12 +266,19 @@ impl ClaudeCodeProcess {
             .transpose()
             .map_err(ClaudeLaunchError::TelemetryBearer)?;
         let is_exporting = telemetry.is_some();
-        settings.set_telemetry_switches(
-            telemetry
-                .as_ref()
-                .map(|(target, bearer)| (target.as_ref(), bearer)),
-        );
-        let document_environment = settings.env.clone();
+        let (settings_document, document_environment) = match launch.settings {
+            ClaudeLaunchSettings::Daemon(mut settings) => {
+                settings.set_telemetry_switches(
+                    telemetry
+                        .as_ref()
+                        .map(|(target, bearer)| (target.as_ref(), bearer)),
+                );
+                (serde_json::to_vec(&settings), settings.env)
+            }
+            ClaudeLaunchSettings::ConfigSwitch(settings) => {
+                (serde_json::to_vec(&settings), BTreeMap::new())
+            }
+        };
         let mut arguments = launch.arguments;
         let mut private_files = Vec::with_capacity(2);
         if let Some(servers) = &launch.project_tool_servers {
@@ -286,7 +292,7 @@ impl ClaudeCodeProcess {
         }
         let settings_file = ClaudePrivateFile::write(
             private_files_folder,
-            serde_json::to_vec(&settings).expect("the settings document always serializes"),
+            settings_document.expect("the settings document always serializes"),
             telemetry.map(|(_target, bearer)| bearer),
         )
         .await

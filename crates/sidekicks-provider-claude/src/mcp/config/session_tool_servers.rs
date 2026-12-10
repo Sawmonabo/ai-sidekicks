@@ -1,22 +1,29 @@
 //! What a session process's start hands Claude Code of the person's own tool servers, which a
 //! process on an account home never reads itself: the person's config file whole where it holds an
-//! `mcpServers` object, the working folder's own servers from it as written, and the names kept
-//! out at start, as Claude Code's own `/mcp` lists in the person's files and every other account
-//! home's write them. Claude Code honors the lists of the home the process runs on and of the
-//! project's own settings itself. A file that cannot be read, or is not JSON, adds nothing and is
-//! recorded as a driver diagnostic; nothing here fails the start.
+//! `mcpServers` object, the working folder's own servers from it as written, and the project
+//! `.mcp.json` names kept out at start, as the person's files and every other account home's list
+//! them; and the servers the person switched off for the project, which the start mirrors into
+//! the account home the process runs on, so Claude Code starts none of them and a switch on in the
+//! session works in place. Claude Code honors the lists of the home the process runs on and of the
+//! project's own settings itself. A file that cannot be read or written, or is not JSON, changes
+//! nothing and is recorded as a driver diagnostic; nothing here fails the start.
 
 use std::error::Error;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
+use sidekicks_provider::driver::mcp_server::write::McpServerWriteOutcome;
 
+use super::edit::edit_claude_project_switch_offs;
 use super::project_key::resolve_claude_config_project_key;
 use super::{
     ClaudePersonConfigFile, ClaudePersonConfigFiles, DISABLED_MCPJSON_SERVERS_KEY,
@@ -26,11 +33,17 @@ use crate::DESCRIPTOR;
 use crate::mcp::resolve_account_config_files;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 
+/// The longest the mirror of the person's switch-offs waits for Claude Code's lock on the account
+/// home's config.
+const SWITCH_OFF_MIRROR_WAIT: Duration = Duration::from_secs(5);
+
 /// The config a session process's start reads beside what Claude Code reads itself: the person's
-/// own files and every other account home's.
+/// own files, the account home's the process runs on, and every other account home's.
 pub(crate) struct ClaudeSessionConfigHomes {
     /// The person's own files.
     pub(crate) person: ClaudePersonConfigFiles,
+    /// The files of the account home the process runs on, the person's own where it runs on none.
+    pub(crate) own: ClaudePersonConfigFiles,
     /// The files of every account home but the one the process runs on.
     pub(crate) other_accounts: Vec<ClaudePersonConfigFiles>,
 }
@@ -42,12 +55,19 @@ pub(crate) struct ClaudeSessionToolServers {
     pub(crate) person_config: Option<PathBuf>,
     /// The working folder's own servers in the person's config.
     pub(crate) project_servers: Option<ClaudeProjectToolServers>,
-    /// The names kept out in every scope, as Claude Code wrote them: those the person's config and
-    /// each other account home's switch off for the project.
-    pub(crate) denied_server_names: Vec<String>,
+    /// The servers the person's config switches off for the project, as Claude Code wrote them,
+    /// with the project's key; `None` where the key or the person's config could not be read.
+    pub(crate) switch_offs: Option<ClaudeProjectSwitchOffs>,
     /// The project `.mcp.json` names kept out, as Claude Code wrote them: the person's config's
     /// own list for the project, then the person's and each other account home's settings'.
     pub(crate) disabled_mcpjson_server_names: Vec<String>,
+}
+
+/// The servers the person switched off for one project, by the project's key in Claude Code's
+/// config, the main checkout's root.
+pub(crate) struct ClaudeProjectSwitchOffs {
+    project_key: String,
+    server_names: Vec<String>,
 }
 
 /// The working folder's own servers from the person's config, as written, values and secrets
@@ -99,14 +119,16 @@ pub(crate) async fn list_claude_session_config_homes(
     }
     ClaudeSessionConfigHomes {
         person,
+        own,
         other_accounts,
     }
 }
 
 /// Reads what a session process started in `working_folder` takes from `homes`: the person's
-/// config file where it holds an `mcpServers` object, the folder's own servers in it, and every
-/// name kept out. A file that is absent adds nothing; one that cannot be read or is not JSON, and
-/// a folder whose project key cannot be worked out, are recorded and add nothing.
+/// config file where it holds an `mcpServers` object, the folder's own servers in it, the servers
+/// the person switched off for the project, and the `.mcp.json` names kept out. A file that is
+/// absent adds nothing; one that cannot be read, is not JSON or is not of Claude Code's config's
+/// shape, and a folder whose project key cannot be worked out, are recorded and add nothing.
 pub(crate) async fn read_claude_session_tool_servers(
     homes: &ClaudeSessionConfigHomes,
     working_folder: &Path,
@@ -114,7 +136,7 @@ pub(crate) async fn read_claude_session_tool_servers(
     let mut read = ClaudeSessionToolServers {
         person_config: None,
         project_servers: None,
-        denied_server_names: Vec::new(),
+        switch_offs: None,
         disabled_mcpjson_server_names: Vec::new(),
     };
     let project_key =
@@ -125,17 +147,40 @@ pub(crate) async fn read_claude_session_tool_servers(
                 None
             }
         };
-    if let Some(mut config) = read_reported(&homes.person.person_config).await {
+    let person_config = match read_json_value(&homes.person.person_config).await {
+        Ok(config) => Some(config),
+        Err(error) => {
+            record_unread(&homes.person.person_config.to_string_lossy(), &error);
+            None
+        }
+    };
+    // An absent config switches nothing off.
+    if let (Some(None), Some(project_key)) = (&person_config, &project_key) {
+        read.switch_offs = Some(ClaudeProjectSwitchOffs {
+            project_key: project_key.clone(),
+            server_names: Vec::new(),
+        });
+    }
+    if let Some(Some(mut config)) = person_config {
         if config.get(MCP_SERVERS_MEMBER).is_some_and(Value::is_object) {
             read.person_config = Some(homes.person.person_config.clone());
         }
         if let Some(project_key) = &project_key {
-            if let Ok(file) = ClaudePersonConfigFile::deserialize(&config)
-                && let Some(project) = file.project(project_key)
-            {
-                read.denied_server_names = read_raw_names(&project.disabled_mcp_servers);
-                read.disabled_mcpjson_server_names =
-                    read_raw_names(&project.disabled_mcpjson_servers);
+            match ClaudePersonConfigFile::deserialize(&config) {
+                Ok(file) => {
+                    let project = file.project(project_key);
+                    read.switch_offs = Some(ClaudeProjectSwitchOffs {
+                        project_key: project_key.clone(),
+                        server_names: switched_off_names(&file, project_key),
+                    });
+                    if let Some(project) = project {
+                        read.disabled_mcpjson_server_names =
+                            read_raw_names(&project.disabled_mcpjson_servers);
+                    }
+                }
+                Err(error) => {
+                    record_unread(&homes.person.person_config.to_string_lossy(), &error);
+                }
             }
             let project_servers = config
                 .get_mut(PROJECTS_MEMBER)
@@ -148,17 +193,6 @@ pub(crate) async fn read_claude_session_tool_servers(
             });
         }
     }
-    if let Some(project_key) = &project_key {
-        for account in &homes.other_accounts {
-            if let Some(config) = read_reported(&account.person_config).await
-                && let Ok(file) = ClaudePersonConfigFile::deserialize(&config)
-                && let Some(project) = file.project(project_key)
-            {
-                read.denied_server_names
-                    .extend(read_raw_names(&project.disabled_mcp_servers));
-            }
-        }
-    }
     for files in std::iter::once(&homes.person).chain(&homes.other_accounts) {
         if let Some(Value::Object(settings)) = read_reported(&files.user_settings).await {
             read.disabled_mcpjson_server_names
@@ -169,6 +203,66 @@ pub(crate) async fn read_claude_session_tool_servers(
         }
     }
     read
+}
+
+/// The servers the person's config at `person_config` switches off for the project `project_key`,
+/// as Claude Code wrote them; none where the file is absent. Fails as the file cannot be read, is
+/// not JSON, or is not a config Claude Code writes.
+pub(crate) async fn read_claude_project_switch_offs(
+    person_config: &Path,
+    project_key: &str,
+) -> io::Result<Vec<String>> {
+    let Some(config) = read_json_value(person_config).await? else {
+        return Ok(Vec::new());
+    };
+    let file = ClaudePersonConfigFile::deserialize(&config)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(switched_off_names(&file, project_key))
+}
+
+/// Makes the list of servers switched off for the project in the config of the account home the
+/// process runs on, `homes`' own, equal to the person's own list `switch_offs`, writing only that
+/// list, so Claude Code starts none of them and its own switch on in the session works in place.
+/// Nothing is written where the process runs on the person's own config; a write that does not
+/// land is recorded under `provider_account_id`, the account the process runs on, and the process
+/// starts with the home's own list.
+pub(crate) async fn mirror_claude_switch_offs(
+    homes: &ClaudeSessionConfigHomes,
+    switch_offs: &ClaudeProjectSwitchOffs,
+    provider_account_id: Option<ProviderAccountId>,
+) {
+    let own_config = &homes.own.person_config;
+    if *own_config == homes.person.person_config {
+        return;
+    }
+    let outcome = edit_claude_project_switch_offs(
+        own_config,
+        &switch_offs.project_key,
+        &switch_offs.server_names,
+        tokio::time::Instant::now() + SWITCH_OFF_MIRROR_WAIT,
+    )
+    .await;
+    if let McpServerWriteOutcome::Applied { .. } = outcome {
+        return;
+    }
+    emit_driver_diagnostic(&DriverDiagnosticRecord {
+        provider: DESCRIPTOR.provider_id(),
+        provider_account_id,
+        kind: DriverDiagnosticKind::ToolServerSwitchOffsUnwritten,
+        raw_wire_type: None,
+        disposition_reason: "the session's process starts with its account home's own switch-offs"
+            .to_owned(),
+        details: Map::from_iter([
+            ("file".to_owned(), Value::from(own_config.to_string_lossy())),
+            ("outcome".to_owned(), Value::from(format!("{outcome:?}"))),
+        ]),
+    });
+}
+
+// The servers `file`, the person's config, switches off for the project `project_key`.
+fn switched_off_names(file: &ClaudePersonConfigFile, project_key: &str) -> Vec<String> {
+    file.project(project_key)
+        .map_or_default(|project| read_raw_names(&project.disabled_mcp_servers))
 }
 
 // The JSON file at `path`, `None` where it is absent, or recorded and `None` where it cannot be

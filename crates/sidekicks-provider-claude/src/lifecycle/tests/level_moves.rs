@@ -22,7 +22,7 @@ use sidekicks_provider::run::posture::compose_execution_posture;
 
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::permission_level::ClaudeCommandSandboxCheck;
-use crate::session::scripted::channel::ScriptedChannel;
+use crate::session::scripted::channel::{ScriptedAnswer, ScriptedChannel};
 use crate::session::scripted::driver::{ScriptedDriver, sandbox_cannot_run};
 use crate::session::scripted::scripted_posture;
 use crate::spawn::legs::assert_claude_session_realization;
@@ -61,8 +61,9 @@ impl SessionRulePort for OutsideFileAllow {
 // closing its escape, by the work folder's edits left unallowed, by the file tools not held to the
 // working directories or the memory folder left out of them or open to commands, by a card's file
 // allow kept at Sandboxed, by the notice dropped or sent whatever the check answers, by the
-// reported mode not taken as the one the process runs, and by a run checked against the posture
-// the process was spawned at rather than the one it was moved to.
+// reported mode not taken as the one the process runs, by a run checked against the posture
+// the process was spawned at rather than the one it was moved to, and by a person's move whose
+// rules Claude Code refuses leaving the process at the move's mode instead of sending it back.
 #[rstest]
 #[case::the_sandbox_cannot_run(sandbox_cannot_run, 1)]
 #[tokio::test]
@@ -162,7 +163,7 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
         execution_posture: Some(posture),
         ..super::start_params(session_id, new_run_id())
     };
-    let moved = compose_execution_posture(PermissionLevel::Sandboxed, git_folder);
+    let moved = compose_execution_posture(PermissionLevel::Sandboxed, git_folder.clone());
     assert!(assert_claude_session_realization(&run_at(moved), &live).is_ok());
     assert!(matches!(
         assert_claude_session_realization(&run_at(scripted_posture()), &live),
@@ -174,4 +175,23 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
     live.permission_mode
         .note_report("dontAsk", "system", &live.admitted_provider_account_id());
     assert_eq!(live.permission_mode.reported_level(), None);
+
+    let sent_before = channel.control_requests().len();
+    channel.answer("apply_flag_settings", ScriptedAnswer::Refused);
+    let moved = fixture
+        .driver
+        .update_permission_level(UpdatePermissionLevelParams {
+            session_id,
+            execution_posture: compose_execution_posture(PermissionLevel::Ask, git_folder),
+            is_provider_reported: false,
+        })
+        .await;
+    let modes: Vec<_> = channel
+        .control_requests()
+        .split_off(sent_before)
+        .into_iter()
+        .filter(|request| request["subtype"] == "set_permission_mode")
+        .filter_map(|request| request["mode"].as_str().map(str::to_owned))
+        .collect();
+    assert!(moved.is_err() && modes == ["acceptEdits", "dontAsk"]);
 }

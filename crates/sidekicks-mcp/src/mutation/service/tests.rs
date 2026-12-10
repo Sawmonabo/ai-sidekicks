@@ -102,6 +102,7 @@ pub(crate) fn scripted_driver(
             .collect(),
     ));
     let mut driver = MockProviderDriver::new();
+    driver.expect_project_mcp_servers().returning(|| None);
     let server = Arc::new(server);
     expect_declarations_read(
         &mut driver,
@@ -333,6 +334,7 @@ async fn a_landed_write_whose_commit_failed_is_committed_by_the_start() {
 async fn a_change_the_preflight_refuses_writes_no_receipt() {
     let provider = first_provider();
     let mut driver = MockProviderDriver::new();
+    driver.expect_project_mcp_servers().returning(|| None);
     expect_declarations_read(
         &mut driver,
         &provider,

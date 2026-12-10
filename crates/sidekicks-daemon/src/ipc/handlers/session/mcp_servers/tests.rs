@@ -10,8 +10,8 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{
-    McpResourceListRequest, SessionMcpServer, SessionMcpServerEnabledUpdateRequest,
-    SessionMcpServerList,
+    McpResourceListRequest, McpServerSwitchScope, SessionMcpServer,
+    SessionMcpServerEnabledUpdateRequest, SessionMcpServerList,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
@@ -23,7 +23,9 @@ use sidekicks_mcp::status::open_test_tracker;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::mcp_server::resources::McpResourceSource;
-use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
+use sidekicks_provider::driver::mcp_server::session_switch::{
+    McpSessionSwitch, MockSessionMcpServers,
+};
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusEmission, McpServerStatusProducer,
 };
@@ -123,9 +125,9 @@ async fn a_switch_is_kept_with_the_session_and_sent_to_its_feed() {
     let recorded = Arc::clone(&calls);
     let fixture = session_reading(
         move |bindings| {
-            let mut driver = MockProviderDriver::new();
-            driver
-                .expect_switch_session_mcp_servers()
+            let mut switch = MockSessionMcpServers::new();
+            switch
+                .expect_switch()
                 .times(1)
                 .returning(move |session_id, run_id, tool_servers| {
                     lock(&recorded).push((session_id, run_id, tool_servers.clone()));
@@ -139,7 +141,7 @@ async fn a_switch_is_kept_with_the_session_and_sent_to_its_feed() {
                         Ok(McpSessionSwitch::AtNextTurn)
                     })
                 });
-            driver
+            session_set_driver(switch)
         },
         McpServerReading::Observed(Connected),
     )
@@ -162,6 +164,7 @@ async fn a_switch_is_kept_with_the_session_and_sent_to_its_feed() {
             enabled,
             pending_until_next_turn,
         }],
+        switch_scope: McpServerSwitchScope::Session,
     };
     let first = feed.next(&gate).await.expect("the feed reads");
     assert_eq!(first, Some(row(true, false)));
@@ -206,15 +209,15 @@ async fn on_for_a_server_the_provider_switched_off_reaches_the_driver() {
     let recorded = Arc::clone(&calls);
     let fixture = session_reading(
         move |_| {
-            let mut driver = MockProviderDriver::new();
-            driver
-                .expect_switch_session_mcp_servers()
+            let mut switch = MockSessionMcpServers::new();
+            switch
+                .expect_switch()
                 .times(1)
                 .returning(move |_session_id, _run_id, tool_servers| {
                     lock(&recorded).push(tool_servers);
                     Box::pin(async { Ok(McpSessionSwitch::Applied) })
                 });
-            driver
+            session_set_driver(switch)
         },
         McpServerReading::SwitchedOff,
     )
@@ -239,6 +242,17 @@ async fn on_for_a_server_the_provider_switched_off_reaches_the_driver() {
         is_enabled: true,
     }];
     assert_eq!(*lock(&calls), vec![on]);
+}
+
+// A driver whose sessions each start with their own set, switched through `switch`.
+fn session_set_driver(switch: MockSessionMcpServers) -> MockProviderDriver {
+    let switch = Arc::new(switch);
+    let mut driver = MockProviderDriver::new();
+    driver.expect_project_mcp_servers().returning(|| None);
+    driver
+        .expect_session_mcp_servers()
+        .returning(move || Some(Arc::clone(&switch) as _));
+    driver
 }
 
 async fn session_reading(

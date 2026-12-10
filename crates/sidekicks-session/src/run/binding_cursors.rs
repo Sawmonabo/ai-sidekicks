@@ -236,6 +236,11 @@ impl RunBindingCursors {
         }
     }
 
+    /// The store the cursors record bindings through.
+    pub fn binding_store(&self) -> &Arc<RuntimeBindingStore> {
+        &self.store
+    }
+
     /// Marks a copy of `session_id`'s conversation in flight on `binding_id` until the answer
     /// drops, so an account move of the session's lead moves that binding with it, as it moves a
     /// binding a helper rides.
