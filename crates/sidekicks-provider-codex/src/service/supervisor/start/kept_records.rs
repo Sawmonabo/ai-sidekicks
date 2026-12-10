@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_platforms::{CAN_LINK_A_SOCKET, ProcessRecord, read_socket_link};
+use sidekicks_std::missing_entry::MissingEntry;
 use tokio::time::Instant;
 
 use crate::service::process::{
@@ -294,9 +295,9 @@ pub(super) async fn remove_record(locked: &Arc<LockedServiceRecord>) -> Result<(
 
 /// Every service the records of the Codex folder `codex_home` keep running, under `data_folder`,
 /// read under the folder's lock: the home socket's record first, then every other, draining or
-/// replaced ones included. The read touches nothing and makes no records' folder where none is.
-/// Fails as a record's name, lock or read, a record that does not read too, or the process
-/// table's read, does.
+/// replaced ones included, none for a Codex folder that is not there. The read touches nothing
+/// and makes no records' folder where none is. Fails as a record's name, lock or read, a record
+/// that does not read too, or the process table's read, does.
 pub(crate) async fn read_running_kept_services(
     data_folder: &Path,
     codex_home: &Path,
@@ -330,8 +331,9 @@ pub(crate) async fn read_running_kept_services(
 /// Retires each record of the Codex folder `codex_home`, under `data_folder`, whose service ended,
 /// read under the folder's lock, and answers whether a running service a start may join is left,
 /// as [`find_joinable`] finds one. Touches no running service, nor a record that does not read,
-/// which the folder's next start settles, and makes no records' folder where none is. Fails as a
-/// record's name, lock, read, re-pin or retire fails.
+/// which the folder's next start settles, and makes no records' folder where none is; a Codex
+/// folder that is not there keeps none. Fails as a record's name, lock, read, re-pin or retire
+/// fails.
 pub(crate) async fn retire_ended_kept_services(
     data_folder: &Path,
     codex_home: &Path,
@@ -360,16 +362,21 @@ pub(crate) async fn retire_ended_kept_services(
 }
 
 // The lock of the records of the Codex folder `codex_home` under `data_folder`, on its home
-// socket's record, `None` where the folder keeps no records. Fails as the name or the lock does.
+// socket's record, `None` where the folder keeps no records, as a Codex folder that is not there
+// keeps none. Fails as the name or the lock does.
 async fn lock_existing_home_record(
     data_folder: &Path,
     codex_home: &Path,
 ) -> Result<Option<LockedServiceRecord>, StartFailure> {
-    let record_file =
+    let named =
         LastingServiceRecordFile::of_socket(data_folder, codex_home, &home_socket_path(codex_home))
+            .none_if_missing()
             .map_err(|error| {
                 start_failed("The Codex service's record could not be named.", error)
             })?;
+    let Some(record_file) = named else {
+        return Ok(None);
+    };
     tokio::task::spawn_blocking(move || record_file.lock_existing())
         .await
         .map_err(io::Error::other)
