@@ -1,12 +1,12 @@
 //! The resumes the idle sleep begins on its own for a sleeping session's recurring job, at the
-//! daemon's start and at each check: they wait in one queue for a few slots, each taken once the
-//! session's account is free of a sign-in, so a start that finds many such sessions brings their
-//! processes up a few at a time, never all together, and a sign-in holds no slot. A resume a
-//! person's message or a held session asks for takes no slot and never waits behind them. A resume
-//! for a recurring job that fails is tried again at a later check, each wait twice the one before
-//! up to an hour.
+//! daemon's start and at each check: they wait for a few slots, each taken only while the
+//! session's account is held free of a sign-in, so a start that finds many such sessions brings
+//! their processes up a few at a time, never all together, a sign-in holds no slot and a wait for
+//! a slot holds no account. A resume a person's message or a held session asks for takes no slot
+//! and never waits behind them. A resume for a recurring job that fails is tried again at a later
+//! check, each wait twice the one before up to an hour.
 
-use std::error::Error;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::FutureExt as _;
@@ -16,8 +16,10 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::SemaphorePermit;
 
 use crate::idle_sleep::kept_schedules::holds_recurring_job;
-use crate::idle_sleep::openings::SessionStartTurn;
-use crate::idle_sleep::{IdleSleepError, SessionIdleSleep, SessionSleep, SleepPhase};
+use crate::idle_sleep::openings::{SessionStartTurn, StartTurnTake};
+use crate::idle_sleep::{
+    IdleSleepError, SessionIdleSleep, SessionSleep, SleepPhase, log_resume_failure,
+};
 
 /// How many queued resumes bring their processes up at once. Each slot is one provider process's
 /// start, the costliest moment of its memory and processor, so two keep a start that finds many
@@ -36,12 +38,15 @@ pub(super) struct ResumeRetry {
     checks_to_skip: u32,
 }
 
-/// The slot a queued resume of one session waits for inside its wake, once the session's account
-/// is free: the first take checks the resume is still due and moves the session to waking.
+/// The slot a queued resume of one session takes inside its wake while the session's account is
+/// free: the try that finds a slot checks the resume is still due and moves the session to
+/// waking, and the slot is kept until the resume ends, its try after a deferral included.
 pub(super) struct QueuedResumeTurn<'a> {
     idle_sleep: &'a SessionIdleSleep,
     session_id: SessionId,
-    is_taken: AtomicBool,
+    slot: Mutex<Option<SemaphorePermit<'a>>>,
+    // Whether a try read the session, which took its queued mark there.
+    was_checked: AtomicBool,
 }
 
 impl SessionIdleSleep {
@@ -65,40 +70,43 @@ impl SessionIdleSleep {
         let turn = QueuedResumeTurn {
             idle_sleep: self,
             session_id,
-            is_taken: AtomicBool::new(false),
+            slot: Mutex::new(None),
+            was_checked: AtomicBool::new(false),
         };
-        self.resume_in_turn(session_id, Some(&turn)).await;
+        self.resume(session_id, Some(&turn)).await;
     }
 }
 
 impl QueuedResumeTurn<'_> {
-    /// Whether a take found the resume due, so the session moved to waking.
+    /// Whether a try found the resume due, so the session moved to waking.
     pub(super) fn is_taken(&self) -> bool {
-        self.is_taken.load(Ordering::Acquire)
+        lock(&self.slot).is_some()
     }
 
-    /// Lets the check queue the session's resume again, where its wake ended before any take
-    /// found it due. A wake that failed before its turn, its `failure`, counts as a failed resume:
-    /// the next waits as after one, and the first failure in a run of them is logged.
-    pub(super) fn drop_unbegun(&self, failure: Option<IdleSleepError>) {
-        let mut sessions = lock(&self.idle_sleep.sessions);
-        let Some(entry) = sessions.get_mut(&self.session_id) else {
-            return;
+    /// Settles a resume whose wake ended with no slot taken: one that ended before any try read
+    /// the session lets the check queue it again, and `failure`, the wake's failure before its
+    /// turn, counts as a failed resume, the next waiting as after one.
+    pub(super) fn settle_untaken(&self, failure: Option<IdleSleepError>) {
+        let logged = {
+            let mut sessions = lock(&self.idle_sleep.sessions);
+            let Some(entry) = sessions.get_mut(&self.session_id) else {
+                return;
+            };
+            // A try that read the session took its mark, which a later check may have set again.
+            if !self.was_checked.load(Ordering::Acquire) {
+                entry.is_resume_queued = false;
+            }
+            let Some(failure) = failure else {
+                return;
+            };
+            let is_retried = holds_recurring_job(&entry.kept_schedules);
+            if is_retried {
+                entry.resume_retry.note_failure();
+            }
+            (!is_retried || entry.wake_failures.is_first_failure()).then_some((failure, is_retried))
         };
-        entry.is_resume_queued = false;
-        let Some(failure) = failure else {
-            return;
-        };
-        entry.resume_retry.note_failure();
-        let is_first_failure = entry.wake_failures.is_first_failure();
-        drop(sessions);
-        if is_first_failure {
-            tracing::warn!(
-                session_id = %self.session_id,
-                error = &failure as &(dyn Error + 'static),
-                "a sleeping session that keeps a recurring job was not resumed; it stays asleep \
-                 and a later check tries again, each wait twice the one before up to an hour"
-            );
+        if let Some((failure, is_retried)) = logged {
+            log_resume_failure(self.session_id, &failure, is_retried);
         }
     }
 
@@ -122,19 +130,28 @@ impl QueuedResumeTurn<'_> {
 }
 
 impl SessionStartTurn for QueuedResumeTurn<'_> {
-    fn take(&self) -> BoxFuture<'_, Option<SemaphorePermit<'_>>> {
-        async move {
-            // The slots close at the daemon's stop, which drops every resume still queued.
-            let slot = self.idle_sleep.resume_slots.acquire().await.ok()?;
-            // A second take, the try after a deferral, finds the session waking already.
-            if self.is_taken() || self.begin_if_due() {
-                self.is_taken.store(true, Ordering::Release);
-                Some(slot)
-            } else {
-                None
-            }
+    fn try_take(&self) -> StartTurnTake {
+        let mut slot = lock(&self.slot);
+        // The try after a deferral finds the slot its first try took.
+        if slot.is_some() {
+            return StartTurnTake::Taken;
         }
-        .boxed()
+        // None free, or closed at the daemon's stop, which the wait then answers.
+        let Ok(free) = self.idle_sleep.resume_slots.try_acquire() else {
+            return StartTurnTake::Busy;
+        };
+        self.was_checked.store(true, Ordering::Release);
+        if self.begin_if_due() {
+            *slot = Some(free);
+            StartTurnTake::Taken
+        } else {
+            StartTurnTake::NotDue
+        }
+    }
+
+    fn wait_until_free(&self) -> BoxFuture<'_, bool> {
+        // The slot is let go at once: the wake takes one only while it holds the account.
+        async move { self.idle_sleep.resume_slots.acquire().await.is_ok() }.boxed()
     }
 }
 

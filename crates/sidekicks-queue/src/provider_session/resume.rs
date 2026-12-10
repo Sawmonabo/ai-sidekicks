@@ -38,8 +38,11 @@ use sidekicks_session::agent_tree::reattach::read_helpers_to_reattach;
 use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::idle_sleep::kept_schedules::read_session_schedules;
-use sidekicks_session::idle_sleep::openings::{SessionProcessWaker, SessionStartTurn};
+use sidekicks_session::idle_sleep::openings::{
+    SessionProcessWaker, SessionStartTurn, StartTurnTake,
+};
 use sidekicks_session::run::read::{RunStateReader, read_run_provider};
+use sidekicks_session::run::start_request::DaemonStopRefusal;
 use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -668,21 +671,32 @@ impl ProviderSessions {
 
     // Brings `session_id`'s process up for the idle sleep under the session's transition lock, once
     // no sign-in or reset holds the account it starts on, since a driver's wake may start one too,
-    // and then once `start_turn`, where given, is taken; a turn the start is no longer due for
-    // answers `Asleep` with nothing done.
+    // and `start_turn`, where given, is taken while the account is held; a turn the start is no
+    // longer due for answers `Asleep` with nothing done.
     async fn wake(
         &self,
         session_id: SessionId,
         start_turn: Option<&dyn SessionStartTurn>,
     ) -> Result<SessionSleepState, ProviderSessionError> {
-        let _account_free = self.hold_start_account_free(session_id, None).await?;
-        // Taken once the account is free, so a sign-in's wait holds no turn.
-        let _turn = match start_turn {
-            Some(turn) => match turn.take().await {
-                Some(permit) => Some(permit),
-                None => return Ok(SessionSleepState::Asleep),
+        let _account_free = match start_turn {
+            None => self.hold_start_account_free(session_id, None).await?,
+            Some(turn) => loop {
+                let account_free = self.hold_start_account_free(session_id, None).await?;
+                match turn.try_take() {
+                    StartTurnTake::Taken => break account_free,
+                    StartTurnTake::NotDue => return Ok(SessionSleepState::Asleep),
+                    StartTurnTake::Busy => {
+                        // Let go while it waits, so a sign-in never waits behind the turns.
+                        drop(account_free);
+                        if !turn.wait_until_free().await {
+                            return Err(ProviderSessionError::DaemonStopping {
+                                session_id,
+                                refusal: DaemonStopRefusal,
+                            });
+                        }
+                    }
+                }
             },
-            None => None,
         };
         let _hold = self.deps.transition_lock.acquire(session_id).await;
         // Read under the lock, so a close that took it first refuses the wake.

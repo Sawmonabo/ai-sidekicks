@@ -427,35 +427,28 @@ impl SessionIdleSleep {
         entry.enter_waking(kept);
         let idle_sleep = self.shared();
         self.transitions
-            .spawn(async move { idle_sleep.resume(session_id).await });
+            .spawn(async move { idle_sleep.resume(session_id, None).await });
     }
 
     // Resumes `session_id` through its driver and answers each kept trigger in arrival order: up,
     // the session awake, or the failure, the session left asleep with its next wake armed. A
     // failure no trigger waits on is logged, once per run of failures where a later check tries
     // again; a resume the driver deferred twice is neither logged nor tried again by the check.
-    async fn resume(&self, session_id: SessionId) {
-        self.resume_in_turn(session_id, None).await;
-    }
-
-    // Resumes `session_id` as `resume` does, each try waiting for `queued_turn` where given; a
-    // queued resume whose turn found it no longer due changes nothing, and one whose wake failed
-    // before its turn waits as after a failed resume.
-    async fn resume_in_turn(
-        &self,
-        session_id: SessionId,
-        queued_turn: Option<&QueuedResumeTurn<'_>>,
-    ) {
+    // A queued resume's wake takes `queued_turn` first: one whose turn found it no longer due
+    // changes nothing, and one whose wake failed before its turn waits as after a failed resume,
+    // unless the daemon's stop ended it.
+    async fn resume(&self, session_id: SessionId, queued_turn: Option<&QueuedResumeTurn<'_>>) {
         let start_turn = queued_turn.map(|turn| turn as &dyn SessionStartTurn);
         let mut outcome = self.wake_process(session_id, start_turn).await;
         if let Some(turn) = queued_turn
             && !turn.is_taken()
         {
-            // Its turn found it no longer due, or the wake failed before its turn.
-            turn.drop_unbegun(match outcome {
+            let failure = match outcome {
                 Ok(()) | Err(IdleSleepError::NotWoken { .. }) => None,
-                Err(failure) => Some(failure),
-            });
+                // The slots close at the daemon's stop, which drops every queued resume unlogged.
+                Err(failure) => (!self.resume_slots.is_closed()).then_some(failure),
+            };
+            turn.settle_untaken(failure);
             return;
         }
         if matches!(outcome, Err(IdleSleepError::NotWoken { .. })) {
@@ -524,19 +517,8 @@ impl SessionIdleSleep {
             }
             (kept, logged_failure)
         };
-        match logged_failure {
-            Some((failure, true)) => tracing::warn!(
-                session_id = %session_id,
-                error = &*failure as &(dyn Error + 'static),
-                "a sleeping session that keeps a recurring job was not resumed; it stays asleep \
-                 and a later check tries again, each wait twice the one before up to an hour"
-            ),
-            Some((failure, false)) => tracing::warn!(
-                session_id = %session_id,
-                error = &*failure as &(dyn Error + 'static),
-                "a sleeping session's scheduled wake failed; it stays asleep"
-            ),
-            None => {}
+        if let Some((failure, is_retried)) = logged_failure {
+            log_resume_failure(session_id, &failure, is_retried);
         }
         answer_triggers(kept, &outcome);
     }
@@ -615,7 +597,7 @@ impl SessionIdleSleep {
         // The resume takes no transition lock, so it is let go first.
         drop(held);
         if is_wake_due {
-            self.resume(session_id).await;
+            self.resume(session_id, None).await;
         }
     }
 
@@ -856,6 +838,25 @@ impl SessionWaker for SessionIdleSleep {
                 .map_err(|failure| Box::new(failure) as Box<dyn Error + Send + Sync>)
         }
         .boxed()
+    }
+}
+
+// Logs `session_id`'s failed resume: one a later check tries again where `is_retried`, else a
+// scheduled wake's.
+fn log_resume_failure(session_id: SessionId, failure: &IdleSleepError, is_retried: bool) {
+    if is_retried {
+        tracing::warn!(
+            session_id = %session_id,
+            error = failure as &(dyn Error + 'static),
+            "a sleeping session that keeps a recurring job was not resumed; it stays asleep and a \
+             later check tries again, each wait twice the one before up to an hour"
+        );
+    } else {
+        tracing::warn!(
+            session_id = %session_id,
+            error = failure as &(dyn Error + 'static),
+            "a sleeping session's scheduled wake failed; it stays asleep"
+        );
     }
 }
 

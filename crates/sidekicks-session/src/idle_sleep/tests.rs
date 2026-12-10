@@ -25,7 +25,9 @@ use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::sync::{oneshot, watch};
 
-use super::openings::{SessionProcessFollower as _, SessionProcessWaker, SessionStartTurn};
+use super::openings::{
+    SessionProcessFollower as _, SessionProcessWaker, SessionStartTurn, StartTurnTake,
+};
 use super::{SessionIdleSleep, SessionIdleSleepDeps};
 const READ_STATEMENT_CAPACITY: usize = 16;
 
@@ -190,13 +192,20 @@ impl SessionProcessWaker for DriverWake {
         start_turn: Option<&'a dyn SessionStartTurn>,
     ) -> BoxFuture<'a, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
         async move {
-            let _turn = match start_turn {
-                Some(turn) => match turn.take().await {
-                    Some(permit) => Some(permit),
-                    None => return Ok(SessionSleepState::Asleep),
-                },
-                None => None,
-            };
+            // Takes the turn as the place a process opens does, with no account to hold.
+            if let Some(turn) = start_turn {
+                loop {
+                    match turn.try_take() {
+                        StartTurnTake::Taken => break,
+                        StartTurnTake::NotDue => return Ok(SessionSleepState::Asleep),
+                        StartTurnTake::Busy => {
+                            if !turn.wait_until_free().await {
+                                return Err("the daemon is stopping".into());
+                            }
+                        }
+                    }
+                }
+            }
             Ok(self.driver.wake_session(session_id).await?)
         }
         .boxed()
