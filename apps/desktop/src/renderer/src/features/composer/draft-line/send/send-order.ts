@@ -1,11 +1,12 @@
-// The order one session's messages leave in: the order they were pressed. A message pressed while
-// an earlier one still waits for its file's copy waits behind it, so the service queues them as
-// they were pressed; one that failed lets the next go. Held with the session's store, so a composer
+// The order messages leave in: the order they were pressed. A message pressed while an earlier one
+// is still on its way, waiting for its file's copy or for the service's answer, waits behind it, so
+// the service queues them as they were pressed; one that failed lets the next go. Held with the
+// session's store, one for the session's composer and one for each child's steer box, so a box
 // mounted again keeps the order of the sends already on their way.
 
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 
-/** One session's sends, each let out once the one pressed before it has settled. */
+/** One box's sends, each let out once the one pressed before it has settled. */
 export class SendOrder {
   #last: Promise<unknown> = Promise.resolve();
 

@@ -19,9 +19,6 @@ export const SESSION_ID = "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b";
 /** A run identifier the wire's own reader accepts, shared by the suites in this folder. */
 export const RUN_ID = "b3f0a1c2-4d5e-4f60-8a71-9c2d3e4f5061";
 
-/** A second run, for the cases about two runs at once. */
-export const SECOND_RUN_ID = "c4a1b2d3-5e6f-4071-9b82-ad3e4f506172";
-
 /** A third run, for the case whose claim is that a latch is per run. */
 export const OTHER_RUN_ID = "c4e1b2d3-5f60-4071-9b82-0d3e4f506172";
 
@@ -51,7 +48,7 @@ export function appliedInterrupt(runVersion: number): AgentRunInterveneResponse 
 
 /** A run at version 7, which is the comparand a contributed row is expected to carry. */
 export function commandRun(runId: string, state: RunState = "running"): RunControlCommandRun {
-  return { sessionId: SESSION_ID, runId, runVersion: 7, state };
+  return { runId, runVersion: 7, state };
 }
 
 /** A dispatch state whose dispatcher records the verb and target it was asked for. */
@@ -76,11 +73,10 @@ export function recordingRunControlDispatch(): {
   } as unknown as RunControlDispatcher;
   const dispatchState: RunControlDispatchState = {
     dispatcher,
-    records: [],
     inFlightKeys: new Set<string>(),
     dispatch: (_subject, _control, perform) => {
       void perform(dispatcher);
-      return { admitted: true, dispatchToken: "token", settled: Promise.resolve() };
+      return { admitted: true, settled: Promise.resolve() };
     },
   };
   return { dispatchState, calls };

@@ -25,8 +25,6 @@ export interface RunControlCommandRow {
 
 /** One run as the controls need it: its identity, its guard and its state. */
 export interface RunControlCommandRun {
-  /** The session the run is in, which a child's steer names. */
-  readonly sessionId: string;
   readonly runId: string;
   /** The comparand every guarded mutation threads back. Wire-supplied, never guessed. */
   readonly runVersion: number;

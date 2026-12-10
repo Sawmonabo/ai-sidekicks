@@ -1,4 +1,4 @@
-// One control per run, or per child of a run, in flight at a time, decided synchronously.
+// One control per run in flight at a time, decided synchronously.
 //
 // Two presses inside one frame both read the busy set from the render that produced their
 // handler and both dispatch, minting two idempotency keys against one run version, so the latch
@@ -33,7 +33,7 @@ const ACKNOWLEDGED: RunControlOutcome = {
   ack: STUB_ACK satisfies AgentRunControlResponse,
 };
 
-describe("one control per run or child is in flight at a time", () => {
+describe("one control per run is in flight at a time", () => {
   it("performs once and mints one key when the control is pressed twice in a tick", async () => {
     // Fails on the unlatched body: it performed twice and minted two keys.
     const mintIdempotencyKey = vi.fn(() => "6f1a0d3e-2c4b-4a7e-9f10-5b8c7d2e3a41");
@@ -75,25 +75,6 @@ describe("one control per run or child is in flight at a time", () => {
     expect(perform).toHaveBeenCalledTimes(3);
   });
 
-  it("latches a steer per child, so a sibling's steer performs and a second to one child waits", async () => {
-    // A latch keyed by run alone refused the sibling's steer as in flight.
-    const perform = vi.fn(async () => ACKNOWLEDGED);
-    const bridge = inertBridge();
-    const { result } = renderHook(() => useRunControlDispatch(bridge, UNUSED_CALLS));
-
-    const admissions: RunControlAdmission[] = [];
-    await act(async () => {
-      admissions.push(
-        result.current.dispatch({ runId: RUN_ID, childHandle: "child-a" }, "steer", perform),
-        result.current.dispatch({ runId: RUN_ID, childHandle: "child-b" }, "steer", perform),
-        result.current.dispatch({ runId: RUN_ID, childHandle: "child-a" }, "steer", perform),
-      );
-    });
-
-    expect(admissions.map((admission) => admission.admitted)).toStrictEqual([true, true, false]);
-    expect(perform).toHaveBeenCalledTimes(2);
-  });
-
   it("releases the latch on a rejected perform and hands the rejection to the caller", async () => {
     // Without the release the control is busy for the window; without the rethrow the
     // rejection reaches nobody.
@@ -109,7 +90,6 @@ describe("one control per run or child is in flight at a time", () => {
         await expect(admission.settled).rejects.toBe(rejection);
       }
     });
-    expect(result.current.records).toHaveLength(0);
     expect(result.current.inFlightKeys.has(inFlightKeyFor({ runId: RUN_ID }, "interrupt"))).toBe(
       false,
     );
@@ -151,18 +131,7 @@ describe("the run controls' state belongs to the bridge it dispatched through", 
   });
 });
 
-function pendingOutcome(): {
-  perform: () => Promise<RunControlOutcome>;
-  resolve: (outcome: RunControlOutcome) => void;
-} {
-  let settle: (outcome: RunControlOutcome) => void = () => undefined;
-  const pending = new Promise<RunControlOutcome>((resolvePending) => {
-    settle = resolvePending;
-  });
-  return {
-    perform: () => pending,
-    resolve: (outcome) => {
-      settle(outcome);
-    },
-  };
+function pendingOutcome(): { perform: () => Promise<RunControlOutcome> } {
+  const pending = new Promise<RunControlOutcome>(() => undefined);
+  return { perform: () => pending };
 }

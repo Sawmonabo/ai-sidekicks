@@ -2,13 +2,12 @@
 //
 // A button assembling its own request could omit a comparand or reuse a key across a changed body,
 // so every run call carries `expectedRunVersion` from the caller's target, and steer and interrupt
-// carry a UUID `clientIdempotencyKey` minted per dispatch, except that a retry of a steer not
-// delivered goes under the failed steer's own id, so a second press answers as the first. A steer
-// is a message on one child's own queue, which the child takes at its next step, so it names the
-// session and the child rather than a run version. The fresh comparand is the newer of the answer's
-// version and the state stream's, since the run also advances with no control pressed. Eligibility
-// is decided by the daemon, not here; a rejected call propagates. The daemon calls are an argument
-// (`RunControlCalls`), so this module holds no bridge.
+// carry a UUID `clientIdempotencyKey` minted per dispatch. A steer is a message on one child's own
+// queue, which the child takes at its next step, so it names the session and the child rather than
+// a run version. The fresh comparand is the newer of the answer's version and the state stream's,
+// since the run also advances with no control pressed. Eligibility is decided by the daemon, not
+// here; a rejected call propagates. The daemon calls are an argument (`RunControlCalls`), so this
+// module holds no bridge.
 
 import type {
   AgentRunControlResponse,
@@ -66,24 +65,11 @@ export type RunControlOutcome =
       readonly kind: "queued";
       readonly control: RunControl;
       readonly response: AgentQueueItemCreateResponse;
-      /** The steer as it went out, so a retry sends its words again. */
-      readonly sent: SentSteer;
     };
 
-/**
- * What a steer dispatch carries: the session and the child whose queue takes it, the person's
- * text, and, on a retry, the queue item of the steer that was not delivered, which the retry
- * replaces.
- */
+/** What a steer dispatch carries: the session and the child whose queue takes it, and the text. */
 export interface SteerRequest {
   readonly sessionId: string;
-  readonly childHandle: string;
-  readonly content: string;
-  readonly retriesQueueItemId?: QueueItemId | undefined;
-}
-
-/** A steer as it went out on the wire: the child it went to and its words. */
-export interface SentSteer {
   readonly childHandle: string;
   readonly content: string;
 }
@@ -137,21 +123,15 @@ export class RunControlDispatcher {
     return this.#acknowledged("resume", target, ack);
   }
 
-  /**
-   * Steer: `agent.childRun.steer` carrying the person's text as typed under a fresh key, or, for a
-   * retry, replacing the steer not delivered under that steer's own id as its key.
-   */
+  /** Steer: `agent.childRun.steer` carrying the person's text as typed, under a fresh key. */
   public async steer(request: SteerRequest): Promise<RunControlOutcome> {
-    const sent: SentSteer = { childHandle: request.childHandle, content: request.content };
-    const retried = request.retriesQueueItemId;
     const response = await this.#calls.childSteer({
       sessionId: heldIdAsWireId(request.sessionId),
-      clientIdempotencyKey: retried ?? this.#mintIdempotencyKey(),
-      childHandle: heldIdAsWireId(sent.childHandle),
-      content: sent.content,
-      ...(retried === undefined ? {} : { replacesQueueItemId: retried }),
+      clientIdempotencyKey: this.#mintIdempotencyKey(),
+      childHandle: heldIdAsWireId(request.childHandle),
+      content: request.content,
     });
-    return { kind: "queued", control: "steer", response, sent };
+    return { kind: "queued", control: "steer", response };
   }
 
   /**

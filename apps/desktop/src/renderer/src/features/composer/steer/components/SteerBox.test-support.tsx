@@ -1,16 +1,17 @@
-// Shared scaffolding for the steer form suites: one form mounted against one run and
-// stub calls.
+// Shared scaffolding for the steer form suites: one form mounted for one child over stub
+// calls.
 
 import { useState } from "react";
 import { act, render, within } from "@testing-library/react";
 import type { AgentQueueItemCreateResponse } from "@ai-sidekicks/contracts/run/queue";
-import type { RunState } from "@ai-sidekicks/contracts/run/state";
 import { type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { SteerBox } from "./SteerBox.js";
 import { inertBridge } from "../../Composer.test-support.js";
-import type { RunControlCommandRun } from "../../run/controls/contributions/commands.js";
 import type { RunControlCalls } from "../../run/controls/services/dispatch.js";
-import { RUN_ID, SESSION_ID } from "../../run/controls/commands.test-support.js";
+import { SESSION_ID } from "../../run/controls/commands.test-support.js";
+import { HeldValues } from "#renderer/store/session/held-values.js";
+import { DraftStore } from "#renderer/store/drafts.js";
+import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
 import { useRunControlDispatch } from "../../run/controls/hooks/useRunControlDispatch.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 
@@ -23,7 +24,7 @@ export const STEERED_CHILD_HANDLE = "agent-builder-1";
 /** What the stub answers one queued message with. */
 export type ScriptedAnswer = () => unknown;
 
-/** The daemon's answer to a child's steer, for a case that releases a held call with it. */
+/** The daemon's answer to a child's steer: on the child's queue. */
 export const QUEUED_STEER_RESPONSE = {
   queueItemId: "d5f2c3e4-6071-4182-ac93-1e4f50617283",
   state: "queued",
@@ -51,62 +52,47 @@ export function steerCalls(calls: RecordedDaemonCall[], answer: ScriptedAnswer):
   };
 }
 
-/** A run in the given state, at the version and identity a case names. */
-export function runAt(
-  state: RunState,
-  runVersion = 8,
-  runId: string = RUN_ID,
-): RunControlCommandRun {
-  return {
-    sessionId: SESSION_ID,
-    runId,
-    runVersion,
-    state,
-  };
-}
-
-/** The steer form mounted over a run control dispatch fed by the stub calls. */
+/**
+ * The steer form for `childHandle` (by default the steered child) over a run control dispatch fed
+ * by the stub calls.
+ */
 export function SteerBoxHarness(props: {
   readonly calls: RecordedDaemonCall[];
   readonly answer: ScriptedAnswer;
-  readonly onDismiss: () => void;
+  readonly childHandle?: string;
 }): React.JSX.Element {
   // Pinned: the dispatch state keys its holders on the bridge, so a rebuilt stub would be a
   // new transport every render.
   const [bridge] = useState(inertBridge);
+  const [heldValues] = useState(() => new HeldValues());
+  const [draftStore] = useState(
+    () => new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
+  );
   const [runControlCalls] = useState(() => steerCalls(props.calls, props.answer));
   const dispatchState = useRunControlDispatch(bridge, runControlCalls);
   return (
     <SteerBox
-      bridge={bridge}
-      run={runAt("paused")}
-      childHandle={STEERED_CHILD_HANDLE}
+      sessionId={SESSION_ID}
+      childHandle={props.childHandle ?? STEERED_CHILD_HANDLE}
       agentName={STEERED_AGENT_NAME}
-      dispatchState={dispatchState}
-      onDismiss={props.onDismiss}
+      providerName={undefined}
+      dispatcher={dispatchState.dispatcher}
+      draftStore={draftStore}
+      heldValues={heldValues}
     />
   );
 }
 
-/** Render the harness with the case's answer, returning what it recorded and dismissed. */
+/** Render the harness with the case's answer, returning what it recorded. */
 export function renderSteerBox(answer: ScriptedAnswer = QUEUED_STEER): {
   container: HTMLElement;
   calls: RecordedDaemonCall[];
-  dismissCount: () => number;
 } {
   const calls: RecordedDaemonCall[] = [];
-  let dismissals = 0;
-  const { container } = render(
-    <SteerBoxHarness
-      calls={calls}
-      answer={answer}
-      onDismiss={() => {
-        dismissals += 1;
-      }}
-    />,
-    { wrapper: LiveAnnouncerProvider },
-  );
-  return { container, calls, dismissCount: () => dismissals };
+  const { container } = render(<SteerBoxHarness calls={calls} answer={answer} />, {
+    wrapper: LiveAnnouncerProvider,
+  });
+  return { container, calls };
 }
 
 /** The box's text field, found by the name it is drawn under. */

@@ -112,9 +112,6 @@ export const WaitingRowsContext: Context<WaitingRowsChannel | undefined> = creat
   WaitingRowsChannel | undefined
 >(undefined);
 
-/** What a waiting row whose delivery failed says first, and is said as when it fails. */
-export const NOT_DELIVERED_WORDS = "Not delivered";
-
 // The line that names the words of the person's own prompt hook, which blocked a message.
 function blockedByHookLine(hookWords: string): string {
   return `Blocked by hook · ${hookWords}`;

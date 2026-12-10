@@ -18,8 +18,8 @@ export interface SendIconButtonProps {
   readonly size: SendIconButtonSize;
   /** Dims the circle while the message holds nothing; the press stays live. */
   readonly isEmpty: boolean;
-  /** Latches the press while a send is already going. */
-  readonly isSending: boolean;
+  /** Latches the press while a send is already going; absent where a press never waits. */
+  readonly isSending?: boolean | undefined;
   readonly onPress?: () => void;
 }
 
@@ -33,8 +33,8 @@ export function SendIconButton(props: SendIconButtonProps): React.JSX.Element {
           `meridian-composer__send-icon meridian-composer__send-icon--${props.size} ` +
           "meridian-accent-fill"
         }
-        aria-busy={props.isSending}
-        disabled={props.isSending}
+        aria-busy={props.isSending === true}
+        disabled={props.isSending === true}
         data-empty={props.isEmpty ? "" : undefined}
         onClick={props.onPress}
       >

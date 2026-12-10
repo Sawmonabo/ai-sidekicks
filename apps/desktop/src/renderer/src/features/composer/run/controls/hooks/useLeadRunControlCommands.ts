@@ -42,8 +42,8 @@ export function useLeadRunControlCommands(
     () =>
       addressedRun === undefined || state === undefined || typeof runVersion !== "number"
         ? undefined
-        : { sessionId: sessionStore.sessionId, runId: addressedRun.id, runVersion, state },
-    [addressedRun, state, runVersion, sessionStore.sessionId],
+        : { runId: addressedRun.id, runVersion, state },
+    [addressedRun, state, runVersion],
   );
   useRunControlCommands({ run: leadRun, dispatchState });
   const latestLeadRun = useLatestRef(leadRun);
