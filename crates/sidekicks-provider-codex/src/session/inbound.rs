@@ -160,6 +160,14 @@ pub(crate) enum CodexSessionCall {
         /// Answered once the move is settled.
         reply: oneshot::Sender<()>,
     },
+    /// Lets go of a helper Codex answered `thread not found` for: its routing, its delivery's
+    /// memory of it and its stop.
+    LetGoHelper {
+        /// The helper's conversation.
+        helper_thread_id: String,
+        /// Answered once it is let go.
+        reply: oneshot::Sender<()>,
+    },
     /// Restores the moves of the helpers the store holds in the background after a restart.
     RestoreHelperMoves {
         /// The helpers' conversations.

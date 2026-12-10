@@ -90,7 +90,9 @@ impl CodexFrameDelivery {
             return;
         };
         if thread_id != record.thread_id {
-            // A helper's conversation: one stopped alone runs no further turn.
+            // A helper's conversation: a resting one opens its next own run, clearing a token-limit
+            // stop first, and one still stopped alone runs no further turn.
+            self.start_next_own_run(record, thread_id).await;
             self.dependencies
                 .stopped_helpers
                 .interrupt_started_turn(record, thread_id, &turn_id);
@@ -327,6 +329,7 @@ impl CodexFrameDelivery {
         };
         self.end_held_continuation(record, &turn_id, &turn_run)
             .await;
+        record.delivery.forget_helper_run_marks(helper_thread_id);
         record
             .delivery
             .child_run_by_thread_id

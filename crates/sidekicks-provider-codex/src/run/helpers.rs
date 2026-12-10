@@ -247,6 +247,23 @@ impl CodexRunControl {
                     return Ok(HelperStopOutcome::AlreadyEnded);
                 }
                 Err(error) if error.is_thread_not_found() => {
+                    // Codex no longer holds the helper, so its session lets it go whole; a
+                    // session that ended meanwhile let it go with everything else.
+                    if let Ok(inbound) = self.dependencies.slots.require_live(session_id)
+                        && let Err(error) =
+                            call_codex_session(&inbound, |reply| CodexSessionCall::LetGoHelper {
+                                helper_thread_id: thread_id.to_owned(),
+                                reply,
+                            })
+                            .await
+                    {
+                        tracing::debug!(
+                            %session_id,
+                            thread_id,
+                            error = &error as &(dyn Error + 'static),
+                            "a helper codex no longer holds went with its ended session"
+                        );
+                    }
                     return Ok(HelperStopOutcome::AlreadyEnded);
                 }
                 Err(error) => return Err(error),

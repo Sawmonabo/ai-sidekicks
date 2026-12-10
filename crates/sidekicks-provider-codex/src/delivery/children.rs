@@ -1,9 +1,11 @@
 //! A helper Codex starts is a child run beneath the run whose tool call spawned it: its start and
 //! end are delivered as the child run and as the `subagent.started` / `subagent.completed` rows,
 //! which name that tool call where Codex gave one, and its own rows, which arrive on its own
-//! thread, are delivered on the child run between the two, in frame order.
+//! thread, are delivered on the child run between the two, in frame order. The helper outlives
+//! that run: a later message opens a new own run on it.
 
 pub(crate) mod background;
+pub(crate) mod later_runs;
 
 use std::time::Duration;
 
@@ -63,7 +65,8 @@ pub(crate) struct CodexHelperStart {
 pub(crate) enum ChildRunLookup {
     /// No helper of the session runs on it.
     NotAHelper,
-    /// A helper whose start was absorbed, so no run owns its rows.
+    /// A helper whose start was absorbed, or a resting one whose next run has not opened, so no
+    /// run owns its rows.
     Unstarted,
     /// A helper's child run, which owns its rows: started, or refused and ended, absorbing them.
     Bound {
@@ -164,7 +167,16 @@ impl CodexSessionRecord {
     /// What `thread_id` is to the session's helpers.
     pub(crate) fn child_run_on(&self, thread_id: &str) -> ChildRunLookup {
         let Some(child) = self.delivery.child_run_by_thread_id.get(thread_id) else {
-            return ChildRunLookup::NotAHelper;
+            // A resting helper's rows before its next run opens go on no run, never the lead's.
+            return if self
+                .delivery
+                .resting_helper_by_thread_id
+                .contains_key(thread_id)
+            {
+                ChildRunLookup::Unstarted
+            } else {
+                ChildRunLookup::NotAHelper
+            };
         };
         let Some(bound) = &child.bound else {
             return ChildRunLookup::Unstarted;
@@ -234,12 +246,10 @@ impl CodexFrameDelivery {
             let parent_run_id = parent.bound.map(|bound| bound.child_run_id);
             (parent.agent_id, parent.binding_id, parent_run_id)
         } else {
-            let Some((lead_run_id, lead)) = record.sole_active_run().and_then(|run_id| {
-                Some((run_id, self.dependencies.run_routes.binding_for(run_id)?))
-            }) else {
+            let Some(lead) = self.lead_row_run(record) else {
                 return;
             };
-            (lead.agent_id, lead.binding_id, Some(lead_run_id))
+            (lead.agent_id, lead.binding_id, Some(lead.run_id))
         };
         let mut child = CodexChildRun {
             bound: None,
@@ -259,6 +269,7 @@ impl CodexFrameDelivery {
                     parent_run_id,
                     parent_subagent_id,
                     helper_start,
+                    ITEM_COMPLETED_METHOD,
                 )
                 .await;
         }
@@ -270,12 +281,12 @@ impl CodexFrameDelivery {
         );
     }
 
-    /// Ends the child run of a helper whose last turn ended, with the `subagent.completed` row,
-    /// after the asks that turn still held and the pieces it still had waiting; `turn_params` is
-    /// that turn's `turn/completed` params and `turn_members` the same params read as an object. A
+    /// Ends the child run of a helper whose turn ended, with the `subagent.completed` row, after
+    /// the asks that turn still held and the pieces it still had waiting; `turn_params` is that
+    /// turn's `turn/completed` params and `turn_members` the same params read as an object. A
     /// helper stopped at its token limit ends stopped for it unless its turn failed, and an end
     /// after the daemon's interrupt of the helper's run says it is that interrupt's; the run's
-    /// helper route goes with it.
+    /// helper route goes with it, and the helper rests until a later message opens its next run.
     pub(crate) async fn complete_child(
         &self,
         record: &mut CodexSessionRecord,
@@ -318,6 +329,7 @@ impl CodexFrameDelivery {
                 self.send_review_flag(record, flag).await;
             }
         }
+        record.delivery.forget_helper_run_marks(child_thread_id);
         let Some(child) = record
             .delivery
             .child_run_by_thread_id
@@ -326,6 +338,13 @@ impl CodexFrameDelivery {
             return;
         };
         record.delivery.helper_waits.forget_helper(child_thread_id);
+        record.delivery.resting_helper_by_thread_id.insert(
+            child_thread_id.to_owned(),
+            CodexChildRun {
+                bound: None,
+                ..child.clone()
+            },
+        );
         let Some(bound) = child.bound.clone() else {
             return;
         };
@@ -386,12 +405,28 @@ impl CodexFrameDelivery {
         self.send(record, end, TURN_COMPLETED_METHOD).await;
     }
 
+    // The lead's one live run, on its binding; `None` while no run or several run.
+    fn lead_row_run(&self, record: &CodexSessionRecord) -> Option<CodexRowRun> {
+        let run_id = record.sole_active_run()?;
+        let lead = self.dependencies.run_routes.binding_for(run_id)?;
+        Some(CodexRowRun {
+            session_id: record.session_id,
+            run_id,
+            agent_id: lead.agent_id,
+            binding_id: lead.binding_id,
+        })
+    }
+
     // The child run, naming the helper as `helper_start` names it and its parent helper
     // `parent_subagent_id`, and its `subagent.started` row, which names the child run the engine
     // started first; the child's start once the run engine started or refused it, `None` when it
     // absorbed it. A refused helper keeps its ended run, which absorbs its rows, and its
     // running turn is interrupted, as each turn it starts after is, and its tool calls are denied
-    // with the refusal's sentence.
+    // with the refusal's sentence. `method` is the frame the start was read off.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one fact of the start, read where the caller found the helper"
+    )]
     async fn deliver_child_start(
         &self,
         record: &mut CodexSessionRecord,
@@ -400,6 +435,7 @@ impl CodexFrameDelivery {
         parent_run_id: RunId,
         parent_subagent_id: Option<SubagentId>,
         helper_start: CodexHelperStart,
+        method: &str,
     ) -> Option<CodexBoundChildRun> {
         let start = InboundDelivery::ChildRun {
             binding: DeliveryBinding {
@@ -423,7 +459,7 @@ impl CodexFrameDelivery {
                 start_call_id: None,
             },
         };
-        let child_run_id = match self.send(record, start, ITEM_COMPLETED_METHOD).await {
+        let child_run_id = match self.send(record, start, method).await {
             Some(InboundOutcome::ChildRunStarted { run_id }) => Some(run_id),
             Some(InboundOutcome::ChildRunRefused { run_id, reason }) => {
                 self.dependencies.stopped_helpers.stop_running(
@@ -459,7 +495,7 @@ impl CodexFrameDelivery {
             content: None,
         };
         let start_row_event_id = self
-            .send(record, started_row, ITEM_COMPLETED_METHOD)
+            .send(record, started_row, method)
             .await
             .and_then(|outcome| outcome.event_id().cloned());
         Some(CodexBoundChildRun {

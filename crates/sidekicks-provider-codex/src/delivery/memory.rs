@@ -56,6 +56,19 @@ pub(crate) struct CodexSpawnCall {
     pub(crate) run: CodexRowRun,
 }
 
+/// A message one conversation sent a resting helper, `followup_task` or `send_message`, read off
+/// its `interacted` item before the helper's next turn started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodexHelperMessage {
+    /// The message call's item id; `None` for the lead's run, standing in before the message is
+    /// read.
+    pub(crate) tool_call_id: Option<String>,
+    /// The conversation that sent it.
+    pub(crate) sender_thread_id: String,
+    /// The run live on that conversation, which carries the helper's next own run.
+    pub(crate) carrier: CodexRowRun,
+}
+
 /// A helper's child run once the run engine started it, or refused and ended it: its own id, the
 /// run it was started beneath, and the event of its `subagent.started` row, `None` when that row
 /// was refused.
@@ -176,6 +189,18 @@ pub(crate) struct CodexDeliveryMemory {
     pub(crate) pending_reroute_by_thread_id: HashMap<String, CodexRowDelivery>,
     /// Helpers' child runs, by the helper's thread id.
     pub(crate) child_run_by_thread_id: HashMap<String, CodexChildRun>,
+    /// Helpers whose own run ended, by the helper's thread id, kept for the session's life so a
+    /// later message opens a new own run on each; it leaves as that run starts.
+    pub(crate) resting_helper_by_thread_id: HashMap<String, CodexChildRun>,
+    /// The newest message sent each resting helper, by the helper's thread id; it leaves as the
+    /// helper's next own run starts.
+    pub(crate) helper_message_by_thread_id: HashMap<String, CodexHelperMessage>,
+    /// Helpers whose new own run started under the lead's run before the message that carries it
+    /// was read, owed one move under that message's run; each leaves with that move.
+    pub(crate) uncarried_helper_thread_ids: HashSet<String>,
+    /// Resting helpers whose next turn started with neither its message read nor one live lead
+    /// run, so its own run opens once that message is read; each leaves with that run or its turn.
+    pub(crate) waiting_helper_thread_ids: HashSet<String>,
     /// The waits open on each conversation and the helpers moved out of them.
     pub(crate) helper_waits: CodexHelperWaits,
     /// Each helper-spawning tool call in flight, by its thread; oldest first.
@@ -254,6 +279,10 @@ impl CodexDeliveryMemory {
             seen_review_ids: VecDeque::new(),
             pending_reroute_by_thread_id: HashMap::new(),
             child_run_by_thread_id: HashMap::new(),
+            resting_helper_by_thread_id: HashMap::new(),
+            helper_message_by_thread_id: HashMap::new(),
+            uncarried_helper_thread_ids: HashSet::new(),
+            waiting_helper_thread_ids: HashSet::new(),
             helper_waits: CodexHelperWaits::default(),
             spawn_calls_by_thread_id: HashMap::new(),
             item_started_at_ms_by_turn_id: HashMap::new(),
@@ -276,6 +305,21 @@ impl CodexDeliveryMemory {
             compaction: None,
             compaction_item: None,
         }
+    }
+
+    /// Forgets what the helper on `helper_thread_id` was owed for the run or turn that just ended:
+    /// a move under its message's run, a run waiting on that message, and an unread message note,
+    /// which an older run's message would be.
+    pub(crate) fn forget_helper_run_marks(&mut self, helper_thread_id: &str) {
+        self.uncarried_helper_thread_ids.remove(helper_thread_id);
+        self.waiting_helper_thread_ids.remove(helper_thread_id);
+        self.helper_message_by_thread_id.remove(helper_thread_id);
+    }
+
+    /// Forgets the helper on `helper_thread_id` whole, once Codex no longer holds it.
+    pub(crate) fn forget_resting_helper(&mut self, helper_thread_id: &str) {
+        self.forget_helper_run_marks(helper_thread_id);
+        self.resting_helper_by_thread_id.remove(helper_thread_id);
     }
 
     /// When the session's one timer next fires: the earliest of a streamed piece's interval and a

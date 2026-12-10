@@ -525,6 +525,21 @@ async fn move_record_to_fork(
             routing.is_helper_thread(thread_id)
         })
         .await;
+    // Its resting helpers go with it too, which a later message no longer reaches.
+    let resting: Vec<String> = task
+        .record
+        .delivery
+        .resting_helper_by_thread_id
+        .keys()
+        .cloned()
+        .collect();
+    for helper_thread_id in resting {
+        task.routing.let_go_helper(
+            task.record,
+            &dependencies.delivery.dependencies.stopped_helpers,
+            &helper_thread_id,
+        );
+    }
     service.register_thread(forked.thread_id.clone(), session_id);
     dependencies
         .release

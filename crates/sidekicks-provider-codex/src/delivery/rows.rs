@@ -46,6 +46,9 @@ use crate::delivery::tool_call_action::{
 /// `completed` follow it.
 pub(crate) const CODEX_SPAWNED_ACTIVITY_KIND: &str = "started";
 
+/// The `subAgentActivity` kind a message to a helper puts on its sender's turn.
+pub(crate) const CODEX_INTERACTED_ACTIVITY_KIND: &str = "interacted";
+
 /// The v1 helper tool that spawns a helper.
 pub(crate) const CODEX_SPAWN_AGENT_TOOL: &str = "spawnAgent";
 

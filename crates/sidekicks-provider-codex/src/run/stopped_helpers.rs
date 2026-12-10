@@ -1,7 +1,8 @@
 //! A Codex helper stopped alone, at its token limit or refused by the daemon after it started: its
 //! own conversation's running turn is interrupted, so the lead's turn, on its own conversation,
 //! goes on; each turn it starts after is interrupted at its start, and each of its pre-tool calls
-//! is denied with the sentence its stop's reason carries, which the helper reads.
+//! is denied with the sentence its stop's reason carries, which the helper reads. A stop at its
+//! token limit or its setup lasts until a later message opens a new own run of the helper.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -45,14 +46,21 @@ impl CodexStoppedHelpers {
     }
 
     /// Marks the helper conversation `helper_thread_id` of `session_id` stopped for `reason`; a
-    /// later stop's reason replaces an earlier one.
+    /// later stop's reason replaces an earlier one, but never the person's stop of every agent.
     pub(crate) fn stop(
         &self,
         session_id: SessionId,
         helper_thread_id: &str,
         reason: HelperStopReason,
     ) {
-        lock(&self.helpers).insert(
+        let mut helpers = lock(&self.helpers);
+        if helpers
+            .get(helper_thread_id)
+            .is_some_and(|stopped| matches!(stopped.reason, HelperStopReason::StopAll))
+        {
+            return;
+        }
+        helpers.insert(
             helper_thread_id.to_owned(),
             StoppedHelper { session_id, reason },
         );
@@ -126,6 +134,32 @@ impl CodexStoppedHelpers {
                 );
             }
         });
+    }
+
+    /// Clears the stop the last own run of the helper conversation `helper_thread_id` took, at its
+    /// token limit or refused at its setup, as its next own run starts, so that run's turns go
+    /// through; the person's stop of every agent stays.
+    pub(crate) fn release(&self, helper_thread_id: &str) {
+        let mut helpers = lock(&self.helpers);
+        if helpers
+            .get(helper_thread_id)
+            .is_some_and(|stopped| !matches!(stopped.reason, HelperStopReason::StopAll))
+        {
+            helpers.remove(helper_thread_id);
+        }
+    }
+
+    /// Whether the helper conversation `helper_thread_id` was stopped with every agent, a stop no
+    /// later run clears.
+    pub(crate) fn is_stopped_with_every_agent(&self, helper_thread_id: &str) -> bool {
+        lock(&self.helpers)
+            .get(helper_thread_id)
+            .is_some_and(|stopped| matches!(stopped.reason, HelperStopReason::StopAll))
+    }
+
+    /// Lets go of the stop of a helper conversation Codex no longer holds.
+    pub(crate) fn forget_helper(&self, helper_thread_id: &str) {
+        lock(&self.helpers).remove(helper_thread_id);
     }
 
     /// Lets go of a closed session's stopped helpers.
@@ -253,6 +287,45 @@ mod tests {
         assert_eq!(
             hook_call(&stopped, CodexHookEvent::PreToolUse, HELPER_THREAD).await,
             Some(CodexHookAnswer::Pass)
+        );
+    }
+
+    // A release clears the stop a helper's last own run took, at its token limit or its setup,
+    // and the person's stop of every agent is neither released nor replaced by a later stop.
+    // Kills: a setup refusal outliving its run; a `StopAll` stop released, or overwritten by a
+    // token-limit stop and then released.
+    #[rstest]
+    #[case::token_limit(HelperStopReason::TokenLimit, true)]
+    #[case::setup_refused(setup_refused(false), true)]
+    #[case::stop_all(HelperStopReason::StopAll, false)]
+    #[tokio::test]
+    async fn a_release_clears_only_a_stop_of_the_helpers_last_run(
+        #[case] reason: HelperStopReason,
+        #[case] is_released: bool,
+    ) {
+        let stopped = Arc::new(CodexStoppedHelpers::new(TaskTracker::new()));
+        let session_id = new_session_id();
+        let sentence = reason.sentence();
+        stopped.stop(session_id, HELPER_THREAD, reason);
+        if !is_released {
+            // A token-limit stop after the person's stop of every agent leaves it in place.
+            stopped.stop(session_id, HELPER_THREAD, HelperStopReason::TokenLimit);
+        }
+
+        stopped.release(HELPER_THREAD);
+
+        let expected = if is_released {
+            CodexHookAnswer::Pass
+        } else {
+            CodexHookAnswer::Deny { reason: sentence }
+        };
+        assert_eq!(
+            hook_call(&stopped, CodexHookEvent::PreToolUse, HELPER_THREAD).await,
+            Some(expected)
+        );
+        assert_eq!(
+            stopped.is_stopped_with_every_agent(HELPER_THREAD),
+            !is_released
         );
     }
 

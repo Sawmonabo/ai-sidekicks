@@ -40,6 +40,7 @@ use crate::delivery::children::{CodexHelperStart, read_codex_helper_thread};
 use crate::delivery::frames::{CodexFrameDelivery, CodexFrameDispatch};
 use crate::event_normalizer::classify_codex_frame_family_for_routing;
 use crate::mcp::status_list::list_codex_mcp_server_statuses;
+use crate::run::stopped_helpers::CodexStoppedHelpers;
 use crate::service::supervisor::routing::{
     CodexFrameThreads, CodexSpawnedHelper, read_codex_frame_threads,
 };
@@ -116,8 +117,8 @@ pub(crate) struct CodexSessionRouting {
     router: ThreadFrameRouter<CodexRoutableFrame>,
     accountant: UsageDeltaAccountant,
     gate: TerminalEmissionGate,
-    // Each live spawned or restored helper's model by its conversation, which its usage readings
-    // name.
+    // Each spawned or restored helper's model by its conversation, which its usage readings name,
+    // kept past each of its runs for the next.
     helper_models: HashMap<String, String>,
 }
 
@@ -275,6 +276,29 @@ impl CodexSessionRouting {
     /// Whether `thread_id` is one of the session's helpers.
     pub(crate) fn is_helper_thread(&self, thread_id: &str) -> bool {
         self.router.child_attribution_for(thread_id).is_some()
+    }
+
+    /// Lets go of the helper on `helper_thread_id` once the session no longer holds it: its router
+    /// entry, usage base and model, what the delivery kept of it, and its stop. A helper whose run
+    /// is still live is left whole, its run's end being the stop's that found it gone.
+    pub(crate) fn let_go_helper(
+        &mut self,
+        record: &mut CodexSessionRecord,
+        stopped_helpers: &CodexStoppedHelpers,
+        helper_thread_id: &str,
+    ) {
+        if record
+            .delivery
+            .child_run_by_thread_id
+            .contains_key(helper_thread_id)
+        {
+            return;
+        }
+        self.router.complete_child_thread(helper_thread_id);
+        self.accountant.release_thread(helper_thread_id);
+        self.helper_models.remove(helper_thread_id);
+        record.delivery.forget_resting_helper(helper_thread_id);
+        stopped_helpers.forget_helper(helper_thread_id);
     }
 
     /// Admits a conversation the session moved off as the session's own while a command of it
@@ -574,10 +598,10 @@ impl CodexSessionRouting {
         }
     }
 
-    // Lets go of a helper whose turn ended: its router entry and usage base, and for a subagent
-    // its child run. A held helper's turn ends as the daemon's instead, the helper kept here and
-    // its run left waiting on the person. Codex sends no frame for a thread's end, so a turn's
-    // end is the terminal signal for a session and its children alike.
+    // Ends the run of a helper whose turn ended. A subagent stays registered with its usage base
+    // and model for the session's life, since a later message opens a new own run on it and Codex
+    // counts its usage on from where it was; an internal child is let go. A held helper's turn
+    // ends as the daemon's instead, its run left waiting on the person.
     async fn complete_child_on_terminal(
         &mut self,
         delivery: &CodexFrameDelivery,
@@ -599,19 +623,18 @@ impl CodexSessionRouting {
         {
             return;
         }
-        let is_subagent = matches!(
-            self.router.child_attribution_for(thread_id),
-            Some(ChildSpendAttribution::Subagent { .. })
-        );
-        if !self.router.complete_child_thread(thread_id) {
-            return;
-        }
-        self.accountant.release_thread(thread_id);
-        self.helper_models.remove(thread_id);
-        if is_subagent {
-            delivery
-                .complete_child(record, thread_id, &frame.params, &turn_members)
-                .await;
+        match self.router.child_attribution_for(thread_id).cloned() {
+            Some(ChildSpendAttribution::Subagent { .. }) => {
+                delivery
+                    .complete_child(record, thread_id, &frame.params, &turn_members)
+                    .await;
+            }
+            Some(ChildSpendAttribution::ParentRun) => {
+                self.router.complete_child_thread(thread_id);
+                self.accountant.release_thread(thread_id);
+                self.helper_models.remove(thread_id);
+            }
+            None => {}
         }
     }
 

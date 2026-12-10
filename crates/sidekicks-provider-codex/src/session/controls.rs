@@ -210,14 +210,34 @@ impl CodexSessionControls {
             }
             reading = read_session(Some(thread_id.clone())).await?;
         }
-        send_approval(
+        let is_helper = thread_id != reading.thread_id;
+        let sent = send_approval(
             &*reading.connection?,
-            thread_id,
+            thread_id.clone(),
             event,
             !reading.is_thread_loaded,
             reading.auto_memory,
         )
-        .await
+        .await;
+        // A helper Codex no longer holds is let go whole on its session; a session that ended
+        // meanwhile let it go with everything else, and the approval's own failure is the answer.
+        if is_helper
+            && let Err(error) = &sent
+            && error.is_thread_not_found()
+            && let Err(let_go_error) =
+                call_codex_session(&inbound, |reply| CodexSessionCall::LetGoHelper {
+                    helper_thread_id: thread_id,
+                    reply,
+                })
+                .await
+        {
+            tracing::debug!(
+                %session_id,
+                error = &let_go_error as &(dyn std::error::Error + 'static),
+                "a helper codex no longer holds went with its ended session"
+            );
+        }
+        sent
     }
 }
 

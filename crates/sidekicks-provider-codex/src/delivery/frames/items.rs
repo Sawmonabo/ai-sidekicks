@@ -31,6 +31,7 @@ use crate::app_server_protocol::{
 };
 use crate::delivery::children::ChildRunLookup;
 use crate::delivery::children::background::is_codex_wait_call;
+use crate::delivery::children::later_runs::is_codex_helper_message;
 use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDispatch, CodexItemRun, CodexTakenMessage,
 };
@@ -134,6 +135,11 @@ impl CodexFrameDelivery {
         }
         if is_codex_spawn_call(&item) {
             record.note_spawn_call(&thread_id, &item_id, &run.row);
+        }
+        // Read at its start only, since its end repeats it.
+        if is_codex_helper_message(&item) {
+            self.note_helper_message(record, &item, &item_id, &thread_id, &run.row)
+                .await;
         }
         if is_codex_tool_item(&item) {
             record

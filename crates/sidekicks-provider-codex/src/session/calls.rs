@@ -125,6 +125,17 @@ pub(crate) async fn run_codex_session_call(
             settle_codex_helper_move(task.record, delivery, note_id, is_taken).await;
             let _unheard = reply.send(());
         }
+        CodexSessionCall::LetGoHelper {
+            helper_thread_id,
+            reply,
+        } => {
+            task.routing.let_go_helper(
+                task.record,
+                &dependencies.forks.delivery.dependencies.stopped_helpers,
+                &helper_thread_id,
+            );
+            let _unheard = reply.send(());
+        }
         CodexSessionCall::RestoreHelperMoves {
             moved_helper_thread_ids,
             reply,
@@ -370,8 +381,14 @@ fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> C
             .iter()
             .map(|(_, run_id)| *run_id)
             .collect(),
+        // A resting helper may have been unloaded since its run ended, so it is resumed first.
         is_thread_loaded: thread_id.is_none_or(|thread_id| {
-            thread_id == record.thread_id || task.routing.is_helper_thread(thread_id)
+            thread_id == record.thread_id
+                || (task.routing.is_helper_thread(thread_id)
+                    && !record
+                        .delivery
+                        .resting_helper_by_thread_id
+                        .contains_key(thread_id))
         }),
         execution_posture: record.execution_posture.clone(),
         provider_account_id: record.provider_account_id.clone(),
