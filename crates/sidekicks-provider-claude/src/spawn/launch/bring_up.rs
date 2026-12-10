@@ -33,7 +33,6 @@ use crate::session::added_folders::{
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, read_claude_attached_advisor};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::ignored_settings::{ClaudeSettingsReport, read_claude_settings_report};
-use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
 use crate::session::permission_level::claude_permission_mode_for;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
@@ -121,10 +120,9 @@ pub(crate) enum ClaudeRunVisibility {
 /// What a `get_settings` reply says the process runs with.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeSettingsReadback {
-    /// The settings Claude Code dropped, and the source whose retention is in force.
+    /// The settings Claude Code dropped, the source whose retention is in force, and the effective
+    /// `autoMemoryEnabled`.
     pub(crate) settings_report: ClaudeSettingsReport,
-    /// The effective `autoMemoryEnabled`, where the reply carries a boolean.
-    pub(crate) auto_memory_enabled: Option<bool>,
     /// The advisor Claude Code says it attaches.
     pub(crate) attached_advisor: ClaudeAttachedAdvisor,
     /// The effective `advisorModel`, `Unpicked` where the reply carries no effective settings.
@@ -166,12 +164,7 @@ pub(crate) async fn bring_up_claude_process(
     // person's settings add is read.
     let start_permissions =
         compose_claude_session_start_permissions(&spawn, request.pre_approvals, &[])?;
-    let mut settings = compose_claude_spawn_settings(
-        &legs.advisor,
-        legs.output_style.as_deref(),
-        legs.command_channel.as_deref(),
-        legs.can_ask_for_credentials,
-    );
+    let mut settings = compose_claude_spawn_settings(legs);
     let has_managed_mcp_file =
         has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref()).await;
     let mut persons_servers = None;
@@ -346,18 +339,12 @@ fn read_settings_readback(
 ) -> Result<ClaudeSettingsReadback, ClaudeAddedFoldersError> {
     let reply = ClaudeSettingsReply::read(reply);
     let effective = reply.effective.as_ref();
-    let auto_memory_enabled = effective.and_then(|effective| {
-        effective
-            .get(CLAUDE_AUTO_MEMORY_SETTING)
-            .and_then(Value::as_bool)
-    });
     // An `effective` naming no `advisorModel` resolves to no advisor.
     let resolved_advisor = effective.map_or(ClaudeSessionAdvisor::Unpicked, |effective| {
         ClaudeSessionAdvisor::of(effective.get("advisorModel").and_then(Value::as_str))
     });
     Ok(ClaudeSettingsReadback {
         settings_report: read_claude_settings_report(&reply),
-        auto_memory_enabled,
         resolved_advisor,
         attached_advisor: read_claude_attached_advisor(&reply),
         ultracode: read_claude_ultracode(&reply),
@@ -556,6 +543,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             spawn_environment: Vec::new(),
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,
+            auto_memory: None,
             command_channel: Some(Arc::clone(&channel)),
             can_ask_for_credentials: true,
             continues_interrupted_turn: false,
@@ -747,6 +735,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             spawn_environment,
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,
+            auto_memory: None,
             command_channel: None,
             can_ask_for_credentials: true,
             continues_interrupted_turn,

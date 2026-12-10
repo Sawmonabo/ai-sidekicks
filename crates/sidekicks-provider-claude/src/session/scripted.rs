@@ -187,6 +187,7 @@ pub(crate) fn scripted_live_session(
             spawn_environment: Vec::new(),
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,
+            auto_memory: None,
             command_channel: None,
             can_ask_for_credentials: true,
             continues_interrupted_turn: false,

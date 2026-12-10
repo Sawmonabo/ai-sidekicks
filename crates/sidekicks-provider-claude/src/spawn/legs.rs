@@ -43,7 +43,7 @@ use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
     compose_claude_process_environment, interrupted_turn_resume_environment,
-    without_interrupted_turn_resume,
+    withhold_claude_auto_memory_variable, without_interrupted_turn_resume,
 };
 use crate::spawn::settings::ClaudeSessionAdvisor;
 
@@ -70,6 +70,8 @@ pub(crate) struct ClaudeSpawnContext {
     pub(crate) output_style: Option<String>,
     /// The session's own bound on the steps one turn takes; `None` where none is set.
     pub(crate) step_bound: Option<SafeInt<1>>,
+    /// The session's `Auto memory` switch, `None` where never set.
+    pub(crate) auto_memory: Option<bool>,
 }
 
 /// What one spawn's legs are built from: the create's or resume's spawn-bound members and the
@@ -165,9 +167,10 @@ impl ClaudeSpawnContext {
 
 /// Builds the legs every spawn path starts a process from, offering no callback tools and
 /// installing no registry: the keys that continue an interrupted turn, with the request's words
-/// where it gives them, where the request asks it. The command channel's variables travel in the
-/// process's settings document, never in its environment. Fails when the curated credential list
-/// cannot be resolved or the environment cannot be built.
+/// where it gives them, where the request asks it; the inherited auto-memory variable withheld
+/// where the session set its switch. The command channel's variables travel in the process's
+/// settings document, never in its environment. Fails when the curated credential list cannot be
+/// resolved or the environment cannot be built.
 pub(crate) async fn build_claude_spawn_bound_legs(
     request: ClaudeSpawnLegsRequest,
     services: &ClaudeSpawnLegServices<'_>,
@@ -208,7 +211,7 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         &resume_environment,
     )?;
     let working_folders = compose_claude_working_folders(&context.working_directory).await;
-    Ok(ClaudeSpawnBoundLegs {
+    let legs = ClaudeSpawnBoundLegs {
         session_id: request.session_id,
         model: request.model,
         execution_posture: request.execution_posture,
@@ -230,13 +233,29 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         spawn_environment,
         advisor: context.advisor,
         output_style: context.output_style,
+        // Set with its variable by `at_auto_memory`, the one place every start sets it.
+        auto_memory: None,
         command_channel: request.command_channel,
         can_ask_for_credentials: true,
         continues_interrupted_turn: request.continues_interrupted_turn,
-    })
+    };
+    Ok(legs.at_auto_memory(context.auto_memory, services.path_rules))
 }
 
 impl ClaudeSpawnBoundLegs {
+    /// The legs at the session's `Auto memory` switch as it stands, `auto_memory`: the switch kept
+    /// for the process's settings and, where set, the inherited auto-memory variable withheld from
+    /// its environment, names compared under `rules`. Every start sets the switch through it.
+    pub(crate) fn at_auto_memory(self, auto_memory: Option<bool>, rules: PathRules) -> Self {
+        let mut spawn_environment = self.spawn_environment;
+        withhold_claude_auto_memory_variable(&mut spawn_environment, auto_memory, rules);
+        Self {
+            spawn_environment,
+            auto_memory,
+            ..self
+        }
+    }
+
     /// The legs without the interrupted turn a resume continues on the one process it starts, so
     /// no later process started from them, a fork or a side question, continues it.
     pub(crate) fn without_interrupted_turn(self) -> Self {
@@ -388,4 +407,56 @@ pub(crate) fn assert_claude_session_realization(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rstest::rstest;
+    use sidekicks_platforms::PathRules;
+    use sidekicks_provider::driver::test_registry::new_session_id;
+
+    use super::ClaudeSpawnBoundLegs;
+    use crate::session::memory::CLAUDE_AUTO_MEMORY_VARIABLE;
+    use crate::session::scripted::channel::ScriptedChannel;
+    use crate::session::scripted::scripted_live_session;
+
+    // Each row of the switch's table through the one step every start's legs take: a switch never
+    // set passes whatever variable the process inherits and leaves the legs' switch unset, and a
+    // set one withholds the variable and keeps the switch for the settings. Killed by withholding
+    // the variable always or never, and by the switch left off the legs.
+    #[rstest]
+    #[case::never_set_and_unset(None, None, false)]
+    #[case::never_set_and_off(None, Some("1"), true)]
+    #[case::never_set_and_on(None, Some("0"), true)]
+    #[case::never_set_and_another_value(None, Some("maybe"), true)]
+    #[case::on_over_off(Some(true), Some("1"), false)]
+    #[case::off_over_on(Some(false), Some("0"), false)]
+    #[case::off_and_unset(Some(false), None, false)]
+    #[tokio::test]
+    async fn a_set_switch_withholds_the_variable_and_one_never_set_passes_it(
+        #[case] auto_memory: Option<bool>,
+        #[case] inherited: Option<&str>,
+        #[case] is_passed: bool,
+    ) {
+        let live = scripted_live_session(new_session_id(), Arc::new(ScriptedChannel::default()));
+        let legs = ClaudeSpawnBoundLegs {
+            spawn_environment: inherited
+                .map(|value| (CLAUDE_AUTO_MEMORY_VARIABLE.to_owned(), value.to_owned()))
+                .into_iter()
+                .collect(),
+            ..live.spawn_bound_legs.clone()
+        };
+
+        let legs = legs.at_auto_memory(auto_memory, PathRules::Posix);
+
+        assert_eq!(
+            PathRules::Posix
+                .environment_value(&legs.spawn_environment, CLAUDE_AUTO_MEMORY_VARIABLE)
+                .is_some(),
+            is_passed
+        );
+        assert_eq!(legs.auto_memory, auto_memory);
+    }
 }

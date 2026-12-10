@@ -1,10 +1,11 @@
 //! The `--settings` document every Claude Code process starts with: how long Claude Code keeps a
 //! conversation, its agent view held off, every message from another session let in, a session's
-//! advisor and output style, in its `env` the variables the app sets on every process, a session
-//! process's command variables and the telemetry switches, the tool servers a session process
-//! keeps out, every stdio server among them at Sandboxed until the session's sandbox wraps them,
-//! every hook of the person's off in a process no one watches, and on an account's home what keeps
-//! the process on that account over the person's settings copy there.
+//! advisor, output style and set `Auto memory` switch, in its `env` the variables the app sets on
+//! every process, a session process's command variables and the telemetry switches, the tool
+//! servers a session process keeps out, every stdio server among them at Sandboxed until the
+//! session's sandbox wraps them, every hook of the person's off in a process no one watches, and
+//! on an account's home what keeps the process on that account over the person's settings copy
+//! there.
 //! Beside it, the flag settings a session process is sent right after `initialize`: the
 //! session's whole permission rules and the command sandbox at Sandboxed, which a launch value
 //! would stack under every later send; for a process pre-approved nothing, no allow rule and no
@@ -99,6 +100,10 @@ pub(crate) struct ClaudeSpawnSettings {
     /// The session's output style.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output_style: Option<String>,
+    /// The session's `Auto memory` switch, written as `CLAUDE_AUTO_MEMORY_SETTING`; absent where
+    /// the session never set it, so Claude Code's own settings decide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) auto_memory_enabled: Option<bool>,
     /// Every hook of the person's off, for a process no one watches, written only where `true`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) disable_all_hooks: bool,
@@ -168,6 +173,7 @@ impl ClaudeSpawnSettings {
             cross_session_inbound: CrossSessionInboundAccepted,
             advisor_model: None,
             output_style: None,
+            auto_memory_enabled: None,
             disable_all_hooks: true,
             env: compose_app_variables(),
             otel_headers_helper: None,
@@ -346,6 +352,7 @@ impl fmt::Debug for ClaudeSpawnSettings {
             .field("cross_session_inbound", &self.cross_session_inbound)
             .field("advisor_model", &self.advisor_model)
             .field("output_style", &self.output_style)
+            .field("auto_memory_enabled", &self.auto_memory_enabled)
             .field("disable_all_hooks", &self.disable_all_hooks)
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("otel_headers_helper", &self.otel_headers_helper)
@@ -386,27 +393,26 @@ impl ClaudeSessionAdvisor {
     }
 }
 
-/// The `--settings` document for a session process with the session's advisor and output style,
-/// its commands reaching `command_channel` where one opened, asking no one for a credential unless
-/// `can_ask_for_credentials`, and with every variable the app sets.
-pub(crate) fn compose_claude_spawn_settings(
-    advisor: &ClaudeSessionAdvisor,
-    output_style: Option<&str>,
-    command_channel: Option<&ClaudeCommandChannel>,
-    can_ask_for_credentials: bool,
-) -> ClaudeSpawnSettings {
+/// The `--settings` document for a session process from its `legs`: the session's advisor, output
+/// style and `Auto memory` switch where set, its commands reaching the legs' command channel where
+/// one opened, asking no one for a credential unless the legs may, and every variable the app sets.
+pub(crate) fn compose_claude_spawn_settings(legs: &ClaudeSpawnBoundLegs) -> ClaudeSpawnSettings {
     let mut env = compose_app_variables();
     env.extend(
-        compose_command_variables(command_channel, can_ask_for_credentials)
-            .into_iter()
-            .map(|(name, value)| (Cow::Borrowed(name), value)),
+        compose_command_variables(
+            legs.command_channel.as_deref(),
+            legs.can_ask_for_credentials,
+        )
+        .into_iter()
+        .map(|(name, value)| (Cow::Borrowed(name), value)),
     );
     ClaudeSpawnSettings {
         cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
         disable_agent_view: AgentViewOff,
         cross_session_inbound: CrossSessionInboundAccepted,
-        advisor_model: advisor.setting(),
-        output_style: output_style.map(str::to_owned),
+        advisor_model: legs.advisor.setting(),
+        output_style: legs.output_style.clone(),
+        auto_memory_enabled: legs.auto_memory,
         disable_all_hooks: false,
         env,
         otel_headers_helper: None,
@@ -644,15 +650,53 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use rstest::rstest;
+    use serde_json::Value;
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_platforms::PathRules;
     use sidekicks_provider::background_work::BackgroundWorkForms;
+    use sidekicks_provider::driver::test_registry::new_session_id;
     use sidekicks_provider::pricing::receiver::TelemetryTarget;
     use sidekicks_provider::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
     use sidekicks_provider::run::posture::{CredentialDenyPath, CredentialDenyPathKind};
 
-    use super::{ClaudePermissionsRequest, ClaudeSpawnSettings, compose_claude_permissions};
+    use super::{
+        ClaudePermissionsRequest, ClaudeSpawnSettings, compose_claude_permissions,
+        compose_claude_spawn_settings,
+    };
     use crate::DESCRIPTOR;
+    use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
+    use crate::session::scripted::channel::ScriptedChannel;
+    use crate::session::scripted::scripted_live_session;
+    use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+
+    // A session's set `Auto memory` switch reaches the `--settings` document its process starts
+    // with as `autoMemoryEnabled`, and a switch never set sends no key. Killed by the legs' switch
+    // left out of the document, and by a switch never set sending a value, which would turn auto
+    // memory on over the person's own settings.
+    #[rstest]
+    #[case::on(Some(true))]
+    #[case::off(Some(false))]
+    #[case::never_set(None)]
+    #[tokio::test]
+    async fn a_set_switch_reaches_the_settings_document_as_auto_memory_enabled(
+        #[case] auto_memory: Option<bool>,
+    ) {
+        let live = scripted_live_session(new_session_id(), Arc::new(ScriptedChannel::default()));
+        let legs = ClaudeSpawnBoundLegs {
+            auto_memory,
+            ..live.spawn_bound_legs.clone()
+        };
+
+        let document = serde_json::to_value(compose_claude_spawn_settings(&legs))
+            .expect("the document serializes");
+
+        assert_eq!(
+            document.get(CLAUDE_AUTO_MEMORY_SETTING),
+            auto_memory.map(Value::Bool).as_ref()
+        );
+    }
+
     // Killed by the derived `Debug`, which writes the export's `Authorization` value into any log
     // line or panic that prints the document.
     #[test]

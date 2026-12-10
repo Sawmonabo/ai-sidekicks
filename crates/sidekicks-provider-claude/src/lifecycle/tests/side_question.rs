@@ -244,6 +244,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         spawn_environment: Vec::new(),
         advisor: ClaudeSessionAdvisor::Unpicked,
         output_style: None,
+        auto_memory: None,
         command_channel: None,
         can_ask_for_credentials: false,
         continues_interrupted_turn: false,

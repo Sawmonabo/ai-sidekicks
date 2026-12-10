@@ -316,7 +316,6 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 initialize,
                 settings_readback: ClaudeSettingsReadback {
                     settings_report: ClaudeSettingsReport::default(),
-                    auto_memory_enabled: None,
                     attached_advisor: ClaudeAttachedAdvisor::Unreported,
                     resolved_advisor: ClaudeSessionAdvisor::Unpicked,
                     ultracode: None,

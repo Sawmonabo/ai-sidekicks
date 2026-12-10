@@ -1,6 +1,6 @@
 //! Where and with what a session's process starts, read at every spawn: the place and the session's
-//! own advisor and step bound the daemon resolves for it, and the output style the session's own
-//! command set, each read again so a relaunch starts with the newest.
+//! own advisor, step bound and `Auto memory` switch the daemon resolves for it, and the output
+//! style the session's own command set, each read again so a relaunch starts with the newest.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderRowValues
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::declaration::ProviderDeclarationId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::SessionSpawnContextResolver;
+use sidekicks_provider::driver::{SessionSpawnContext, SessionSpawnContextResolver};
 use sidekicks_provider::port::session_advisor_store::SessionAdvisorStore;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{
@@ -64,12 +64,8 @@ pub(crate) async fn resolve_claude_spawn_context(
     provider_account_id: ProviderAccountId,
     row_values: &ProviderRowValues,
 ) -> Result<ClaudeSpawnContext, ClaudeSpawnContextError> {
-    let context = spawn_contexts
-        .require_port()
-        .map_err(|error| ClaudeSpawnContextError::Place(Box::new(error)))?
-        .resolve_spawn_context(session_id, provider_account_id)
-        .await
-        .map_err(ClaudeSpawnContextError::Place)?;
+    let context =
+        resolve_session_spawn_context(spawn_contexts, session_id, provider_account_id).await?;
     let output_style = pool
         .read(ReadLength::Short, move |reader| {
             read_stored_output_style(reader, &session_id)
@@ -94,7 +90,23 @@ pub(crate) async fn resolve_claude_spawn_context(
         output_style: output_style
             .or_else(|| read_claude_row_text(row_values, CLAUDE_OUTPUT_STYLE_ROW_ID)),
         step_bound: context.step_bound,
+        auto_memory: context.auto_memory,
     })
+}
+
+/// The spawn context the daemon resolves for `session_id` on `provider_account_id`'s account.
+/// Fails as the resolver is not registered or cannot resolve it.
+pub(crate) async fn resolve_session_spawn_context(
+    spawn_contexts: &PortRegistration<Arc<dyn SessionSpawnContextResolver>>,
+    session_id: SessionId,
+    provider_account_id: ProviderAccountId,
+) -> Result<SessionSpawnContext, ClaudeSpawnContextError> {
+    spawn_contexts
+        .require_port()
+        .map_err(|error| ClaudeSpawnContextError::Place(Box::new(error)))?
+        .resolve_spawn_context(session_id, provider_account_id)
+        .await
+        .map_err(ClaudeSpawnContextError::Place)
 }
 
 /// Keeps the advisor Claude Code resolved at a start no one picked one for as the session's own,

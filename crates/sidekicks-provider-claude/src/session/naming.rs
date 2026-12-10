@@ -114,7 +114,12 @@ async fn draw_claude_title(
         origin: OutboundTextOrigin::DriverCommand,
     };
     let legs = if let Some(live) = live {
-        super::controls::one_turn_legs(live, None, None)
+        let auto_memory = sources
+            .resolve_live_spawn_context(live)
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?
+            .auto_memory;
+        super::controls::one_turn_legs(live, None, None, auto_memory)
     } else {
         compose_resting_legs(
             sources,

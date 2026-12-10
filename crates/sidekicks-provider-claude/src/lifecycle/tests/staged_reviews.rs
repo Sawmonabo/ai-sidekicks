@@ -123,7 +123,7 @@ async fn a_staged_reviews_command_is_stopped_and_moved_on_the_reviews_own_proces
         .expect("the session is live");
     let (_legs, review_channel) = parts
         .session_controls
-        .compose_review_legs(&live, review_run(), fixture.work.clone())
+        .compose_review_legs(&live, review_run(), fixture.work.clone(), None)
         .await
         .expect("the review's legs compose");
     let review_channel = review_channel.expect("the review has a channel of its own");

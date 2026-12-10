@@ -38,6 +38,7 @@ use crate::delivery::commands::ClaudeCommandChannel;
 use crate::pricing::ClaudeOneTurnCharge;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::errors::record_unheard_claude_failure;
+use crate::session::establishment::context::ClaudeSpawnContextError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::ClaudeLaunchError;
@@ -67,6 +68,8 @@ enum ClaudeStagedReviewError {
     Stopped,
     #[error("the staged review's command channel could not be opened")]
     CommandChannel(#[source] io::Error),
+    #[error(transparent)]
+    SpawnContext(#[from] ClaudeSpawnContextError),
 }
 
 // How the review's run is stopped: its stop, and whether the daemon writes the run's end itself.
@@ -223,13 +226,23 @@ impl ClaudeSessionControls {
         if stop.is_cancelled() {
             return Err(ClaudeStagedReviewError::Stopped);
         }
+        let auto_memory = self
+            .sources
+            .resolve_live_spawn_context(live)
+            .await?
+            .auto_memory;
         // A session runs its process on the computer's own system, where its worktrees are made.
         let worktree = self
             .staged_changes
             .open_staged_worktree(None, &live.spawn_bound_legs.working_directory)
             .await?;
         let (legs, command_channel) = match self
-            .compose_review_legs(live, run.clone(), worktree.folder().to_path_buf())
+            .compose_review_legs(
+                live,
+                run.clone(),
+                worktree.folder().to_path_buf(),
+                auto_memory,
+            )
             .await
         {
             Ok(composed) => composed,
@@ -294,20 +307,27 @@ impl ClaudeSessionControls {
         })
     }
 
-    /// The legs the review's one-turn process starts on in `worktree_folder`, and the channel of
-    /// its own its commands reach as rows under `run`, ending on its binding, where one opens,
-    /// which the caller closes once the process ended. Fails as the channel cannot be opened.
+    /// The legs the review's one-turn process starts on in `worktree_folder`, at `auto_memory`, the
+    /// session's `Auto memory` switch as it stands, and the channel of its own its commands reach
+    /// as rows under `run`, ending on its binding, where one opens, which the caller closes once
+    /// the process ended. Fails as the channel cannot be opened.
     pub(crate) async fn compose_review_legs(
         &self,
         live: &LiveClaudeSession,
         run: ClaudeBoundRun,
         worktree_folder: PathBuf,
+        auto_memory: Option<bool>,
     ) -> io::Result<(ClaudeSpawnBoundLegs, Option<Arc<ClaudeCommandChannel>>)> {
         let command_channel = self
             .command_channels
             .open_apart(live.session_id, run)
             .await?;
-        let legs = one_turn_legs(live, Some(worktree_folder), command_channel.clone());
+        let legs = one_turn_legs(
+            live,
+            Some(worktree_folder),
+            command_channel.clone(),
+            auto_memory,
+        );
         Ok((legs, command_channel))
     }
 

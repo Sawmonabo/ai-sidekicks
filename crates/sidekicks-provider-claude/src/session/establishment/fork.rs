@@ -14,6 +14,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
 use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
 use sidekicks_provider::driver::session_control::{
@@ -25,7 +26,6 @@ use sidekicks_provider::runtime_binding::store::{RuntimeBindingRebind, mint_runt
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 
-use super::context::ClaudeSpawnContextError;
 use super::errors::ClaudeEstablishmentError;
 use super::{
     ClaudeCallbackBinding, ClaudeModelCheck, ClaudeSessionEstablishment, ClaudeSessionStart,
@@ -62,9 +62,10 @@ impl ClaudeSessionEstablishment {
                 Ok(point) => point,
                 Err(reason) => return Ok(degraded("rewind-refused", &reason)),
             };
-        // The session's bound as it stands at the fork's bring-up, as every spawn reads it.
-        let step_bound = match self.read_step_bound(&predecessor).await {
-            Ok(step_bound) => step_bound,
+        // The session's bound and `Auto memory` switch as they stand at the fork's bring-up, as
+        // every spawn reads them.
+        let context = match self.sources.resolve_live_spawn_context(&predecessor).await {
+            Ok(context) => context,
             Err(error) => return Ok(degraded("rewind-adoption-failed", &describe_error(&error))),
         };
         // The fork reports its tool servers on a leg of its own, under a binding minted for it,
@@ -79,16 +80,17 @@ impl ClaudeSessionEstablishment {
             }
         };
         let settings = lock(&predecessor.settings).clone();
-        // The predecessor's own legs, at the level, model, advisor and style it runs with now.
+        // The predecessor's own legs, at the level, model, advisor and style it runs with now, with
+        // the session's switch as it stands.
         let legs = ClaudeSpawnBoundLegs {
-            spawn_environment: predecessor.spawn_bound_legs.spawn_environment.clone(),
             execution_posture: settings.execution_posture.clone(),
             model: settings.running_model.clone(),
             advisor: settings.advisor.clone(),
             output_style: settings.output_style.clone(),
             on_mcp_server_status: fork_legs.on_mcp_server_status,
             ..predecessor.spawn_bound_legs.clone()
-        };
+        }
+        .at_auto_memory(context.auto_memory, PathRules::NATIVE);
         let forked_provider_session_id = mint_uuid_v7().to_string();
         let start = ClaudeSessionStart {
             claim,
@@ -115,7 +117,7 @@ impl ClaudeSessionEstablishment {
             spawn_binding: predecessor.spawn_binding.clone(),
             model_check: ClaudeModelCheck::Unchecked,
             ultracode: settings.ultracode_requested,
-            step_bound,
+            step_bound: context.step_bound,
             resumed_binding_id: None,
             requested_spawn: predecessor.requested_spawn.clone(),
             continued_turn: None,
@@ -219,26 +221,6 @@ impl ClaudeSessionEstablishment {
                 .restarts
                 .start_moves_waiting_for_turn(&fork);
         }
-    }
-
-    // The session's step bound as the daemon resolves it now, on the account the predecessor runs
-    // on.
-    async fn read_step_bound(
-        &self,
-        predecessor: &LiveClaudeSession,
-    ) -> Result<Option<SafeInt<1>>, ClaudeEstablishmentError> {
-        let context = self
-            .sources
-            .ports
-            .spawn_contexts
-            .require_port()?
-            .resolve_spawn_context(
-                predecessor.session_id,
-                predecessor.admitted_provider_account_id(),
-            )
-            .await
-            .map_err(ClaudeSpawnContextError::Place)?;
-        Ok(context.step_bound)
     }
 
     // The legs the session directory answers for a fork of `session_id` under a binding minted

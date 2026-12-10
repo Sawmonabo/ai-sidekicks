@@ -5,7 +5,8 @@
 //! signed in nowhere with its scratch folder beside it, a throwaway folder that holds all three
 //! for one read, or a throwaway folder on an account's own credential store; or, for a read that
 //! fills a server entry's variables, no home at all. The variables the app sets on every process
-//! travel in its settings document, never here.
+//! travel in its settings document, never here, and a session that set its `Auto memory` switch
+//! starts without the inherited auto-memory variable.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,7 @@ use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::service_log::provider_home_key;
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SessionEnvironment, SpawnEnvironmentError,
-    WithheldEnvironmentNames, build_provider_process_environment,
+    WithheldEnvironmentNames, build_provider_process_environment, remove_environment_names,
 };
 
 use crate::DESCRIPTOR;
@@ -23,6 +24,7 @@ use crate::account::credentials::{
     API_KEY_VARIABLE, CONFIG_FOLDER_VARIABLE, OAUTH_REFRESH_TOKEN_VARIABLE, OAUTH_SCOPES_VARIABLE,
     OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
 };
+use crate::session::memory::CLAUDE_AUTO_MEMORY_VARIABLE;
 use crate::spawn::settings::telemetry_switches::CLAUDE_TELEMETRY_VARIABLES;
 
 // The person's telemetry settings no Claude Code process inherits, so its exports reach only the
@@ -428,6 +430,19 @@ pub(crate) fn compose_claude_person_config_environment(
         )],
         CLAUDE_TELEMETRY_WITHHELD,
     )
+}
+
+/// `environment` without the inherited auto-memory variable where the session set its `Auto memory`
+/// switch, since that variable outranks every settings file, the switch's `--settings` included;
+/// a switch never set leaves it as inherited. Names are compared under `rules`.
+pub(crate) fn withhold_claude_auto_memory_variable(
+    environment: &mut Vec<(String, String)>,
+    auto_memory: Option<bool>,
+    rules: PathRules,
+) {
+    if auto_memory.is_some() {
+        remove_environment_names(environment, &[CLAUDE_AUTO_MEMORY_VARIABLE], rules);
+    }
 }
 
 /// The keys a resumed process continues its interrupted turn with: the turn continued however old,

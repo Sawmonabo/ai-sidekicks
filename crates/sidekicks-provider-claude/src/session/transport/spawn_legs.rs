@@ -66,6 +66,9 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) advisor: ClaudeSessionAdvisor,
     /// The session's own output style, `None` where Claude Code's own setting holds.
     pub(crate) output_style: Option<String>,
+    /// The session's `Auto memory` switch, `None` where never set; set, the process starts with it
+    /// in its settings and without the inherited auto-memory variable.
+    pub(crate) auto_memory: Option<bool>,
     /// The command channel the session process's commands reach the daemon through; `None` for
     /// a process that runs no session's commands, or where none opened.
     pub(crate) command_channel: Option<Arc<ClaudeCommandChannel>>,

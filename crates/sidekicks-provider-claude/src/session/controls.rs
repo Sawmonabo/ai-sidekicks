@@ -58,6 +58,7 @@ use crate::session::answered_commands::{
 };
 use crate::session::arrivals::deliver_in_session_order;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::establishment::context::ClaudeSpawnContextError;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeSideQuestionHold;
 use crate::session::permission_level::{claude_permission_mode_for, move_claude_permission_level};
@@ -171,14 +172,19 @@ pub(crate) struct ClaudeSideQuestionCopy {
 }
 
 impl ClaudeSideQuestionCopy {
-    /// The copy of `live`'s own conversation.
-    pub(crate) fn of_live(live: &LiveClaudeSession) -> Self {
-        Self {
-            legs: without_credential_prompts(one_turn_legs(live, None, None)),
+    /// The copy of `live`'s own conversation, at the session's `Auto memory` switch as `sources`
+    /// resolve it now. Fails as the session's spawn context cannot be resolved.
+    pub(crate) async fn of_live(
+        live: &LiveClaudeSession,
+        sources: &ClaudeSpawnSources,
+    ) -> Result<Self, ClaudeSpawnContextError> {
+        let auto_memory = sources.resolve_live_spawn_context(live).await?.auto_memory;
+        Ok(Self {
+            legs: without_credential_prompts(one_turn_legs(live, None, None, auto_memory)),
             provider_account_id: live.admitted_provider_account_id(),
             parent_provider_session_id: live.provider_session_id.clone(),
             reach: ClaudeOneTurnReach::Plan,
-        }
+        })
     }
 }
 
@@ -749,15 +755,17 @@ impl ClaudeSessionControls {
 }
 
 /// The legs a one-turn process of `live`'s session starts on: its own, at the level, advisor and
-/// style it runs with now, on the full id of the model it runs, in `working_directory` where one
-/// is given, its commands reaching `command_channel` where given. The session's own channel stays
-/// the session process's, since it admits only parties under that process, so a process given none
-/// runs its commands with no channel. It reports its MCP servers on no status leg, since its
-/// servers are the session's.
+/// style it runs with now and at `auto_memory`, the session's `Auto memory` switch as it stands, on
+/// the full id of the model it runs, in `working_directory` where one is given, its commands
+/// reaching `command_channel` where given. The session's own channel stays the session process's,
+/// since it admits only parties under that process, so a process given none runs its commands
+/// with no channel. It reports its MCP servers on no status leg, since its servers are the
+/// session's.
 pub(crate) fn one_turn_legs(
     live: &LiveClaudeSession,
     working_directory: Option<std::path::PathBuf>,
     command_channel: Option<Arc<ClaudeCommandChannel>>,
+    auto_memory: Option<bool>,
 ) -> ClaudeSpawnBoundLegs {
     let settings = lock(&live.settings).clone();
     let legs = &live.spawn_bound_legs;
@@ -771,6 +779,7 @@ pub(crate) fn one_turn_legs(
         on_mcp_server_status: None,
         ..legs.clone()
     }
+    .at_auto_memory(auto_memory, PathRules::NATIVE)
 }
 
 /// `legs` for a process that may ask no one for a credential, a side question's copy: no command

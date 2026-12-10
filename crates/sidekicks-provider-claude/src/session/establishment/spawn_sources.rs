@@ -12,7 +12,9 @@ use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::DriverPorts;
-use sidekicks_provider::driver::{AccountFoldersError, ProviderAccountFolders};
+use sidekicks_provider::driver::{
+    AccountFoldersError, ProviderAccountFolders, SessionSpawnContext,
+};
 use sidekicks_provider::port::repository_reader::RepositoryReading;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
 use sidekicks_provider::run::posture::ExecutionPostureService;
@@ -24,8 +26,12 @@ use crate::DESCRIPTOR;
 use crate::delivery::commands::ClaudeCommandChannels;
 use crate::delivery::requests::answers::{claude_project_folder, read_claude_repository};
 use crate::mcp::config::ClaudePersonConfigFiles;
+use crate::session::establishment::context::{
+    ClaudeSpawnContextError, resolve_session_spawn_context,
+};
 use crate::session::permission_level::ClaudeCommandSandboxCheck;
 use crate::session::settings_file::ClaudeSettingsSources;
+use crate::session::state::LiveClaudeSession;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome, claude_config_folder,
     compose_claude_environment_without_home, compose_claude_person_config_environment,
@@ -183,6 +189,21 @@ impl ClaudeSpawnSources {
             .map_err(|error| AccountFoldersError::Read(Box::new(error)))?
             .resolve_account_folders(provider_account_id.clone())
             .await
+    }
+
+    /// The spawn context the daemon resolves now for `live`'s session on the account it runs on,
+    /// which a process started from `live`'s legs takes its step bound and `Auto memory` switch
+    /// from. Fails as the resolver is not registered or cannot resolve it.
+    pub(crate) async fn resolve_live_spawn_context(
+        &self,
+        live: &LiveClaudeSession,
+    ) -> Result<SessionSpawnContext, ClaudeSpawnContextError> {
+        resolve_session_spawn_context(
+            &self.ports.spawn_contexts,
+            live.session_id,
+            live.admitted_provider_account_id(),
+        )
+        .await
     }
 
     /// The repository of `working_folder` as Claude Code places its project settings; `None`

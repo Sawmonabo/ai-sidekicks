@@ -6,7 +6,6 @@ use std::error::Error;
 use std::sync::Arc;
 
 use futures::FutureExt;
-use futures::future::ready;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -77,7 +76,14 @@ impl ClaudeDriver {
         resume: Option<ResumeSessionParams>,
     ) -> Result<ClaudeCopyComposition, DriverError> {
         Ok(match parts.run_start.live_session(session_id) {
-            Ok(live) => ready(Ok(ClaudeSideQuestionCopy::of_live(&live))).boxed(),
+            Ok(live) => {
+                let sources = Arc::clone(&self.sources);
+                async move {
+                    let copy = ClaudeSideQuestionCopy::of_live(&live, &sources).await?;
+                    Ok::<_, Box<dyn Error + Send + Sync>>(copy)
+                }
+                .boxed()
+            }
             Err(no_live_session) => match resume {
                 Some(resume) => compose_resting_side_question_copy(
                     Arc::clone(&self.sources),
