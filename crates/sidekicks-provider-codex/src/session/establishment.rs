@@ -553,8 +553,9 @@ impl CodexSessionEstablishment {
         Ok(reply)
     }
 
-    // The service of `home`, the switching home or `provider_account_id`'s own, started or joined.
-    // Fails as the home's resolve or the start does.
+    // The service of `home`, the switching home or `provider_account_id`'s own, started or joined;
+    // one its crash loop left down is started again first, as `session.restart` starts it. Fails as
+    // the home's resolve or the start does.
     async fn start_service(
         &self,
         provider_account_id: &ProviderAccountId,
@@ -567,7 +568,7 @@ impl CodexSessionEstablishment {
             .await
             .map_err(CodexError::Driver)?;
         service
-            .ensure_started(service.dependencies().startup_timeout)
+            .restart_after_crash_loop(service.dependencies().startup_timeout)
             .await?;
         Ok(service)
     }

@@ -577,6 +577,8 @@ methods! {
                 ProviderUnavailable,
                 ProviderTimeout,
                 ProviderAccountNotRegistered,
+                ProviderCommandPathNotRunnable,
+                ProviderProcessEnded,
                 AgentQueueItemPersistenceUnavailable,
                 AgentQueueItemNotFound,
                 AgentQueueItemChangeRefused,

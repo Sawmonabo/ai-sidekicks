@@ -508,8 +508,7 @@ impl TestCodexTask {
             }
             CodexSessionInbound::HeldThread { .. }
             | CodexSessionInbound::SideQuestionReleased { .. }
-            | CodexSessionInbound::ExportedResponses(..)
-            | CodexSessionInbound::SettingsReadingBegan => {}
+            | CodexSessionInbound::ExportedResponses(..) => {}
             // The test's task meters no spend, so the bindings move at once.
             CodexSessionInbound::AccountMoved(account_move) => {
                 let record = &mut self.record;
@@ -848,11 +847,6 @@ impl CodexSessionInboundHandler for ItemsToTest {
 
     fn exported_responses(&mut self, responses: Vec<CodexExportedResponse>) -> BoxFuture<'_, ()> {
         self.hand(CodexSessionInbound::ExportedResponses(responses));
-        async {}.boxed()
-    }
-
-    // The test's session posts no notice, so the queue's tests read only what the service sent.
-    fn settings_reading_began(&mut self) -> BoxFuture<'_, ()> {
         async {}.boxed()
     }
 

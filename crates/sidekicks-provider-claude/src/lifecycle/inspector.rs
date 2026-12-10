@@ -158,6 +158,6 @@ fn split_process_auto_memory(
 ) -> (Option<bool>, Option<bool>) {
     match state {
         SessionProcessState::Live | SessionProcessState::Restarting => (value, None),
-        SessionProcessState::Down => (None, value),
+        SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop => (None, value),
     }
 }

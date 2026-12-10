@@ -148,6 +148,70 @@ async fn a_recovery_s_end_leaves_the_resumes_a_later_recovery_owes() {
     .expect("both recoveries end within the bound");
 }
 
+// A crash that ended a session's running turn has the restart that brings the session back tell
+// it once; a reconnect after it tells nothing more. Killed by a restart that posts no
+// `providerRestarted`, by one that posts it twice, and by a reconnect that posts it.
+#[tokio::test]
+async fn a_restart_after_a_crash_that_ended_a_turn_says_so_once() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut session = TestCodexSession::start().await;
+        session.scripted.report_version("codex-cli 0.163.0");
+        let folder = tempfile::tempdir().expect("the test makes a folder");
+        let steps = Arc::new(Steps::new(&session));
+        let recovery = test_recovery(
+            &session,
+            folder.path(),
+            &steps,
+            RefusedRelaunchStep::Nothing,
+        );
+        let session_id = session.task.record.session_id;
+        session
+            .task
+            .record
+            .paused_run_id_by_interrupted_turn_id
+            .insert("turn-1".to_owned(), new_run_id());
+        let service = Arc::clone(&session.scripted.service);
+        session
+            .task
+            .drive(recovery.end_turns_on_exit(&service, Some(exit_code(1))))
+            .await;
+        let settings = session.task.record.thread_settings.clone();
+        let service_side = tokio::spawn(serve_resumes(
+            session.scripted.script,
+            settings,
+            Arc::clone(&steps),
+        ));
+
+        let owed = recovery.owe_resumes(&service);
+        session
+            .task
+            .drive(recovery.recover(&service, CodexServiceRecoveryCause::Crash, owed, None))
+            .await;
+        let owed = recovery.owe_resumes(&service);
+        session
+            .task
+            .drive(recovery.recover(&service, CodexServiceRecoveryCause::Reconnect, owed, None))
+            .await;
+
+        let restarted = session
+            .engine
+            .deliveries()
+            .into_iter()
+            .filter(|delivery| {
+                delivery.kind == "sessionNotice"
+                    && delivery.payload.as_ref().is_some_and(|notice| {
+                        notice["kind"] == "providerRestarted"
+                            && notice["sessionId"] == json!(session_id)
+                    })
+            })
+            .count();
+        assert_eq!(restarted, 1);
+        service_side.abort();
+    })
+    .await
+    .expect("both recoveries end within the bound");
+}
+
 // Fails when a restart's diagnostic names the service's home, a folder in the person's data, in
 // its details or anywhere else it is logged.
 #[tokio::test]

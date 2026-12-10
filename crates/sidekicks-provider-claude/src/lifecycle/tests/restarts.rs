@@ -74,6 +74,81 @@ async fn a_full_crash_window_reports_the_loop_and_restarts_nothing() {
     assert_eq!(notices, 1);
 }
 
+// After a crash loop the session reads as stopped until a restart, the one the next send makes,
+// brings it back: a start whose process ended before it answered leaves it stopped and tells
+// nothing, and the one that brings the process back tells it once. Killed by a loop read as plain
+// `Down` (no send would start it), by a process end that clears the loop's mark, and by a restart
+// that posts no `providerRestarted` or posts it twice.
+#[tokio::test(start_paused = true)]
+async fn the_restart_after_a_crash_loop_brings_the_process_back_and_says_so_once() {
+    let fixture = ScriptedDriver::new();
+    let session_id = fixture.create(&Arc::new(ScriptedChannel::default())).await;
+    let mut current = fixture.next_start().await;
+    for _ in 0..4 {
+        fixture
+            .starts
+            .script_session(Arc::new(ScriptedChannel::default()));
+        ScriptedDriver::exit(&current);
+        current = fixture.next_start().await;
+    }
+    fixture.relaunches.reported(4).await;
+    tokio::time::resume();
+    ScriptedDriver::exit(&current);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture.engine.wait_until(|_| {
+            fixture
+                .engine
+                .deliveries()
+                .iter()
+                .any(|delivery| is_notice_of(delivery, "providerCrashLoop"))
+                .then_some(())
+        }),
+    )
+    .await
+    .expect("the crash loop is reported");
+    tokio::time::pause();
+    assert_eq!(
+        fixture.driver.session_process_state(session_id),
+        SessionProcessState::StoppedAfterCrashLoop
+    );
+
+    fixture.starts.script_session_ended_at_start();
+    let failed = fixture
+        .driver
+        .restart_session(resume_params(session_id))
+        .await;
+    settle().await;
+    assert!(!matches!(failed, Ok(DriverResumeResult::Resumed { .. })));
+    assert_eq!(
+        fixture.driver.session_process_state(session_id),
+        SessionProcessState::StoppedAfterCrashLoop
+    );
+
+    fixture
+        .starts
+        .script_session(Arc::new(ScriptedChannel::default()));
+    let answer = fixture
+        .driver
+        .restart_session(resume_params(session_id))
+        .await
+        .expect("the restart answers");
+    settle().await;
+
+    assert!(matches!(answer, DriverResumeResult::Resumed { .. }));
+    assert_eq!(
+        fixture.driver.session_process_state(session_id),
+        SessionProcessState::Live
+    );
+    let restarted = fixture
+        .engine
+        .deliveries()
+        .into_iter()
+        .filter(|delivery| is_notice_of(delivery, "providerRestarted"))
+        .count();
+    assert_eq!(restarted, 1);
+}
+
 // Whether `delivery` is the session's notice of `kind`.
 fn is_notice_of(delivery: &RecordedDelivery, kind: &str) -> bool {
     delivery.kind == "sessionNotice"

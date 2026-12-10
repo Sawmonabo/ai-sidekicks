@@ -1,13 +1,12 @@
 //! The provider's notices on a session: a warning, a deprecation or a config warning as the
-//! session's notice, the start of a new reading of its settings, a model switch held for its
-//! sentence, and the frames that go to the daemon's log only.
+//! session's notice, a model switch held for its sentence, and the frames that go to the daemon's
+//! log only.
 
 use serde_json::{Map, Value};
-use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
+use sidekicks_contracts::session::controls::events::SessionNoticePostedPayload;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::InboundDelivery;
 
-use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     CONFIG_WARNING_METHOD, DEPRECATION_NOTICE_METHOD,
     MODEL_PROVIDER_AUTH_RECOVERY_COMPLETED_METHOD, MODEL_PROVIDER_AUTH_RECOVERY_STARTED_METHOD,
@@ -56,7 +55,9 @@ impl CodexFrameDelivery {
                 }
             }
             CONFIG_WARNING_METHOD => {
-                if let Some(notice) = read_codex_config_warning(record.session_id, members) {
+                if let Some(notice) =
+                    read_codex_config_warning(record.session_id, record.lead_agent_id, members)
+                {
                     self.send_notice(record, notice, method).await;
                 }
             }
@@ -89,18 +90,6 @@ impl CodexFrameDelivery {
             }
             _ => {}
         }
-    }
-
-    /// Posts the session's notice that a new reading of Codex's settings began, which ends every
-    /// earlier ignored-settings notice ahead of the config warnings the reading sends.
-    pub(crate) async fn deliver_settings_reading_began(&self, record: &CodexSessionRecord) {
-        let notice = SessionNoticePostedPayload::Notice(SessionNotice::SettingsLoaded {
-            session_id: record.session_id,
-            provider: DESCRIPTOR.provider_id(),
-            file: None,
-        });
-        self.send_notice(record, notice, CONFIG_WARNING_METHOD)
-            .await;
     }
 
     async fn send_notice(

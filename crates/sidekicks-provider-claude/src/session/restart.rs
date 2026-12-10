@@ -1,13 +1,15 @@
 //! A Claude Code process that ended on its own: its runs end through the run engine, then the
 //! session resumes after its crash window's next wait, or, once the window fills, the restarts stop
-//! and the person is told. A new provider build relaunches each session the same way, an idle one
+//! and the person is told, until the person's restart or the next send starts it again. Each
+//! restart that brings back a session whose turn the crash ended, or whose crash loop stopped it,
+//! tells the person. A new provider build relaunches each session the same way, an idle one
 //! at once and a busy one when its turn settles or a command's hold on it is let go with no turn
 //! of its own. Until a relaunch has composed its start, the ended process's settings are held, so
 //! a level or mode moved meanwhile starts with it. A move onto another account relaunches it the
 //! same way, on that account, in `account_move`. What an ended process leaves is in
 //! `ended_process`, and the resume that brings it back in `relaunch`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
@@ -73,6 +75,10 @@ struct ClaudeRestartTable {
     pending_account_moves: HashMap<SessionId, ClaudeSessionAccountMoves>,
     // The conversation each session's last ended process wrote, until the session closes.
     ended_conversations: HashMap<SessionId, ClaudeEndedConversation>,
+    // The sessions whose crash loop stopped the restarts, until a restart brings one back.
+    crash_looped: HashSet<SessionId>,
+    // The sessions whose running turn a crash ended, until a restart brings one back.
+    turn_ended_by_crash: HashSet<SessionId>,
     // Set once the daemon stops: from then on no session is started again.
     is_stopped: bool,
 }
@@ -111,8 +117,8 @@ pub(crate) enum ClaudeSessionStanding {
     Down,
 }
 
-// The cell of a held restart, set when the stage goes: replaced by its relaunch, or dropped by the
-// person's restart, a close or the daemon's stop.
+// The cell of a held restart, set when the stage goes: replaced by its relaunch, or dropped by a
+// restart the person or a send makes, a close or the daemon's stop.
 struct ClaudeHeldStageLeft(ClaudeSlotSettled);
 
 /// Every Claude Code session's restarts after an exit, and its moves to a new build.
@@ -212,6 +218,12 @@ impl ClaudeSessionRestarts {
                     .entry(session_id)
                     .or_insert_with(CrashWindow::provider)
                     .record_crash(SystemTime::now());
+                if !runs.is_empty() {
+                    table.turn_ended_by_crash.insert(session_id);
+                }
+                if matches!(outcome, CrashOutcome::CrashLoop) {
+                    table.crash_looped.insert(session_id);
+                }
                 if matches!(outcome, CrashOutcome::RestartAfter(_)) {
                     // Held from the exit on, so a move while its runs end reaches the restart.
                     table.restarting.insert(
@@ -263,7 +275,7 @@ impl ClaudeSessionRestarts {
                     ..
                 }) = table.restarting.get_mut(&session_id)
                 else {
-                    // The person's restart, a close or the daemon's stop took the session.
+                    // A restart by the person or a send, a close or the daemon's stop took it.
                     return;
                 };
                 if !Arc::ptr_eq(ended, &live) {
@@ -280,7 +292,8 @@ impl ClaudeSessionRestarts {
     }
 
     /// Forgets the session's crashes, so the next counts from the first, and drops a restart still
-    /// waiting; the person's own restart.
+    /// waiting; the restart the person or the next send makes. A crash loop's mark stays until the
+    /// restart brings the session back.
     pub(crate) fn clear_crash_window(&self, session_id: SessionId) {
         let mut table = lock(&self.table);
         if matches!(
@@ -302,6 +315,22 @@ impl ClaudeSessionRestarts {
         table.pending_build_moves.remove(&session_id);
         drop_waiting_account_move(&mut table, session_id);
         table.ended_conversations.remove(&session_id);
+        table.crash_looped.remove(&session_id);
+        table.turn_ended_by_crash.remove(&session_id);
+    }
+
+    /// Whether the session's crash loop stopped its restarts and no restart has brought it back.
+    pub(crate) fn is_crash_looped(&self, session_id: SessionId) -> bool {
+        lock(&self.table).crash_looped.contains(&session_id)
+    }
+
+    /// Drops the session's crash loop and crash-ended turn marks once a resume other than a
+    /// restart brings a process up for it, so that process reads live and owes no restart notice,
+    /// or once a restart fails for a cause other than its process ending.
+    pub(crate) fn forget_crash_marks(&self, session_id: SessionId) {
+        let mut table = lock(&self.table);
+        table.crash_looped.remove(&session_id);
+        table.turn_ended_by_crash.remove(&session_id);
     }
 
     /// The conversation the session's last ended process wrote; `None` before any ended.
@@ -538,10 +567,10 @@ impl ClaudeSessionRestarts {
         });
     }
 
-    /// Records that the session's process runs again, and tells the person when it was their own
-    /// restart that brought it back, which ends a crash loop's banner. A resume a live process
-    /// answered reports nothing, since what brought that process up reported it.
-    pub(crate) async fn report_restarted(&self, session_id: SessionId, is_persons: bool) {
+    /// Records that the session's process runs again, and tells the person once where a crash
+    /// ended its running turn or its crash loop stopped it. A resume a live process answered
+    /// reports nothing, since what brought that process up reported it.
+    pub(crate) async fn report_restarted(&self, session_id: SessionId) {
         emit_driver_diagnostic(&DriverDiagnosticRecord {
             provider: DESCRIPTOR.provider_id(),
             provider_account_id: None,
@@ -552,7 +581,12 @@ impl ClaudeSessionRestarts {
                 .into_iter()
                 .collect(),
         });
-        if is_persons {
+        let is_owed = {
+            let mut table = lock(&self.table);
+            let was_crash_looped = table.crash_looped.remove(&session_id);
+            table.turn_ended_by_crash.remove(&session_id) || was_crash_looped
+        };
+        if is_owed {
             self.post_notice(
                 session_id,
                 SessionNotice::ProviderRestarted {
@@ -747,7 +781,7 @@ impl ClaudeSessionRestarts {
             return;
         }
         if is_resumed {
-            self.report_restarted(session_id, false).await;
+            self.report_restarted(session_id).await;
         }
     }
 

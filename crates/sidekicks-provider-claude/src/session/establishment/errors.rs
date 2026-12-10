@@ -85,6 +85,31 @@ pub(crate) enum ClaudeEstablishmentError {
 }
 
 impl ClaudeEstablishmentError {
+    // Whether the process the establishment brought up ended before it answered.
+    pub(super) fn has_process_ended(&self) -> bool {
+        match self {
+            Self::Session(error) | Self::Launch(ClaudeLaunchError::Session(error)) => {
+                error.has_process_ended()
+            }
+            Self::Launch(_)
+            | Self::Context(_)
+            | Self::Legs(_)
+            | Self::SessionRules(_)
+            | Self::HeldToolCalls(_)
+            | Self::AdvisorRecord(_)
+            | Self::OutputSchema(_)
+            | Self::Port(_)
+            | Self::Rebind(_)
+            | Self::ConversationUnreadable { .. }
+            | Self::Closed
+            | Self::LevelNotOffered(_)
+            | Self::AxisNotOffered(_)
+            | Self::CommandChannel(_)
+            | Self::RepositoryUnreadable(_)
+            | Self::ToolServerSecret(_) => false,
+        }
+    }
+
     // A refused sign-in needs a sign-in again; anything else needs recovering.
     pub(super) fn recovery_condition(&self) -> RecoveryCondition {
         match self {

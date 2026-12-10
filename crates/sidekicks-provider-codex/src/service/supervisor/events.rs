@@ -12,13 +12,14 @@ use crate::session::errors::CodexError;
 /// Why a service's conversations need resuming.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexServiceRecoveryCause {
-    /// The service's process ended and a new one runs: every running turn on it ended.
+    /// The service's process ended and a new one runs: every running turn on it ended, and each
+    /// session whose turn it ended is told.
     Crash,
     /// The connection came back to the same process: its turns ran on.
     Reconnect,
-    /// The person restarted a service the crash loop left down: every running turn on it ended,
-    /// and each session it brings back is told.
-    PersonRestart,
+    /// The person or a send restarted a service the crash loop left down: every running turn on it
+    /// ended, and each session it brings back is told.
+    LoopRestart,
 }
 
 /// What one service tells the session's recovery, called from the service's runner or its command

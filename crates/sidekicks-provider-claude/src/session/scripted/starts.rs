@@ -41,12 +41,13 @@ use crate::mcp::connectors::ClaudeAccountServersReadRequest;
 use crate::mcp::machine_probe::ClaudeMcpProbeProcessRequest;
 use crate::mcp::sign_in::ClaudeMcpSignInStart;
 use crate::session::answered_commands::ClaudeAttachedAdvisor;
+use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
 use crate::session::ignored_settings::ClaudeSettingsReport;
 use crate::session::process::ClaudeProcessListener;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::control::ClaudePermissionMode;
+use crate::session::transport::control::{ClaudeControlSubtype, ClaudePermissionMode};
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::readings::{
     ClaudeCreationFiguresReading, ClaudeModelCatalogReading, ClaudeReplyReserveReads,
@@ -103,7 +104,7 @@ pub(crate) struct ScriptedOneTurnStart {
 
 #[derive(Default)]
 struct ScriptedStartTables {
-    sessions: VecDeque<Result<Arc<ScriptedChannel>, String>>,
+    sessions: VecDeque<Result<Arc<ScriptedChannel>, ClaudeLaunchError>>,
     initializes: VecDeque<ClaudeInitializeDeclaration>,
     session_holds: VecDeque<oneshot::Receiver<()>>,
     catalogs: VecDeque<Value>,
@@ -169,7 +170,16 @@ impl ScriptedStarts {
 
     /// Scripts the next session start to fail with `reason`.
     pub(crate) fn script_failed_session(&self, reason: &str) {
-        self.lock().sessions.push_back(Err(reason.to_owned()));
+        self.lock().sessions.push_back(Err(spawn_failure(reason)));
+    }
+
+    /// Scripts the next session start's process to end before it answers its `initialize`.
+    pub(crate) fn script_session_ended_at_start(&self) {
+        let ended = ClaudeSessionError::Unanswered {
+            subtype: ClaudeControlSubtype::Initialize,
+            cause: ClaudeUnansweredCause::ProcessExited,
+        };
+        self.lock().sessions.push_back(Err(ended.into()));
     }
 
     /// Scripts the next session start's process to declare `initialize`, in place of an empty
@@ -298,7 +308,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 let mut tables = self.lock();
                 let channel = match tables.sessions.pop_front() {
                     Some(Ok(channel)) => channel,
-                    Some(Err(reason)) => return Err(spawn_failure(&reason)),
+                    Some(Err(failure)) => return Err(failure),
                     None => return Err(spawn_failure("no session scripted")),
                 };
                 tables.next_process_id += 1;

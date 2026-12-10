@@ -10,7 +10,7 @@ use strum::{EnumDiscriminants, IntoStaticStr, VariantArray};
 use self::hand_back::{AgentQueueItemHandedBackPayload, QueueItemHandBackReason};
 use self::refusals::{
     AgentQueueItemChangeRefusedDetails, AgentQueueItemChangeRefusedReason,
-    SessionMessageTooLargeDetails,
+    ProviderProcessEndedDetails, SessionMessageTooLargeDetails,
 };
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
@@ -862,6 +862,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentQueueItemChangeRefusedReason>(),
         Definition::read::<AgentQueueItemChangeRefusedDetails>(),
         Definition::read::<SessionMessageTooLargeDetails>(),
+        Definition::read::<ProviderProcessEndedDetails>(),
     ],
     constants: refusals::TS_CONSTANTS,
     method_tables: &[],

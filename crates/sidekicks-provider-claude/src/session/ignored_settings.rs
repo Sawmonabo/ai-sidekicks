@@ -4,12 +4,12 @@
 //! `cleanupPeriodDays` below the daemon's retention; an `autoMemoryEnabled` in force other than the
 //! session's set `Auto memory` switch; and each malformed entry `claude doctor` says it skipped
 //! while the rest of its file loaded, which no reply names. A notice on the account folder's copy
-//! of the person's settings names the person's own file. Each start's reading, and each start that
-//! fails before its process is followed, begins with the notice that ends every earlier start's,
-//! posted where one may stand; a reading of an earlier start's process posts nothing once a later
-//! start began. A notice is posted once while it stands; one a later reading no longer carries is
-//! let go with the notice that its file loads cleanly, so its return raises it again. A settings
-//! change is read again after a quiet second.
+//! of the person's settings names the person's own file. Each notice names the lead whose process
+//! reported it. Each start's first reading posts every notice it finds; a reading of an earlier
+//! start's process, or of a start that failed, posts nothing once a later start began. Within a
+//! start a notice is posted once while its readings keep finding it; one a later reading no longer
+//! carries is let go, so its return posts it again. A settings change is read again after a quiet
+//! second.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,9 +18,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::controls::events::{
-    SessionNotice, SessionNoticePostedPayload, SettingsIgnoredAtKeyNotice, SettingsIgnoredKind,
+    SessionNoticePostedPayload, SettingsIgnoredAtKeyNotice, SettingsIgnoredKind,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::ComposedText;
@@ -100,10 +101,11 @@ struct ClaudeSessionSettings {
     notices: Arc<tokio::sync::Mutex<ClaudeRaisedSettingsNotices>>,
 }
 
-/// One process whose settings are read: where it reads them from, the build it runs, the
-/// `Auto memory` switch it started with, its start and the session's notices.
+/// One process whose settings are read: the lead it runs, where it reads them from, the build it
+/// runs, the `Auto memory` switch it started with, its start and the session's notices.
 pub(crate) struct ClaudeSettingsWatch {
     session_id: SessionId,
+    agent_id: AgentId,
     channel: Arc<dyn ClaudeProcessChannel>,
     sources: ClaudeSettingsSourcesReading,
     executable: Arc<ResolvedProviderExecutable>,
@@ -125,18 +127,16 @@ enum ClaudeSettingsReader {
     Doctor,
 }
 
-/// A standing notice, by the file and the key it names.
+/// A notice the readings still find, by the file and the key it names.
 type ClaudeNoticePlace = (Option<FilesystemPath>, Option<ComposedText>);
 
-/// The notices a session's starts raised that still stand, by the reading that last carried each;
-/// whether the daemon knows what stands, which it does not before the session's first reading
-/// since the daemon started; the start whose readings post, 0 for none; whether that start's
-/// first reading began; and the settings content the newest doctor reading is of.
+/// The notices the current start's readings still find, by the reading that last carried each;
+/// the start whose readings post, 0 for none; whether that start's first reading began; and the
+/// settings content the newest doctor reading is of.
 #[derive(Default)]
 struct ClaudeRaisedSettingsNotices {
     by_reply: Vec<SettingsIgnoredAtKeyNotice>,
     by_doctor: Vec<SettingsIgnoredAtKeyNotice>,
-    is_known: bool,
     start: u64,
     has_reading_begun: bool,
     doctor_content: Option<blake3::Hash>,
@@ -193,11 +193,12 @@ fn find_deciding_source<Setting>(
 }
 
 impl ClaudeSettingsWatch {
-    /// A watch of the process on `channel`, reading its settings from `sources`, running `claude
-    /// doctor` on `executable` and checking its effective auto memory against `auto_memory`, the
-    /// session's switch as the process started with it.
+    /// A watch of the process on `channel`, which runs the lead `agent_id`, reading its settings
+    /// from `sources`, running `claude doctor` on `executable` and checking its effective auto
+    /// memory against `auto_memory`, the session's switch as the process started with it.
     pub(crate) fn new(
         session_id: SessionId,
+        agent_id: AgentId,
         channel: Arc<dyn ClaudeProcessChannel>,
         sources: ClaudeSettingsSourcesReading,
         executable: ResolvedProviderExecutable,
@@ -205,6 +206,7 @@ impl ClaudeSettingsWatch {
     ) -> Self {
         Self {
             session_id,
+            agent_id,
             channel,
             sources,
             executable: Arc::new(executable),
@@ -233,9 +235,9 @@ impl ClaudeIgnoredSettings {
         }
     }
 
-    /// Follows `watch`'s process in place of the session's earlier one: ends the earlier start's
-    /// notices and raises what its start's `report` names, then, in the background, what `claude
-    /// doctor` reports of its settings.
+    /// Follows `watch`'s process in place of the session's earlier one: its start's readings alone
+    /// post from now on, raising what its start's `report` names, then, in the background, what
+    /// `claude doctor` reports of its settings.
     pub(crate) fn follow(
         self: &Arc<Self>,
         mut watch: ClaudeSettingsWatch,
@@ -258,10 +260,10 @@ impl ClaudeIgnoredSettings {
         });
     }
 
-    /// Ends the earlier start's notices for a start of the session that failed before its
-    /// process was followed, in the background, so no earlier process's reading posts after it;
-    /// a session whose earlier process still runs, as under a fork that failed, keeps them.
-    pub(crate) fn end_failed_start(self: &Arc<Self>, session_id: SessionId) {
+    /// Lets no earlier start's reading post once a start of the session failed before its
+    /// process was followed, in the background; a session whose earlier process still runs, as
+    /// under a fork that failed, keeps its readings.
+    pub(crate) fn end_failed_start(&self, session_id: SessionId) {
         let notices = {
             let mut sessions = lock(&self.sessions);
             let session = sessions.entry(session_id).or_default();
@@ -270,10 +272,8 @@ impl ClaudeIgnoredSettings {
             }
             Arc::clone(&session.notices)
         };
-        let ignored = Arc::clone(self);
         tokio::spawn(async move {
-            let posts = notices.lock().await.end_start(session_id);
-            ignored.post_notices(session_id, posts).await;
+            notices.lock().await.begin_start(0);
         });
     }
 
@@ -316,8 +316,7 @@ impl ClaudeIgnoredSettings {
         });
     }
 
-    /// Stops following the session's process once it ended; its notices stand until the next
-    /// start's reading.
+    /// Stops following the session's process once it ended.
     pub(crate) fn forget_process(&self, session_id: SessionId) {
         if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
             session.watch = None;
@@ -333,23 +332,34 @@ impl ClaudeIgnoredSettings {
         self.doctor.forget_session(session_id);
     }
 
-    // Posts each notice `report` raises that is not standing yet, unless a later start began.
+    // Posts each notice `report` raises that the start's readings did not already find, unless a
+    // later start began.
     async fn raise_from_reply(&self, watch: &ClaudeSettingsWatch, report: &ClaudeSettingsReport) {
         let mut raised = watch.notices.lock().await;
         if raised.start != watch.start {
             return;
         }
         let sources = watch.sources.sources();
-        let mut notices =
-            self.dropped_setting_notices(watch.session_id, &report.dropped, sources.person_files());
+        let mut notices = self.dropped_setting_notices(
+            watch.session_id,
+            watch.agent_id,
+            &report.dropped,
+            sources.person_files(),
+        );
         let managed_settings_folder = sources.managed_settings_folder;
-        if let Some(notice) =
-            retention_notice(watch.session_id, report, managed_settings_folder).await
+        if let Some(notice) = retention_notice(
+            watch.session_id,
+            watch.agent_id,
+            report,
+            managed_settings_folder,
+        )
+        .await
         {
             notices.push(notice);
         }
         if let Some(notice) = auto_memory_notice(
             watch.session_id,
+            watch.agent_id,
             watch.auto_memory,
             report,
             managed_settings_folder,
@@ -358,13 +368,13 @@ impl ClaudeIgnoredSettings {
         {
             notices.push(notice);
         }
-        let posts = raised.take_fresh(watch.session_id, ClaudeSettingsReader::Reply, notices);
+        let posts = raised.take_fresh(ClaudeSettingsReader::Reply, notices);
         self.post_notices(watch.session_id, posts).await;
     }
 
-    // Posts each entry `claude doctor` reports of the watch's settings content that no notice
-    // carries yet, unless the content changed while it ran, a newer content of the same files
-    // replaced its run, or a later start began.
+    // Posts each entry `claude doctor` reports of the watch's settings content that the start's
+    // readings did not already find, unless the content changed while it ran, a newer content of
+    // the same files replaced its run, or a later start began.
     async fn raise_from_doctor(&self, watch: &ClaudeSettingsWatch) {
         let sources = watch.sources.sources();
         let settings =
@@ -398,9 +408,13 @@ impl ClaudeIgnoredSettings {
         if raised.start != watch.start || raised.doctor_content != Some(settings.content) {
             return;
         }
-        let notices =
-            self.dropped_setting_notices(watch.session_id, &entries, sources.person_files());
-        let posts = raised.take_fresh(watch.session_id, ClaudeSettingsReader::Doctor, notices);
+        let notices = self.dropped_setting_notices(
+            watch.session_id,
+            watch.agent_id,
+            &entries,
+            sources.person_files(),
+        );
+        let posts = raised.take_fresh(ClaudeSettingsReader::Doctor, notices);
         self.post_notices(watch.session_id, posts).await;
     }
 
@@ -418,13 +432,14 @@ impl ClaudeIgnoredSettings {
         }
     }
 
-    // The notice of each dropped setting: its file, the person's own for the copy `person_files`
-    // stands in for, its key where one was named, and Claude Code's words. A file of the daemon's
-    // own, or one named by no absolute path (the inline settings a one-shot command takes), is
-    // never reported.
+    // The notice of each dropped setting of the lead `agent_id`'s process: its file, the person's
+    // own for the copy `person_files` stands in for, its key where one was named, and Claude Code's
+    // words. A file of the daemon's own, or one named by no absolute path (the inline settings a
+    // one-shot command takes), is never reported.
     fn dropped_setting_notices(
         &self,
         session_id: SessionId,
+        agent_id: AgentId,
         dropped: &[ClaudeDroppedSetting],
         person_files: ClaudePersonFiles<'_>,
     ) -> Vec<SettingsIgnoredAtKeyNotice> {
@@ -438,6 +453,7 @@ impl ClaudeIgnoredSettings {
                 session_id,
                 kind: SettingsIgnoredKind::Value,
                 provider: DESCRIPTOR.provider_id(),
+                agent_id,
                 file: FilesystemPath::new(person_files.name_as_person(&dropped.file)).ok(),
                 key: ComposedText::new(dropped.key.clone()),
                 line: None,
@@ -447,12 +463,13 @@ impl ClaudeIgnoredSettings {
     }
 }
 
-// The notice for a retention in force below the daemon's, set by a source other than the daemon's
-// own, naming the managed file in `managed_settings_folder` that sets it where that source is the
-// managed one and the daemon can read every managed file; a managed folder that cannot be read is
-// recorded, and the notice then names no file.
+// The notice of the lead `agent_id`'s process for a retention in force below the daemon's, set by a
+// source other than the daemon's own, naming the managed file in `managed_settings_folder` that
+// sets it where that source is the managed one and the daemon can read every managed file; a
+// managed folder that cannot be read is recorded, and the notice then names no file.
 async fn retention_notice(
     session_id: SessionId,
+    agent_id: AgentId,
     report: &ClaudeSettingsReport,
     managed_settings_folder: Option<&Path>,
 ) -> Option<SettingsIgnoredAtKeyNotice> {
@@ -478,6 +495,7 @@ async fn retention_notice(
         session_id,
         kind: SettingsIgnoredKind::Value,
         provider: DESCRIPTOR.provider_id(),
+        agent_id,
         file,
         key: ComposedText::new(CLAUDE_CLEANUP_PERIOD_SETTING.to_owned()),
         line: None,
@@ -485,12 +503,14 @@ async fn retention_notice(
     })
 }
 
-// The notice for a process whose effective `autoMemoryEnabled` in `report` differs from
-// `auto_memory`, the session's set switch, naming the managed file in `managed_settings_folder`
-// that sets the value in force where the deciding source is the managed one and the daemon can
-// read every managed file. A switch never set, or a reply carrying no value, raises none.
+// The notice of the lead `agent_id`'s process whose effective `autoMemoryEnabled` in `report`
+// differs from `auto_memory`, the session's set switch, naming the managed file in
+// `managed_settings_folder` that sets the value in force where the deciding source is the managed
+// one and the daemon can read every managed file. A switch never set, or a reply carrying no value,
+// raises none.
 async fn auto_memory_notice(
     session_id: SessionId,
+    agent_id: AgentId,
     auto_memory: Option<bool>,
     report: &ClaudeSettingsReport,
     managed_settings_folder: Option<&Path>,
@@ -516,6 +536,7 @@ async fn auto_memory_notice(
         session_id,
         kind: SettingsIgnoredKind::Value,
         provider: DESCRIPTOR.provider_id(),
+        agent_id,
         file,
         key: ComposedText::new(CLAUDE_AUTO_MEMORY_SETTING.to_owned()),
         line: None,
@@ -548,18 +569,6 @@ async fn find_deciding_managed_file<Setting>(
         .and_then(|setting| FilesystemPath::new(setting.file.to_string_lossy().into_owned()).ok())
 }
 
-// The notice that `file` loads cleanly, or, with no file, that a new reading of every file began.
-fn settings_loaded(
-    session_id: SessionId,
-    file: Option<FilesystemPath>,
-) -> SessionNoticePostedPayload {
-    SessionNoticePostedPayload::Notice(SessionNotice::SettingsLoaded {
-        session_id,
-        provider: DESCRIPTOR.provider_id(),
-        file,
-    })
-}
-
 fn place_of(notice: &SettingsIgnoredAtKeyNotice) -> ClaudeNoticePlace {
     (notice.file.clone(), notice.key.clone())
 }
@@ -571,37 +580,16 @@ impl ClaudeRaisedSettingsNotices {
         self.has_reading_begun = false;
     }
 
-    // Lets no reading post, for a start that failed: what a notice of this daemon's stands is
-    // ended, and nothing is posted where none stands, so no start is told that never read.
-    fn end_start(&mut self, session_id: SessionId) -> Vec<SessionNoticePostedPayload> {
-        self.begin_start(0);
-        self.has_reading_begun = true;
-        if self.standing().is_empty() {
-            return Vec::new();
-        }
-        self.by_reply.clear();
-        self.by_doctor.clear();
-        vec![settings_loaded(session_id, None)]
-    }
-
-    // What `reader`'s new `notices` post, in order: at a start's first reading, the notice that
-    // ends every earlier start's notices, where one may stand; then, for each file a let-go notice
-    // named, that the file loads cleanly, followed by the notices still standing on it, since the
-    // newest notice of a file is the one that stands (every one where a let-go notice named no
-    // file); then each notice no standing notice carried before, each place once.
+    // What `reader`'s new `notices` post, in order: each notice the start's readings did not find
+    // before, each place once. A start's first reading finds none before it, so it posts every
+    // notice it finds.
     fn take_fresh(
         &mut self,
-        session_id: SessionId,
         reader: ClaudeSettingsReader,
         notices: Vec<SettingsIgnoredAtKeyNotice>,
     ) -> Vec<SessionNoticePostedPayload> {
-        let mut posts = Vec::new();
         if !self.has_reading_begun {
             self.has_reading_begun = true;
-            if !self.is_known || !self.standing().is_empty() {
-                posts.push(settings_loaded(session_id, None));
-            }
-            self.is_known = true;
             self.by_reply.clear();
             self.by_doctor.clear();
         }
@@ -616,45 +604,14 @@ impl ClaudeRaisedSettingsNotices {
             ClaudeSettingsReader::Reply => self.by_reply = kept,
             ClaudeSettingsReader::Doctor => self.by_doctor = kept,
         }
-        let standing = self.standing();
-        let mut cleared: Vec<Option<FilesystemPath>> = Vec::new();
-        for (file, key) in &before {
-            let is_let_go = !standing
-                .iter()
-                .any(|notice| notice.file == *file && notice.key == *key);
-            if is_let_go && !cleared.contains(file) {
-                cleared.push(file.clone());
-            }
-        }
-        // A notice naming no file is ended only by a reading that ends them all.
-        if cleared.contains(&None) {
-            cleared = vec![None];
-        }
-        let mut posted: Vec<ClaudeNoticePlace> = Vec::new();
-        for file in cleared {
-            let is_on_file =
-                |notice: &&SettingsIgnoredAtKeyNotice| file.is_none() || notice.file == file;
-            posts.push(settings_loaded(session_id, file.clone()));
-            for notice in standing.iter().filter(is_on_file) {
-                posted.push(place_of(notice));
-                posts.push(SessionNoticePostedPayload::SettingsIgnoredAtKey(
-                    notice.clone(),
-                ));
-            }
-        }
-        posts.extend(
-            standing
-                .into_iter()
-                .filter(|notice| {
-                    let place = place_of(notice);
-                    !before.contains(&place) && !posted.contains(&place)
-                })
-                .map(SessionNoticePostedPayload::SettingsIgnoredAtKey),
-        );
-        posts
+        self.standing()
+            .into_iter()
+            .filter(|notice| !before.contains(&place_of(notice)))
+            .map(SessionNoticePostedPayload::SettingsIgnoredAtKey)
+            .collect()
     }
 
-    // Every standing notice, each place once, the reply's first.
+    // Every notice the start's readings still find, each place once, the reply's first.
     fn standing(&self) -> Vec<SettingsIgnoredAtKeyNotice> {
         let mut standing: Vec<SettingsIgnoredAtKeyNotice> = Vec::new();
         for notice in self.by_reply.iter().chain(&self.by_doctor) {
@@ -674,7 +631,7 @@ mod tests {
     use serde_json::json;
     use sidekicks_contracts::free_form_string::FilesystemPath;
     use sidekicks_contracts::wire::text::ComposedText;
-    use sidekicks_provider::driver::test_registry::new_session_id;
+    use sidekicks_provider::driver::test_registry::{new_agent_id, new_session_id};
 
     use super::{ClaudeSettingsReport, POLICY_SETTINGS_SOURCE, auto_memory_notice};
     use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
@@ -694,6 +651,7 @@ mod tests {
         )
         .expect("the managed file is written");
         let session_id = new_session_id();
+        let agent_id = new_agent_id();
         let report_from = |source: &str| ClaudeSettingsReport {
             auto_memory_enabled: Some(false),
             auto_memory_source: Some(source.to_owned()),
@@ -703,14 +661,18 @@ mod tests {
         let user_report = report_from("userSettings");
         let folder = Some(managed.path());
 
-        let outranked = auto_memory_notice(session_id, Some(true), &managed_report, folder)
-            .await
-            .expect("an outranked switch raises its notice");
-        let by_another_source = auto_memory_notice(session_id, Some(true), &user_report, folder)
-            .await
-            .expect("a switch another source outranks raises its notice");
-        let equal = auto_memory_notice(session_id, Some(false), &managed_report, folder).await;
-        let never_set = auto_memory_notice(session_id, None, &managed_report, folder).await;
+        let outranked =
+            auto_memory_notice(session_id, agent_id, Some(true), &managed_report, folder)
+                .await
+                .expect("an outranked switch raises its notice");
+        let by_another_source =
+            auto_memory_notice(session_id, agent_id, Some(true), &user_report, folder)
+                .await
+                .expect("a switch another source outranks raises its notice");
+        let equal =
+            auto_memory_notice(session_id, agent_id, Some(false), &managed_report, folder).await;
+        let never_set =
+            auto_memory_notice(session_id, agent_id, None, &managed_report, folder).await;
 
         assert_eq!(
             outranked.key,

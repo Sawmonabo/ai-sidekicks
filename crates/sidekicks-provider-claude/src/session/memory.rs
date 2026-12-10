@@ -89,7 +89,9 @@ pub(crate) fn claude_auto_memory_applies_at(
         SessionProcessState::Live | SessionProcessState::Restarting => {
             SessionAutoMemoryAppliesAt::NextTurn
         }
-        SessionProcessState::Down => SessionAutoMemoryAppliesAt::Now,
+        SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop => {
+            SessionAutoMemoryAppliesAt::Now
+        }
     }
 }
 

@@ -302,8 +302,7 @@ async fn run_a_busy_session(
             | CodexSessionInbound::Lifecycle(_)
             | CodexSessionInbound::AccountMoved(_)
             | CodexSessionInbound::SideQuestionReleased { .. }
-            | CodexSessionInbound::ExportedResponses(..)
-            | CodexSessionInbound::SettingsReadingBegan => {}
+            | CodexSessionInbound::ExportedResponses(..) => {}
         }
     }
 }

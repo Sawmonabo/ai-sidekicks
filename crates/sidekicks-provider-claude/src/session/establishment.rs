@@ -22,8 +22,6 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
-use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
@@ -37,6 +35,7 @@ use sidekicks_provider::tool_call_arguments::ToolCallArgumentStore;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{SetOnce, watch};
 
+use self::callback_binding::ClaudeCallbackBinding;
 use self::context::record_claude_resolved_advisor;
 use self::errors::ClaudeEstablishmentError;
 use self::figures::ClaudeHeldFigures;
@@ -87,6 +86,7 @@ use crate::spawn::legs::{
 use crate::spawn::settings::launch_held::ClaudeLaunchHeld;
 use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 
+mod callback_binding;
 mod checks;
 pub(crate) mod context;
 mod errors;
@@ -124,13 +124,6 @@ pub(crate) struct ClaudeSessionEstablishment {
     pub(crate) account_servers: Arc<ClaudeAccountServerReads>,
     /// What each session's processes showed the inspector.
     pub(crate) inspector_reads: Arc<ClaudeInspectorReads>,
-}
-
-// The callback tools a spawn binds: its own, rolled back should it fail, or a fork's, shared with
-// the process it forks.
-enum ClaudeCallbackBinding {
-    Own(CallbackToolSpawnBinding),
-    Shared(Arc<CallbackToolSpawnBinding>),
 }
 
 // Whether the model the process runs, and the effort the lead asked for, are checked against the
@@ -173,6 +166,8 @@ pub(crate) struct ClaudeResumeAnswer {
     /// Whether the resume started a process: `false` when it failed or answered the session's
     /// live process.
     pub(crate) has_started_process: bool,
+    /// Whether the resume failed because the process it brought up ended before it answered.
+    pub(crate) has_process_ended: bool,
     /// The held lead's turn the session's live process continues and the person's answers it
     /// continues with, which the caller sends before it answers; `None` with nothing to send.
     pub(crate) live_turn_to_continue: Option<(ClaudeContinuedTurn, String)>,
@@ -745,6 +740,7 @@ impl ClaudeSessionEstablishment {
         self.task_services.ignored_settings.follow(
             ClaudeSettingsWatch::new(
                 session_id,
+                live.agent_id,
                 Arc::clone(&live.channel),
                 settings,
                 started.executable,
@@ -856,30 +852,6 @@ impl ClaudeSessionEstablishment {
             .remove_exited(live.session_id, started.identity);
         if let Some(socket) = &live.messaging_socket {
             ClaudeSessionInboxes::remove_process_socket(live.session_id, socket).await;
-        }
-    }
-}
-
-impl ClaudeCallbackBinding {
-    // The spawn failed: its own registry is undone, a shared one stays its owner's.
-    fn roll_back(self) {
-        match self {
-            Self::Own(binding) => binding.rollback(),
-            Self::Shared(_) => {}
-        }
-    }
-
-    fn dispatcher(&self) -> &CallbackToolDispatcher {
-        match self {
-            Self::Own(binding) => binding.dispatcher(),
-            Self::Shared(binding) => binding.dispatcher(),
-        }
-    }
-
-    fn into_shared(self) -> Arc<CallbackToolSpawnBinding> {
-        match self {
-            Self::Own(binding) => Arc::new(binding),
-            Self::Shared(binding) => binding,
         }
     }
 }

@@ -74,7 +74,8 @@ impl CrashWindow {
         CrashOutcome::RestartAfter(restart_after)
     }
 
-    /// Forgets every crash, so the next one counts from the first; a person's restart does this.
+    /// Forgets every crash, so the next one counts from the first; a restart the person or a send
+    /// makes does this.
     pub fn clear(&mut self) {
         self.crash_times.clear();
     }

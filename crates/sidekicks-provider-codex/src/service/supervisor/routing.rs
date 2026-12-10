@@ -185,15 +185,11 @@ pub(crate) fn read_codex_frame_threads(method: &str, params: &RawValue) -> Codex
 
 impl CodexServiceRouting {
     /// Starts a connection to `process`: a redial of the process the reading is of keeps its
-    /// reports and config warnings, and any other begins them again. Answers the attached
-    /// sessions owed the new reading's start, none for the redial.
-    pub(super) fn start_connection(&mut self, process: Option<ProcessRecord>) -> Vec<SessionId> {
-        let attached: Vec<SessionId> = self.sessions.keys().copied().collect();
-        let Some(owed) = self.config_warnings.start_connection(process, &attached) else {
-            return Vec::new();
-        };
-        self.reports = OnceReportedDiagnostics::default();
-        owed
+    /// reports and config warnings, and any other begins them again.
+    pub(super) fn start_connection(&mut self, process: Option<ProcessRecord>) {
+        if self.config_warnings.start_connection(process) {
+            self.reports = OnceReportedDiagnostics::default();
+        }
     }
 
     /// Sends a session's frames to `sender` from now on.

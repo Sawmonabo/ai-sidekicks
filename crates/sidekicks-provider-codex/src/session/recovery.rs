@@ -1,8 +1,8 @@
 //! What happens to a service's conversations when the service ends, comes back, is restarted or
 //! moves to a new provider build: running turns end with the process, every conversation resumes
 //! once it runs again, and the sessions hear what the person needs to: the crash loop that keeps
-//! the service down, the person's restart that brought it back, and the build a move left them
-//! on. The daemon's own restarts write no notice. The moves to a new build are in `build_move`,
+//! the service down, each restart that brought back a session whose turn the crash ended, and the
+//! build a move left them on. The moves to a new build are in `build_move`,
 //! what an exit drops from a session is in `dropped_turns`, and the resume in place a session's
 //! task runs is in `in_place_resume`.
 
@@ -35,7 +35,7 @@ use sidekicks_provider::run::state_entry::ProviderProcessExit;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::task::TaskTracker;
 
 use self::build_move::ServiceRestart;
@@ -99,13 +99,20 @@ pub(crate) struct CodexServiceRecoveryDependencies {
 #[derive(Default)]
 struct RecoveryState {
     // How each service's process last ended since it last ran again, which its crash loop's
-    // banner names.
+    // notice names.
     last_exit: HashMap<CodexServiceId, ProcessExit>,
-    // The sessions each service's crash loop told it stays down, owed the person's restart notice.
+    // The sessions each service's crash loop told it stays down, owed the restart notice.
     held_by_crash_loop: HashMap<CodexServiceId, HashSet<SessionId>>,
-    // The sessions whose person's restart waits for the resume the restart's recovery makes.
+    // The sessions owed the restart notice once a restart brings them back: each whose running
+    // turn the service's exit ended, and each its crash loop held that a restart did not bring
+    // back.
+    owed_restart_notices: HashMap<CodexServiceId, HashSet<SessionId>>,
+    // Whether each service's last exit has ended its sessions' turns, which a restart's notice
+    // waits for so it reads every session that exit marked.
+    turn_ends: HashMap<CodexServiceId, watch::Sender<bool>>,
+    // The sessions whose restart waits for the resume the restart's recovery makes.
     restart_waits: HashMap<CodexServiceId, Vec<(SessionId, oneshot::Sender<DriverResumeResult>)>>,
-    // The answers each person's restart carries to its session's held lead, until its resume.
+    // The answers each restart carries to its session's held lead, until its resume.
     restart_continues: HashMap<SessionId, CodexHeldLeadContinue>,
     // The services a build move left, from the wait for their held conversations to be let go
     // until they retired.
@@ -148,6 +155,17 @@ impl CodexServiceRecovery {
         self.lock().last_exit.insert(service.id(), exit);
     }
 
+    /// Marks the service's exit's turn ends as begun, in the service's own event order, so a
+    /// restart's recovery spawned after it waits for [`Self::end_turns_on_exit`] to end them; a
+    /// recovery already waiting on an earlier exit waits for this one's too.
+    pub(crate) fn begin_turn_ends(&self, service: &CodexService) {
+        self.lock()
+            .turn_ends
+            .entry(service.id())
+            .or_insert_with(|| watch::channel(false).0)
+            .send_replace(false);
+    }
+
     /// Takes the service's remembered exit once it runs again, so a later crash loop names only
     /// its own, answering it for the restart's record; called in the service's own event order.
     pub(crate) fn take_exit(&self, service: &CodexService) -> Option<ProcessExit> {
@@ -156,16 +174,39 @@ impl CodexServiceRecovery {
 
     /// Drops what is kept for `service`, which was stopped for good and forgotten, so no session
     /// is on it and nothing restarts it: its last exit, the sessions its crash loop held, the
-    /// person's restarts waiting on it, which then answer none, the build change it was started
+    /// restarts waiting on it, which then answer none, the build change it was started
     /// for and its retiring mark, since a move begun later finds it off its home and goes on.
     pub(crate) fn forget_retired(&self, service: &CodexService) {
         let id = service.id();
         let mut state = self.lock();
         state.last_exit.remove(&id);
         state.held_by_crash_loop.remove(&id);
+        state.owed_restart_notices.remove(&id);
+        state.turn_ends.remove(&id);
         state.restart_waits.remove(&id);
         state.replacement_changes.remove(&id);
         state.retiring.remove(&id);
+    }
+
+    /// Whether a service's crash loop holds the session down, the session loaded or not.
+    pub(crate) fn is_held_by_crash_loop(&self, session_id: SessionId) -> bool {
+        self.lock()
+            .held_by_crash_loop
+            .values()
+            .any(|held| held.contains(&session_id))
+    }
+
+    /// Drops the session's crash-loop hold and the restart notice it is owed on any service, once a
+    /// resume other than a restart's recovery brings it up or it closes, so a later restart posts
+    /// none it does not owe; a service's crash loop stays marked while it lasts.
+    pub(crate) fn forget_session_marks(&self, session_id: SessionId) {
+        let mut state = self.lock();
+        for held in state.held_by_crash_loop.values_mut() {
+            held.remove(&session_id);
+        }
+        for owed in state.owed_restart_notices.values_mut() {
+            owed.remove(&session_id);
+        }
     }
 
     /// Marks every session on a service that came back as owed its resume by a new recovery, in
@@ -224,6 +265,13 @@ impl CodexServiceRecovery {
                 // The session closed meanwhile; its close ended what it held.
                 continue;
             };
+            if !dropped.run_ids.is_empty() {
+                self.lock()
+                    .owed_restart_notices
+                    .entry(service.id())
+                    .or_default()
+                    .insert(session_id);
+            }
             for run_id in dropped.run_ids.iter().chain(&dropped.helper_run_ids) {
                 self.end_run_on_exit(service, session_id, *run_id, exit.as_ref())
                     .await;
@@ -243,14 +291,18 @@ impl CodexServiceRecovery {
             }
         }
         self.dependencies.release.forget_service(service.id());
+        if let Some(turn_ends) = self.lock().turn_ends.get(&service.id()) {
+            turn_ends.send_replace(true);
+        }
     }
 
-    /// Resumes every conversation of a service that runs again: after a crash, a reconnect or the
-    /// person's restart of a crash loop, settling the resumes `generation` owed. After a reconnect
-    /// the conversations held for their running commands are subscribed to again first. A restart
-    /// is recorded with `ended`, how the process it replaced ended, where that was read. Only the
-    /// person's restart writes a notice: one `ProviderRestarted` on each session its crash loop
-    /// held that the restart brought back.
+    /// Resumes every conversation of a service that runs again: after a crash, a reconnect or a
+    /// restart of a crash loop by the person or a send, settling the resumes `generation` owed.
+    /// After a reconnect the conversations held for their running commands are subscribed to again
+    /// first. A restart is recorded with `ended`, how the process it replaced ended, where that was
+    /// read. A restart, the daemon's own after a crash or one of a crash loop by the person or a
+    /// send, writes one `ProviderRestarted` on each session it brought back whose running turn the
+    /// crash ended or whose crash loop held it; a reconnect writes none.
     pub(crate) async fn recover(
         &self,
         service: &Arc<CodexService>,
@@ -273,9 +325,7 @@ impl CodexServiceRecovery {
             .report();
         } else {
             report_restarted(service, cause, ended.as_ref(), &resumed);
-        }
-        if cause == CodexServiceRecoveryCause::PersonRestart {
-            self.announce_person_restart(service, &resumed).await;
+            self.announce_restart(service, &resumed).await;
         }
         if let Err(error) = self.dependencies.rate_limits.read(service).await {
             tracing::warn!(
@@ -328,8 +378,6 @@ impl CodexServiceRecovery {
             }
         };
         for session_id in sessions {
-            // The next reading's start ends the banner where the person's restart does not.
-            service.mark_notice_standing(session_id);
             self.post_notice(
                 service,
                 session_id,
@@ -352,11 +400,11 @@ impl CodexServiceRecovery {
         self.report_sessions_gone(service);
     }
 
-    /// The person's restart of `session_id`'s service: one its crash loop left down starts again
-    /// and its recovery resumes every conversation on it, this session's among them, whose result
-    /// it answers; on a service that runs, the session's conversation is resumed in place. Either
-    /// resume carries `held_lead_continue` to the session's held lead. `None` when the session
-    /// holds no live record on the service. Fails as the start fails.
+    /// The restart of `session_id`'s service by the person or a send: one its crash loop left down
+    /// starts again and its recovery resumes every conversation on it, this session's among them,
+    /// whose result it answers; on a service that runs, the session's conversation is resumed in
+    /// place. Either resume carries `held_lead_continue` to the session's held lead. `None` when
+    /// the session holds no live record on the service. Fails as the start fails.
     pub(crate) async fn restart_for_person(
         &self,
         service: &Arc<CodexService>,
@@ -379,9 +427,8 @@ impl CodexServiceRecovery {
             }
             is_crash_looped
         };
-        service.restart();
         if let Err(error) = service
-            .ensure_started(service.dependencies().startup_timeout)
+            .restart_after_crash_loop(service.dependencies().startup_timeout)
             .await
         {
             let mut state = self.lock();
@@ -478,7 +525,7 @@ impl CodexServiceRecovery {
             };
             resumed.push((session_id, thread_id, result));
         }
-        // A person's restart waiting on a session with no record here answers `None`, and a
+        // A restart waiting on a session with no record here answers `None`, and a
         // session owed a resume that moved off the service meanwhile owes it no longer.
         let owed = {
             let mut state = self.lock();
@@ -506,7 +553,7 @@ impl CodexServiceRecovery {
     // `generation` owed it, and reports the relaunch; `None` when the session closed or was
     // established anew meanwhile. A conversation the live service refused to resume, or whose
     // binding could not be opened, lets the session's record go, so it reads down; one the service
-    // went down under keeps its record for the service's next recovery or the person's restart.
+    // went down under keeps its record for the service's next recovery or a restart of it.
     // Either way the queue, told once the session's process is gone, opens it again on its next
     // run.
     async fn resume_session(
@@ -700,19 +747,39 @@ impl CodexServiceRecovery {
         }
     }
 
-    // `ProviderRestarted` on each session the crash loop held that the person's restart resumed.
-    async fn announce_person_restart(
+    // `ProviderRestarted` on each session the restart resumed whose running turn the crash ended or
+    // whose crash loop held it, each once.
+    async fn announce_restart(
         &self,
         service: &Arc<CodexService>,
         resumed: &[(SessionId, String, DriverResumeResult)],
     ) {
-        let held = self
+        let turn_ends = self
             .lock()
-            .held_by_crash_loop
-            .remove(&service.id())
-            .unwrap_or_default();
-        for (session_id, _, result) in resumed {
-            if held.contains(session_id) && matches!(result, DriverResumeResult::Resumed { .. }) {
+            .turn_ends
+            .get(&service.id())
+            .map(watch::Sender::subscribe);
+        if let Some(mut turn_ends) = turn_ends {
+            // A sender dropped unsent went with a retired service, whose sessions owe nothing.
+            let _ended = turn_ends.wait_for(|is_done| *is_done).await;
+        }
+        // The crash loop is over once the service runs again; a session it held that this restart
+        // did not bring back stays owed, beside each whose turn an exit ended, for the next restart
+        // that brings it back.
+        let owed: HashSet<SessionId> = {
+            let mut state = self.lock();
+            let held = state.held_by_crash_loop.remove(&service.id());
+            let marks = state.owed_restart_notices.entry(service.id()).or_default();
+            marks.extend(held.into_iter().flatten());
+            resumed
+                .iter()
+                .filter(|(_, _, result)| matches!(result, DriverResumeResult::Resumed { .. }))
+                .filter(|(session_id, _, _)| marks.remove(session_id))
+                .map(|(session_id, _, _)| *session_id)
+                .collect()
+        };
+        for (session_id, _, _) in resumed {
+            if owed.contains(session_id) {
                 self.post_notice(
                     service,
                     *session_id,

@@ -4,6 +4,7 @@
 //! second one before its warning, or still waiting when its turn ends, goes without a sentence.
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::event::usage::{
     AgentTurnReroutedPayload, ModelRerouteCause, ModelRerouteScope,
@@ -135,9 +136,11 @@ pub(crate) fn read_codex_deprecation_notice(
 
 /// Reads a `configWarning` as the settings Codex ignored, in Codex's own summary: by its file and
 /// first line where it names both, by its file alone where it names no line, and by its words alone
-/// where it names no file. `None` when it carries neither a file nor words.
+/// where it names no file, naming `agent_id`, the agent whose service reported it. `None` when it
+/// carries neither a file nor words.
 pub(crate) fn read_codex_config_warning(
     session_id: SessionId,
+    agent_id: AgentId,
     params: &Map<String, Value>,
 ) -> Option<SessionNoticePostedPayload> {
     let file = read_non_empty_string(params, "path")
@@ -156,6 +159,7 @@ pub(crate) fn read_codex_config_warning(
                 session_id,
                 kind: SettingsIgnoredKind::Value,
                 provider,
+                agent_id,
                 file,
                 line,
                 key: None,
@@ -168,6 +172,7 @@ pub(crate) fn read_codex_config_warning(
                 session_id,
                 kind: SettingsIgnoredKind::Value,
                 provider,
+                agent_id,
                 file,
                 key: None,
                 line: None,

@@ -1,5 +1,5 @@
-//! A live session's close, the daemon's stop and an in-place resume that failed, through the
-//! driver.
+//! A live session's close, the daemon's stop, an in-place resume that failed and the read of a
+//! service its crash loop left down, through the driver.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::session_control::{CloseSessionParams, SessionCloseCause};
 use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
@@ -251,6 +252,25 @@ async fn the_daemons_stop_refuses_a_create_and_lets_go_one_claimed_before_it_wit
 }
 
 // That `turn_id` was interrupted once, before the conversation was unsubscribed.
+// A live session whose service its crash loop left down reads stopped after the loop, the read a
+// send takes to start the provider again before it writes its message. Killed by a crash loop
+// read as plain `Down`, which no send starts again, and by a live session read as stopped.
+#[tokio::test]
+async fn a_session_on_a_crash_looped_service_reads_stopped_after_the_loop() {
+    let session = LiveCodexSession::idle().await;
+    assert_eq!(
+        session.driver.session_process_state(session.session_id),
+        SessionProcessState::Live
+    );
+
+    let _set_aside = session.scripted.publish_crash_loop();
+
+    assert_eq!(
+        session.driver.session_process_state(session.session_id),
+        SessionProcessState::StoppedAfterCrashLoop
+    );
+}
+
 fn assert_interrupted_before_let_go(methods: &[Value], turn_id: &str) {
     let position = |method: &str| methods.iter().position(|sent| sent["method"] == method);
     let interrupt = position("turn/interrupt").expect("the close interrupts the turn");

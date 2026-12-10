@@ -1,4 +1,4 @@
-//! A session's life on Claude Code: its resume and the person's restart, a fork or a cut of its
+//! A session's life on Claude Code: its resume and restart, a fork or a cut of its
 //! conversation, a move to a new build, its close and the daemon's stop, its name, the purge of
 //! its conversations, and the messages its process took.
 
@@ -55,20 +55,26 @@ impl ClaudeDriver {
     /// Resumes a session's conversation in a fresh process, every failure on the `Failed` arm and
     /// a resume whose runs in progress all wait on the person, are pausing, or stop on the
     /// `Deferred` one; a live process that answers it is sent the person's answers on the held
-    /// lead's turn. Fails as that send fails.
+    /// lead's turn, and a process it started drops the session's crash marks. Fails as that send
+    /// fails.
     pub(crate) async fn resume_session(
         &self,
         params: ResumeSessionParams,
     ) -> Result<DriverResumeResult, DriverError> {
+        let parts = self.parts()?;
         let session_id = params.session_id;
-        let answer = self.parts()?.establishment.resume(params).await?;
+        let answer = parts.establishment.resume(params).await?;
+        if answer.has_started_process {
+            parts.restarts.forget_crash_marks(session_id);
+        }
         self.send_held_lead_answers(session_id, answer).await
     }
 
-    /// The person's restart of a session whose process stayed down: its crash window and any
-    /// restart still waiting are dropped, it resumes, and the person is told it runs again only
-    /// when a process started, not when a live one answered it or every run in progress waits on
-    /// the person, is pausing, or stops.
+    /// The restart of a session whose process stayed down, by the person or by the next send
+    /// after a crash loop: its crash window and any restart still waiting are dropped, it resumes,
+    /// and the person is told it runs again only when a process started where a crash ended its
+    /// turn or its crash loop stopped it, not when a live one answered it or every run in progress
+    /// waits on the person, is pausing, or stops.
     pub(crate) async fn restart_session(
         &self,
         params: ResumeSessionParams,
@@ -76,9 +82,22 @@ impl ClaudeDriver {
         let parts = self.parts()?;
         let session_id = params.session_id;
         parts.restarts.clear_crash_window(session_id);
-        let answer = parts.establishment.resume(params).await?;
+        // A resume the daemon could not yet take leaves no crash loop behind either.
+        let answer = match parts.establishment.resume(params).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                parts.restarts.forget_crash_marks(session_id);
+                return Err(error);
+            }
+        };
         if answer.has_started_process {
-            parts.restarts.report_restarted(session_id, true).await;
+            parts.restarts.report_restarted(session_id).await;
+        }
+        // A restart that failed for a cause other than its process ending leaves no crash loop
+        // behind, so the session reads down and the failure answers as itself.
+        let is_failed = matches!(answer.result, DriverResumeResult::Failed { .. });
+        if is_failed && !answer.has_process_ended {
+            parts.restarts.forget_crash_marks(session_id);
         }
         self.send_held_lead_answers(session_id, answer).await
     }
@@ -100,8 +119,8 @@ impl ClaudeDriver {
     }
 
     /// Where the session's process stands: a live process is `Live`; a restart waiting out its
-    /// crash wait, a relaunch or a fork's bring-up is `Restarting`; anything else, a crash loop
-    /// included, is `Down`. A read of the driver's own tables.
+    /// crash wait, a relaunch or a fork's bring-up is `Restarting`; one its crash loop stopped is
+    /// `StoppedAfterCrashLoop`; anything else is `Down`. A read of the driver's own tables.
     pub(crate) fn session_process_state(&self, session_id: SessionId) -> SessionProcessState {
         let Some(parts) = self.composed_parts() else {
             return SessionProcessState::Down;
@@ -110,6 +129,9 @@ impl ClaudeDriver {
             ClaudeSessionStanding::Live(_) => SessionProcessState::Live,
             ClaudeSessionStanding::Held { .. } | ClaudeSessionStanding::Settling(_) => {
                 SessionProcessState::Restarting
+            }
+            ClaudeSessionStanding::Down if parts.restarts.is_crash_looped(session_id) => {
+                SessionProcessState::StoppedAfterCrashLoop
             }
             ClaudeSessionStanding::Down => SessionProcessState::Down,
         }

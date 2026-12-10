@@ -26,10 +26,9 @@ use sidekicks_provider::runtime_binding::store::{RuntimeBindingRebind, mint_runt
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 
+use super::callback_binding::ClaudeCallbackBinding;
 use super::errors::ClaudeEstablishmentError;
-use super::{
-    ClaudeCallbackBinding, ClaudeModelCheck, ClaudeSessionEstablishment, ClaudeSessionStart,
-};
+use super::{ClaudeModelCheck, ClaudeSessionEstablishment, ClaudeSessionStart};
 use crate::run::routes::ClaudeBoundRun;
 use crate::run::start::claude_session_unavailable;
 use crate::session::conversation_file::{conversation_file_of, read_claude_conversation_outline};

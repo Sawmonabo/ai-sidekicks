@@ -30,7 +30,7 @@ impl CodexDriver {
             self.slots.settle(session_id).await;
             match self.session_process_state(session_id) {
                 SessionProcessState::Live => return Ok(()),
-                SessionProcessState::Down => {
+                SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop => {
                     return Err(DriverError::from(session_process_unavailable(session_id)));
                 }
                 // An establishment claimed, or a service gone back, since the waits answered.

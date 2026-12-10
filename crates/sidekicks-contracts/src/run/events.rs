@@ -100,17 +100,17 @@ literal! {
 
 /// Declares the stored payload of each `agent.run.<state>`: the transition with its new run
 /// version, `failureCategory` and `recoveryCondition`, which any change may carry, and the members
-/// its own state carries. Each refuses another state's `newState` and every member only another
-/// state carries.
+/// its own state carries, with its own doc and any rule it holds between its members. Each refuses
+/// another state's `newState` and every member only another state carries.
 macro_rules! run_state_change_payloads {
     ($(
-        $(#[doc = $doc:literal])+
+        $(#[$attribute:meta])+
         pub struct $name:ident: $new_state:ty { $($extra:tt)* }
     )+) => {$(
-        $(#[doc = $doc])+
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         #[garde(allow_unvalidated)]
+        $(#[$attribute])+
         pub struct $name {
             /// The session.
             pub session_id: SessionId,
@@ -227,7 +227,10 @@ run_state_change_payloads! {
     }
 
     /// The `agent.run.failed` payload, with its typed cause, the provider's own words, and its
-    /// process's own exit with the provider whose process it was.
+    /// process's own exit with the provider whose process it was, which a `processExit` always
+    /// names.
+    #[garde(custom(|payload: &Self, (): &()| payload.names_provider_of_exit()))]
+    #[schemars(extend("dependentRequired" = { "processExit": ["provider"] }))]
     pub struct AgentRunFailedPayload: AgentRunFailedNewState {
         /// Present only on a terminal the daemon itself closed, which is never a crash.
         #[serde(
@@ -263,8 +266,8 @@ run_state_change_payloads! {
         )]
         #[schemars(with = "ProcessExit")]
         pub process_exit: Option<ProcessExit>,
-        /// The provider whose process ended under the turn, on every end of a lead by that end,
-        /// with or without `processExit`.
+        /// The provider whose process ended under the turn, beside every `processExit`; a helper
+        /// whose lead's process ended carries neither.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -272,6 +275,18 @@ run_state_change_payloads! {
         )]
         #[schemars(with = "ProviderId")]
         pub provider: Option<ProviderId>,
+    }
+}
+
+impl AgentRunFailedPayload {
+    // `provider` is present whenever `processExit` is.
+    fn names_provider_of_exit(&self) -> garde::Result {
+        if self.process_exit.is_some() && self.provider.is_none() {
+            return Err(garde::Error::new(
+                "a failed run's processExit names the provider whose process it was",
+            ));
+        }
+        Ok(())
     }
 }
 

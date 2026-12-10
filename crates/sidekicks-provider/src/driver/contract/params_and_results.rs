@@ -40,9 +40,12 @@ pub enum SessionProcessState {
     /// this window reaches the process it brings back; the daemon stores it as on a live session.
     Restarting,
     /// No process serves the session, and none starts until the daemon's open or resume, which
-    /// reads the stored mode and level: never opened in this daemon, asleep, closed, or stopped
-    /// restarting after a crash loop.
+    /// reads the stored mode and level: never opened in this daemon, asleep or closed.
     Down,
+    /// No process serves the session, since the driver stopped restarting it after its crash
+    /// loop, and none starts until the daemon's restart, which the next send makes; every control
+    /// treats it as `Down`.
+    StoppedAfterCrashLoop,
 }
 
 /// The level and session mode a provider reported its process moved to on its own: no level where

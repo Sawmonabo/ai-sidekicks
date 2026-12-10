@@ -115,7 +115,7 @@ impl Supervision {
         actions
     }
 
-    // Forgets every crash and silent end; the person's restart does this.
+    // Forgets every crash and silent end; a restart of a crash loop does this.
     fn forget_crashes(&mut self) {
         self.crash_window.clear();
         self.silent_ends.clear();
@@ -209,9 +209,8 @@ impl Supervision {
         }
     }
 
-    // A start that failed at `at`: one after a crash or the person's restart of a crash loop
-    // counts as another crash, any other leaves the service stopped with the failure for its
-    // callers.
+    // A start that failed at `at`: one after a crash or a restart of a crash loop counts as
+    // another crash, any other leaves the service stopped with the failure for its callers.
     fn fail_start(
         &mut self,
         recovery: Option<CodexServiceRecoveryCause>,
@@ -221,7 +220,7 @@ impl Supervision {
     ) -> (SupervisorState, Vec<SupervisorAction>) {
         if matches!(
             recovery,
-            Some(CodexServiceRecoveryCause::Crash | CodexServiceRecoveryCause::PersonRestart)
+            Some(CodexServiceRecoveryCause::Crash | CodexServiceRecoveryCause::LoopRestart)
         ) {
             actions.push(SupervisorAction::ReportStartFailed(Arc::clone(&failure)));
             return self.crash(Some(at), Some(failure), None, actions);
@@ -813,7 +812,7 @@ impl Supervision {
             ),
             (State::CrashLoop, Event::Restart) => {
                 self.forget_crashes();
-                self.start(Some(CodexServiceRecoveryCause::PersonRestart), Vec::new())
+                self.start(Some(CodexServiceRecoveryCause::LoopRestart), Vec::new())
             }
 
             (State::Stopping { launch, then, .. }, Event::StopDone { ticket })

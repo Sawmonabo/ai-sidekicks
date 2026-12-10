@@ -1,10 +1,10 @@
 //! One conversation's resume in place, run on its session's task: the call that carries it there,
 //! with the binding and function legs it resumes under, the turn ends the resume lists as over
 //! that the daemon still owed the session, the person's answers carried to the lead a restart
-//! held where the person's restart brought them, and the session's helpers reopened on the new
-//! connection, each registered on its service first and, after a move, reopened by a call of its
-//! own once the service that holds it loaded unloaded it, so the resume answers once the lead is
-//! back; a later move takes over the waits an earlier one left.
+//! held where a restart by the person or a send brought them, and the session's helpers reopened
+//! on the new connection, each registered on its service first and, after a move, reopened by a
+//! call of its own once the service that holds it loaded unloaded it, so the resume answers once
+//! the lead is back; a later move takes over the waits an earlier one left.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -48,8 +48,8 @@ pub(crate) struct CodexInPlaceResumeCall {
     pub(crate) function_legs: ResumeFunctionLegs,
     /// Whether a refusing writer let the conversation go.
     pub(crate) writer_left: CodexWriterLeft,
-    /// The person's answers the session's held lead is owed, where the person's restart carries
-    /// them.
+    /// The person's answers the session's held lead is owed, where a restart by the person or a
+    /// send carries them.
     pub(crate) held_lead_continue: Option<CodexHeldLeadContinue>,
     /// Sends the answers' steer to a held lead whose continuation Codex still runs.
     pub(crate) answer_steers: Arc<CodexAnswerSteers>,

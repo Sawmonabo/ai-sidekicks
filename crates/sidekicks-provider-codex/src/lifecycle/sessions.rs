@@ -1,4 +1,4 @@
-//! A Codex session's life: its create, resume and the person's restart, a fork of its conversation,
+//! A Codex session's life: its create, resume and restart, a fork of its conversation,
 //! a move to a new build, its close and the daemon's stop, the purge of its conversations, whether
 //! its run starts a process, its process state, the run a tool call came from, and the messages a
 //! continue sent that Codex took.
@@ -106,6 +106,7 @@ impl CodexDriver {
         let Some(mut established) = resumed.established else {
             return Ok(resumed.result);
         };
+        parts.recovery.forget_session_marks(session_id);
         let prior_emitted = read_prior_emitted(
             &self.ports.usage,
             DESCRIPTOR.provider_id(),
@@ -133,10 +134,11 @@ impl CodexDriver {
         Ok(resumed.result)
     }
 
-    /// The person's restart of a session whose service stayed down: the service of the home that
-    /// holds its conversation starts again and its recovery resumes the session with the rest; a
-    /// session the service holds no record of is resumed as a resume is. Either resume carries the
-    /// person's answers the session's held lead is owed. Fails as the service's start fails.
+    /// The restart of a session whose service stayed down, by the person or a send: the service of
+    /// the home that holds its conversation starts again and its recovery resumes the session with
+    /// the rest; a session the service holds no record of is resumed as a resume is. Either resume
+    /// carries the person's answers the session's held lead is owed. Fails as the service's start
+    /// fails.
     pub(crate) async fn restart_session(
         &self,
         params: ResumeSessionParams,
@@ -238,6 +240,7 @@ impl CodexDriver {
         }
         parts.hand_off.forget_session(session_id);
         parts.peer_delivery.forget_session(session_id);
+        parts.recovery.forget_session_marks(session_id);
         // Before the claim, which refuses run control while it holds the slot; a transition in
         // flight runs no turn. The side questions' copies are let go beside the session's own
         // interrupts, so a wedged service holds neither behind the other.
@@ -371,16 +374,28 @@ impl CodexDriver {
     }
 
     /// Where the session's process stands: a live record on a service that is up is `Live`; one
-    /// being established again, or whose service is on its way back, is `Restarting`; anything
-    /// else, a crash loop or a closing session included, is `Down`. A read of the driver's own
-    /// tables.
+    /// being established again, or whose service is on its way back, is `Restarting`; one whose
+    /// service its crash loop left down, or that the loop held down since it unloaded, is
+    /// `StoppedAfterCrashLoop`; anything else, a closing session included, is `Down`. A read of the
+    /// driver's own tables.
     pub(crate) fn session_process_state(&self, session_id: SessionId) -> SessionProcessState {
         match self.slots.describe_holder(session_id) {
             Some(CodexSessionSlotState::Establishing) => SessionProcessState::Restarting,
-            Some(CodexSessionSlotState::Closing) | None => SessionProcessState::Down,
+            Some(CodexSessionSlotState::Closing) => SessionProcessState::Down,
+            None if self
+                .parts
+                .get()
+                .is_some_and(|parts| parts.recovery.is_held_by_crash_loop(session_id)) =>
+            {
+                SessionProcessState::StoppedAfterCrashLoop
+            }
+            None => SessionProcessState::Down,
             Some(CodexSessionSlotState::Live) => match self.views.service(session_id) {
                 Some(service) if service.is_coming_back() => SessionProcessState::Restarting,
                 Some(service) if service.is_serving() => SessionProcessState::Live,
+                Some(service) if service.is_crash_looped() => {
+                    SessionProcessState::StoppedAfterCrashLoop
+                }
                 Some(_) | None => SessionProcessState::Down,
             },
         }

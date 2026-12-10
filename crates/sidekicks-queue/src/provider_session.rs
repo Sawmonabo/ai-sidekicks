@@ -69,6 +69,7 @@ use crate::provider_session::resumed_runs::ResumedRunsIngress;
 
 mod continue_refusal;
 pub mod controls;
+mod crash_loop_restart;
 pub mod errors;
 pub mod held_run_continue;
 pub mod held_tool_calls;
@@ -405,7 +406,7 @@ impl ProviderSessions {
         let state = self.process_state(session_id)?.map(|process| process.state);
         match state {
             // The session is not closed, so the idle sleep keeps its stored timed fires.
-            Some(SessionProcessState::Down) => {
+            Some(SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop) => {
                 self.lock_opened().remove(&session_id);
                 self.deps
                     .execution_postures

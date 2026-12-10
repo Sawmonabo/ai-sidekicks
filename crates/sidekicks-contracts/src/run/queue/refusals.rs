@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::jsonrpc::refusal::RefusalCode;
+use crate::provider::id::ProviderId;
 use crate::typescript::ts_constants;
 use crate::wire::integer::SafeInt;
 
@@ -25,6 +26,9 @@ ts_constants! {
     /// cancel of a hand-off's seed, a review's, a compaction's or a plan message's retry carrying
     /// a message's extras, or a reorder whose list is not exactly the waiting items.
     AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE = RefusalCode::AgentQueueItemChangeRefused;
+    /// The refusal of a send whose session's provider the daemon stopped restarting and whose
+    /// start for the send ended again: nothing is queued.
+    PROVIDER_PROCESS_ENDED_CODE = RefusalCode::ProviderProcessEnded;
 }
 
 /// Why a change to a waiting message was refused.
@@ -59,6 +63,14 @@ pub enum AgentQueueItemChangeRefusedReason {
 pub struct AgentQueueItemChangeRefusedDetails {
     /// Why the change was refused.
     pub reason: AgentQueueItemChangeRefusedReason,
+}
+
+/// The details a `provider.process.ended` refusal carries: the provider whose process ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderProcessEndedDetails {
+    /// The provider whose process ended.
+    pub provider: ProviderId,
 }
 
 /// The details a `session.message.tooLarge` refusal carries, and the length a message handed back

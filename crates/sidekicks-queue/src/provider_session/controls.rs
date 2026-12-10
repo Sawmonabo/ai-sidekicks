@@ -103,7 +103,7 @@ impl ProviderSessions {
                 driver,
             }) => (opened, driver),
             down @ (Some(OpenedProcess {
-                state: SessionProcessState::Down,
+                state: SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop,
                 ..
             })
             | None) => {
@@ -176,7 +176,7 @@ impl ProviderSessions {
                 ..
             }) => driver,
             Some(OpenedProcess {
-                state: SessionProcessState::Down,
+                state: SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop,
                 ..
             })
             | None => return self.store_mode(session_id, level, mode).await,

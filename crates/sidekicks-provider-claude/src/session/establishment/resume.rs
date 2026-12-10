@@ -1,5 +1,5 @@
 //! A resume of a session's conversation: brought up in a fresh process, or answered by the
-//! session's live process, one a relaunch or the person's restart brought up, when that process
+//! session's live process, one a relaunch or a restart brought up, when that process
 //! runs the conversation and settings the resume asks for; one on other settings is ended and
 //! brought up again with the resume's own. A fresh process continues the turn of the run in
 //! progress where the resume names one, on that run and turn, and where that run is a lead the
@@ -89,6 +89,7 @@ impl ClaudeSessionEstablishment {
             Err(error) => ClaudeResumeAnswer {
                 result: resume_failure(error.recovery_condition(), &error),
                 has_started_process: false,
+                has_process_ended: error.has_process_ended(),
                 live_turn_to_continue: None,
             },
         };
@@ -164,6 +165,7 @@ impl ClaudeSessionEstablishment {
                     return Ok(ClaudeResumeAnswer {
                         result: answer_came_up(&live, binding_id, runs).await?,
                         has_started_process: false,
+                        has_process_ended: false,
                         live_turn_to_continue,
                     });
                 }
@@ -176,6 +178,7 @@ impl ClaudeSessionEstablishment {
             return Ok(ClaudeResumeAnswer {
                 result: DriverResumeResult::Deferred { runs },
                 has_started_process: false,
+                has_process_ended: false,
                 live_turn_to_continue: None,
             });
         }
@@ -273,6 +276,7 @@ impl ClaudeSessionEstablishment {
         Ok(ClaudeResumeAnswer {
             result: resumed(binding_id, session_position, resume_handle, started, runs),
             has_started_process: true,
+            has_process_ended: false,
             live_turn_to_continue: None,
         })
     }

@@ -116,7 +116,8 @@ literal! {
 }
 
 /// A provider started without part of its own settings, by a report naming a file and a line in
-/// it, both always; quoted from the provider's report, never composed.
+/// it, both always; quoted from the provider's report, never composed, and posted at each start
+/// that still finds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(inline)]
@@ -127,6 +128,8 @@ pub struct SettingsIgnoredAtLineNotice {
     pub kind: SettingsIgnoredKind,
     /// The provider whose settings were ignored.
     pub provider: ProviderId,
+    /// The agent whose provider process reported it, in whose transcript it is drawn.
+    pub agent_id: AgentId,
     /// The settings file.
     pub file: FilesystemPath,
     /// The line in it.
@@ -151,7 +154,8 @@ pub struct SettingsIgnoredAtLineNotice {
 
 /// A provider started without part of its own settings, by a report naming a file and the key with
 /// the bad value, each where known and never a line, or neither, where its own words alone say
-/// what it ignored; quoted from the provider's report.
+/// what it ignored; quoted from the provider's report, and posted at each start that still finds
+/// it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(inline)]
@@ -162,6 +166,8 @@ pub struct SettingsIgnoredAtKeyNotice {
     pub kind: SettingsIgnoredKind,
     /// The provider whose settings were ignored.
     pub provider: ProviderId,
+    /// The agent whose provider process reported it, in whose transcript it is drawn.
+    pub agent_id: AgentId,
     /// The settings file, where one is known.
     #[serde(
         default,
@@ -316,36 +322,19 @@ pub enum SessionNotice {
         /// The version it runs.
         to_version: ProviderVersion,
     },
-    /// The person's restart brought back a provider the crash loop stopped; it ends the crash
-    /// loop's banner and draws no row, and the daemon's own restarts write none.
+    /// A provider process a crash ended the session's turn on, or its crash loop stopped, runs
+    /// again, brought back by the daemon's own restart, the next send's start or the person's
+    /// restart; drawn as a row.
     ProviderRestarted {
         /// The session.
         session_id: SessionId,
         /// The provider.
         provider: ProviderId,
     },
-    /// The provider read its settings: with `file`, that file now loads cleanly and its
-    /// `settingsIgnored` notice ends; without one, a new start's reading began, or a start failed,
-    /// which ends every earlier `settingsIgnored` notice of the provider, and a reading posts again
-    /// each one it still finds; it also ends the provider's crash loop. Draws no row.
-    SettingsLoaded {
-        /// The session.
-        session_id: SessionId,
-        /// The provider whose settings were read.
-        provider: ProviderId,
-        /// The settings file that now loads cleanly, where the reading is of one file.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "FilesystemPath")]
-        file: Option<FilesystemPath>,
-    },
     /// The provider process ended too many times in a short window and the daemon stopped
     /// restarting it, with the exit code or the signal it ended on, the seconds it answered
     /// nothing before the daemon ended it, or, where the daemon read no ending, the failure its
-    /// last restart gave, exactly one of them; drawn as a banner.
+    /// last restart gave, exactly one of them; drawn as a row, and the next send starts it again.
     #[schemars(extend("oneOf" = [
         { "required": ["exitCode"], "properties": { "exitCode": true } },
         { "required": ["signal"], "properties": { "signal": true } },
@@ -530,7 +519,6 @@ impl SessionNotice {
             | Self::LevelMoved { .. }
             | Self::ProviderUpdated { .. }
             | Self::ProviderRestarted { .. }
-            | Self::SettingsLoaded { .. }
             | Self::FastOutputUnavailable { .. }
             | Self::SteeredWordsBlocked { .. }
             | Self::ProviderMissing { .. }

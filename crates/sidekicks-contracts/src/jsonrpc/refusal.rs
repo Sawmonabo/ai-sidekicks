@@ -468,6 +468,10 @@ refusal_codes! {
     ProviderPlaceNotOffered = "provider.place.notOffered" (InvalidArgument, 422);
     /// A per-place provider call named no place on a computer where a WSL 2 distribution is.
     ProviderPlaceRequired = "provider.place.required" (InvalidArgument, 422);
+    /// An `agent.queueItem.create` send whose session's provider the daemon stopped restarting,
+    /// and whose start for the send ended again, nothing being written (`data.fields`:
+    /// `ProviderProcessEndedDetails`).
+    ProviderProcessEnded = "provider.process.ended" (Unavailable, 503);
     /// `provider.update` named a row the provider's driver does not declare.
     ProviderRowNotFound = "provider.row.notFound" (NotFound, 404);
     /// `provider.update` asked to stop an action row that is not running in that place.

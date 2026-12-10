@@ -121,7 +121,7 @@ pub(crate) enum SupervisorEvent {
         /// Which.
         intent: DaemonStopIntent,
     },
-    /// The person's restart of a service left down, which forgets the crash window.
+    /// A restart of a service left down, by the person or a send, which forgets the crash window.
     Restart,
     /// A start on a new program: a Codex update, the daemon's own program moved, or hooks that
     /// do not match.

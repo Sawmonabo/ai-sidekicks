@@ -79,14 +79,16 @@ pub async fn answer_plan_holding_no_request<D: ProviderDriver + ?Sized>(
                     // The state was read outside the driver's lock, so a process that went down
                     // since opens in the mode the daemon stores, as one down at the read does.
                     if let Err(error) = moved
-                        && driver.session_process_state(&params.session_id)
-                            != SessionProcessState::Down
+                        && !matches!(
+                            driver.session_process_state(&params.session_id),
+                            SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop
+                        )
                     {
                         return Err(error);
                     }
                 }
                 // A process that is down opens in the mode the daemon stores.
-                SessionProcessState::Down => {}
+                SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop => {}
             }
             Some(IMPLEMENT_THE_PLAN.to_owned())
         }

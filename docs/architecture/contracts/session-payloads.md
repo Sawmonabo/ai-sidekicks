@@ -115,12 +115,10 @@ interface SessionReadResponse {
   // shell, its newest `terminal.control.changed`, and the newest naming no shell; every event that
   // brought an agent into the session, `session.created` and each `agent.run.queued` carrying
   // `resolvedAgent`; for each agent, its newest `agent.providerBinding.changed`; and each
-  // `session.notice.posted` that still stands: a provider's crash loop until its restart, a build
-  // move or a new start's reading ends it, the newest ignored-settings notice per provider and file
-  // until a reading finds that file clean or a new start's reading begins while an agent of the
-  // session is on that provider, the newest build move until the next message is sent, and each
-  // distinct provider warning. A reader holds them apart from its window, advancing each by every
-  // newer event of its kind and subject it admits.
+  // `session.notice.posted` that still stands: the newest build move until the next message is
+  // sent, and each distinct provider warning. A crash loop, a restart and an ignored settings file
+  // are rows of the conversation, read from the log like any row. A reader holds them apart from
+  // its window, advancing each by every newer event of its kind and subject it admits.
   standingEvents: Array<{ cursor: EventCursor; event: EventEnvelope }>;
 }
 

@@ -1,4 +1,4 @@
-//! The person's restart of a session whose conversation resumes in place carries the answers its
+//! A restart of a session whose conversation resumes in place carries the answers its
 //! held lead is owed.
 
 use std::sync::Arc;

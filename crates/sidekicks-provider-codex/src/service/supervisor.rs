@@ -593,6 +593,14 @@ impl CodexService {
         is_up || self.is_coming_back()
     }
 
+    /// Whether the service stays down after its crash loop, until a restart starts it again.
+    pub(crate) fn is_crash_looped(&self) -> bool {
+        matches!(
+            *self.availability.borrow(),
+            CodexServiceAvailability::CrashLoop
+        )
+    }
+
     /// Whether the service is on its way back up: starting, reconnecting or restarting, after which
     /// its conversations resume at the settings their records hold.
     pub(crate) fn is_coming_back(&self) -> bool {
@@ -637,9 +645,31 @@ impl CodexService {
         }
     }
 
-    /// The person's restart of a service left down: forgets the crash window and starts it.
-    pub(crate) fn restart(&self) {
-        self.send(SupervisorEvent::Restart);
+    /// Restarts a service left down after its crash loop, forgetting the crash window, and answers
+    /// once it is up again, the restart and the start together bounded by `bound`; a service not
+    /// down after a crash loop is only started or joined. Fails as [`Self::ensure_started`] fails,
+    /// and with the crash loop's refusal when the service never left it within `bound`.
+    pub(crate) async fn restart_after_crash_loop(&self, bound: Duration) -> Result<(), CodexError> {
+        let deadline = tokio::time::Instant::now() + bound;
+        let mut availability = self.availability.subscribe();
+        let is_crash_looped = matches!(
+            *availability.borrow_and_update(),
+            CodexServiceAvailability::CrashLoop
+        );
+        if is_crash_looped {
+            self.send(SupervisorEvent::Restart);
+            // Started only once it left the crash loop, so the loop's own state is never read as
+            // the restart's answer; a replaced service that stays in it is answered at the bound.
+            let has_left = availability
+                .wait_for(|current| !matches!(current, CodexServiceAvailability::CrashLoop));
+            match tokio::time::timeout_at(deadline, has_left).await {
+                Ok(Ok(_left)) => {}
+                Ok(Err(_closed)) => return Err(shut_down_refusal()),
+                Err(_elapsed) => return Err(crash_loop_refusal()),
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.ensure_started(remaining).await
     }
 
     /// A start on the program as it is now: an account service stops and starts, a terminal
@@ -674,17 +704,12 @@ impl CodexService {
         }
     }
 
-    /// Sends a session's frames and asks to `sender` from now on, and first, for a session first
-    /// met since the daemon started, the start of a reading of the service's settings, then the
-    /// config warnings the service sent that the session has not heard.
+    /// Sends a session's frames and asks to `sender` from now on, and first the config warnings
+    /// the service sent that the session has not heard.
     pub(crate) fn attach_session(&self, sender: CodexSessionInboundSender) {
         let session_id = sender.session_id();
         let mut routing = self.lock_routing();
-        let (is_owed_start, warnings) = routing.config_warnings.attach(session_id);
-        if is_owed_start {
-            // A queue whose task ended takes nothing more; its session is closing.
-            let _unheard = sender.push(CodexSessionInbound::SettingsReadingBegan);
-        }
+        let warnings = routing.config_warnings.attach(session_id);
         for warning in warnings {
             // A queue whose task ended takes nothing more; its session is closing.
             let _unheard = sender
@@ -695,14 +720,6 @@ impl CodexService {
                 .is_ok();
         }
         routing.attach(sender);
-    }
-
-    /// Marks a notice standing on `session_id` that the next reading's start ends, a crash loop's
-    /// banner.
-    pub(crate) fn mark_notice_standing(&self, session_id: SessionId) {
-        self.lock_routing()
-            .config_warnings
-            .mark_standing(session_id);
     }
 
     /// Forgets a closed session's reading, so a later session under its id begins it again.
@@ -798,17 +815,10 @@ impl CodexService {
     }
 
     /// Starts a connection to the service's `process`: a redial of the process the reading is of
-    /// keeps the reading whole, and any other begins its reports and config warnings again, each
-    /// attached session a notice stands on, a conversation registered on it or not, hearing that
-    /// a new reading of the settings began.
+    /// keeps the reading whole, so no session hears its warnings again, and any other begins its
+    /// reports and config warnings again.
     fn start_connection(&self, process: Option<ProcessRecord>) {
-        let mut routing = self.lock_routing();
-        for session_id in routing.start_connection(process) {
-            if let Some(session) = routing.session(&session_id) {
-                // A queue whose task ended takes nothing more; its session is closing.
-                let _unheard = session.push(CodexSessionInbound::SettingsReadingBegan);
-            }
-        }
+        self.lock_routing().start_connection(process);
     }
 
     /// What the service starts, connects and reports through.

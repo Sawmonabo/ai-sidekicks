@@ -237,6 +237,21 @@ impl ClaudeSessionError {
             | Self::SessionAlreadyLive { .. } => RecoveryCondition::RecoveryNeeded,
         }
     }
+
+    /// Whether the failure is the process ending: before it answered a request, or before a
+    /// request was opened on it.
+    pub(crate) fn has_process_ended(&self) -> bool {
+        matches!(
+            self,
+            Self::Unanswered {
+                cause: ClaudeUnansweredCause::ProcessExited | ClaudeUnansweredCause::WriteCut,
+                ..
+            } | Self::Unavailable {
+                reason: ClaudeSessionUnavailableReason::ProcessExited,
+                ..
+            }
+        )
+    }
 }
 
 impl From<ClaudeSessionError> for DriverError {
