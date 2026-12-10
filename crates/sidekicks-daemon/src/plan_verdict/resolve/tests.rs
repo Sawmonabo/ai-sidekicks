@@ -239,7 +239,7 @@ async fn keep_answers_the_plan_its_driver_left(
 
 /// The fixture with its session's lead on the first stand-in provider, written before any plan so
 /// the plan's events follow the lead's `session.created`.
-async fn fixture_with_lead() -> Fixture {
+pub(in crate::plan_verdict) async fn fixture_with_lead() -> Fixture {
     let fixture = Fixture::new().await;
     insert_lead(
         &fixture.store.database,
@@ -263,12 +263,13 @@ fn resolution(fixture: &Fixture, driver: MockProviderDriver) -> PlanResolution {
     )
 }
 
-fn device(name: &str) -> DeviceId {
+/// A device id named `name`.
+pub(in crate::plan_verdict) fn device(name: &str) -> DeviceId {
     DeviceId::new(name.to_owned()).expect("a test device id")
 }
 
 /// The state `plan_id`'s row holds.
-fn plan_state(fixture: &Fixture, plan_id: PlanId) -> String {
+pub(in crate::plan_verdict) fn plan_state(fixture: &Fixture, plan_id: PlanId) -> String {
     fixture
         .store
         .database
