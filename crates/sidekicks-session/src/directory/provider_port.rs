@@ -283,10 +283,10 @@ impl SessionDirectoryProviderPort {
     /// lead's provider, the model it runs on now and the effort, output speed, options and larger
     /// window its binding names, at the posture of the level it stands at, in the mode it was last
     /// moved to, with the row values set in the app for that provider, the helper policy of the
-    /// person's `Helpers at once` for it, the tool servers `tool_servers` names, and each binding's
-    /// function legs over them. Fails for a session with no lead or no workspace, as the reads, git
-    /// or the settings file fail, when its project root is no path, and, for a composed set, as it
-    /// cannot be composed.
+    /// person's `Helpers at once` and the person's compaction bound for it, the tool servers
+    /// `tool_servers` names, and each binding's function legs over them. Fails for a session with
+    /// no lead or no workspace, as the reads, git or the settings file fail, when its project root
+    /// is no path, and, for a composed set, as it cannot be composed.
     pub async fn compose_opening(
         &self,
         session_id: SessionId,
@@ -300,10 +300,8 @@ impl SessionDirectoryProviderPort {
         let standing = self.read_standing_opening(session_id).await?;
         let SessionLead { agent_id, binding } = lead;
         let row_values = row_values_of(&standing.provider_settings, &binding.provider_name);
-        let helpers_at_once = standing
-            .provider_knobs
-            .knobs_of(&binding.provider_name)
-            .helpers_at_once_limit();
+        let knobs = standing.provider_knobs.knobs_of(&binding.provider_name);
+        let helpers_at_once = knobs.helpers_at_once_limit();
         let root = self
             .deps
             .project_records
@@ -341,6 +339,7 @@ impl SessionDirectoryProviderPort {
                 helpers_at_once,
                 read_spawn_subagent_definitions(),
             )),
+            auto_compact_percent: knobs.auto_compact_percent,
             callback_tools: Some((self.deps.callback_tools)(
                 descriptor.and_then(|descriptor| descriptor.own_wake_up_tool),
             )),

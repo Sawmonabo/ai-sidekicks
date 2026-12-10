@@ -145,6 +145,7 @@ pub fn compose_test_resume_params(
         ProviderRowValues::default(),
         None,
         None,
+        None,
         Vec::new(),
         live_runs,
     )

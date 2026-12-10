@@ -10,7 +10,7 @@
 //! Each start is recorded with what it asked for. The stop of every process records its deadline
 //! and marks it in each channel started, where the order of the channel's writes shows it.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -333,6 +333,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
             }
             Ok(ClaudeStartedSession {
                 channel,
+                document_environment: BTreeMap::new(),
                 identity: ProviderProcessIdentity {
                     process_id,
                     spawn_sequence: u64::from(process_id),

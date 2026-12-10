@@ -18,7 +18,7 @@ use crate::session::errors::ClaudeSessionError;
 use crate::session::process::ClaudeCodeProcess;
 use crate::session::reply_reserve::{
     CLAUDE_AUTO_COMPACT_WINDOW_KEY, CLAUDE_MAX_OUTPUT_TOKENS_KEY,
-    CLAUDE_RESERVE_READ_MAXIMUM_OUTPUT_TOKENS, CLAUDE_RESERVE_READ_WINDOW_TOKENS,
+    CLAUDE_RESERVE_READ_MAXIMUM_OUTPUT_TOKENS, CLAUDE_SMALLEST_COMPACT_WINDOW_TOKENS,
 };
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -128,9 +128,9 @@ pub(crate) async fn read_claude_reply_reserve(
     Ok(read?)
 }
 
-// The `env` of a flag-settings patch that sets `pairs` over the settings `document`'s own, an empty
-// value putting the document's back, or none.
-fn compose_environment_patch(
+/// The `env` of a flag-settings patch that sets `pairs` over the settings `document`'s own, an
+/// empty value putting the document's back, or none.
+pub(crate) fn compose_environment_patch(
     document: &BTreeMap<Cow<'static, str>, String>,
     pairs: &[(&str, &str)],
 ) -> BTreeMap<String, String> {
@@ -155,7 +155,7 @@ fn compose_environment_patch(
 async fn read_reply_reserve(
     short: &ClaudeShortProcess,
 ) -> Result<ClaudeReplyReserveReads, ClaudeSessionError> {
-    let window = CLAUDE_RESERVE_READ_WINDOW_TOKENS.to_string();
+    let window = CLAUDE_SMALLEST_COMPACT_WINDOW_TOKENS.to_string();
     let maximum_output = CLAUDE_RESERVE_READ_MAXIMUM_OUTPUT_TOKENS.to_string();
     let document = short.process.document_environment();
     let environment = |pairs: &[(&str, &str)]| ClaudeControlRequest::ApplyFlagSettings {

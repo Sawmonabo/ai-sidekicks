@@ -3,7 +3,8 @@
 //! runs whatever build the command names now, and each start's build version read from that
 //! very process.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,6 +74,9 @@ struct ClaudeProbeExchange<'a> {
 pub(crate) struct ClaudeStartedSession {
     /// The process.
     pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
+    /// The `env` of the settings document it started with, which a flag-settings `env` patch
+    /// carries over, since the patch replaces it whole.
+    pub(crate) document_environment: BTreeMap<Cow<'static, str>, String>,
     /// Its identity in the daemon's spawn count.
     pub(crate) identity: ProviderProcessIdentity,
     /// What its `initialize` reply declared.
@@ -312,6 +316,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     self.agent_sdk.note_installed_version(&version.report).await;
                     Ok(ClaudeStartedSession {
                         identity: process.identity(),
+                        document_environment: process.document_environment().clone(),
                         channel: process,
                         initialize: brought_up.initialize,
                         settings_readback: brought_up.settings_readback,

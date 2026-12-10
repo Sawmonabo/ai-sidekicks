@@ -40,6 +40,7 @@ use self::conversation_hold::{ClaudeConversationHold, ClaudeHeldArrival};
 use super::{
     ClaudeOwnDelivery, ClaudeRoutedFrame, ClaudeSessionArrival, ClaudeSessionArrivalHandler,
 };
+use crate::compaction::bound::reapply_claude_compaction_bound;
 use crate::delivery::claude_delivery_origin;
 use crate::delivery::dialogs::ClaudeProviderDialogs;
 use crate::delivery::requests::{ClaudeInboundRequests, ClaudeRequestSession};
@@ -73,6 +74,7 @@ use crate::run::settlement::ClaudeTurnSettlement;
 use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::context_reading::ClaudeContextReadings;
 use crate::session::controls::ClaudeSessionControls;
+use crate::session::establishment::figures::ClaudeHeldFigures;
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::ignored_settings::ClaudeIgnoredSettings;
 use crate::session::inspector_reads::ClaudeInspectorReads;
@@ -133,6 +135,8 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) session_directory_lookup: Arc<PortRegistration<Arc<dyn SessionDirectoryLookup>>>,
     /// The provider accounts, whose homes hold the live-session registries the send hook reads.
     pub(crate) provider_account_registry: Arc<PortRegistration<Arc<ProviderAccountRegistry>>>,
+    /// The figures held for the installed build, which a model move reads the new reserve from.
+    pub(crate) figures: Arc<ClaudeHeldFigures>,
     /// The environment the daemon started with, which names the person's own config folder.
     pub(crate) base_environment: Arc<[(String, String)]>,
     /// The copy kept before each edit a passed pre-tool hook lets run, once registered.
@@ -351,6 +355,17 @@ impl ClaudeSessionTask {
             self.close_remaining_commands(&ClaudeCommandOwner::Lead);
         }
         if let Some(running_model) = after.running_model {
+            // The pair was mapped for the model the process left, so it is set again for this one.
+            if let Some(percent) = live.spawn_bound_legs.auto_compact_percent {
+                let (figures, live, model) = (
+                    Arc::clone(&services.figures),
+                    Arc::clone(live),
+                    running_model.clone(),
+                );
+                tokio::spawn(async move {
+                    reapply_claude_compaction_bound(&figures, &live, &model, percent).await;
+                });
+            }
             lock(&live.settings).running_model = running_model;
         }
         if let Some(run_id) = after.too_long_run {

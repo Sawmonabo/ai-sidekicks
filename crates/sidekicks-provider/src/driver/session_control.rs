@@ -31,6 +31,7 @@ use sidekicks_contracts::provider::driver::length_limits::{
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
+use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -108,6 +109,9 @@ pub struct CreateSessionParams {
     pub callback_tools: Option<Vec<SessionCallbackTool>>,
     /// The provider-native subagent policy (gated on `subagents`).
     pub subagent_policy: Option<SubagentPolicy>,
+    /// The person's `Compact automatically at <N>% full` for the provider, which the driver maps
+    /// onto its provider's own compaction knob; `None` leaves the provider's own point.
+    pub auto_compact_percent: Option<CompactPercent>,
     /// Every tool server the session can reach, each switched on or off by the person (gated on
     /// `mcp`); the driver hands each to the provider as an entry on the daemon's route.
     pub tool_servers: Option<Vec<SessionToolServer>>,
@@ -177,6 +181,9 @@ pub struct ResumeSessionParams {
     pub callback_tools: Option<Vec<SessionCallbackTool>>,
     /// The provider-native subagent policy.
     pub subagent_policy: Option<SubagentPolicy>,
+    /// The person's compaction bound for the provider as it stands now, which a resumed process
+    /// starts with; `None` leaves the provider's own point.
+    pub auto_compact_percent: Option<CompactPercent>,
     /// Every tool server the session can reach.
     pub tool_servers: Option<Vec<SessionToolServer>>,
     /// A JSON Schema the final output must meet.

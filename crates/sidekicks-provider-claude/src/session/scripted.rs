@@ -3,6 +3,7 @@
 //! what reaches them, and one live session on the driver's own composition, reached through its
 //! routing, queue, session task, stream, requests and interventions.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -165,6 +166,7 @@ pub(crate) fn scripted_live_session(
         agent_id: new_agent_id(),
         provider_session_id: SCRIPTED_PROVIDER_SESSION_ID.to_owned(),
         channel,
+        document_environment: BTreeMap::new(),
         spawn_binding: ClaudeSpawnBinding {
             output_schema_digest: None,
         },
@@ -176,6 +178,7 @@ pub(crate) fn scripted_live_session(
             git_common_folder: None,
             callback_tools: None,
             subagent_policy: None,
+            auto_compact_percent: None,
             tool_servers: Vec::new(),
             output_schema: None,
             on_callback_tool_call: None,

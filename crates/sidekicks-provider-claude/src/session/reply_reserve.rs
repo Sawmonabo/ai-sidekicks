@@ -9,14 +9,21 @@ use sidekicks_provider::record_readers::{read_count, read_non_empty_string};
 
 use crate::session::transport::readings::ClaudeReplyReserveReads;
 
-/// The window both reads set: the smallest window Claude Code takes for the key.
-pub(crate) const CLAUDE_RESERVE_READ_WINDOW_TOKENS: u64 = 100_000;
+/// The smallest window Claude Code takes for the window key, which both reads set.
+pub(crate) const CLAUDE_SMALLEST_COMPACT_WINDOW_TOKENS: u64 = 100_000;
+
+/// The largest window Claude Code takes for the window key.
+pub(crate) const CLAUDE_LARGEST_COMPACT_WINDOW_TOKENS: u64 = 1_000_000;
 
 /// The maximum reply the second read sets, below any model's reply reserve.
 pub(crate) const CLAUDE_RESERVE_READ_MAXIMUM_OUTPUT_TOKENS: u64 = 1_000;
 
 /// The environment key that sets the window Claude Code compacts on.
 pub(crate) const CLAUDE_AUTO_COMPACT_WINDOW_KEY: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+
+/// The environment key that lowers the compaction point to a percent of the window less the reply
+/// reserve; it never raises the point.
+pub(crate) const CLAUDE_AUTO_COMPACT_PERCENT_KEY: &str = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
 
 /// The environment key that caps every reply; set only in the creation-time control process.
 pub(crate) const CLAUDE_MAX_OUTPUT_TOKENS_KEY: &str = "CLAUDE_CODE_MAX_OUTPUT_TOKENS";
@@ -61,7 +68,7 @@ pub(crate) fn derive_claude_reply_reserve(
             read_context_reply(with_maximum_output.as_deref()),
         ),
     };
-    let window = CLAUDE_RESERVE_READ_WINDOW_TOKENS;
+    let window = CLAUDE_SMALLEST_COMPACT_WINDOW_TOKENS;
     let maximum_output = CLAUDE_RESERVE_READ_MAXIMUM_OUTPUT_TOKENS;
     let (Some(window_only_point), Some(capped_point)) = (
         read_count(&window_only, "autoCompactThreshold"),

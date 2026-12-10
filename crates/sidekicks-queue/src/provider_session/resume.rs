@@ -141,6 +141,7 @@ impl ProviderSessions {
             opening.create_params.row_values,
             opening.create_params.callback_tools,
             opening.create_params.subagent_policy,
+            opening.create_params.auto_compact_percent,
             kept_schedules,
             live_runs,
         )?;

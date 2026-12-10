@@ -610,6 +610,7 @@ impl ClaudeDriver {
                 agent_tree_lookup: Arc::clone(&ports.agent_tree_lookup),
                 session_directory_lookup: Arc::clone(&ports.session_directory_lookup),
                 provider_account_registry: Arc::clone(&ports.provider_account_registry),
+                figures: Arc::clone(&self.figures),
                 base_environment: Arc::clone(&self.sources.base_environment),
                 edit_checkpoint: Arc::clone(&ports.edit_checkpoint),
                 command_windows,

@@ -220,6 +220,7 @@ pub(crate) async fn compose_resting_legs(
             model: CLAUDE_RESTING_PROCESS_MODEL.to_owned(),
             execution_posture,
             subagent_policy: Some(SubagentPolicy::Disabled {}),
+            auto_compact_percent: None,
             tool_servers,
             output_schema: None,
             on_mcp_server_status: None,

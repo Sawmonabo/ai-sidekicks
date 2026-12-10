@@ -67,6 +67,7 @@ pub(crate) fn resting_session(session_id: SessionId, folder: &Path) -> ResumeSes
         row_values: Record::default(),
         callback_tools: None,
         subagent_policy: None,
+        auto_compact_percent: None,
         tool_servers: None,
         output_schema: None,
         provider_account_id: test_provider_account_id(),

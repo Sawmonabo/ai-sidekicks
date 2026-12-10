@@ -190,6 +190,7 @@ pub(super) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<Resume
         row_values: live.requested_spawn.row_values.clone(),
         callback_tools: live.requested_spawn.callback_tools.clone(),
         subagent_policy: legs.subagent_policy.clone(),
+        auto_compact_percent: legs.auto_compact_percent,
         tool_servers: Some(legs.tool_servers.clone()),
         output_schema: legs.output_schema.clone(),
         provider_account_id: live.admitted_provider_account_id(),

@@ -233,6 +233,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         git_common_folder: None,
         callback_tools: None,
         subagent_policy: None,
+        auto_compact_percent: None,
         tool_servers: Vec::new(),
         output_schema: None,
         on_callback_tool_call: None,

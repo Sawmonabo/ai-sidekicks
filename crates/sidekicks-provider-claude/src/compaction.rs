@@ -29,6 +29,7 @@ use crate::session::transport::user_message::{
     ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
 };
 
+pub(crate) mod bound;
 pub(crate) mod summary;
 
 /// Claude Code's compaction command, bare, as `system/init` lists `slash_commands`.

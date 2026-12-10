@@ -140,6 +140,7 @@ async fn compose_resting_side_question_copy(
             model: resume.model.as_str().to_owned(),
             execution_posture: resume.execution_posture,
             subagent_policy: resume.subagent_policy,
+            auto_compact_percent: resume.auto_compact_percent,
             tool_servers: resume.tool_servers,
             output_schema: None,
             on_mcp_server_status: None,

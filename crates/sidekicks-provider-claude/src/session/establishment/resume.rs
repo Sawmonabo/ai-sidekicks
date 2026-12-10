@@ -190,6 +190,7 @@ impl ClaudeSessionEstablishment {
             execution_posture: params.execution_posture,
             callback_tools: params.callback_tools,
             subagent_policy: params.subagent_policy,
+            auto_compact_percent: params.auto_compact_percent,
             tool_servers: params.tool_servers,
             output_schema: params.output_schema,
             on_mcp_server_status: params.on_mcp_server_status,

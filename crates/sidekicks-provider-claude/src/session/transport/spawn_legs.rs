@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
+use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
@@ -39,6 +40,9 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
     /// The session's helper policy.
     pub(crate) subagent_policy: Option<SubagentPolicy>,
+    /// The person's compaction bound for Claude Code, which a relaunch repeats; `None` leaves
+    /// Claude Code's own point.
+    pub(crate) auto_compact_percent: Option<CompactPercent>,
     /// The session's own set of tool servers as the daemon passed it; a resume that names another
     /// set starts a new process.
     pub(crate) tool_servers: Vec<SessionToolServer>,

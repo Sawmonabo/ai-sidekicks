@@ -2,7 +2,8 @@
 //! its routing band, and the slot each session occupies, from a process coming up to one whose
 //! disposal failed.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -182,6 +183,9 @@ pub(crate) struct LiveClaudeSession {
     pub(crate) provider_session_id: String,
     /// The process.
     pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
+    /// The `env` of the settings document the process started with, which every `env` patch
+    /// carries over, since a patch replaces it whole.
+    pub(crate) document_environment: BTreeMap<Cow<'static, str>, String>,
     /// What the process was started with, for a later run's check.
     pub(crate) spawn_binding: ClaudeSpawnBinding,
     /// What the process was asked to start with where it runs something else, which a rewind's

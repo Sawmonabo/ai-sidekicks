@@ -135,6 +135,7 @@ pub fn test_opening_composer() -> ProviderSessionOpeningComposer {
                     row_values: ProviderRowValues::default(),
                     callback_tools: None,
                     subagent_policy: None,
+                    auto_compact_percent: None,
                     tool_servers: match tool_servers {
                         OpeningToolServers::Stored(stored) => stored,
                         OpeningToolServers::Composed => None,

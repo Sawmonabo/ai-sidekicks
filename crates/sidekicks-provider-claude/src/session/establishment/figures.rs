@@ -128,23 +128,17 @@ impl ClaudeHeldFigures {
             .await
     }
 
-    /// Reads the reply reserve of the model `legs`' session runs on now, `running_model`, in its
-    /// own process that keeps nothing on `provider_account_id`'s account, where none is held for
-    /// it at the session's endpoint.
-    #[expect(
-        dead_code,
-        reason = "the compaction bound's write reads the new model's reply reserve on a model \
-                  change, to set Claude Code's compaction keys again"
-    )]
-    pub(crate) fn read_reply_reserve_for(
+    /// The reply reserve of `running_model`, the model `legs`' session runs on now: the one held
+    /// for it at the session's endpoint, else one read in its own process that keeps nothing on
+    /// `provider_account_id`'s account. Fails with the read's failure.
+    pub(crate) async fn read_reply_reserve_for(
         &self,
         legs: &ClaudeSpawnBoundLegs,
         running_model: &str,
         provider_account_id: &ProviderAccountId,
-    ) {
+    ) -> ClaudeFigureResult<ClaudeReplyReserve> {
         let figures = self.current();
         let place = folder_read_of(legs, running_model, provider_account_id);
-        let session_id = legs.session_id;
         let read = {
             let (starts, place, model) = (
                 Arc::clone(&self.starts),
@@ -159,11 +153,7 @@ impl ClaudeHeldFigures {
                     .map_err(Arc::new)
             }
         };
-        drop(tokio::spawn(async move {
-            if let Err(error) = figures.reply_reserve(&place, read).await {
-                record_read_failure(session_id, "the reply reserve read", &error);
-            }
-        }));
+        figures.reply_reserve(&place, read).await
     }
 
     // The one process that reads both creation figures, started by whichever figure is read

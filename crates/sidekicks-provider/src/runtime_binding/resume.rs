@@ -8,6 +8,7 @@ use sidekicks_contracts::provider::declaration::ProviderOptionSetting;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
+use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
@@ -42,9 +43,9 @@ pub struct RuntimeBindingNotResumable {
 
 /// Rebuilds a resumed leg's params from its stored binding, with the provider's recovery data on
 /// it, and the session's lead, model, recorded larger window, the agent's effort, mode, permission
-/// level's posture, option values, row values, callback tools, helper policy, kept schedules and
-/// live runs, as they stand now, the resumed process to run under `binding_id`, with no function
-/// legs, which a relaunch that opens them sets after.
+/// level's posture, option values, row values, callback tools, helper policy, compaction bound,
+/// kept schedules and live runs, as they stand now, the resumed process to run under `binding_id`,
+/// with no function legs, which a relaunch that opens them sets after.
 /// Fails with [`RuntimeBindingNotResumable`] when the binding has no resume handle.
 #[expect(
     clippy::too_many_arguments,
@@ -64,6 +65,7 @@ pub fn compose_resume_session_params(
     row_values: ProviderRowValues,
     callback_tools: Option<Vec<SessionCallbackTool>>,
     subagent_policy: Option<SubagentPolicy>,
+    auto_compact_percent: Option<CompactPercent>,
     kept_schedules: Vec<KeptSchedule>,
     live_runs: Vec<LiveRunResume>,
 ) -> Result<ResumeSessionParams, RuntimeBindingNotResumable> {
@@ -91,6 +93,7 @@ pub fn compose_resume_session_params(
         row_values,
         callback_tools,
         subagent_policy,
+        auto_compact_percent,
         tool_servers: spawn_config.tool_servers,
         output_schema: spawn_config.output_schema,
         // Read back as stored, never resolved again.

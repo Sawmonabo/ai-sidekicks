@@ -40,6 +40,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 
+use crate::compaction::bound::ClaudeCompactionFigures;
 use crate::delivery::stream::ClaudeSessionStreams;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::arrivals::deliver_in_session_order;
@@ -78,6 +79,8 @@ struct ClaudeContextReply {
     raw_max_tokens: Option<Box<RawValue>>,
     #[serde(default)]
     auto_compact_threshold: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    autocompact_source: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     model: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -471,22 +474,8 @@ pub(crate) fn compose_claude_context_read(
         .categories
         .as_ref()
         .map_or(&[][..], |rows| &rows.0[..]);
-    let fixed_start = rows
-        .iter()
-        .filter(|row| {
-            row.id
-                .as_deref()
-                .is_some_and(|id| CLAUDE_FIXED_START_ROWS.contains(&id))
-        })
-        .filter_map(|row| count(row.tokens.as_deref()))
-        .reduce(u64::saturating_add);
-    let bottom_stop_percent = fixed_start.and_then(|fixed_start| {
-        Percent::new(
-            (share_percent(fixed_start, window) + BOTTOM_STOP_HEADROOM_PERCENT)
-                .ceil()
-                .min(top_stop),
-        )
-    });
+    let bottom_stop_percent =
+        bottom_stop(rows, window).and_then(|bottom_stop| Percent::new(bottom_stop.min(top_stop)));
     let usage = count(reply.total_tokens.as_deref()).and_then(|used| {
         Some(SessionContextUsage {
             used_tokens: SafeInt::new(used)?,
@@ -549,6 +538,64 @@ pub(crate) fn read_claude_delivered_tool_names(reply: Option<&RawValue>) -> Vec<
                 .filter_map(|tool| tool.name.filter(|name| !name.is_empty()))
                 .collect()
         })
+}
+
+/// A `get_context_usage` reply that names no window, so no compaction bound can be mapped on it.
+#[derive(Debug, thiserror::Error)]
+#[error("Claude Code's context report named no window to map the compaction bound on")]
+pub(crate) struct ClaudeCompactionReplyUnread;
+
+/// The figures Claude Code's compaction keys are mapped on, from a `get_context_usage` `reply` read
+/// with neither key set, and the model's reply reserve and constant, in tokens; `None` for a reply
+/// with no compaction point, where Claude Code's own settings keep the process from compacting.
+/// Fails for a reply that is missing or names no window.
+pub(crate) fn read_claude_compaction_figures(
+    reply: Option<&RawValue>,
+    reply_reserve_tokens: u64,
+    constant_tokens: u64,
+) -> Result<Option<ClaudeCompactionFigures>, ClaudeCompactionReplyUnread> {
+    let reply = reply
+        .and_then(|reply| {
+            <ClaudeContextReply as Lenient>::read(&mut serde_json::Deserializer::from_str(
+                reply.get(),
+            ))
+            .ok()
+            .flatten()
+        })
+        .ok_or(ClaudeCompactionReplyUnread)?;
+    let window = count(reply.max_tokens.as_deref())
+        .or(count(reply.raw_max_tokens.as_deref()))
+        .ok_or(ClaudeCompactionReplyUnread)?;
+    let Some(own_point_tokens) = count(reply.auto_compact_threshold.as_deref()) else {
+        return Ok(None);
+    };
+    let rows = reply
+        .categories
+        .as_ref()
+        .map_or(&[][..], |rows| &rows.0[..]);
+    Ok(Some(ClaudeCompactionFigures {
+        window_tokens: window,
+        own_point_tokens,
+        bottom_stop_percent: bottom_stop(rows, window),
+        is_auto_source: reply.autocompact_source.as_deref() == Some("auto"),
+        reply_reserve_tokens,
+        constant_tokens,
+    }))
+}
+
+// The bottom stop in percent of `window`: the fixed start the report's `rows` give plus a tenth of
+// the window, rounded up; `None` where no fixed-start row reads.
+fn bottom_stop(rows: &[ClaudeContextRow], window: u64) -> Option<f64> {
+    let fixed_start = rows
+        .iter()
+        .filter(|row| {
+            row.id
+                .as_deref()
+                .is_some_and(|id| CLAUDE_FIXED_START_ROWS.contains(&id))
+        })
+        .filter_map(|row| count(row.tokens.as_deref()))
+        .reduce(u64::saturating_add)?;
+    Some((share_percent(fixed_start, window) + BOTTOM_STOP_HEADROOM_PERCENT).ceil())
 }
 
 // `files`, each named as the person's own where `person_files` stand in for it, a file then named

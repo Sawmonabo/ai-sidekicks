@@ -5,17 +5,13 @@
 //! process, with its stream, routing and task, or ends it; nothing is left half adopted.
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jiff::Timestamp;
-use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -24,10 +20,8 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
-use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle, RequestedEffort,
-    SessionToolServer, SubagentPolicy,
 };
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
 use sidekicks_provider::run::posture::CredentialPolicyResolveError;
@@ -40,6 +34,7 @@ use self::context::record_claude_resolved_advisor;
 use self::errors::ClaudeEstablishmentError;
 use self::figures::ClaudeHeldFigures;
 use self::resume::ClaudeContinuedTurn;
+use self::spawn_request::ClaudeSpawnRequest;
 use self::spawn_sources::ClaudeSpawnSources;
 use crate::delivery::commands::{ClaudeCommandChannel, ClaudeSessionChannel};
 use crate::delivery::file_tool_writes::ClaudeFileToolWrites;
@@ -93,6 +88,7 @@ mod errors;
 pub(crate) mod figures;
 mod fork;
 pub(crate) mod resume;
+mod spawn_request;
 pub(crate) mod spawn_sources;
 
 /// What every establishment shares: the build processes start from, the figures held for it, the
@@ -163,51 +159,13 @@ struct ClaudeSessionStart {
 pub(crate) struct ClaudeResumeAnswer {
     /// The result the driver answers.
     pub(crate) result: DriverResumeResult,
-    /// Whether the resume started a process: `false` when it failed or answered the session's
-    /// live process.
+    /// Whether the resume started a process: `false` when it failed or answered a live one.
     pub(crate) has_started_process: bool,
     /// Whether the resume failed because the process it brought up ended before it answered.
     pub(crate) has_process_ended: bool,
     /// The held lead's turn the session's live process continues and the person's answers it
     /// continues with, which the caller sends before it answers; `None` with nothing to send.
     pub(crate) live_turn_to_continue: Option<(ClaudeContinuedTurn, String)>,
-}
-
-/// What a resume or create asks a spawn to start with, beside its legs.
-pub(crate) struct ClaudeSpawnRequest {
-    /// The session.
-    pub(crate) session_id: SessionId,
-    /// The session's lead.
-    pub(crate) agent_id: AgentId,
-    /// The model, as Claude Code takes `--model`.
-    pub(crate) model: String,
-    /// The level the session runs at.
-    pub(crate) execution_posture: Option<ExecutionPosture>,
-    /// The callback tools the session offers.
-    pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
-    /// The helpers' policy.
-    pub(crate) subagent_policy: Option<SubagentPolicy>,
-    /// The tool servers the session reaches.
-    pub(crate) tool_servers: Option<Vec<SessionToolServer>>,
-    /// The output schema a run's answer fills.
-    pub(crate) output_schema: Option<Map<String, Value>>,
-    /// Takes the tool servers' live status.
-    pub(crate) on_mcp_server_status: Option<McpServerStatusProducer>,
-    /// The account the process runs on.
-    pub(crate) provider_account_id: ProviderAccountId,
-    /// The Settings values the app stored for the provider.
-    pub(crate) row_values: ProviderRowValues,
-    /// The Ultracode value the agent asked for; `None` keeps Claude Code's own.
-    pub(crate) ultracode: Option<bool>,
-    /// The lead's effort, checked against the model's levels; `None` checks none.
-    pub(crate) effort: Option<RequestedEffort>,
-    /// The turn of the run in progress a resume's process continues; `None` for a create and a
-    /// resume naming no run in progress.
-    pub(crate) continued_turn: Option<ClaudeContinuedTurn>,
-    /// The home holding the resumed conversation, where it is not the account's own.
-    pub(crate) conversation_home: Option<PathBuf>,
-    /// When the bring-up began, read once before its spawn.
-    pub(crate) began_at: Timestamp,
 }
 
 impl ClaudeSessionEstablishment {
@@ -236,6 +194,7 @@ impl ClaudeSessionEstablishment {
             execution_posture: params.execution_posture,
             callback_tools: params.callback_tools,
             subagent_policy: params.subagent_policy,
+            auto_compact_percent: params.auto_compact_percent,
             tool_servers: params.tool_servers,
             output_schema: params.output_schema,
             on_mcp_server_status: params.on_mcp_server_status,
@@ -350,6 +309,7 @@ impl ClaudeSessionEstablishment {
                 model: request.model,
                 execution_posture: request.execution_posture,
                 subagent_policy: request.subagent_policy,
+                auto_compact_percent: request.auto_compact_percent,
                 tool_servers: request.tool_servers,
                 output_schema: request.output_schema,
                 on_mcp_server_status: request.on_mcp_server_status,
@@ -531,7 +491,7 @@ impl ClaudeSessionEstablishment {
             file: Mutex::new(goal_file),
         };
         let stream = Arc::new(ClaudeSessionStream::new(
-            provider_account_id,
+            provider_account_id.clone(),
             step_bound,
             goal,
             arrivals.clone(),
@@ -638,6 +598,7 @@ impl ClaudeSessionEstablishment {
                 &started,
                 &legs,
                 agent_id,
+                &provider_account_id,
                 output_speed.as_deref(),
                 (model_check, ultracode),
             )
@@ -677,6 +638,7 @@ impl ClaudeSessionEstablishment {
             agent_id,
             provider_session_id: provider_session_id.clone(),
             channel: Arc::clone(&started.channel),
+            document_environment: started.document_environment.clone(),
             spawn_binding,
             initialize: started.initialize.clone(),
             command_choices,
@@ -721,9 +683,8 @@ impl ClaudeSessionEstablishment {
             self.end_unadopted_live(&started, &live).await;
             return Err(error);
         }
-        // Bound while the claim still holds the slot, so a close waits for it and releases the
-        // inbox after, and a message meanwhile waits for the process instead of waking a closed
-        // session.
+        // Bound while the claim holds the slot, so a close waits for it and releases the inbox
+        // after, and a message meanwhile waits for the process, never waking a closed session.
         self.task_services.inboxes.bind(session_id).await;
         // Taken before the session goes live and kept through the start's report, so a
         // permissions send made once it is live reports its newer reading after this one.
@@ -762,8 +723,7 @@ impl ClaudeSessionEstablishment {
 
     // The adopted process's stream and task; the helper limit counts the helpers its routing
     // `band` holds beside any copy's, and an interrupt reads there the helpers the session waits
-    // on. The follow of Claude Code's own mode moves reads `level_reports`, subscribed at the
-    // record's making.
+    // on. The follow of Claude Code's own mode moves reads `level_reports`, made with the record.
     async fn adopt(
         &self,
         live: &Arc<LiveClaudeSession>,

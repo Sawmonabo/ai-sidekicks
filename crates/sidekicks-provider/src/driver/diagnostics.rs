@@ -93,6 +93,9 @@ pub enum DriverDiagnosticKind {
     /// The wait for the typed compaction frame ended without it, because the binding stopped
     /// being live. Never emitted when compaction applied.
     CompactionWaitTerminal,
+    /// The person's compaction bound could not be set on a provider process, which then compacts
+    /// at the provider's own point. Details carry the session; the reason names the failed step.
+    CompactionBoundApplyFailed,
     /// A provider command entry broke the contract's bounds; it is dropped and its siblings are
     /// unaffected.
     ProviderCommandEntryRejected,
@@ -209,6 +212,7 @@ impl DriverDiagnosticKind {
             Self::SubagentDefinitionFieldWithheld => "driver.subagent.definitionFieldWithheld",
             Self::SupersededRunReportFailed => "driver.session.supersededRunReportFailed",
             Self::CompactionWaitTerminal => "driver.compaction.waitTerminal",
+            Self::CompactionBoundApplyFailed => "driver.compaction.boundApplyFailed",
             Self::ProviderCommandEntryRejected => "driver.providerCommands.entryRejected",
             Self::McpServerStatusRejected => "driver.mcpServerStatus.rejected",
             Self::OutputSpeedStateRejected => "driver.outputSpeed.stateRejected",

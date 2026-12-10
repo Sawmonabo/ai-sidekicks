@@ -1,16 +1,19 @@
 //! The checks a started process passes before it is adopted: the model it runs is one its build
 //! offers, or one Claude Code takes at the switch; the effort asked for is one the offered model
 //! lists; it can run at the session's level; and the output speed and the Ultracode value asked
-//! for are set on it.
+//! for are set on it, with the person's compaction bound.
 
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::session_control::permission_level_not_offered;
 
 use super::errors::ClaudeEstablishmentError;
 use super::{ClaudeModelCheck, ClaudeSessionEstablishment};
+use crate::compaction::bound::{ClaudeCompactionProcess, apply_claude_compaction_bound};
 use crate::output_speed::apply_claude_output_speed;
-use crate::session::errors::ClaudeSessionError;
+use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::permission_level::{can_run_claude_level, read_claude_sandbox_support};
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
@@ -22,12 +25,15 @@ impl ClaudeSessionEstablishment {
     /// Ultracode's state once the value asked for is set. A model the build's catalog does not
     /// list is set once with `set_model`, whose refusal answers `ModelNotOffered` for `agent_id`,
     /// the session's lead; an effort a listed model does not list fails `AxisNotOffered` on the
-    /// effort axis; fails `LevelNotOffered` where Claude Code cannot run the session's level.
+    /// effort axis; fails `LevelNotOffered` where Claude Code cannot run the session's level. The
+    /// person's compaction bound is set as Claude Code's own keys, a failure to set it reported as
+    /// a diagnostic.
     pub(super) async fn check_started(
         &self,
         started: &ClaudeStartedSession,
         legs: &ClaudeSpawnBoundLegs,
         agent_id: AgentId,
+        provider_account_id: &ProviderAccountId,
         output_speed: Option<&str>,
         (model_check, ultracode): (ClaudeModelCheck, Option<bool>),
     ) -> Result<(Option<String>, Option<ClaudeUltracodeReading>), ClaudeEstablishmentError> {
@@ -100,6 +106,30 @@ impl ClaudeSessionEstablishment {
             Some(is_on) => apply_claude_ultracode(channel, is_on).await?,
             None => None,
         };
+        // A bound that cannot be set leaves the process at Claude Code's own point, as it would run
+        // with no app; the failure is reported, never the start's.
+        let process = ClaudeCompactionProcess {
+            channel,
+            document_environment: &started.document_environment,
+            legs,
+        };
+        if let Some(percent) = legs.auto_compact_percent
+            && let Err(error) = apply_claude_compaction_bound(
+                &self.figures,
+                &process,
+                &legs.model,
+                provider_account_id,
+                percent,
+            )
+            .await
+        {
+            record_unheard_claude_failure(
+                DriverDiagnosticKind::CompactionBoundApplyFailed,
+                session_id,
+                "setting the compaction bound",
+                &*error,
+            );
+        }
         Ok((applied, ultracode))
     }
 }

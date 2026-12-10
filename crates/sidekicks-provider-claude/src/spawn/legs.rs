@@ -10,6 +10,7 @@ use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
+use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
@@ -85,6 +86,8 @@ pub(crate) struct ClaudeSpawnLegsRequest {
     pub(crate) execution_posture: Option<ExecutionPosture>,
     /// The session's helper policy.
     pub(crate) subagent_policy: Option<SubagentPolicy>,
+    /// The person's compaction bound for Claude Code; `None` leaves Claude Code's own point.
+    pub(crate) auto_compact_percent: Option<CompactPercent>,
     /// Every tool server the session can reach.
     pub(crate) tool_servers: Option<Vec<SessionToolServer>>,
     /// The JSON Schema the final output must meet.
@@ -223,6 +226,7 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         on_callback_tool_call: None,
         callback_tools: None,
         subagent_policy: request.subagent_policy,
+        auto_compact_percent: request.auto_compact_percent,
         tool_servers: request.tool_servers.unwrap_or_default(),
         output_schema: request.output_schema,
         on_mcp_server_status: request.on_mcp_server_status,
