@@ -28,13 +28,14 @@ impl HandedMark {
     }
 
     /// Takes the hand of the row `key` names through `writer` as [`Self::claim`] does, only while
-    /// `condition`, SQL over the row's columns, also holds, so a hand another mark rules out is
-    /// never taken beside it: false where the condition does not hold. Fails as the write fails.
+    /// `condition`, SQL over the row's columns written in the code, also holds, so a hand another
+    /// mark rules out is never taken beside it: false where the condition does not hold. Fails as
+    /// the write fails.
     pub async fn claim_while(
         &self,
         writer: &DatabaseWriter,
         key: &str,
-        condition: &str,
+        condition: &'static str,
     ) -> Result<bool, WriteError> {
         let Self {
             table,
