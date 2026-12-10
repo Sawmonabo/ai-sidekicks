@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
@@ -238,7 +238,16 @@ async fn push(
             .body(body.clone())
     };
     let response = if let Some(dpop) = dpop {
-        send_signed(http, dpop.key, dpop.nonce, Method::POST, endpoint, finish).await?
+        send_signed(
+            http,
+            dpop.key,
+            dpop.nonce,
+            Method::POST,
+            endpoint,
+            SystemTime::now(),
+            finish,
+        )
+        .await?
     } else {
         let request = http.request(Method::POST, endpoint.clone());
         let sent = finish(request).send().await.map_err(DpopSendError::from)?;

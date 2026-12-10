@@ -14,6 +14,8 @@ pub mod daemon;
 pub(crate) mod data_acts;
 pub(crate) mod hand_over;
 pub(crate) mod highlight;
+#[expect(dead_code, reason = "the hosted sign-in calls it")]
+pub(crate) mod hosted_account;
 pub(crate) mod ipc;
 pub(crate) mod observability;
 pub(crate) mod orchestration;

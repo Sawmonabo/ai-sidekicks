@@ -28,7 +28,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
@@ -394,6 +394,7 @@ impl ServerOAuthHttpClient {
             &self.nonce,
             call.method.clone(),
             &call.url,
+            SystemTime::now(),
             finish,
         )
         .await?)

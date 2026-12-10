@@ -139,20 +139,20 @@ impl DpopKey {
 
 /// The proof for one request of `method` to `target`, signed with `key`: `htu` is `target` with
 /// no query or fragment, `ath` the base64url SHA-256 of `access_token` when one is presented, and
-/// `nonce` the server's nonce when it sent one. Fails when the clock or the random source fails.
+/// `nonce` the server's nonce when it sent one, and `iat` the caller's clock reading `issued_at`.
+/// Fails when `issued_at` is before 1970 or the random source fails.
 pub fn make_proof(
     key: &DpopKey,
     method: &Method,
     target: &Url,
     access_token: Option<&str>,
     nonce: Option<&str>,
+    issued_at: SystemTime,
 ) -> Result<String, DpopProofError> {
     let mut htu = target.clone();
     htu.set_query(None);
     htu.set_fragment(None);
-    let issued_at = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_secs();
+    let issued_at = issued_at.duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
     let mut claims = Map::new();
     claims.insert("jti".to_owned(), random_hex(JTI_BYTE_COUNT)?.into());
     claims.insert("htm".to_owned(), method.as_str().into());
@@ -185,20 +185,21 @@ pub fn make_proof(
 /// the nonce in `nonce`, `finish` adding the request's own headers and body; it adds no
 /// `Authorization`, as an authorization server's calls carry no access token. Every `DPoP-Nonce` a
 /// response carries replaces the slot's nonce; a 400 `use_dpop_nonce` that carries one is sent
-/// once more, bound to it, and a second such answer comes back as it is. Fails as the proof, the
-/// network or the body's bound fails.
+/// once more, bound to it, and a second such answer comes back as it is. Every proof's `iat` is
+/// `issued_at`. Fails as the proof, the network or the body's bound fails.
 pub async fn send_signed(
     http: &reqwest::Client,
     key: &DpopKey,
     nonce: &Mutex<Option<String>>,
     method: Method,
     target: &Url,
+    issued_at: SystemTime,
     finish: impl Fn(RequestBuilder) -> RequestBuilder,
 ) -> Result<AuthorizationServerResponse, DpopSendError> {
     let mut is_resent = false;
     loop {
         let sent_nonce = lock(nonce).clone();
-        let proof = make_proof(key, &method, target, None, sent_nonce.as_deref())?;
+        let proof = make_proof(key, &method, target, None, sent_nonce.as_deref(), issued_at)?;
         let request = http
             .request(method.clone(), target.clone())
             .header(DPOP_PROOF_HEADER_NAME, proof);
@@ -335,6 +336,7 @@ pub(crate) mod tests {
             &nonce,
             Method::POST,
             &target,
+            std::time::SystemTime::now(),
             |request| request.body("grant_type=authorization_code"),
         )
         .await

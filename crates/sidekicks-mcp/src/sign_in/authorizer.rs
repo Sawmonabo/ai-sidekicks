@@ -319,6 +319,7 @@ impl SignInAuthorizer {
             &Url::parse(uri)?,
             Some(&access_token),
             dpop_nonce,
+            SystemTime::now(),
         )?;
         Ok(vec![
             (
