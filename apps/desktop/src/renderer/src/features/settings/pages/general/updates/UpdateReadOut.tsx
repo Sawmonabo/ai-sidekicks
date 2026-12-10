@@ -64,7 +64,7 @@ export function UpdateReadOut(props: {
   const pathStep = updatePathStepOf(state);
   const path = pathStep === undefined ? null : <UpdatePath currentStep={pathStep} />;
   if (state.status === "error") {
-    // The fixed sentence and `Try again`; the updater's own message goes to the diagnostic log.
+    // The fixed line and `Try again`; the updater's own message goes to the diagnostic log.
     return (
       <>
         <InlineRefusal

@@ -142,7 +142,7 @@ export class UpdaterReadingHolder {
       reading.state.status === "error" &&
       !isSameFailure(held, reading.state)
     ) {
-      // The updater's own words are for the log; the screen draws the fixed sentence.
+      // The updater's own words are for the log; the screen draws the fixed line.
       windowDiagnosticCapture.record({
         at: diagnosticStampAt(this.#clock),
         severity: "error",

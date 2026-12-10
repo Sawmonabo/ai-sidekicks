@@ -25,7 +25,7 @@ export const RESTART_TO_FINISH: (typeof UPDATE_PATH_STEPS)[4] = UPDATE_PATH_STEP
 export const UPDATE_FAILED_DETAIL: Readonly<Record<UpdateFailedStep, string>> = {
   check: UPDATER_UNREACHABLE_DETAIL.check,
   download: UPDATER_UNREACHABLE_DETAIL.download,
-  verify: "The update could not be verified and was not installed.",
+  verify: "Couldn't verify update",
   restart: UPDATER_UNREACHABLE_DETAIL.restart,
 };
 
@@ -75,7 +75,7 @@ export function updateStateLine(
 ): readonly FigureSentencePart[] {
   switch (state.status) {
     case "idle":
-      return ["The newest version seen is ", figurePart("wire", runningVersion), "."];
+      return ["The newest version seen is ", figurePart("wire", runningVersion)];
     case "checking":
       return ["Checking for updates…"];
     case "available":
@@ -115,6 +115,5 @@ export function lastCheckedLine(
       formatRelativeTime(lastCheckedAt, nowMilliseconds, clockLocale),
       formatZonedDateTime(lastCheckedAt, clockLocale),
     ),
-    ".",
   ];
 }

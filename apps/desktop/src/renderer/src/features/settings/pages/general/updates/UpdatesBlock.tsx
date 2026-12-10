@@ -7,7 +7,7 @@
 // service keeps every session, run and shell going through it. The console never derives
 // readiness from a percent, and only `downloading` carries one and renders a bar. A failure the
 // updater reports offers `Try again`, which does the failed step again. A control whose call
-// fails draws a fixed sentence for that control under the controls, which stay drawn. Under the
+// fails draws a fixed line for that control under the controls, which stay drawn. Under the
 // read-out sits the switch for the machine setting `updatesAutomatic`, whose row stands with its
 // label from the first frame and shows the switch only once the settings file has been read; its
 // `Loading…` reads the page's one loading delay.
