@@ -93,7 +93,7 @@ static MARK_SQL: LazyLock<String> = LazyLock::new(|| {
 const WORKFLOW_RUN_IDS_SQL: &str = "SELECT id FROM workflow_runs WHERE session_id = @sessionId";
 
 // The payloads the session's manifests name, and those of the versions of the chat folders whose
-// mounts `@lastHeldMountIds` lists.
+// mounts `@lastHeldMountIds` lists and of those versions' first-page pictures.
 const PAYLOAD_HASHES_SQL: &str = "
   SELECT refs.storage_path
     FROM artifact_payload_refs AS refs
@@ -104,23 +104,40 @@ const PAYLOAD_HASHES_SQL: &str = "
     FROM json_each(@lastHeldMountIds) AS mount
     JOIN artifact_manifests AS manifest
       ON manifest.repo_mount_id = mount.value AND manifest.workspace_path IS NOT NULL
-    JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifest.id";
+    JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifest.id
+  UNION
+  SELECT refs.storage_path
+    FROM json_each(@lastHeldMountIds) AS mount
+    JOIN artifact_manifests AS version
+      ON version.repo_mount_id = mount.value AND version.workspace_path IS NOT NULL
+    JOIN artifact_manifests AS first_page ON first_page.first_page_of = version.id
+    JOIN artifact_payload_refs AS refs ON refs.manifest_id = first_page.id";
 
-// The versions of a chat folder the session recorded, handed to the folder's earliest surviving
-// holder, of the other chats holding it, as a chat folder's origin is read.
+// The versions of a chat folder the session recorded, with their first-page pictures, handed to
+// the folder's earliest surviving holder, of the other chats holding it, as a chat folder's origin
+// is read.
 static REHOME_FOLDER_VERSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE artifact_manifests
     SET session_id = {}
-  WHERE repo_mount_id = @repoMountId AND workspace_path IS NOT NULL
-    AND session_id = @sessionId",
+  WHERE session_id = @sessionId
+    AND ((repo_mount_id = @repoMountId AND workspace_path IS NOT NULL)
+      OR first_page_of IN (SELECT id FROM artifact_manifests
+                            WHERE repo_mount_id = @repoMountId AND workspace_path IS NOT NULL))",
         earliest_live_holder_sql("@repoMountId", Some("@sessionId"))
     )
 });
 
-// Every version of a chat folder, references before the manifests they name.
-const DELETE_FOLDER_VERSIONS_SQL: [&str; 2] = [
+// Every version of a chat folder and its first-page picture, references before the manifests
+// they name and each picture before the version it shows.
+const DELETE_FOLDER_VERSIONS_SQL: [&str; 3] = [
     "DELETE FROM artifact_payload_refs WHERE manifest_id IN
+       (SELECT id FROM artifact_manifests
+         WHERE (repo_mount_id = @repoMountId AND workspace_path IS NOT NULL)
+            OR first_page_of IN (SELECT id FROM artifact_manifests
+                                  WHERE repo_mount_id = @repoMountId
+                                    AND workspace_path IS NOT NULL))",
+    "DELETE FROM artifact_manifests WHERE first_page_of IN
        (SELECT id FROM artifact_manifests
          WHERE repo_mount_id = @repoMountId AND workspace_path IS NOT NULL)",
     "DELETE FROM artifact_manifests

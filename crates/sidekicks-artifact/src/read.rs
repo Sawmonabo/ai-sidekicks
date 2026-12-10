@@ -15,8 +15,8 @@ use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::ArtifactManifest;
 use sidekicks_contracts::artifacts::operations::{
-    ArtifactPayloadSelection, ArtifactPictureSize, ArtifactReadDeferred, ArtifactReadInline,
-    ArtifactReadRequest, ArtifactReadResponse,
+    ArtifactPayloadSelection, ArtifactPdfPreview, ArtifactPictureSize, ArtifactReadDeferred,
+    ArtifactReadInline, ArtifactReadRequest, ArtifactReadResponse,
 };
 use sidekicks_contracts::jsonrpc::framing::MAX_ONE_ATTACHMENT_BYTES;
 use sidekicks_contracts::session::id::SessionId;
@@ -41,6 +41,10 @@ const GROUP_OF_SQL: &str = "SELECT repo_mount_id, workspace_path
 // How many versions a path's group holds.
 const VERSION_COUNT_SQL: &str = "SELECT MAX(version_number)
   FROM artifact_manifests WHERE repo_mount_id = @repoMountId AND workspace_path = @workspacePath";
+
+// A PDF's first-page picture and its page count; no row for any other artifact.
+const PDF_PREVIEW_SQL: &str = "SELECT id, page_count
+  FROM artifact_manifests WHERE first_page_of = @artifactId";
 
 // One version of a path's group, with its payload reference and the chat that recorded it.
 static VERSION_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -70,6 +74,7 @@ struct StoredVersion {
     manifest: ArtifactManifest,
     content_hash: ContentHash,
     natural_size: Option<ArtifactPictureSize>,
+    pdf_preview: Option<ArtifactPdfPreview>,
     version_number: SafeInt<1>,
     version_count: SafeInt<1>,
 }
@@ -86,8 +91,10 @@ pub async fn read_artifact(
     let version = request.version;
     let stored = reads
         .read(ReadLength::Short, move |connection| {
-            read_version(connection, artifact_id, version)?
-                .ok_or_else(|| ArtifactError::from(artifact_not_found(artifact_id, version)))
+            let mut stored = read_version(connection, artifact_id, version)?
+                .ok_or_else(|| ArtifactError::from(artifact_not_found(artifact_id, version)))?;
+            stored.pdf_preview = read_pdf_preview(connection, &stored.manifest.id)?;
+            Ok::<_, ArtifactError>(stored)
         })
         .await?;
     let payload_path = payloads.object_path_of(&stored.content_hash);
@@ -117,7 +124,7 @@ pub async fn read_artifact(
             version_number: stored.version_number,
             version_count: stored.version_count,
             natural_size: stored.natural_size,
-            pdf_preview: None,
+            pdf_preview: stored.pdf_preview,
             payload_handle,
             payload: None,
         }),
@@ -130,7 +137,7 @@ pub async fn read_artifact(
                 version_number: stored.version_number,
                 version_count: stored.version_count,
                 natural_size: stored.natural_size,
-                pdf_preview: None,
+                pdf_preview: stored.pdf_preview,
                 payload_handle: Some(payload_handle),
                 payload: Bytes::new(ByteBuffer::from(bytes))
                     .expect("a window is at most one message's attachment"),
@@ -213,9 +220,30 @@ fn read_stored_version(
         natural_size: width
             .zip(height)
             .map(|(width, height)| ArtifactPictureSize { width, height }),
+        pdf_preview: None,
         version_number,
         version_count,
     })
+}
+
+// The first-page picture of the PDF `pdf_id`, with its page count; `None` for an artifact that is
+// no PDF or whose preview was not drawn.
+fn read_pdf_preview(
+    connection: &Connection,
+    pdf_id: &ArtifactId,
+) -> Result<Option<ArtifactPdfPreview>, ArtifactError> {
+    Ok(connection
+        .prepare_cached(PDF_PREVIEW_SQL)?
+        .query_row(
+            named_params! { "@artifactId": pdf_id.text().as_str() },
+            |row| {
+                Ok(ArtifactPdfPreview {
+                    first_page_artifact_id: text_column(row, 0, |text| ArtifactId::new(&text))?,
+                    page_count: safe_int_column(row, 1)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 // A pixel count a payload reference holds, or `None` for a payload that is no picture.

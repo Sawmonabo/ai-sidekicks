@@ -47,8 +47,12 @@ CREATE TABLE artifact_manifests (
   -- Counts from 1 within (repo_mount_id, workspace_path); 1 for every other artifact.
   version_number         INTEGER NOT NULL DEFAULT 1 CHECK(version_number >= 1),
   plan_id                TEXT,                     -- the plan record whose text this is
+  -- A PDF's first page drawn as a picture: the PDF's manifest; NULL for every other artifact.
+  first_page_of          TEXT REFERENCES artifact_manifests(id),
+  page_count             INTEGER CHECK(page_count >= 1), -- the PDF's, set with first_page_of
   created_at             TEXT NOT NULL,            -- RFC 3339 UTC, ms precision
-  CHECK ((workspace_path IS NULL) = (repo_mount_id IS NULL))
+  CHECK ((workspace_path IS NULL) = (repo_mount_id IS NULL)),
+  CHECK ((first_page_of IS NULL) = (page_count IS NULL))
 ) STRICT;
 
 CREATE INDEX idx_artifact_manifests_session ON artifact_manifests(session_id);
@@ -62,6 +66,9 @@ CREATE UNIQUE INDEX idx_artifact_manifests_path_version
   ON artifact_manifests(repo_mount_id, workspace_path, version_number)
   WHERE workspace_path IS NOT NULL;
 CREATE INDEX idx_artifact_manifests_plan ON artifact_manifests(plan_id) WHERE plan_id IS NOT NULL;
+-- A PDF's one first-page picture.
+CREATE UNIQUE INDEX idx_artifact_manifests_first_page_of ON artifact_manifests(first_page_of)
+  WHERE first_page_of IS NOT NULL;
 
 -- Where a manifest's payload is stored. Written in the manifest's own transaction, after it.
 CREATE TABLE artifact_payload_refs (

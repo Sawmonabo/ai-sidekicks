@@ -83,7 +83,7 @@ Nobody types these. One program, `sidekicks-daemon`, is signed and shipped; the 
 | `database copy` | The service | Copies a damaged database aside in a child process, so the service's file locks survive. |
 | `database restore <backup>` | `sidekicks data restore` or the app | Restores a backup with the service stopped. |
 | `data erase` | `sidekicks data erase` | Erases everything the app keeps on this computer with the service stopped: signs every account home out through its provider's own sign-out before it deletes it, then ends what a stopped service left running, deletes the keychain items, then the data folder but its backups. |
-| `ingest` | The service | Draws a file's preview, such as a PDF's first page, in a throwaway child process. |
+| `ingest measure`, `ingest draw` | The service | Draws a file's preview, such as a PDF's first page, in a throwaway child process: `measure` answers the page count and page 1's size, `draw` the page count and page 1's PNG. |
 
 ## Program and link files
 

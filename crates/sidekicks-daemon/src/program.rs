@@ -3,17 +3,19 @@
 //! wrapper or the command askpass runs that, before any runtime starts; otherwise the first words
 //! choose a helper mode, `shell <daemon pid>`, `console <pid>`, `console input <pid>`, `environment
 //! <marker>`, `index`, `minidump <socket>`, `database copy`, `database restore <backup folder>`,
-//! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell` or
-//! `hook provider --provider <id> --event <event>`; with no words it is the service in the
-//! person's login session, with `system-service` it is the Mac's system service, which runs while
-//! the person is logged out, and with `isolated-service` it is the service on its own private
-//! home. Test builds also accept that home for offline erase and restore.
+//! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell`,
+//! `ingest measure|draw` or `hook provider --provider <id> --event <event>`; with no words it is
+//! the service in the person's login session, with `system-service` it is the Mac's system
+//! service, which runs while the person is logged out, and with `isolated-service` it is the
+//! service on its own private home. Test builds also accept that home for offline erase and
+//! restore.
 
 use std::ffi::{CString, OsString, c_int};
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
+use sidekicks_artifact::ingest_worker::{INGEST_MODE, run_ingest_worker};
 use sidekicks_contracts::daemon::backup::DATABASE_RESTORE_MODE;
 use sidekicks_contracts::daemon::data::DATA_ERASE_MODE;
 use sidekicks_contracts::daemon::lifecycle::SYSTEM_SERVICE_MODE;
@@ -96,6 +98,7 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [CONSOLE_MODE, rest @ ..] => run_console_mode(rest),
         [ENVIRONMENT_MODE, marker] => run_environment_mode(marker),
         [SEARCH_INDEX_BUILD_MODE, ..] => run_search_index_build(),
+        [INGEST_MODE, step] => run_ingest_worker(step),
         [CRASH_MONITOR_MODE, ..] => run_crash_monitor(&arguments[1..]),
         [first, second, ..] if [*first, *second] == DATABASE_COPY_MODE => run_database_copy(),
         [first, second, ..] if [*first, *second] == DATABASE_RESTORE_MODE => {

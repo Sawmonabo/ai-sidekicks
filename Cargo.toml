@@ -240,7 +240,6 @@ croner = { version = "4.0.1", default-features = false, features = ["jiff"] }
 csv = "1.4.0"
 diffy = "0.5.2"
 dugong = "0.9.0"
-fast_image_resize = "6.1.0"
 fast_qr = "0.14.0"
 # The colorer's TextMate engine, shiki's grammars on `ferroni`'s Oniguruma, driven line by line.
 ferriki-textmate = "1.0.0"

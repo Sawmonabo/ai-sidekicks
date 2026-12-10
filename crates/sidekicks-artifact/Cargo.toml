@@ -9,9 +9,7 @@ publish.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = [
-  # An attachment's picture, its first page and its covered copy.
-  "fast_image_resize",
-  "pdfium-render",
+  # An attachment's covered copy.
   "webp",
 ]
 
@@ -28,6 +26,7 @@ gif.workspace = true
 image.workspace = true
 image-webp.workspace = true
 jiff.workspace = true
+pdfium-render.workspace = true
 png.workspace = true
 rusqlite.workspace = true
 satteri-pulldown-cmark.workspace = true
@@ -68,8 +67,6 @@ tokio = { workspace = true, features = ["test-util"] }
 
 # Resolve the attachment preview dependencies until its rendering code uses them.
 [target."cfg(false)".dependencies]
-fast_image_resize.workspace = true
-pdfium-render.workspace = true
 webp.workspace = true
 
 [features]
