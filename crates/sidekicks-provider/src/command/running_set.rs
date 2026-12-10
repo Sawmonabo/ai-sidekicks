@@ -264,11 +264,11 @@ impl RunningCommandSets {
                     row.state = RowState::Stopping { was_foreground };
                     row.stop_answer = Some(answered);
                     commands.publish_commands();
-                    Ok((was_foreground, answer))
+                    Ok(answer)
                 }
             }
         };
-        let (was_foreground, answer) = match sent {
+        let answer = match sent {
             Ok(sent) => sent,
             Err(answered) => return Self::answered_stop(answered, command_id).await,
         };
@@ -293,8 +293,10 @@ impl RunningCommandSets {
                 "The provider did not take the stop.".to_owned(),
             ),
         })));
+        // Restored to where the row stands now, which a move while the stop was out may have
+        // changed.
         self.update_row(session_id, command_id, |row| {
-            if matches!(row.state, RowState::Stopping { .. }) {
+            if let RowState::Stopping { was_foreground } = row.state {
                 row.state = if was_foreground {
                     RowState::Foreground
                 } else {
@@ -545,6 +547,31 @@ impl RunningCommandSets {
     }
 }
 
+impl CommandRow {
+    // Moves the row to the background, a stop under way included so a refused stop leaves it
+    // there; `false` when it already ran there.
+    fn move_to_background(&mut self) -> bool {
+        match self.state {
+            RowState::Foreground => {
+                self.state = RowState::Background;
+                true
+            }
+            RowState::Stopping {
+                was_foreground: true,
+            } => {
+                self.state = RowState::Stopping {
+                    was_foreground: false,
+                };
+                true
+            }
+            RowState::Background
+            | RowState::Stopping {
+                was_foreground: false,
+            } => false,
+        }
+    }
+}
+
 impl PromptAnswer {
     /// The answer that `answer` takes.
     pub(crate) fn new(answer: impl FnOnce(String) + Send + 'static) -> Self {
@@ -640,8 +667,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         let commands = sessions.entry(start.session_id).or_default();
         match commands.row_mut(&start.command_id) {
             Some(row) => {
-                if row.state == RowState::Foreground {
-                    row.state = RowState::Background;
+                if row.move_to_background() {
                     commands.publish_commands();
                 }
             }
@@ -690,8 +716,14 @@ impl RunningCommandPublisher for RunningCommandSets {
             }
         }
         for start in listed {
-            if commands.row(&start.command_id).is_none() {
-                Self::add_row(commands, start, RowState::Background);
+            match commands.row_mut(&start.command_id) {
+                // A list of the background commands puts a listed one the agent waited on there.
+                Some(row) => {
+                    if scope == ReseedScope::BackgroundCommands && row.move_to_background() {
+                        commands.publish_commands();
+                    }
+                }
+                None => Self::add_row(commands, start, RowState::Background),
             }
         }
     }

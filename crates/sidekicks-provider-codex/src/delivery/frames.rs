@@ -1,11 +1,12 @@
 //! What each frame of a session's Codex threads becomes for the run engine: a turn's boundary and
 //! end, its tool calls' rows (a command's end even after its turn ended or the session moved off
-//! its conversation), the reply, reasoning and plan streamed as pieces, a command's live output, a
-//! helper's own rows on its child run, the reviewer's flags and blocks, the provider's notices, a
-//! change of the session's goal, a model switch with its sentence, the live safety hold, and the
-//! tool boundary the run queue releases its held messages at. The session's queue hands each frame
-//! over in arrival order and every delivery is dispatched and awaited before the next, so rows land
-//! in frame order; what a frame tells the rest of the driver comes back as its dispatch.
+//! its conversation), the reply, reasoning and plan streamed as pieces, a command's live output and
+//! the agent's check of it, a helper's own rows on its child run, the reviewer's flags and blocks,
+//! the provider's notices, a change of the session's goal, a model switch with its sentence, the
+//! live safety hold, and the tool boundary the run queue releases its held messages at. The
+//! session's queue hands each frame over in arrival order and every delivery is dispatched and
+//! awaited before the next, so rows land in frame order; what a frame tells the rest of the driver
+//! comes back as its dispatch.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,11 +49,12 @@ use crate::app_server_protocol::{
     AUTO_APPROVAL_REVIEW_STRICT_REVIEW_REQUIRED_METHOD, ERROR_METHOD, GUARDIAN_WARNING_METHOD,
     HOOK_COMPLETED_METHOD, ITEM_AGENT_MESSAGE_DELTA_METHOD,
     ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD, ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD,
-    ITEM_COMMAND_EXECUTION_OUTPUT_DELTA_METHOD, ITEM_COMPLETED_METHOD, ITEM_PLAN_DELTA_METHOD,
-    ITEM_REASONING_SUMMARY_PART_ADDED_METHOD, ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD,
-    ITEM_REASONING_TEXT_DELTA_METHOD, ITEM_STARTED_METHOD, MODEL_SAFETY_BUFFERING_UPDATED_METHOD,
-    SERVER_REQUEST_RESOLVED_METHOD, THREAD_GOAL_CLEARED_METHOD, THREAD_GOAL_UPDATED_METHOD,
-    TURN_COMPLETED_METHOD, TURN_PLAN_UPDATED_METHOD, TURN_STARTED_METHOD,
+    ITEM_COMMAND_EXECUTION_OUTPUT_DELTA_METHOD, ITEM_COMMAND_EXECUTION_TERMINAL_INTERACTION_METHOD,
+    ITEM_COMPLETED_METHOD, ITEM_PLAN_DELTA_METHOD, ITEM_REASONING_SUMMARY_PART_ADDED_METHOD,
+    ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD, ITEM_REASONING_TEXT_DELTA_METHOD,
+    ITEM_STARTED_METHOD, MODEL_SAFETY_BUFFERING_UPDATED_METHOD, SERVER_REQUEST_RESOLVED_METHOD,
+    THREAD_GOAL_CLEARED_METHOD, THREAD_GOAL_UPDATED_METHOD, TURN_COMPLETED_METHOD,
+    TURN_PLAN_UPDATED_METHOD, TURN_STARTED_METHOD,
 };
 use crate::delivery::file_tool_writes::CODEX_FILE_CHANGE_CLAIM_BYTES_BUDGET;
 use crate::delivery::rows::{CodexRowDelivery, CodexRowRun};
@@ -314,6 +316,9 @@ impl CodexFrameDelivery {
             }
             ITEM_COMMAND_EXECUTION_OUTPUT_DELTA_METHOD => {
                 self.deliver_command_output(record, &members);
+            }
+            ITEM_COMMAND_EXECUTION_TERMINAL_INTERACTION_METHOD => {
+                self.deliver_command_check(record, &members);
             }
             ERROR_METHOD => self.deliver_turn_error(record, &members).await,
             GUARDIAN_WARNING_METHOD

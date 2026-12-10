@@ -21,8 +21,15 @@ The console's window onto the shell commands an agent started. The provider deci
 // so the timer is a rendering of one fact rather than a second clock. `waitingInForeground` is true
 // only where the provider is holding the agent's turn on this command, which is the one state the
 // background act applies to; while it is false the row and its list entry read `in background ·`.
-// Claude Code's driver sets it false for a command in its `background_tasks_changed` set, and
-// Codex's keeps it true until the turn that started the command has ended.
+// Each driver sets it from its provider's own signal. Claude Code's sets it false for a command
+// started with `run_in_background`, one a `task_updated` frame moves to the background and one
+// its `background_tasks_changed` set lists, whether the person or Claude Code itself moved it,
+// and true only for a foreground command its agent waits on. Codex's sets it true at
+// the command item's start and false at the agent's first check of the command's output, the
+// first `item/commandExecution/terminalInteraction` frame for that item (Codex's `write_stdin`,
+// which hands the output back to the agent whether or not it also writes input; a later one
+// changes nothing), or, for a command the agent never checked, at the end of the turn that
+// started it, a service exit ending every turn.
 interface RunningCommand {
   commandId: string;
   runId: RunId;

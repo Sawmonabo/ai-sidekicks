@@ -147,7 +147,8 @@ pub trait RunningCommandPublisher: Send + Sync {
     fn command_ended(&self, session_id: SessionId, command_id: CommandId, end: ProviderCommandEnd);
 
     /// Takes the provider's whole list of `session_id`'s running commands over `scope`: a listed
-    /// command the set lacks is added in the background, and one held in scope but not listed ends.
+    /// command the set lacks is added in the background, one a list of the background commands
+    /// names moves there, and one held in scope but not listed ends.
     fn commands_listed(&self, session_id: SessionId, scope: ReseedScope, listed: Vec<CommandStart>);
 
     /// Ends every command of `session_id`: its provider's process exited.

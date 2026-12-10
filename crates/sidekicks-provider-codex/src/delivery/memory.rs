@@ -17,6 +17,7 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::reorder_buffer::NormalizedEventReorderBuffer;
 use sidekicks_provider::driver::streamed_text::StreamedText;
+use sidekicks_provider::port::running_command_publisher::CommandStart;
 use sidekicks_provider::run::turn_end::StartedTurn;
 
 use crate::DESCRIPTOR;
@@ -107,10 +108,16 @@ pub(crate) struct CodexChildRun {
 }
 
 /// A command whose row is open, kept past its turn's end, since a command can outlive its turn.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct CodexRunningCommand {
     /// The conversation it runs in, which may be one the session has since moved off.
     pub(crate) thread_id: String,
+    /// The turn that started it, whose end moves it to the background if the agent never checked
+    /// its output.
+    pub(crate) turn_id: String,
+    /// Its row's start while the agent waits on it, taken when it moves to the background: at the
+    /// agent's first check of its output, else at its turn's end.
+    pub(crate) waited_on_start: Option<CommandStart>,
     /// The run and binding its row went out on.
     pub(crate) row: CodexRowRun,
     /// When it started, in Unix milliseconds.

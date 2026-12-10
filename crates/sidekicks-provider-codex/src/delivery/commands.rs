@@ -1,8 +1,10 @@
-//! A Codex command's row in the session's running commands: added at its item's start, fed its
-//! output as it prints, and ended by its own item's end, so a command outlives its turn's end and
-//! its service's exit until Codex reports it done; a relayed command whose service was restarted
-//! is ended by the relay at its process's end instead. A relayed command's row is keyed by the
-//! executor's own process id, which its wrapper pairs by, and takes input as its start says.
+//! A Codex command's row in the session's running commands: added at its item's start with its
+//! agent waiting on it, fed its output as it prints, moved to the background at the agent's first
+//! check of its output or else at its turn's end, and ended by its own item's end, so a command
+//! outlives its turn's end and its service's exit until Codex reports it done; a relayed command
+//! whose service was restarted is ended by the relay at its process's end instead. A relayed
+//! command's row is keyed by the executor's own process id, which its wrapper pairs by, and takes
+//! input as its start says.
 
 use jiff::Timestamp;
 use serde_json::{Map, Value};
@@ -21,8 +23,8 @@ use crate::session::state::CodexSessionRecord;
 
 impl CodexFrameDelivery {
     /// Adds the command item `item_id` started on `run` at `started_at_ms`, in Unix milliseconds,
-    /// to the session's running commands; an item with no command text or an id outside the
-    /// command id's bounds draws no row.
+    /// to the session's running commands, its agent waiting on it, and answers its row's start; an
+    /// item with no command text or an id outside the command id's bounds draws no row.
     pub(super) fn publish_command_started(
         &self,
         record: &CodexSessionRecord,
@@ -30,16 +32,11 @@ impl CodexFrameDelivery {
         item_id: &str,
         run: &CodexRowRun,
         started_at_ms: u64,
-    ) {
-        let Some(publisher) = self.dependencies.command_output.port() else {
-            return;
-        };
+    ) -> Option<CommandStart> {
         let command_id = CommandId::new(item_id.to_owned());
         let name = read_non_empty_string(item, "command")
             .and_then(|command| NonEmptyText::new(command.to_owned()));
-        let Some((command_id, name)) = command_id.zip(name) else {
-            return;
-        };
+        let (command_id, name) = command_id.zip(name)?;
         // The relay holds a command it started before Codex reports the command's item.
         let relayed = record
             .service
@@ -56,7 +53,7 @@ impl CodexFrameDelivery {
                 );
             })
             .ok();
-        publisher.command_started(CommandStart {
+        let start = CommandStart {
             session_id: record.session_id,
             command_id,
             run_id: run.run_id,
@@ -68,12 +65,71 @@ impl CodexFrameDelivery {
             process_id: relayed
                 .as_ref()
                 .map(|command| command.executor_process_id.clone()),
-            // Codex runs every command in the foreground and moves none while it runs.
+            // The agent waits on a command until it first checks its output or its turn ends;
+            // Codex offers no request that moves a running command.
             is_backgrounded: false,
             can_move_to_background: false,
             // Only the relay writes to a command, one whose start keeps its input.
             accepts_input: relayed.is_some_and(|command| command.accepts_input),
-        });
+        };
+        if let Some(publisher) = self.dependencies.command_output.port() {
+            publisher.command_started(start.clone());
+        }
+        Some(start)
+    }
+
+    /// Moves the command the agent checked to the background at its first check: Codex's
+    /// `terminalInteraction`, which hands the command's output back to the agent, whether or not it
+    /// also writes input. A later check, or one of a command no row holds, changes nothing.
+    pub(super) fn deliver_command_check(
+        &self,
+        record: &mut CodexSessionRecord,
+        members: &Map<String, Value>,
+    ) {
+        let Some((thread_id, item_id)) = read_non_empty_string(members, "threadId")
+            .zip(read_non_empty_string(members, "itemId"))
+        else {
+            return;
+        };
+        let start = record
+            .delivery
+            .running_command_by_item_id
+            .get_mut(item_id)
+            .filter(|command| command.thread_id == thread_id)
+            .and_then(|command| command.waited_on_start.take());
+        if let Some(start) = start {
+            self.publish_moved_to_background(start);
+        }
+    }
+
+    /// Moves to the background each command still running that the agent never checked, as the
+    /// turn that started it ends: `ended_turn`'s conversation and turn, or every turn for `None`,
+    /// when the service's process ended them all.
+    pub(crate) fn move_unchecked_commands_to_background(
+        &self,
+        record: &mut CodexSessionRecord,
+        ended_turn: Option<(&str, &str)>,
+    ) {
+        let starts: Vec<CommandStart> = record
+            .delivery
+            .running_command_by_item_id
+            .values_mut()
+            .filter(|command| {
+                ended_turn.is_none_or(|(thread_id, turn_id)| {
+                    command.thread_id == thread_id && command.turn_id == turn_id
+                })
+            })
+            .filter_map(|command| command.waited_on_start.take())
+            .collect();
+        for start in starts {
+            self.publish_moved_to_background(start);
+        }
+    }
+
+    fn publish_moved_to_background(&self, start: CommandStart) {
+        if let Some(publisher) = self.dependencies.command_output.port() {
+            publisher.command_moved_to_background(start);
+        }
     }
 
     /// Ends the command item `item_id` finished, with the exit code its item reports.

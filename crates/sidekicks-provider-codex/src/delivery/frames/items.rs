@@ -92,11 +92,14 @@ impl CodexFrameDelivery {
             .insert(item_id.clone(), started_at_ms);
         match item_type(&item) {
             Some(COMMAND_EXECUTION_ITEM_TYPE) => {
-                self.publish_command_started(record, &item, &item_id, &run.row, started_at_ms);
+                let start =
+                    self.publish_command_started(record, &item, &item_id, &run.row, started_at_ms);
                 record.delivery.running_command_by_item_id.insert(
                     item_id.clone(),
                     CodexRunningCommand {
                         thread_id: thread_id.clone(),
+                        turn_id: run.turn_id.clone(),
+                        waited_on_start: start,
                         row: run.row.clone(),
                         started_at_ms,
                         terminal_process_id: read_non_empty_string(&item, "processId")

@@ -1,6 +1,6 @@
 //! A running set no session's binding or ending log is behind, one whose every session runs on the
-//! test binding, and a running command or an unpaired wrapper added straight to a session's set,
-//! for this crate's and other crates' tests.
+//! test binding, a running command or an unpaired wrapper added straight to a session's set, and
+//! whether a row reads its agent waiting on it, for this crate's and other crates' tests.
 
 use std::sync::Arc;
 
@@ -113,6 +113,21 @@ impl RunningCommandSets {
             start,
             RowState::Background,
         );
+    }
+
+    /// Whether `command_id`'s row in `session_id`'s set, as every device draws it, reads its agent
+    /// waiting on it; `None` while the set holds no such row.
+    pub fn is_test_command_waited_on(
+        &self,
+        session_id: SessionId,
+        command_id: &CommandId,
+    ) -> Option<bool> {
+        self.lock()
+            .get(&session_id)?
+            .running_commands()
+            .into_iter()
+            .find(|row| &row.command_id == command_id)
+            .map(|row| row.waiting_in_foreground)
     }
 }
 

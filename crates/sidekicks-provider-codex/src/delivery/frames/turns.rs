@@ -4,8 +4,9 @@
 //! daemon's with its run left live, and empties an interrupted turn's task list; its errors, which
 //! the end's failure reads and whose retries file a retried request's row; the safety hold Codex
 //! keeps on it until its answer starts; the hook runs that block its prompt; the asks it held,
-//! which its end or Codex's own settle withdraws; and the person's compaction, whose turn no run
-//! takes, and whose proven turn's end ends it.
+//! which its end or Codex's own settle withdraws; the commands it started that still run unchecked,
+//! which its end moves to the background; and the person's compaction, whose turn no run takes,
+//! and whose proven turn's end ends it.
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::{ApiRetryErrorKind, UsageApiRequestRetriedPayload};
@@ -162,6 +163,11 @@ impl CodexFrameDelivery {
         // A change its turn's end cut off, an interrupt's among them and a helper's, gets no item
         // end.
         self.settle_open_file_changes_unread(record, Some(&turn_id));
+        // A command the turn started that still runs, a helper's included, no longer holds it.
+        self.move_unchecked_commands_to_background(
+            record,
+            Some((thread_id.as_str(), turn_id.as_str())),
+        );
         if thread_id != record.thread_id {
             return;
         }

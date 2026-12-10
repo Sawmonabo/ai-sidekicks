@@ -240,6 +240,11 @@ pub(crate) async fn run_codex_session_call(
                 .forks
                 .delivery
                 .settle_open_file_changes_unread(task.record, None);
+            // Its turns ended with it, so no command still running holds one.
+            dependencies
+                .forks
+                .delivery
+                .move_unchecked_commands_to_background(task.record, None);
             let _unheard = reply.send(drop_codex_turns(task, dependencies));
         }
         CodexSessionCall::EndSafetyHolds { reply } => {
