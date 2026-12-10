@@ -292,7 +292,7 @@ Payload shape: `{sessionId, repoMountId?, workspaceId?, worktreeId?, state, acto
 | `workspace.prepared` | A workspace has finished preparation and is ready for use. |
 | `workspace.rootLost` | A workspace's working root became unavailable. |
 | `workspace.archived` | A workspace has been archived. |
-| `worktree.created` | A git worktree has been created within a workspace, or put back from a kept copy (`restoredFrom`). |
+| `worktree.created` | A git worktree's `creating` row was written within a workspace, before git first runs, or a worktree was put back from a kept copy (`restoredFrom`). |
 | `worktree.bound` | A git worktree has been checked out and is ready for use. |
 | `worktree.dirtied` | A git worktree has uncommitted changes. |
 | `worktree.cleaned` | A dirty git worktree reads clean again, its changes committed or discarded, so it is `ready`. |
