@@ -19,6 +19,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_provider::command::helper_background::HelperBackgroundParams;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
@@ -32,12 +33,14 @@ use tokio::time::Instant;
 use crate::output_speed::CodexSettledOutputSpeed;
 use crate::run::control::record::CodexRunControlCall;
 use crate::run::faster_model_retry::CodexRetryStopAnswer;
+use crate::run::helper_move::CodexHelperMove;
 use crate::run::start::record::{
     CodexAcceptedTurn, CodexTurnBegin, CodexTurnBeginAnswer, CodexTurnStartOutcome,
 };
 use crate::run::steer::CodexSteerSend;
 use crate::run::turn_end_waiters::{CodexTurnWait, CodexTurnWaitAnswer};
 use crate::server_requests::{CodexInboundServerRequest, CodexServerRequestDecision};
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::CodexSessionReading;
 use crate::session::errors::CodexError;
@@ -46,6 +49,7 @@ use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::session::recovery::dropped_turns::CodexDroppedTurns;
 use crate::session::recovery::in_place_resume::CodexInPlaceResumeCall;
 use crate::session::rewind::CodexMessageTurn;
+use crate::session::state::CodexSteerContent;
 use crate::telemetry::exported_response::CodexExportedResponse;
 use crate::transport::connection::CodexForgottenRequest;
 
@@ -134,8 +138,34 @@ pub(crate) enum CodexSessionCall {
         expected_turn_id: Option<String>,
         /// The steered message's id.
         message_id: QueueItemId,
+        /// What the steer carries.
+        content: CodexSteerContent,
         /// Where the registered steer, or its refusal, goes.
         reply: oneshot::Sender<Result<CodexSteerSend, DriverError>>,
+    },
+    /// Begins the person's move of a helper to the background.
+    BeginHelperMove {
+        /// The helper moved.
+        params: HelperBackgroundParams,
+        /// Where the begun move, `None` when there is nothing to move it out of, or its refusal
+        /// goes.
+        reply: oneshot::Sender<Result<Option<CodexHelperMove>, DriverError>>,
+    },
+    /// Settles a move once Codex answered its note.
+    SettleHelperMove {
+        /// The note's id.
+        note_id: QueueItemId,
+        /// Whether Codex took the note.
+        is_taken: bool,
+        /// Answered once the move is settled.
+        reply: oneshot::Sender<()>,
+    },
+    /// Restores the moves of the helpers the store holds in the background after a restart.
+    RestoreHelperMoves {
+        /// The helpers' conversations.
+        moved_helper_thread_ids: Vec<String>,
+        /// Answered once each move is restored.
+        reply: oneshot::Sender<()>,
     },
     /// Takes back a steer Codex did not take.
     WithdrawSteer {
@@ -208,6 +238,8 @@ pub(crate) enum CodexSessionCall {
         prior_emitted: UsageAxisCounts,
         /// The model its reopen named, else its node's, which its usage readings name.
         model: Option<String>,
+        /// The multi-agent tools its reopen reports it was started with.
+        multi_agent_version: CodexMultiAgentVersion,
         /// Answered once it is restored.
         reply: oneshot::Sender<()>,
     },

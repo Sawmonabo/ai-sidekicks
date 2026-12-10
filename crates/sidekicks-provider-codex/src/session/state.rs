@@ -89,12 +89,37 @@ pub(crate) struct CodexUnsettledOutputSpeedRun {
     pub(crate) awaits_settings_notice: bool,
 }
 
-/// The steers sent into one live turn that Codex has yet to echo, each at its place among the
-/// steers the turn took, which is its prompt's place among the turn's prompts after the opening.
+/// What a steer carries: a message, whose echo, refusal or drop the queue or the daemon's own
+/// messages settle; the words a declined approval is followed by; or the app's note that the
+/// person moved the helpers a turn waits on to the background. Only a message is settled as one,
+/// since the other two were never sent as messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexSteerContent {
+    /// A message.
+    Message,
+    /// The reason or correction a declined approval is followed by.
+    DeclineFollowUp,
+    /// The app's note.
+    HelperMoveNote,
+}
+
+/// One steer sent into a live turn that Codex has yet to echo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexUnechoedSteer {
+    /// Its place among the steers the turn took, which is its prompt's place among the turn's
+    /// prompts after the opening.
+    pub(crate) place: usize,
+    /// The id it was sent under.
+    pub(crate) message_id: QueueItemId,
+    /// What it carries.
+    pub(crate) content: CodexSteerContent,
+}
+
+/// The steers sent into one live turn that Codex has yet to echo.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CodexUnechoedSteers {
-    /// Each unechoed steer's place and message, in send order.
-    pub(crate) steers: Vec<(usize, QueueItemId)>,
+    /// Each unechoed steer, in send order.
+    pub(crate) steers: Vec<CodexUnechoedSteer>,
     /// How many steers the turn took, which is the next one's place.
     pub(crate) next_place: usize,
 }
@@ -451,41 +476,56 @@ impl CodexSessionRecord {
 }
 
 impl CodexUnechoedSteers {
-    /// Registers `message_id` at the turn's next place.
-    pub(crate) fn register(&mut self, message_id: QueueItemId) {
-        self.steers.push((self.next_place, message_id));
+    /// Registers `message_id`, carrying `content`, at the turn's next place.
+    pub(crate) fn register(&mut self, message_id: QueueItemId, content: CodexSteerContent) {
+        self.steers.push(CodexUnechoedSteer {
+            place: self.next_place,
+            message_id,
+            content,
+        });
         self.next_place += 1;
     }
 
     /// Takes back `message_id`, which Codex did not take: it holds no prompt, so every later
     /// steer moves down one place.
     pub(crate) fn withdraw(&mut self, message_id: QueueItemId) {
-        let Some(at) = self.steers.iter().position(|(_, held)| *held == message_id) else {
+        let Some(at) = self.position(message_id) else {
             return;
         };
-        let (place, _) = self.steers.remove(at);
-        for (later, _) in &mut self.steers {
-            if *later > place {
-                *later -= 1;
+        let withdrawn = self.steers.remove(at);
+        for later in &mut self.steers {
+            if later.place > withdrawn.place {
+                later.place -= 1;
             }
         }
         self.next_place -= 1;
     }
 
-    /// Takes `message_id` out once Codex echoed it, the rest keeping their places; `false` when
-    /// it is not held.
-    pub(crate) fn take_echoed(&mut self, message_id: QueueItemId) -> bool {
-        let held = self.steers.len();
-        self.steers.retain(|(_, unechoed)| *unechoed != message_id);
-        self.steers.len() < held
+    /// Takes `message_id` out once Codex echoed it, the rest keeping their places, answering what
+    /// it carried; `None` when it is not held.
+    pub(crate) fn take_echoed(&mut self, message_id: QueueItemId) -> Option<CodexSteerContent> {
+        let at = self.position(message_id)?;
+        Some(self.steers.remove(at).content)
     }
 
-    /// The unechoed steers' messages, in send order.
+    /// Whether `message_id` is among the unechoed steers.
+    pub(crate) fn holds(&self, message_id: QueueItemId) -> bool {
+        self.position(message_id).is_some()
+    }
+
+    /// The unechoed steers' messages, in send order; a decline's words and the app's note are none.
     pub(crate) fn message_ids(&self) -> Vec<QueueItemId> {
         self.steers
             .iter()
-            .map(|(_, message_id)| *message_id)
+            .filter(|steer| steer.content == CodexSteerContent::Message)
+            .map(|steer| steer.message_id)
             .collect()
+    }
+
+    fn position(&self, message_id: QueueItemId) -> Option<usize> {
+        self.steers
+            .iter()
+            .position(|steer| steer.message_id == message_id)
     }
 }
 

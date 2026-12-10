@@ -387,6 +387,9 @@ late_appendable_rows! {
     /// `agent.subagent.backgrounded`.
     AgentSubagentBackgrounded(SubagentLifecyclePayload) =>
         SessionEvent::AgentSubagentBackgrounded,
+    /// `agent.subagent.foregrounded`.
+    AgentSubagentForegrounded(SubagentLifecyclePayload) =>
+        SessionEvent::AgentSubagentForegrounded,
     /// `session.providerStatus.reported`.
     SessionProviderStatusReported(SessionProviderStatusReportedPayload) =>
         SessionEvent::SessionProviderStatusReported,

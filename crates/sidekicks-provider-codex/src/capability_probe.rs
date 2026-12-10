@@ -48,9 +48,12 @@ pub(super) const CAPABILITY_PROBE_RULES: CapabilityProbeRules = CapabilityProbeR
 // driver already holds, so a method's acceptance decides the flag.
 const fn detection_of(flag: DriverCapabilityFlag) -> CapabilityDetection {
     match flag {
-        DriverCapabilityFlag::Steer => CapabilityDetection::Probed {
-            probe_names: &[TURN_STEER_METHOD],
-        },
+        // A helper's move is a steer into its lead's waiting turn.
+        DriverCapabilityFlag::Steer | DriverCapabilityFlag::HelperBackground => {
+            CapabilityDetection::Probed {
+                probe_names: &[TURN_STEER_METHOD],
+            }
+        }
         // The setter alone would report a build that cannot clear a goal as fully capable.
         DriverCapabilityFlag::SessionGoals => CapabilityDetection::Probed {
             probe_names: &[THREAD_GOAL_SET_METHOD, THREAD_GOAL_CLEAR_METHOD],
@@ -80,8 +83,7 @@ const fn detection_of(flag: DriverCapabilityFlag) -> CapabilityDetection {
         | DriverCapabilityFlag::CallbackTools
         | DriverCapabilityFlag::Subagents
         | DriverCapabilityFlag::OutputSpeed
-        | DriverCapabilityFlag::CommandBackground
-        | DriverCapabilityFlag::HelperBackground => CapabilityDetection::Static {
+        | DriverCapabilityFlag::CommandBackground => CapabilityDetection::Static {
             failing_conjuncts: &[DecisiveAtConsumptionGranularity],
         },
     }

@@ -3,15 +3,17 @@
 //! setting sent, since Codex applies none to a loaded conversation, so its running turns, waiting
 //! asks and helpers go on, and its calls to the daemon's tool servers, at the address it kept, are
 //! answered by the adopting spawn; one no client holds is loaded again with every setting the
-//! session holds. The resume asks for the conversation's newest turn beside its paged history. The
-//! session's record is rebuilt from the live runs the resume names: a lead run whose turn the end
-//! of the daemon's own service cut continued in a new turn, a lead whose cut turn Codex continued
-//! itself on a service the daemon only joined held to the turn that newest one shows, every other
-//! open turn Codex lists bound to its run, and what Codex holds of each run's turns answered. A
-//! lead held on the person waits with its cut turn unbound, and a pausing lead's cut turn is gone,
-//! so the daemon ends it as the pause owes; both keep their deliveries' binding for the person's
-//! continue. Each live helper is answered from its newest turn, parents first: a loaded one is
-//! reopened on the daemon's connection, which Codex sends its frames on only after that, and an
+//! session holds. The resume asks for the conversation's newest turn beside its paged history,
+//! with its items where the conversation is loaded, so a wait on its helpers that its running turn
+//! holds is opened again. The session's record is rebuilt from the live runs the resume names: a
+//! lead run whose turn the end of the daemon's own service cut continued in a new turn, a lead
+//! whose cut turn Codex continued itself on a service the daemon only joined held to the turn that
+//! newest one shows, every other open turn Codex lists bound to its run, and what Codex holds of
+//! each run's turns answered. A lead held on the person waits with its cut turn unbound, and a
+//! pausing lead's cut turn is gone, so the daemon ends it as the pause owes; both keep their
+//! deliveries' binding for the person's continue. Each live helper is answered from its newest
+//! turn, parents first: a loaded one is reopened on the daemon's connection, which Codex sends its
+//! frames on only after that, its running turn's open wait opened as the lead's is, and an
 //! unloaded one is listed, which loads nothing. A helper Codex runs, or whose newest turn is over,
 //! is bound to its child run again, the end of that turn owed as the session opens; a helper held
 //! on the person whose newest turn is over has it marked held, so its end is the daemon's.
@@ -40,10 +42,12 @@ use super::resumed_thread::{
 use super::{
     CodexEstablishedSession, CodexHandleResume, CodexSessionEstablishment, compose_failed_resume,
 };
+use crate::app_server_protocol::TurnItemsView;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun};
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::turn_interrupt::interrupt_codex_running_turn;
 use crate::service::home::CodexConversationHome;
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::service::supervisor::start::read_codex_loaded_threads;
 use crate::service::supervisor::{CODEX_UNLOAD_TIMEOUT, CodexService};
 use crate::service::trust::confirm_codex_daemon_hook_rows;
@@ -54,7 +58,8 @@ use crate::session::establishment::settings::{
     compose_resume_settings_request, require_execution_posture,
 };
 use crate::session::history::{
-    CodexListedTurn, compose_codex_newest_turn_page, read_codex_newest_turn,
+    CodexListedTurn, compose_codex_newest_turn_page, read_codex_newest_turn, read_codex_open_wait,
+    read_codex_resumed_newest_turn,
 };
 use crate::session::inbound::codex_session_inbound;
 use crate::session::owed_turn_ends::is_codex_turn_in_progress;
@@ -65,8 +70,8 @@ use crate::thread::settings::{
     memories::compose_codex_bare_thread_resume_with_memory_switch,
     tool_servers::CodexDaemonToolServers,
 };
-use crate::thread::view::CodexThreadStatus;
-use crate::transport::connection::CodexAppServerConnection;
+use crate::thread::view::{CodexThreadStatus, request_thread_reading};
+use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
 /// A helper an adopted conversation holds again: its conversation, its newest turn, and what was
 /// already metered on it, which its usage is based on.
@@ -89,6 +94,11 @@ struct AdoptedHelper {
     subagent_id: SubagentId,
     run_id: RunId,
     parent_run_id: RunId,
+    // The conversation of the helper it runs under, `None` under the lead.
+    parent_thread_id: Option<String>,
+    // The tools Codex reports it was started with, once read; a helper whose read Codex refused
+    // is not restored.
+    multi_agent_version: CodexMultiAgentVersion,
     is_loaded: bool,
     is_held: bool,
     newest_turn: Option<CodexListedTurn>,
@@ -224,6 +234,15 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
         };
+        // A wait on its helpers its running turn holds, which began before the daemon's restart;
+        // no helper is remembered moved yet, so it ends no move.
+        if is_loaded
+            && let Some(newest) = read_codex_resumed_newest_turn(&reply)
+            && let Some(item_id) = read_codex_open_wait(&newest)
+        {
+            let waits = &mut record.delivery.helper_waits;
+            waits.open(&record.thread_id, &item_id, &newest.id);
+        }
         record.turn_boundaries = resumed
             .listed_turns
             .iter()
@@ -316,8 +335,10 @@ impl CodexSessionEstablishment {
         let mut writers_let_go = None;
         loop {
             let reply = if is_loaded {
-                // Codex applies no setting to a loaded conversation, so none is sent.
-                request_bare_thread_resume(connection, &record.thread_id, None).await
+                // Codex applies no setting to a loaded conversation, so none is sent; its running
+                // turn comes with its items, a wait on its helpers among them.
+                let thread_id = &record.thread_id;
+                request_bare_thread_resume(connection, thread_id, None, TurnItemsView::Full).await
             } else {
                 // The adoption holds no conversation of the session's before its resume.
                 self.request_resume_with_settings(
@@ -447,16 +468,17 @@ impl CodexSessionEstablishment {
 }
 
 /// `thread/resume` of `thread_id` as it stands, with no setting but the session's memory switch
-/// where `auto_memory` is set, asking for its newest turn, and the reply. Fails as the request
-/// does, and when the reply names another conversation.
+/// where `auto_memory` is set, asking for its newest turn with its items as `items_view` asks, and
+/// the reply. Fails as the request does, and when the reply names another conversation.
 pub(crate) async fn request_bare_thread_resume(
     connection: &CodexAppServerConnection,
     thread_id: &str,
     auto_memory: Option<bool>,
+    items_view: TurnItemsView,
 ) -> Result<Box<RawValue>, CodexError> {
     let mut bare =
         compose_codex_bare_thread_resume_with_memory_switch(thread_id.to_owned(), auto_memory);
-    bare.initial_turns_page = Some(compose_codex_newest_turn_page());
+    bare.initial_turns_page = Some(compose_codex_newest_turn_page(items_view));
     request_thread_resume(connection, thread_id, &bare).await
 }
 
@@ -562,12 +584,19 @@ fn find_live_helpers(live_runs: &[LiveRunResume], loaded: &[String]) -> Vec<Adop
         .filter_map(|run| {
             let subagent_id = run.subagent_id.clone()?;
             let parent_run_id = run.parent_run_id?;
+            let parent_thread_id = live_runs
+                .iter()
+                .find(|parent| parent.run_id == parent_run_id)
+                .and_then(|parent| parent.subagent_id.as_ref())
+                .map(|parent| parent.as_str().to_owned());
             Some(AdoptedHelper {
                 is_loaded: loaded.iter().any(|held| held == subagent_id.as_str()),
                 is_held: run.is_held(live_runs),
                 subagent_id,
                 run_id: run.run_id,
                 parent_run_id,
+                parent_thread_id,
+                multi_agent_version: CodexMultiAgentVersion::V1,
                 newest_turn: None,
                 model: run.model_id.as_ref().map(|model| model.as_str().to_owned()),
             })
@@ -588,18 +617,21 @@ async fn read_helper_newest_turns(
     for helper in helpers {
         let thread_id = helper.subagent_id.as_str();
         let read = if helper.is_loaded {
-            // Codex applies no setting to a loaded conversation, so none is sent.
-            reopen_codex_helper(connection, thread_id, None)
+            // Codex applies no setting to a loaded conversation, so none is sent; its running
+            // turn comes with its items, a wait on its own helpers among them.
+            reopen_codex_helper(connection, thread_id, None, TurnItemsView::Full)
                 .await
-                .map(|reopened| (reopened.newest_turn, reopened.model))
+                .map(|reopened| {
+                    let version = reopened.multi_agent_version;
+                    (reopened.newest_turn, reopened.model, version)
+                })
         } else {
-            read_codex_newest_turn(connection, thread_id)
-                .await
-                .map(|newest_turn| (newest_turn, None))
+            read_unloaded_helper(connection, thread_id).await
         };
         match read {
-            Ok((newest_turn, model)) => {
+            Ok((newest_turn, model, multi_agent_version)) => {
                 helper.newest_turn = newest_turn;
+                helper.multi_agent_version = multi_agent_version;
                 // The reopen's model, else the one the helper's node keeps.
                 helper.model = model.or(helper.model.take());
             }
@@ -626,6 +658,27 @@ async fn read_helper_newest_turns(
             }
         }
     }
+}
+
+// An unloaded helper's newest turn, listed, which loads nothing, and the multi-agent tools Codex's
+// `thread/read` of it reports; it names no model. Fails as either request fails.
+async fn read_unloaded_helper(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+) -> Result<
+    (
+        Option<CodexListedTurn>,
+        Option<String>,
+        CodexMultiAgentVersion,
+    ),
+    CodexError,
+> {
+    let newest_turn = read_codex_newest_turn(connection, thread_id).await?;
+    let reading = request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT).await?;
+    let version = reading.map_or(CodexMultiAgentVersion::V1, |reading| {
+        reading.multi_agent_version
+    });
+    Ok((newest_turn, None, version))
 }
 
 // Each live run's answer. A lead whose turns the service's end cut answers `Waiting` where it is
@@ -712,8 +765,19 @@ fn restore_helper(
         binding_id: binding.binding_id.clone(),
         subagent_id: helper.subagent_id,
         parent_tool_call_id: None,
+        parent_thread_id: helper
+            .parent_thread_id
+            .unwrap_or_else(|| record.thread_id.clone()),
+        multi_agent_version: helper.multi_agent_version,
     };
     bind_codex_helper_run(record, run_routes, thread_id.clone(), child);
+    // A wait on its own helpers its running turn holds; no helper is remembered moved yet.
+    if helper.is_loaded
+        && let Some(item_id) = read_codex_open_wait(&newest_turn)
+    {
+        let waits = &mut record.delivery.helper_waits;
+        waits.open(&thread_id, &item_id, &newest_turn.id);
+    }
     if helper.is_held && !is_codex_turn_in_progress(&newest_turn.turn) {
         record
             .held_continuation_turn_ids

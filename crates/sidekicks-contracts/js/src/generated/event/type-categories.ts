@@ -44,6 +44,7 @@ export const SESSION_EVENT_CATEGORY_RECORD = {
   "agent.subagent.completed": "toolActivity",
   "agent.subagent.stopped": "toolActivity",
   "agent.subagent.backgrounded": "toolActivity",
+  "agent.subagent.foregrounded": "toolActivity",
   "agent.command.ended": "toolActivity",
   "agent.queueItem.created": "interactiveRequest",
   "agent.queueItem.admitted": "interactiveRequest",

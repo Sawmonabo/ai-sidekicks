@@ -318,6 +318,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::AgentSubagentCompleted
         | SessionEventType::AgentSubagentStopped
         | SessionEventType::AgentSubagentBackgrounded
+        | SessionEventType::AgentSubagentForegrounded
         | SessionEventType::AgentCommandEnded
         | SessionEventType::AgentQueueItemCreated
         | SessionEventType::AgentQueueItemAdmitted

@@ -408,6 +408,7 @@ impl CodexSessionRouting {
             helper.ask,
             model,
             helper.reasoning_effort,
+            helper.multi_agent_version,
         );
         delivery
             .start_child(

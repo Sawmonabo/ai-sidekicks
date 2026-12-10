@@ -31,7 +31,7 @@ use sidekicks_provider::spawned_version::to_binding_version_carriers;
 use sidekicks_provider::usage_delta_accountant::{ThreadBaseEstablishment, UsageAxisCounts};
 use sidekicks_std::port_registration::PortRegistration;
 
-use crate::app_server_protocol::{THREAD_RESUME_METHOD, THREAD_START_METHOD};
+use crate::app_server_protocol::{THREAD_RESUME_METHOD, THREAD_START_METHOD, TurnItemsView};
 use crate::auth_status::classify_codex_resume_recovery_condition;
 use crate::capabilities::{find_codex_model_row, read_codex_service_model_catalog};
 use crate::commands::CodexProviderCommandCache;
@@ -533,7 +533,8 @@ impl CodexSessionEstablishment {
                         compose_codex_thread_resume_params(settings, table, thread_id.to_owned());
                     // The history is paged afterwards instead of arriving on one reply.
                     resume.exclude_turns = Some(true);
-                    resume.initial_turns_page = Some(compose_codex_newest_turn_page());
+                    resume.initial_turns_page =
+                        Some(compose_codex_newest_turn_page(TurnItemsView::NotLoaded));
                     resume.service_tier = service_tier;
                     request_thread_resume(connection, thread_id, &resume).await
                 }

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 
 use crate::app_server_protocol::{
@@ -12,8 +13,13 @@ use crate::app_server_protocol::{
     ThreadItemsListParams, ThreadResumeInitialTurnsPageParams, ThreadTurnsListParams,
     TurnItemsView, USER_MESSAGE_ITEM_TYPE,
 };
+use crate::delivery::children::background::is_codex_wait_call;
 use crate::session::errors::CodexError;
+use crate::session::owed_turn_ends::is_codex_turn_in_progress;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object, read_next_cursor};
+
+/// The status of an item Codex has started and not yet ended.
+const CODEX_ITEM_IN_PROGRESS_STATUS: &str = "inProgress";
 
 /// The largest page `thread/turns/list` returns.
 const CODEX_TURNS_PAGE_LIMIT: u32 = 100;
@@ -263,6 +269,29 @@ pub(crate) async fn find_codex_turn(
     Ok(CodexTurnListing::Unlisted)
 }
 
+/// The item id of the wait on its helpers that `newest_turn` holds in progress, read from its
+/// items, which only a resume of the running conversation asking for them returns; `None` where
+/// the turn is over or holds no wait in progress.
+pub(crate) fn read_codex_open_wait(newest_turn: &CodexListedTurn) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ListedItems {
+        items: Option<Vec<Map<String, Value>>>,
+    }
+    if !is_codex_turn_in_progress(&newest_turn.turn) {
+        return None;
+    }
+    read_codex_object::<ListedItems>(newest_turn.turn.get())?
+        .items?
+        .iter()
+        .rev()
+        .find_map(|item| {
+            let is_open = is_codex_wait_call(item)
+                && item.get("status").and_then(Value::as_str)
+                    == Some(CODEX_ITEM_IN_PROGRESS_STATUS);
+            is_open.then(|| item.get("id").and_then(Value::as_str).map(str::to_owned))?
+        })
+}
+
 /// The newest turn of `thread_id`, its items not loaded, `None` for a conversation no message has
 /// reached yet. Fails as [`read_codex_turns`] does.
 pub(crate) async fn read_codex_newest_turn(
@@ -361,10 +390,12 @@ pub(crate) async fn read_codex_turn_reply(
 }
 
 /// The page a `thread/resume` asks for: the conversation's newest turn, the live one where a turn
-/// runs, its items not loaded.
-pub(crate) fn compose_codex_newest_turn_page() -> ThreadResumeInitialTurnsPageParams {
+/// runs, with its items as `items_view` asks.
+pub(crate) fn compose_codex_newest_turn_page(
+    items_view: TurnItemsView,
+) -> ThreadResumeInitialTurnsPageParams {
     ThreadResumeInitialTurnsPageParams {
-        items_view: Some(TurnItemsView::NotLoaded),
+        items_view: Some(items_view),
         limit: Some(1),
         sort_direction: Some(SortDirection::Desc),
     }

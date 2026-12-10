@@ -241,6 +241,11 @@ pub(super) async fn adopt_continuing(
                     script.answer(&sent, &json!({"data": turns, "nextCursor": null}));
                 }
                 (Some("thread/settings/update"), _) => script.answer(&sent, &json!({})),
+                // An unloaded helper's read, which reports no v2 spawn.
+                (Some("thread/read"), _) => {
+                    let thread = json!({"thread": {"id": sent["params"]["threadId"]}});
+                    script.answer(&sent, &thread);
+                }
                 (Some("turn/interrupt"), _) => {
                     script.answer(&sent, &json!({}));
                 }

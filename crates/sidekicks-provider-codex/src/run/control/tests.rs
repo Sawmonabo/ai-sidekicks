@@ -16,6 +16,7 @@ use crate::intervention::CodexSteerRunRequest;
 use crate::run::routes::CodexRunBinding;
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, turn_completed};
 
+mod helper_move;
 mod owed_continuation;
 
 /// How long a test waits before it counts a hold on the session's task as a deadlock.

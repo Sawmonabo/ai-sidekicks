@@ -9,19 +9,18 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
 
-use crate::agent_tree::read::{AgentTreeReadError, own_run_parent};
-use crate::agent_tree::store::read_session_nodes;
-use crate::run::read::RunStateReader;
+use crate::agent_tree::read::{AgentTreeReadError, SessionTree, own_run_parent};
 
-/// The statements [`read_helpers_to_reattach`] prepares on a connection: the session's nodes and
-/// one run's parentage.
-pub const HELPER_REATTACH_STATEMENT_CAPACITY: usize = 2;
+/// The statements [`read_helpers_to_reattach`] prepares on a connection: the session's runs, its
+/// nodes, and its helpers' starts, stops and moves.
+pub const HELPER_REATTACH_STATEMENT_CAPACITY: usize = 3;
 
 /// The helpers of `session_id` to re-attach: each node whose newest own run is in
 /// `live_helper_runs`, marked live, and each ancestor of one along its parent nodes, once and not
-/// live; by depth below the lead, then oldest first. An empty `live_helper_runs` reads nothing.
-/// Fails with [`AgentTreeReadError::RunMissing`] when a kept node's own run has no row, and as
-/// SQLite or a stored column does, a stored text the wire refuses included.
+/// live; by depth below the lead, then oldest first, each with whether the log holds it moved to
+/// the background. An empty `live_helper_runs` reads nothing. Fails with
+/// [`AgentTreeReadError::RunMissing`] when a kept node's own run has no row, and as SQLite or a
+/// stored column does, a stored text the wire refuses included.
 pub fn read_helpers_to_reattach(
     connection: &Connection,
     session_id: SessionId,
@@ -31,7 +30,9 @@ pub fn read_helpers_to_reattach(
         return Ok(Vec::new());
     }
     let live_helper_runs: HashSet<&RunId> = live_helper_runs.iter().collect();
-    let nodes = read_session_nodes(connection, session_id)?;
+    // A restart reads the whole log.
+    let tree = SessionTree::read(connection, &session_id, i64::MAX)?;
+    let nodes = &tree.nodes;
     let place_of_handle: HashMap<&ChildHandle, usize> = nodes
         .iter()
         .enumerate()
@@ -76,25 +77,20 @@ pub fn read_helpers_to_reattach(
         .collect();
     kept.sort_by_key(|&(depth, _)| depth);
 
-    let runs = RunStateReader::new(connection);
     kept.into_iter()
         .map(
             |(_, place)| -> Result<ReattachedHelper, AgentTreeReadError> {
                 let node = &nodes[place];
-                let own_run = runs.read_run_parentage(&node.own_run_id)?.ok_or(
-                    AgentTreeReadError::RunMissing {
-                        run_id: node.own_run_id,
-                    },
-                )?;
                 Ok(ReattachedHelper {
                     run_id: node.own_run_id,
-                    parent_run_id: own_run_parent(own_run.parent_run_id)?,
+                    parent_run_id: own_run_parent(tree.run(node.own_run_id)?.parent_run_id)?,
                     subagent_id: node.subagent_id.clone(),
                     parent_subagent_id: node.parent_subagent_id.clone(),
                     start_call_id: node.start_call_id.clone(),
                     provider_path: node.provider_path.clone(),
                     model_id: node.model_id.clone(),
                     was_live: was_live[place] == Some(true),
+                    is_in_background: tree.is_in_background(node.own_run_id),
                 })
             },
         )

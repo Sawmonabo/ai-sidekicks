@@ -422,6 +422,9 @@ pub struct ReattachedHelper {
     /// Whether its own run was live before the restart. An ancestor included only for its place in
     /// the tree was not.
     pub was_live: bool,
+    /// Whether the session's log holds its own run moved to the background, by a move no later
+    /// start of it or wait of its lead on it ended.
+    pub is_in_background: bool,
 }
 
 /// The binding a turn the daemon starts on a session itself runs on, and the session's agent.

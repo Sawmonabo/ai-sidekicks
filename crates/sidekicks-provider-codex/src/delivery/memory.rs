@@ -1,8 +1,8 @@
 //! What one Codex session's deliveries remember between frames: each turn's run epoch for the
 //! session's terminal gate, the turn its run opened and the messages it opened on, the runs whose
 //! turn is starting, a turn's last error, the reviewer's and the reroute's pending halves, the
-//! helpers' child runs, the person's compaction and the compaction item open, the prose being
-//! streamed, and the reorder buffer rows pass.
+//! helpers' child runs and the waits on them, the person's compaction and the compaction item open,
+//! the prose being streamed, and the reorder buffer rows pass.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
@@ -22,8 +22,10 @@ use sidekicks_provider::run::turn_end::StartedTurn;
 use crate::DESCRIPTOR;
 use crate::compaction::item::CodexCompactionItem;
 use crate::compaction::turn::CodexCompaction;
+use crate::delivery::children::background::CodexHelperWaits;
 use crate::delivery::rows::{CodexProseRowType, CodexRowDelivery, CodexRowRun};
 use crate::delivery::turn_readings::CodexTurnReadings;
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 
 /// How many tool rows may wait for their start at once. Codex sends an item's start before its end
 /// on one ordered connection, so a held completion is a fault, reported when flushed.
@@ -84,6 +86,10 @@ pub(crate) struct CodexChildRun {
     pub(crate) subagent_id: SubagentId,
     /// The tool call that spawned it, where one did.
     pub(crate) parent_tool_call_id: Option<String>,
+    /// The conversation that spawned it, whose wait waits on it.
+    pub(crate) parent_thread_id: String,
+    /// The multi-agent version that spawned it.
+    pub(crate) multi_agent_version: CodexMultiAgentVersion,
 }
 
 /// A command whose row is open, kept past its turn's end, since a command can outlive its turn.
@@ -169,6 +175,8 @@ pub(crate) struct CodexDeliveryMemory {
     pub(crate) pending_reroute_by_thread_id: HashMap<String, CodexRowDelivery>,
     /// Helpers' child runs, by the helper's thread id.
     pub(crate) child_run_by_thread_id: HashMap<String, CodexChildRun>,
+    /// The waits open on each conversation and the helpers moved out of them.
+    pub(crate) helper_waits: CodexHelperWaits,
     /// Each helper-spawning tool call in flight, by its thread; oldest first.
     pub(crate) spawn_calls_by_thread_id: HashMap<String, Vec<CodexSpawnCall>>,
     /// When each tool item started, in Unix milliseconds, by turn id then item id, for its row's
@@ -242,6 +250,7 @@ impl CodexDeliveryMemory {
             seen_review_ids: VecDeque::new(),
             pending_reroute_by_thread_id: HashMap::new(),
             child_run_by_thread_id: HashMap::new(),
+            helper_waits: CodexHelperWaits::default(),
             spawn_calls_by_thread_id: HashMap::new(),
             item_started_at_ms_by_turn_id: HashMap::new(),
             running_command_by_item_id: HashMap::new(),
@@ -290,10 +299,11 @@ impl CodexDeliveryMemory {
     }
 
     /// Forgets what the memory held for a turn once its terminal was handled, the person's
-    /// compaction it ran among it, and for each of its items that never ended, an item the turn's
-    /// interrupt cut off among them. A command still running keeps its row's ids, which its own
-    /// end reads and lets go.
+    /// compaction it ran among it, its open wait, and for each of its items that never ended, an
+    /// item the turn's interrupt cut off among them. A command still running keeps its row's ids,
+    /// which its own end reads and lets go.
     pub(crate) fn forget_turn(&mut self, turn_id: &str) {
+        self.helper_waits.end_turn(turn_id);
         self.turn_epoch_by_turn_id.remove(turn_id);
         self.started_turn_by_turn_id.remove(turn_id);
         self.turn_opening_by_turn_id.remove(turn_id);

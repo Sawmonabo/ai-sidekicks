@@ -49,6 +49,9 @@ pub(crate) const CODEX_SPAWNED_ACTIVITY_KIND: &str = "started";
 /// The v1 helper tool that spawns a helper.
 pub(crate) const CODEX_SPAWN_AGENT_TOOL: &str = "spawnAgent";
 
+/// The helper tool a conversation waits on its helpers with.
+pub(crate) const CODEX_WAIT_AGENT_TOOL: &str = "wait";
+
 /// The item types that are a tool call, each with what its start and its end carry.
 const CODEX_TOOL_ITEM_TYPES: [&str; 7] = [
     COMMAND_EXECUTION_ITEM_TYPE,

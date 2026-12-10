@@ -15,6 +15,7 @@ use crate::run::control::record::run_codex_run_control_call;
 use crate::run::faster_model_retry::{
     fork_codex_session_for_retry, restore_codex_retried_turn, stop_codex_turn_for_retry,
 };
+use crate::run::helper_move::{begin_codex_helper_move, settle_codex_helper_move};
 use crate::run::start::record::{
     CodexRunCallDependencies, begin_codex_turn_start, settle_codex_turn_start,
 };
@@ -100,6 +101,7 @@ pub(crate) async fn run_codex_session_call(
             run_id,
             expected_turn_id,
             message_id,
+            content,
             reply,
         } => {
             // A caller that stopped waiting needs no answer.
@@ -108,7 +110,31 @@ pub(crate) async fn run_codex_session_call(
                 run_id,
                 expected_turn_id,
                 message_id,
+                content,
             ));
+        }
+        CodexSessionCall::BeginHelperMove { params, reply } => {
+            let _unheard = reply.send(begin_codex_helper_move(task.record, &params));
+        }
+        CodexSessionCall::SettleHelperMove {
+            note_id,
+            is_taken,
+            reply,
+        } => {
+            let delivery = &dependencies.forks.delivery;
+            settle_codex_helper_move(task.record, delivery, note_id, is_taken).await;
+            let _unheard = reply.send(());
+        }
+        CodexSessionCall::RestoreHelperMoves {
+            moved_helper_thread_ids,
+            reply,
+        } => {
+            dependencies
+                .forks
+                .delivery
+                .restore_helper_moves(task.record, &moved_helper_thread_ids)
+                .await;
+            let _unheard = reply.send(());
         }
         CodexSessionCall::WithdrawSteer {
             turn_id,
@@ -164,11 +190,18 @@ pub(crate) async fn run_codex_session_call(
             helper,
             prior_emitted,
             model,
+            multi_agent_version,
             reply,
         } => {
-            routed =
-                restore_reattached_codex_helper(task, dependencies, *helper, prior_emitted, model)
-                    .await;
+            routed = restore_reattached_codex_helper(
+                task,
+                dependencies,
+                *helper,
+                prior_emitted,
+                model,
+                multi_agent_version,
+            )
+            .await;
             let _unheard = reply.send(());
         }
         CodexSessionCall::StopTurnForRetry {

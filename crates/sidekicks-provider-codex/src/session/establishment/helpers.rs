@@ -14,14 +14,17 @@ use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
 use super::adoption::request_bare_thread_resume;
+use crate::app_server_protocol::TurnItemsView;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun};
 use crate::notification_routing::CodexRoutedFrames;
 use crate::run::routes::CodexRunRoutes;
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn};
 use crate::session::state::CodexSessionRecord;
+use crate::thread::view::read_codex_multi_agent_version;
 use crate::transport::connection::{
     CodexAppServerConnection, read_codex_given_text, read_codex_object,
 };
@@ -32,22 +35,27 @@ pub(crate) struct CodexReopenedHelper {
     pub(crate) newest_turn: Option<CodexListedTurn>,
     /// The model it runs on, `None` where the reply names none or a blank one.
     pub(crate) model: Option<String>,
+    /// The multi-agent tools Codex reports it was started with.
+    pub(crate) multi_agent_version: CodexMultiAgentVersion,
 }
 
 /// Reopens the helper `thread_id` on `connection` as it stands, with no setting but the session's
 /// memory switch `auto_memory`, which a helper the service loads again starts under, and answers
-/// its newest turn, `None` where it holds none, and its model; Codex answers a resume that asks
-/// for its newest-turn page, as this one does, with the page or a refusal, so a reply with no page
-/// holds no turn. Fails as the resume does, a parent not loaded among Codex's refusals.
+/// its newest turn, its items as `items_view` asks, `None` where it holds none, and its model;
+/// Codex answers a resume that asks for its newest-turn page, as this one does, with the page or a
+/// refusal, so a reply with no page holds no turn. Fails as the resume does, a parent not loaded
+/// among Codex's refusals.
 pub(crate) async fn reopen_codex_helper(
     connection: &CodexAppServerConnection,
     thread_id: &str,
     auto_memory: Option<bool>,
+    items_view: TurnItemsView,
 ) -> Result<CodexReopenedHelper, CodexError> {
-    let reply = request_bare_thread_resume(connection, thread_id, auto_memory).await?;
+    let reply = request_bare_thread_resume(connection, thread_id, auto_memory, items_view).await?;
     Ok(CodexReopenedHelper {
         newest_turn: read_codex_resumed_newest_turn(&reply),
         model: read_resumed_model(&reply),
+        multi_agent_version: read_codex_multi_agent_version(&reply),
     })
 }
 
@@ -68,7 +76,8 @@ pub(crate) async fn reopen_registered_codex_helper(
         .iter()
         .any(|registered| registered == thread_id);
     service.register_thread(thread_id.to_owned(), session_id);
-    let reopened = reopen_codex_helper(connection, thread_id, auto_memory).await;
+    let reopened =
+        reopen_codex_helper(connection, thread_id, auto_memory, TurnItemsView::NotLoaded).await;
     if reopened.is_err() && !was_registered {
         service.release_thread(thread_id);
     }
@@ -97,14 +106,15 @@ pub(crate) fn bind_codex_helper_run(
 /// one it reopened: bound to its existing child run on the session's binding, then registered in
 /// the session's routing beneath its conversation on `model`, its usage based on `prior_emitted`,
 /// what was already metered on it. A helper the routing knows already is left as it is; a
-/// conversation no run named a binding for binds no run. Answers the frames that waited for the
-/// helper.
+/// conversation no run named a binding for binds no run; `multi_agent_version` is the tools Codex
+/// reports it was started with. Answers the frames that waited for the helper.
 pub(crate) async fn restore_reattached_codex_helper(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexSessionCallDependencies,
     helper: ReattachedHelper,
     prior_emitted: UsageAxisCounts,
     model: Option<String>,
+    multi_agent_version: CodexMultiAgentVersion,
 ) -> CodexRoutedFrames {
     let thread_id = helper.subagent_id.as_str().to_owned();
     if task.routing.is_helper_thread(&thread_id) {
@@ -121,6 +131,11 @@ pub(crate) async fn restore_reattached_codex_helper(
             binding_id,
             subagent_id: helper.subagent_id,
             parent_tool_call_id: None,
+            parent_thread_id: helper.parent_subagent_id.map_or_else(
+                || task.record.thread_id.clone(),
+                |parent| parent.as_str().to_owned(),
+            ),
+            multi_agent_version,
         };
         bind_codex_helper_run(
             task.record,

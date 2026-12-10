@@ -38,7 +38,7 @@ use super::CodexSessionEstablishment;
 use super::adoption::request_bare_thread_resume;
 use super::answer_steer::CodexAnswerSteer;
 use super::resumed_thread::CodexResumedThread;
-use crate::app_server_protocol::TURN_START_METHOD;
+use crate::app_server_protocol::{TURN_START_METHOD, TurnItemsView};
 use crate::run::routes::CodexRunBinding;
 use crate::run::start::record::{
     CodexTurnRequest, apply_run_turn_acceptance, compose_run_turn, route_accepted_turn,
@@ -636,7 +636,13 @@ async fn find_started_continuation(
     listed_turns: &[CodexListedTurn],
 ) -> Result<Option<String>, CodexError> {
     // Codex applies no setting to a loaded conversation, so none is sent.
-    let reply = request_bare_thread_resume(connection, &record.thread_id, None).await?;
+    let reply = request_bare_thread_resume(
+        connection,
+        &record.thread_id,
+        None,
+        TurnItemsView::NotLoaded,
+    )
+    .await?;
     Ok(read_codex_resumed_newest_turn(&reply)
         .map(|newest| newest.id)
         .filter(|turn_id| !listed_turns.iter().any(|listed| listed.id == *turn_id)))

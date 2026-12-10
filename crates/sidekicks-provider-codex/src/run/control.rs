@@ -53,7 +53,7 @@ use crate::session::establishment::continuation::CODEX_CONTINUATION_TEXT;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
-use crate::session::state::{CodexSessionRecord, CodexTurnMessage};
+use crate::session::state::{CodexSessionRecord, CodexSteerContent, CodexTurnMessage};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
 pub(crate) mod record;
@@ -148,6 +148,7 @@ impl CodexRunControl {
             run_id,
             request.expected_turn_id,
             request.client_idempotency_key,
+            CodexSteerContent::Message,
             input,
         )
         .await
@@ -330,6 +331,7 @@ impl CodexRunControl {
                 params.run_id,
                 Some(turn_id.to_owned()),
                 message_id,
+                CodexSteerContent::Message,
                 input,
             )
             .await?;

@@ -63,8 +63,9 @@ static SELECT_SESSION_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 // Each readable helper start that names the helper's own run, with the provider and its id for
 // the helper, which pair the run to its node; each readable stop of a helper already interrupted,
-// and each move of a helper to the background, which name its own run; in log order, so a later
-// start of the same own run ends the move before it. The row's type tells the three apart.
+// and each move of a helper to the background and back, which name its own run; in log order, so
+// a later start of the same own run, or its lead's wait on it again, ends the move before it. The
+// row's type tells the four apart.
 static SELECT_HELPER_STARTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT json_extract(started.payload, '$.childRunId'),
@@ -73,13 +74,14 @@ static SELECT_HELPER_STARTS_SQL: LazyLock<String> = LazyLock::new(|| {
        started.type
   FROM session_events AS started
   WHERE started.session_id = @session_id
-    AND started.type IN ('{started}', '{stopped}', '{backgrounded}')
+    AND started.type IN ('{started}', '{stopped}', '{backgrounded}', '{foregrounded}')
     AND json_extract(started.payload, '$.childRunId') IS NOT NULL
     AND {readable}
   ORDER BY started.sequence",
         started = SessionEventType::AgentSubagentStarted.as_str(),
         stopped = SessionEventType::AgentSubagentStopped.as_str(),
         backgrounded = SessionEventType::AgentSubagentBackgrounded.as_str(),
+        foregrounded = SessionEventType::AgentSubagentForegrounded.as_str(),
         readable = readable_event_sql("started"),
     )
 });
@@ -410,7 +412,7 @@ pub fn read_agent_tree(
                     parent_child_handle: node.parent_child_handle.clone(),
                     state,
                     is_in_background: !state.is_terminal()
-                        && tree.backgrounded_runs.contains(&node.own_run_id),
+                        && tree.is_in_background(node.own_run_id),
                     head,
                 }
             }
@@ -480,7 +482,8 @@ pub(crate) struct SessionTree {
     /// Each own run's node by its place in `nodes`: every node's newest own run, and each run a
     /// readable helper start names for it.
     pub(crate) node_of_run: HashMap<RunId, usize>,
-    /// Each own run a readable move to the background names that no later start of it ended.
+    /// Each own run a readable move to the background names that no later start of it, and no
+    /// later wait of its lead on it, ended.
     backgrounded_runs: HashSet<RunId>,
 }
 
@@ -488,8 +491,8 @@ impl SessionTree {
     /// `session_id`'s runs and nodes, each own run paired to its node through the helper starts
     /// readable before `read_bound`, each interrupted own run that a helper stop readable before
     /// it names read as `Stopped`, its row keeping `interrupted`, and each own run a move to the
-    /// background readable before it names, unless a later start of it is. Fails as SQLite or a
-    /// stored column does.
+    /// background readable before it names, unless a later start of it or a later wait of its lead
+    /// on it is. Fails as SQLite or a stored column does.
     pub(crate) fn read(
         reader: &Connection,
         session_id: &SessionId,
@@ -553,6 +556,8 @@ impl SessionTree {
                 }
             } else if event_type == SessionEventType::AgentSubagentBackgrounded.as_str() {
                 backgrounded_runs.insert(run_id);
+            } else if event_type == SessionEventType::AgentSubagentForegrounded.as_str() {
+                backgrounded_runs.remove(&run_id);
             } else {
                 backgrounded_runs.remove(&run_id);
                 if let Some(&place) = node_of_helper.get(&(provider.as_str(), subagent_id.as_str()))
@@ -584,6 +589,12 @@ impl SessionTree {
                 .as_ref()
                 .and_then(|handle| self.node_of_handle.get(handle).copied())
         })
+    }
+
+    /// Whether the own run `run_id` is moved to the background: a readable move names it that no
+    /// later start of it, and no later wait of its lead on it, ended.
+    pub(crate) fn is_in_background(&self, run_id: RunId) -> bool {
+        self.backgrounded_runs.contains(&run_id)
     }
 
     /// The run `run_id`; fails with [`AgentTreeReadError::RunMissing`] when the session has none.

@@ -8,6 +8,7 @@ use sidekicks_provider::driver::test_registry::{new_message_id, new_run_id};
 
 use super::{steer_codex_run, take_blocked_codex_steers};
 use crate::delivery::frames::CodexTurnEnding;
+use crate::session::state::CodexSteerContent;
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 // Paused time, so the first steer's request runs out its deadline at once. A steer whose answer
@@ -26,7 +27,14 @@ async fn a_steer_whose_answer_never_came_keeps_its_place_among_the_turns_steers(
     let inbound = session.task.record.inbound.clone();
     let script = &mut session.scripted.script;
 
-    let first = steer_codex_run(&inbound, run_id, None, unanswered, async { Ok(Vec::new()) });
+    let first = steer_codex_run(
+        &inbound,
+        run_id,
+        None,
+        unanswered,
+        CodexSteerContent::Message,
+        async { Ok(Vec::new()) },
+    );
     let (first, ()) = session
         .task
         .drive(async {
@@ -36,7 +44,14 @@ async fn a_steer_whose_answer_never_came_keeps_its_place_among_the_turns_steers(
             })
         })
         .await;
-    let second = steer_codex_run(&inbound, run_id, None, blocked, async { Ok(Vec::new()) });
+    let second = steer_codex_run(
+        &inbound,
+        run_id,
+        None,
+        blocked,
+        CodexSteerContent::Message,
+        async { Ok(Vec::new()) },
+    );
     let (second, ()) = session
         .task
         .drive(async {

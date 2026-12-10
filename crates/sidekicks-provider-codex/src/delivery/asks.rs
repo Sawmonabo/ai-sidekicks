@@ -71,7 +71,7 @@ use crate::server_requests::{
 };
 use crate::service::supervisor::CodexService;
 use crate::session::inbound::CodexSessionInboundSender;
-use crate::session::state::CodexSessionRecord;
+use crate::session::state::{CodexSessionRecord, CodexSteerContent};
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
 pub(crate) mod attribution;
@@ -755,9 +755,16 @@ async fn steer_after_answer(
     let message_id =
         QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id");
     let input = async { Ok(vec![compose_codex_text_input(text)]) };
-    let sent = steer_codex_run(inbound, run_id, Some(turn_id), message_id, input)
-        .await
-        .map(drop);
+    let sent = steer_codex_run(
+        inbound,
+        run_id,
+        Some(turn_id),
+        message_id,
+        CodexSteerContent::DeclineFollowUp,
+        input,
+    )
+    .await
+    .map(drop);
     match sent {
         Err(DriverError::SteerTurnEnded(ended)) => {
             report_owner_failure(

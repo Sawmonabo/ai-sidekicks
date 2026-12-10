@@ -460,6 +460,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::AgentSubagentCompleted
         | SessionEventType::AgentSubagentStopped
         | SessionEventType::AgentSubagentBackgrounded
+        | SessionEventType::AgentSubagentForegrounded
         | SessionEventType::AgentCommandEnded
         | SessionEventType::AgentQueueItemCreated
         | SessionEventType::AgentQueueItemAdmitted

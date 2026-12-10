@@ -3,7 +3,8 @@
 //! the `thread/read` of a thread's name, preview, source, status, folder, whether it takes direct
 //! input and, for a helper, its nickname, role and model, and of where it keeps its rollout file. A
 //! thread takes no direct input when Codex says so in `canAcceptDirectInput`, or, where the reply
-//! carries no answer, when it is a multi-agent v2 helper, whose spawn names the path of its task.
+//! carries no answer, when it is a multi-agent v2 helper, whose spawn names the path of its task;
+//! a helper whose spawn names none was started by the older multi-agent tools.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::app_server_protocol::{THREAD_READ_METHOD, ThreadReadParams};
 use crate::permission_level::compose_codex_profile_name;
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::{
@@ -135,6 +137,8 @@ pub(crate) struct CodexThreadReading {
     /// Whether Codex takes direct input to the thread, an approval of a reviewer's block among it:
     /// its `canAcceptDirectInput`, else `false` only for a multi-agent v2 helper.
     pub(crate) can_accept_direct_input: bool,
+    /// The multi-agent tools a helper was started with; `V1` for a thread no v2 spawn started.
+    pub(crate) multi_agent_version: CodexMultiAgentVersion,
 }
 
 // A turn, read by its id.
@@ -195,6 +199,20 @@ pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading
             .can_accept_direct_input
             .and_then(|answer| serde_json::from_str::<bool>(answer.get()).ok())
             .unwrap_or(!is_v2_spawn),
+        multi_agent_version: if is_v2_spawn {
+            CodexMultiAgentVersion::V2
+        } else {
+            CodexMultiAgentVersion::V1
+        },
+    })
+}
+
+/// The multi-agent tools the helper a reply's thread names was started with, as
+/// [`read_thread_reading`] reads them from a `thread/read` or a `thread/resume` reply; `V1` for a
+/// reply that carries no readable thread.
+pub(crate) fn read_codex_multi_agent_version(reply: &RawValue) -> CodexMultiAgentVersion {
+    read_thread_reading(reply).map_or(CodexMultiAgentVersion::V1, |reading| {
+        reading.multi_agent_version
     })
 }
 

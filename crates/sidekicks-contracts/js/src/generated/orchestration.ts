@@ -129,9 +129,9 @@ export type ChildRunLink =
        */
       state: RunState;
       /**
-       * Whether its provider moved its newest own run, still live, to the background, where it
-       * runs on past the answer to the call that started it; `false` wherever the provider has
-       * no such move.
+       * Whether its newest own run, still live, was moved to the background, where it runs on
+       * while its lead carries on without waiting for it, and its lead has not waited on it
+       * since; `false` wherever the provider has no such move.
        */
       isInBackground: boolean;
       /**

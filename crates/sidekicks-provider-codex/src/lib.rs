@@ -29,9 +29,7 @@ use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::command::channel::stop::StoppedCommandParties;
-use sidekicks_provider::command::helper_background::{
-    HelperBackgroundParams, helper_move_unsupported,
-};
+use sidekicks_provider::command::helper_background::HelperBackgroundParams;
 use sidekicks_provider::driver::agent_tools::AgentToolCaller;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::account::{HelperModeAccountLegs, ProviderAccountLegs};
@@ -584,13 +582,17 @@ impl ProviderDriver for CodexDriver {
         std::future::ready(Err(command_act_unsupported(&params.command_id).into())).boxed()
     }
 
-    // Codex has no foreground helper: each helper is its own thread, and what holds the lead is
-    // its own wait call.
     fn move_helper_to_background(
         &self,
         params: HelperBackgroundParams,
     ) -> BoxFuture<'_, Result<bool, DriverError>> {
-        std::future::ready(Err(helper_move_unsupported(&params).into())).boxed()
+        async move {
+            self.parts()?
+                .run_control
+                .move_helper_to_background(params)
+                .await
+        }
+        .boxed()
     }
 
     fn write_command_input(

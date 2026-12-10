@@ -3,6 +3,8 @@
 //! which name that tool call where Codex gave one, and its own rows, which arrive on its own
 //! thread, are delivered on the child run between the two, in frame order.
 
+pub(crate) mod background;
+
 use std::time::Duration;
 
 use serde_json::value::RawValue;
@@ -30,6 +32,7 @@ use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, CodexSpawnCall};
 use crate::delivery::reviewer::end_codex_review_turn;
 use crate::delivery::rows::CodexRowRun;
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::establishment::helpers::bind_codex_helper_run;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{CodexThreadReading, request_thread_reading};
@@ -52,6 +55,8 @@ pub(crate) struct CodexHelperStart {
     pub(crate) model_id: Option<ProviderToken>,
     /// The effort it runs at, the spawn item's `reasoningEffort`, as Codex words it.
     pub(crate) effort: Option<ProviderToken>,
+    /// The multi-agent version that spawned it.
+    pub(crate) multi_agent_version: CodexMultiAgentVersion,
 }
 
 /// What a thread is to the session's helpers.
@@ -79,6 +84,7 @@ impl CodexHelperStart {
         ask: Option<String>,
         model: Option<String>,
         reasoning_effort: Option<String>,
+        multi_agent_version: CodexMultiAgentVersion,
     ) -> Self {
         let handle = |text: Option<String>| text.and_then(|text| FreeFormText::new(text).ok());
         let token = |text: Option<String>| text.and_then(|text| ProviderToken::new(text).ok());
@@ -89,6 +95,7 @@ impl CodexHelperStart {
             ask: ask.and_then(|ask| MessageContent::new(ask).ok()),
             model_id: token(model),
             effort: token(reasoning_effort),
+            multi_agent_version,
         }
     }
 }
@@ -240,6 +247,8 @@ impl CodexFrameDelivery {
             binding_id,
             subagent_id,
             parent_tool_call_id: spawn_call_id.map(str::to_owned),
+            parent_thread_id: parent_thread_id.to_owned(),
+            multi_agent_version: helper_start.multi_agent_version,
         };
         if let Some(parent_run_id) = parent_run_id {
             child.bound = self
@@ -316,6 +325,7 @@ impl CodexFrameDelivery {
         else {
             return;
         };
+        record.delivery.helper_waits.forget_helper(child_thread_id);
         let Some(bound) = child.bound.clone() else {
             return;
         };

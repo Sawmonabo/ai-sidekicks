@@ -1,8 +1,9 @@
 //! A turn's items: each tool call's start and end, a command's end even after its turn ended or
 //! the session moved off its conversation, the reply, reasoning and plan streamed as pieces, the
 //! safety hold a reply's first words end, a plan handed on whole, a command's row in the running
-//! commands, the tool boundary each finished call of the session's own turn is, and a steer's
-//! landing at its echo, where it sits among the turn's items.
+//! commands, the tool boundary each finished call of the session's own turn is, a steer's landing
+//! at its echo, where it sits among the turn's items, and each wait a conversation opens on its
+//! helpers.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,7 @@ use crate::app_server_protocol::{
     SUB_AGENT_ACTIVITY_ITEM_TYPE, USER_MESSAGE_ITEM_TYPE,
 };
 use crate::delivery::children::ChildRunLookup;
+use crate::delivery::children::background::is_codex_wait_call;
 use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDispatch, CodexItemRun, CodexTakenMessage,
 };
@@ -40,8 +42,9 @@ use crate::delivery::rows::{
     read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
     read_codex_tool_trace,
 };
+use crate::run::helper_move::is_codex_helper_move_note;
 use crate::run::steer::take_echoed_codex_steer;
-use crate::session::state::CodexSessionRecord;
+use crate::session::state::{CodexSessionRecord, CodexSteerContent};
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
 mod async_questions;
@@ -64,6 +67,12 @@ impl CodexFrameDelivery {
         let Some((item, item_id, thread_id)) = read_item_frame(members) else {
             return;
         };
+        if is_codex_wait_call(&item)
+            && let Some(turn_id) = read_non_empty_string(members, "turnId")
+        {
+            self.open_helper_wait(record, &thread_id, &item_id, turn_id)
+                .await;
+        }
         let Some(run) = self.item_run(record, members, ITEM_STARTED_METHOD) else {
             return;
         };
@@ -151,6 +160,9 @@ impl CodexFrameDelivery {
             return;
         };
         let turn_id = read_non_empty_string(members, "turnId").map(str::to_owned);
+        if is_codex_wait_call(&item) {
+            record.delivery.helper_waits.end_wait(&thread_id, &item_id);
+        }
         // A person's message echoes the id it was sent under as its `clientId`.
         if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE)
             && let Some((client_message_id, turn_id)) =
@@ -168,14 +180,28 @@ impl CodexFrameDelivery {
                 record.held_continuation_turn_ids.remove(turn_id);
             }
             // Only a registered steer answers, once; a start's own echo names its opening.
-            if let Some(message_id) = take_echoed_codex_steer(record, turn_id, client_message_id) {
-                self.land_steer(record, turn_id, message_id).await;
-                dispatch.taken_messages.push(CodexTakenMessage {
-                    message_id,
-                    turn_id: turn_id.to_owned(),
-                });
-            } else if let Ok(echoed) = QueueItemId::new(client_message_id) {
-                dispatch.unsteered_echoes.push(echoed);
+            let echoed = QueueItemId::new(client_message_id).ok();
+            let steered = take_echoed_codex_steer(record, turn_id, client_message_id);
+            match (echoed, steered) {
+                // The app's note, told by its id even where a restart forgot its steer: it is no
+                // message, so it lands nowhere and no queue hears of it, and Codex taking it
+                // records the move it carries.
+                (Some(note_id), _) if is_codex_helper_move_note(note_id) => {
+                    self.record_helper_move(record, note_id).await;
+                }
+                (_, Some((message_id, CodexSteerContent::Message))) => {
+                    self.land_steer(record, turn_id, message_id).await;
+                    dispatch.taken_messages.push(CodexTakenMessage {
+                        message_id,
+                        turn_id: turn_id.to_owned(),
+                    });
+                }
+                // A decline's words land in their turn but are no message the queue holds.
+                (_, Some((message_id, CodexSteerContent::DeclineFollowUp))) => {
+                    self.land_steer(record, turn_id, message_id).await;
+                }
+                (Some(echoed), None) => dispatch.unsteered_echoes.push(echoed),
+                (_, Some((_, CodexSteerContent::HelperMoveNote))) | (None, None) => {}
             }
         }
         let command = take_running_command(record, &thread_id, &item_id);

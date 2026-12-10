@@ -46,7 +46,7 @@ use crate::service::supervisor::test_service::{
 };
 use crate::session::context_reading::CodexContextStart;
 use crate::session::inbound::codex_session_inbound;
-use crate::session::state::{CodexTurnInput, CodexTurnMessage};
+use crate::session::state::{CodexSteerContent, CodexTurnInput, CodexTurnMessage};
 use crate::session::test_fixture::one_folder::OneFolder;
 use crate::session::test_fixture::{
     TEST_THREAD, TestDaemonTurnBindings, codex_test_driver_services, open_test_record,
@@ -223,7 +223,7 @@ impl LiveCodexSession {
                 .entry(TEST_TURN.to_owned())
                 .or_default();
             for steer in steers {
-                unechoed.register(*steer);
+                unechoed.register(*steer, CodexSteerContent::Message);
             }
         }
         if is_retriable {

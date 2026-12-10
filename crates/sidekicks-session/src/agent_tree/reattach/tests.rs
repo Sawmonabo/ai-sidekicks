@@ -83,5 +83,6 @@ fn helper(
         provider_path: None,
         model_id: None,
         was_live,
+        is_in_background: false,
     }
 }

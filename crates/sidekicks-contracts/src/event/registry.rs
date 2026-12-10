@@ -126,6 +126,7 @@ session_event_types! {
         AgentSubagentCompleted = "agent.subagent.completed",
         AgentSubagentStopped = "agent.subagent.stopped",
         AgentSubagentBackgrounded = "agent.subagent.backgrounded",
+        AgentSubagentForegrounded = "agent.subagent.foregrounded",
         AgentCommandEnded = "agent.command.ended",
     ]
     /// The event types of the `interactiveRequest` category.

@@ -48,6 +48,7 @@ export type SessionEventType =
   | "agent.subagent.completed"
   | "agent.subagent.stopped"
   | "agent.subagent.backgrounded"
+  | "agent.subagent.foregrounded"
   | "agent.command.ended"
   | "agent.queueItem.created"
   | "agent.queueItem.admitted"

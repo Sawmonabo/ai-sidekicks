@@ -25,7 +25,7 @@ use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::session::calls::call_codex_session;
 use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
-use crate::session::state::CodexTurnMessage;
+use crate::session::state::{CodexSteerContent, CodexTurnMessage};
 
 /// The words a held lead's run is failed with when the person's answers could not reach it.
 const ANSWERS_UNDELIVERED_FAILURE: &str = "The person's answers could not reach the Codex lead";
@@ -99,6 +99,7 @@ impl CodexAnswerSteers {
             steer.run_id,
             Some(steer.turn_id.clone()),
             steer.message_id,
+            CodexSteerContent::Message,
             std::future::ready(Ok(input)),
         )
         .await;

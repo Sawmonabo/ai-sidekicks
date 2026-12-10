@@ -211,6 +211,7 @@ export const SESSION_EVENT_TYPES = [
   "agent.subagent.completed",
   "agent.subagent.stopped",
   "agent.subagent.backgrounded",
+  "agent.subagent.foregrounded",
   "agent.run.providerInitialized",
   "agent.turn.started",
   "agent.turn.steered",
@@ -454,6 +455,10 @@ export type SessionEvent =
     }
   | {
       type: "agent.subagent.backgrounded";
+      payload: SubagentLifecyclePayload;
+    }
+  | {
+      type: "agent.subagent.foregrounded";
       payload: SubagentLifecyclePayload;
     }
   | {

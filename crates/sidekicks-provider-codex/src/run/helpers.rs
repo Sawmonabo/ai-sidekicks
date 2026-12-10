@@ -1,7 +1,7 @@
 //! A Codex helper stopped alone, its lead going on: the person's interrupt of the helper's run, and
 //! its stop from the console. Both stop the running turn of the helper's own conversation, read as
 //! its newest turn, and end the commands that turn left running. Also a session's helpers
-//! reopened after a restart.
+//! reopened after a restart, with the moves to the background the store holds for them.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -99,8 +99,10 @@ impl CodexRunControl {
     /// already metered on it; an ancestor reopened only so its descendants load binds no run, so
     /// nothing reaches its ended run. Reopening an unloaded helper loads it, which has Codex
     /// record the turn the restart cut as interrupted. A refused reopen, or a restore the
-    /// session's task did not take, is logged and the rest go on. Fails only for a session not
-    /// live or a service not running.
+    /// session's task did not take, is logged and the rest go on. Then the move of each helper the
+    /// store holds in the background is restored: ended where its parent already waits, else
+    /// remembered for the parent's next wait. Fails only for a session not live or a service not
+    /// running.
     pub(crate) async fn reattach_helpers(
         &self,
         params: &ReattachHelpersParams,
@@ -161,6 +163,7 @@ impl CodexRunControl {
                 helper: Box::new(helper.clone()),
                 prior_emitted,
                 model,
+                multi_agent_version: reopened.multi_agent_version,
                 reply,
             })
             .await;
@@ -174,6 +177,17 @@ impl CodexRunControl {
                 );
             }
         }
+        let moved_helper_thread_ids = params
+            .helpers
+            .iter()
+            .filter(|helper| helper.was_live && helper.is_in_background)
+            .map(|helper| helper.subagent_id.as_str().to_owned())
+            .collect();
+        call_codex_session(&inbound, |reply| CodexSessionCall::RestoreHelperMoves {
+            moved_helper_thread_ids,
+            reply,
+        })
+        .await?;
         Ok(())
     }
 

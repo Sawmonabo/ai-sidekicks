@@ -27,6 +27,7 @@ use super::adoption::{
 use crate::run::steer::register_codex_steer;
 use crate::service::supervisor::test_service::start_scripted_joined_service;
 use crate::session::inbound::CodexSessionInbound;
+use crate::session::state::CodexSteerContent;
 use crate::session::test_fixture::{TestCodexSession, turn_completed};
 
 // A held lead's continuation that still ran at the adoption and then ends live is written as the
@@ -72,8 +73,14 @@ async fn an_unechoed_answer_steer_ends_the_lead_and_gives_its_answers_back() {
         .record
         .answer_steer_by_turn_id
         .insert(CONTINUATION_TURN.to_owned(), message_id);
-    let _registered = register_codex_steer(&mut session.task.record, run_id, None, message_id)
-        .expect("the continuation takes a steer");
+    let _registered = register_codex_steer(
+        &mut session.task.record,
+        run_id,
+        None,
+        message_id,
+        CodexSteerContent::Message,
+    )
+    .expect("the continuation takes a steer");
 
     let ended = turn_completed(ADOPTED_THREAD, CONTINUATION_TURN, "completed");
     session.task.handle(queued(&ended)).await;

@@ -12,6 +12,7 @@ use crate::server_requests::{
     CodexAskKind, CodexAskOwner, CodexInboundServerRequest, CodexRoutedAskAttribution,
     CodexRoutedMethod,
 };
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::establishment::helpers::bind_codex_helper_run;
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
@@ -77,6 +78,8 @@ async fn a_helpers_ask_is_attributed_to_its_own_run(
             binding_id: helper_binding_id.clone(),
             subagent_id: SubagentId::new(HELPER_THREAD.to_owned()).expect("a helper id"),
             parent_tool_call_id: None,
+            parent_thread_id: TEST_THREAD.to_owned(),
+            multi_agent_version: CodexMultiAgentVersion::V2,
         },
     );
     let params = match turn_id {

@@ -293,10 +293,13 @@ session_events! {
     /// `interrupted` record.
     AgentSubagentStopped(#[garde(dive)] SubagentLifecyclePayload) = "agent.subagent.stopped"
         => required,
-    /// Emitted when the provider moves a helper to the background, where it runs on past the
-    /// answer to the call that started it.
+    /// Emitted when a helper is moved to the background, where it runs on past the answer to the
+    /// call that started it, or its lead carries on without waiting for it.
     AgentSubagentBackgrounded(#[garde(dive)] SubagentLifecyclePayload)
         = "agent.subagent.backgrounded" => required,
+    /// Emitted when a helper's lead waits on it again, which ends its move to the background.
+    AgentSubagentForegrounded(#[garde(dive)] SubagentLifecyclePayload)
+        = "agent.subagent.foregrounded" => required,
     /// Emitted when the provider process reports its start for a run; it moves no state.
     AgentRunProviderInitialized(AgentRunProviderInitializedPayload)
         = "agent.run.providerInitialized" => versioned,

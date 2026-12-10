@@ -100,11 +100,23 @@ struct SpawnItem {
     reasoning_effort: Option<Box<RawValue>>,
 }
 
+/// The Codex multi-agent version whose tools spawned a helper, as its spawn item tells: v2's
+/// `subAgentActivity` or v1's `spawnAgent` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexMultiAgentVersion {
+    /// A move of it to the background is refused, since the daemon steers no wait of these tools.
+    V1,
+    /// A move of it to the background steers the app's note into its parent's waiting turn.
+    V2,
+}
+
 /// A helper Codex spawned, as the spawn item on its parent's turn names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexSpawnedHelper {
     /// The helper's own conversation.
     pub(crate) thread_id: String,
+    /// The multi-agent version that spawned it.
+    pub(crate) multi_agent_version: CodexMultiAgentVersion,
     /// The spawn call that started it, the item's `id`.
     pub(crate) call_id: Option<String>,
     /// Its path in Codex's tree of helpers, v2's `agentPath`.
@@ -561,6 +573,7 @@ fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawned
                     let ask = provider_path.as_deref().map(word_task_name);
                     CodexSpawnedHelper {
                         thread_id,
+                        multi_agent_version: CodexMultiAgentVersion::V2,
                         call_id,
                         provider_path,
                         ask,
@@ -590,6 +603,7 @@ fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawned
                 .filter_map(|receiver| read_codex_given_text(receiver))
                 .map(|thread_id| CodexSpawnedHelper {
                     thread_id,
+                    multi_agent_version: CodexMultiAgentVersion::V1,
                     call_id: call_id.clone(),
                     provider_path: None,
                     ask: ask.clone(),

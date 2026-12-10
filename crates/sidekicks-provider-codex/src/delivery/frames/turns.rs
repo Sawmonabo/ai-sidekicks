@@ -230,9 +230,7 @@ impl CodexFrameDelivery {
                     record
                         .unechoed_steers_by_turn_id
                         .get(&turn_id)
-                        .is_some_and(|unechoed| {
-                            unechoed.steers.iter().any(|(_, sent)| *sent == message_id)
-                        })
+                        .is_some_and(|unechoed| unechoed.holds(message_id))
                 });
                 if turn_run.ending == CodexTurnEnding::Live
                     && !is_answer_steer_unechoed

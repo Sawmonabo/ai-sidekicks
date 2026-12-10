@@ -16,6 +16,7 @@ use crate::hooks::server::{
     CodexHookAnswer, CodexHookAnswerer as _, CodexHookEvent, CodexHookInput,
 };
 use crate::run::routes::CodexRunBinding;
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::inbound::CodexSessionInbound;
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
@@ -62,6 +63,7 @@ async fn a_refused_helpers_running_turn_is_interrupted() {
                 ask: None,
                 model_id: None,
                 effort: None,
+                multi_agent_version: CodexMultiAgentVersion::V2,
             },
         )
         .await;

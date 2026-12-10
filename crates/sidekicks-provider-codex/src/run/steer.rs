@@ -5,7 +5,10 @@
 //! into a turn that ended or that an interrupt is stopping. A steer the person's own
 //! `userPromptSubmit` hook keeps out of its turn is never echoed; at the turn's end it is paired
 //! with the words of the hook handlers that refused it, and the steers a pause or a retry stopped
-//! the turn under go back to the queue.
+//! the turn under go back to the queue. The words a declined approval is followed by, and the note
+//! the app steers into a waiting turn when the person moves its helpers to the background, go the
+//! same way and keep their places among the turn's prompts, but are no messages: their echoes,
+//! refusals and drops reach no queue.
 
 use std::sync::{Arc, LazyLock};
 
@@ -25,7 +28,7 @@ use crate::input_limit::message_too_large_refusal;
 use crate::intervention::CodexSteerAcknowledgment;
 use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
-use crate::session::state::CodexSessionRecord;
+use crate::session::state::{CodexSessionRecord, CodexSteerContent};
 use crate::thread::view::read_steered_turn_id;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -48,6 +51,8 @@ static BLOCKED_STEER_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX
 /// One steer registered on its record and waiting to be written, off the session's task.
 pub(crate) struct CodexSteerSend {
     connection: Arc<CodexAppServerConnection>,
+    /// The run whose turn it goes into, which a refusal for its turn names.
+    run_id: RunId,
     thread_id: String,
     turn_id: String,
     targeted_turn_id: String,
@@ -68,30 +73,72 @@ pub(crate) struct CodexEndedTurnSteers {
     pub(crate) dropped: Vec<QueueItemId>,
 }
 
-/// Registers the steer `message_id` on `run_id`'s newest live turn, on the session's task, before
-/// anything is written: as sent and not yet echoed on that turn, and as the conversation's newest
-/// steer, which the next one waits for. `expected_turn_id`, where the caller pins one, is the turn
-/// the steer names to Codex. Fails with `SteerTurnEnded` when the run has no live turn or an
-/// interrupt is stopping it, and as the service's connection fails.
+/// The live turn a steer goes into: its conversation, the turn itself, the turn the steer names to
+/// Codex, and the run the turn belongs to.
+#[expect(
+    clippy::struct_field_names,
+    reason = "each member is an id, named for what it identifies"
+)]
+pub(crate) struct CodexSteeredTurn {
+    /// The run, which a refusal for the turn names.
+    pub(crate) run_id: RunId,
+    /// The conversation.
+    pub(crate) thread_id: String,
+    /// The turn the steer is registered on.
+    pub(crate) turn_id: String,
+    /// The turn the steer names to Codex.
+    pub(crate) targeted_turn_id: String,
+}
+
+/// Registers the steer `message_id` carrying `content` on `run_id`'s newest live turn, on the
+/// session's task, before anything is written, as [`register_codex_steer_on_turn`] does.
+/// `expected_turn_id`, where the caller pins one, is the turn the steer names to Codex. Fails with
+/// `SteerTurnEnded` when the run has no live turn or an interrupt is stopping it, and as the
+/// service's connection fails.
 pub(crate) fn register_codex_steer(
     record: &mut CodexSessionRecord,
     run_id: RunId,
     expected_turn_id: Option<String>,
     message_id: QueueItemId,
+    content: CodexSteerContent,
 ) -> Result<CodexSteerSend, DriverError> {
-    let Some(turn_id) = record
-        .newest_active_turn_for_run(run_id)
-        .filter(|turn_id| !record.interrupting_turn_ids.contains(*turn_id))
-        .map(str::to_owned)
-    else {
+    let Some(turn_id) = record.newest_active_turn_for_run(run_id).map(str::to_owned) else {
         return Err(SteerTurnEndedError { run_id }.into());
     };
+    let turn = CodexSteeredTurn {
+        run_id,
+        thread_id: record.thread_id.clone(),
+        targeted_turn_id: expected_turn_id.unwrap_or_else(|| turn_id.clone()),
+        turn_id,
+    };
+    register_codex_steer_on_turn(record, turn, message_id, content)
+}
+
+/// Registers the steer `message_id` carrying `content` on the live turn `turn`, on the session's
+/// task, before anything is written: as sent and not yet echoed on that turn, and as the
+/// conversation's newest steer, which the next one waits for. Fails with `SteerTurnEnded` when an
+/// interrupt is stopping the turn, and as the service's connection fails.
+pub(crate) fn register_codex_steer_on_turn(
+    record: &mut CodexSessionRecord,
+    turn: CodexSteeredTurn,
+    message_id: QueueItemId,
+    content: CodexSteerContent,
+) -> Result<CodexSteerSend, DriverError> {
+    let CodexSteeredTurn {
+        run_id,
+        thread_id,
+        turn_id,
+        targeted_turn_id,
+    } = turn;
+    if record.interrupting_turn_ids.contains(&turn_id) {
+        return Err(SteerTurnEndedError { run_id }.into());
+    }
     let connection = record.service.connection()?;
     record
         .unechoed_steers_by_turn_id
         .entry(turn_id.clone())
         .or_default()
-        .register(message_id);
+        .register(message_id, content);
     let previous = record.last_steer_send.take();
     let (answered, answer) = oneshot::channel::<()>();
     let waited = previous.clone();
@@ -106,18 +153,19 @@ pub(crate) fn register_codex_steer(
     record.last_steer_send = Some(settled.shared());
     Ok(CodexSteerSend {
         connection,
-        thread_id: record.thread_id.clone(),
-        targeted_turn_id: expected_turn_id.unwrap_or_else(|| turn_id.clone()),
+        run_id,
+        thread_id,
         turn_id,
+        targeted_turn_id,
         message_id,
         previous,
         answered,
     })
 }
 
-/// Steers one message into `run_id`'s live turn, off the session's task: registers it on the
-/// session's task before anything is written, waits for its `input`, writes it once the steer
-/// before it was answered, and takes it back when Codex surely did not take it: refused, or never
+/// Steers one message, or what else `content` names, into `run_id`'s live turn, off the session's
+/// task: registers it on the session's task before anything is written, waits for its `input`,
+/// writes it once the steer before it was answered, and takes it back when Codex surely did not take it: refused, or never
 /// sent; one whose answer never came keeps its place. `expected_turn_id`, where the caller pins
 /// one, is the turn the steer names. Answers the turn it targeted and the turn Codex acknowledged.
 /// Fails with `SteerTurnEnded` when the run has no live turn, an interrupt is stopping it, its
@@ -128,6 +176,7 @@ pub(crate) async fn steer_codex_run(
     run_id: RunId,
     expected_turn_id: Option<String>,
     message_id: QueueItemId,
+    content: CodexSteerContent,
     input: impl Future<Output = Result<Vec<UserInput>, DriverError>>,
 ) -> Result<CodexSteerAcknowledgment, DriverError> {
     let (reply, replied) = oneshot::channel();
@@ -136,6 +185,7 @@ pub(crate) async fn steer_codex_run(
             run_id,
             expected_turn_id,
             message_id,
+            content,
             reply,
         }))
         .is_ok()
@@ -146,7 +196,21 @@ pub(crate) async fn steer_codex_run(
     };
     // A session whose task ended has no turn left to steer.
     let send = registered.unwrap_or_else(|| Err(SteerTurnEndedError { run_id }.into()))?;
-    let turn_id = send.turn_id.clone();
+    send_registered_codex_steer(inbound, send, input).await
+}
+
+/// Writes the steer `send` registered, off the session's task: waits for its `input`, writes it
+/// once the steer before it was answered, and takes it back when Codex surely did not take it:
+/// refused, or never sent; one whose answer never came keeps its place. Answers the turn it
+/// targeted and the turn Codex acknowledged. Fails with `SteerTurnEnded` when Codex refused it for
+/// its turn, with `session.message.tooLarge` when its text passes Codex's input limit, and as
+/// `input` and the request fail.
+pub(crate) async fn send_registered_codex_steer(
+    inbound: &CodexSessionInboundSender,
+    send: CodexSteerSend,
+    input: impl Future<Output = Result<Vec<UserInput>, DriverError>>,
+) -> Result<CodexSteerAcknowledgment, DriverError> {
+    let (run_id, turn_id, message_id) = (send.run_id, send.turn_id.clone(), send.message_id);
     // A steer whose input failed is dropped unsent, which lets the next one go.
     let (error, is_untaken) = match input.await {
         Ok(input) => match send_codex_steer(send, input).await {
@@ -173,7 +237,9 @@ pub(crate) async fn steer_codex_run(
 }
 
 /// Takes back a steer Codex did not take, on the session's task: it is no longer waited for on
-/// its turn, so no interrupt lists it as canceled.
+/// its turn, so no interrupt lists it as canceled. A turn left having taken no steer keeps no
+/// entry, since a turn of a helper's conversation, which takes none, has no end that would let it
+/// go.
 pub(crate) fn withdraw_codex_steer(
     record: &mut CodexSessionRecord,
     turn_id: &str,
@@ -181,27 +247,34 @@ pub(crate) fn withdraw_codex_steer(
 ) {
     if let Some(unechoed) = record.unechoed_steers_by_turn_id.get_mut(turn_id) {
         unechoed.withdraw(message_id);
+        if unechoed.next_place == 0 {
+            record.unechoed_steers_by_turn_id.remove(turn_id);
+        }
     }
 }
 
 /// Takes the steer `client_message_id` Codex echoed on the turn `turn_id` out of the steers the
-/// turn has yet to echo, on the session's task, answering the message's id the first time only,
-/// so its message is taken once; an echo of anything else answers `None`. A held continuation a
-/// steer reached is held no longer, so its end is its run's own.
+/// turn has yet to echo, on the session's task, answering the message's id and what it carried the
+/// first time only, so its message is taken once; an echo of anything else answers `None`. A held
+/// continuation the person's words reached, a message or a decline's, is held no longer, so its end
+/// is its run's own; the app's note carries none of them and lets no hold go.
 pub(crate) fn take_echoed_codex_steer(
     record: &mut CodexSessionRecord,
     turn_id: &str,
     client_message_id: &str,
-) -> Option<QueueItemId> {
+) -> Option<(QueueItemId, CodexSteerContent)> {
     let echoed = QueueItemId::new(client_message_id).ok()?;
-    let is_taken = record
+    let content = record
         .unechoed_steers_by_turn_id
         .get_mut(turn_id)?
-        .take_echoed(echoed);
-    if is_taken {
-        record.held_continuation_turn_ids.remove(turn_id);
+        .take_echoed(echoed)?;
+    match content {
+        CodexSteerContent::Message | CodexSteerContent::DeclineFollowUp => {
+            record.held_continuation_turn_ids.remove(turn_id);
+        }
+        CodexSteerContent::HelperMoveNote => {}
     }
-    is_taken.then_some(echoed)
+    Some((echoed, content))
 }
 
 /// Remembers, on the session's task, one run of the person's own `userPromptSubmit` hook on a
@@ -231,7 +304,8 @@ pub(crate) fn remember_codex_prompt_hook_run(
 /// words, and, when a pause or a retry stopped it, the rest as dropped. An interrupt's turn keeps
 /// the rest for the interrupt to take, and a turn that ended by itself lets them go. Codex runs
 /// the hook on the turn's opening prompt and then on each steer it took, in order, so the steer at
-/// place `p` is refused when the prompt after the opening's `p`th one was.
+/// place `p` is refused when the prompt after the opening's `p`th one was. A decline's words and
+/// the app's note hold their places but are answered in neither list.
 pub(crate) fn take_blocked_codex_steers(
     record: &mut CodexSessionRecord,
     turn_id: &str,
@@ -247,14 +321,16 @@ pub(crate) fn take_blocked_codex_steers(
         return CodexEndedTurnSteers::default();
     };
     let mut refused = Vec::new();
-    unechoed.steers.retain(|(place, message_id)| {
-        let Some(Some(words)) = prompts.get(place + 1) else {
+    unechoed.steers.retain(|steer| {
+        let Some(Some(words)) = prompts.get(steer.place + 1) else {
             return true;
         };
-        refused.push((
-            *message_id,
-            bound_failure_detail(words, BLOCKED_STEER_FALLBACK.clone()),
-        ));
+        if steer.content == CodexSteerContent::Message {
+            refused.push((
+                steer.message_id,
+                bound_failure_detail(words, BLOCKED_STEER_FALLBACK.clone()),
+            ));
+        }
         false
     });
     let dropped = match ending {
