@@ -1,11 +1,11 @@
 //! Each session's own environments on the relay: its conversation's, which its turns name, and its
 //! copies', which a side question's or a hand-over's read-only copy of it names. Each is admitted
 //! by a token of its own and added on the service at its first ask after each start of the
-//! service, so a connection's environment, read at its handshake, tells which session it serves
-//! and whether it is a copy's. A session holds at most these two per start of its service; its
-//! close retires both tokens and closes the connections they admitted, and an environment held for
-//! a copy of a session at rest, whose close already ran, or for a start that failed, is retired
-//! once let go.
+//! service, so a connection's environment, read at its handshake as the typed environment its
+//! token was admitted for, tells which session it serves and whether it is a copy's. A session
+//! holds at most these two per start of its service; its close retires both tokens and closes the
+//! connections they admitted, and an environment held for a copy of a session at rest, whose close
+//! already ran, or for a start that failed, is retired once let go.
 
 use std::sync::Arc;
 
@@ -81,7 +81,7 @@ impl CodexExecRelay {
         );
         added
             .get_or_try_init(|| async {
-                let params = self.environment(&environment_id)?;
+                let params = self.environment(Some(environment))?;
                 let token = params.auth_bearer_token.clone().unwrap_or_default();
                 let sent = connection.request(ENVIRONMENT_ADD_METHOD, &params).await;
                 // Read once the add answered: a start or a close meanwhile let go of this ask.

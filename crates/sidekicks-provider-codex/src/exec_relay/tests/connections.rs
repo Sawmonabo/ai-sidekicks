@@ -83,6 +83,7 @@ async fn a_connection_that_stops_reading_holds_up_no_other_and_goes_only_past_it
             stalled_client,
             stalled_closed.clone(),
             CODEX_RELAY_ENVIRONMENT_ID.into(),
+            None,
         )
         .expect("an executor runs");
     let (client, mut received) = mpsc::channel(16);
@@ -91,6 +92,7 @@ async fn a_connection_that_stops_reading_holds_up_no_other_and_goes_only_past_it
             client,
             CancellationToken::new(),
             CODEX_RELAY_ENVIRONMENT_ID.into(),
+            None,
         )
         .expect("an executor runs");
     let start = |id: u64, process: &str| {

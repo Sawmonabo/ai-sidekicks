@@ -24,10 +24,8 @@ use tokio_util::task::TaskTracker;
 
 use super::endpoint::RelayEndpoint;
 use super::executor::CodexExecutor;
-use super::{
-    CODEX_RELAY_ENVIRONMENT_ID, CodexExecRelay, CodexExecRelayDependencies, CodexThreadSessions,
-    RelayedThread,
-};
+use super::session_environments::SessionEnvironment;
+use super::{CodexExecRelay, CodexExecRelayDependencies, CodexThreadSessions, RelayedThread};
 
 mod acts;
 mod connections;
@@ -37,6 +35,7 @@ mod file_handles;
 mod http_requests;
 mod missing_watches;
 mod processes;
+mod start_hold;
 mod starts;
 
 /// How long a client attached to the executor waits for each line the relay owes it.
@@ -172,7 +171,7 @@ async fn listening_relay(session_id: SessionId, folder: &Path) -> ListeningRelay
         .await
         .expect("the relay listens");
     *lock(&relay.endpoint) = Some(endpoint);
-    let (url, presented) = admitted_environment(&relay, CODEX_RELAY_ENVIRONMENT_ID);
+    let (url, presented) = admitted_environment(&relay, None);
     ListeningRelay {
         relay,
         fake,
@@ -181,10 +180,14 @@ async fn listening_relay(session_id: SessionId, folder: &Path) -> ListeningRelay
     }
 }
 
-// The address and the authorization header of `environment_id`, admitted by `relay` now.
-fn admitted_environment(relay: &CodexExecRelay, environment_id: &str) -> (String, String) {
+// The address and the authorization header of the session environment `session_environment`, or
+// of the service's own for `None`, admitted by `relay` now.
+fn admitted_environment(
+    relay: &CodexExecRelay,
+    session_environment: Option<SessionEnvironment>,
+) -> (String, String) {
     let added = relay
-        .environment(environment_id)
+        .environment(session_environment)
         .expect("the relay admits the environment");
     let token = added
         .auth_bearer_token

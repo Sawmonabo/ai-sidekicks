@@ -2,7 +2,9 @@
 //! The command's own group keeps running, so the relay first has every party under the wrapper
 //! end, then the wrapper end its command's whole session, and passes the terminate on once the
 //! command ended or the hold ran out; a stop the person or an undo asks takes the same ladder and
-//! waits longer for its end. The native console command ends with Codex's job.
+//! waits longer for its end. A terminate of a start still held for its before-capture stops that
+//! start, which never runs, and passes on at once. The native console command ends with Codex's
+//! job.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,8 +44,9 @@ pub(super) enum WrapperStop {
 }
 
 impl CodexExecRelay {
-    /// Passes the terminate in `line` on to `executor`, first having the wrapper of a relayed
-    /// command end it, within the hold.
+    /// Passes the terminate in `line` on to `executor`, first stopping a start of its process
+    /// still held for its before-capture, which the executor then answers as a process it does not
+    /// run, or else having the wrapper of a relayed command end it, within the hold.
     pub(super) async fn forward_terminate(
         self: Arc<Self>,
         executor: Arc<CodexExecutor>,
@@ -51,6 +54,7 @@ impl CodexExecRelay {
     ) {
         let relayed = serde_json::from_str::<TerminateMessage>(&line)
             .ok()
+            .filter(|message| self.stop_held_start(&message.params.process_id).is_none())
             .and_then(|message| self.command_on(&message.params.process_id));
         if let Some((call, command)) = relayed {
             // The terminate passes on whatever the wrapper's stop came to.

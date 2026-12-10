@@ -54,12 +54,14 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
         Arc::clone(&executor),
         start(1, THREAD, CALL, EXECUTOR_PROCESS, true),
         true,
+        None,
     ));
     let wrapped = fake.next_sent().await;
     let copy_start = tokio::spawn(Arc::clone(&relay).forward_process_start(
         Arc::clone(&executor),
         start(2, COPY_THREAD, "call-copy", "8-copy", true),
         true,
+        None,
     ));
     let unwrapped = fake.next_sent().await;
     fake.write(&json!({
@@ -97,6 +99,7 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
             executor,
             start(3, THREAD, "call-pipe", "9-pipe", false),
             true,
+            None,
         ));
         let unwrapped = fake.next_sent().await;
         assert_eq!(

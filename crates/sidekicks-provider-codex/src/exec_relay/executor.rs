@@ -46,6 +46,7 @@ use crate::exec_relay::methods::{
     ClientMethod, FS_CLOSE_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD, PROCESS_TERMINATE_METHOD,
     RelayIdKind,
 };
+use crate::exec_relay::session_environments::SessionEnvironment;
 use crate::session::errors::CodexError;
 
 mod connection_ids;
@@ -285,8 +286,9 @@ impl CodexExecutor {
         lock(&self.initialize_result).clone()
     }
 
-    /// Attaches `client`, the queue of a connection `environment`'s token admitted, beside the
-    /// others and answers the connection's id; `None` once the executor's connection ended. The
+    /// Attaches `client`, the queue of a connection `environment`'s token admitted, the session
+    /// environment `session_environment` or the service's own for `None`, beside the others and
+    /// answers the connection's id; `None` once the executor's connection ended. The
     /// executor keeps the queue's only sender, so the connection's detach or the executor's end
     /// closes it, and cancels `closed` once the queue stays full past its bound, for the
     /// connection to close as a closed socket does.
@@ -295,6 +297,7 @@ impl CodexExecutor {
         client: mpsc::Sender<String>,
         closed: CancellationToken,
         environment: Arc<str>,
+        session_environment: Option<SessionEnvironment>,
     ) -> Option<RelayConnectionId> {
         let mut clients = lock(&self.clients);
         if *self.ended.borrow() {
@@ -303,7 +306,7 @@ impl CodexExecutor {
         let connection = RelayConnectionId(self.next_connection.fetch_add(1, Ordering::Relaxed));
         clients.insert(
             connection,
-            ConnectionQueue::new(client, closed, environment),
+            ConnectionQueue::new(client, closed, environment, session_environment),
         );
         Some(connection)
     }

@@ -93,7 +93,8 @@ impl CodexDriver {
     /// one whose item ended during the stop once its process ended within the wait. Refused
     /// `agent.command.notStopped` when it still runs, or when its wrapper did not end it and its
     /// open item names no terminal; fails as the session's live record is missing there, and as
-    /// the service's request fails.
+    /// the service's request fails. A command whose start is still held for its before-capture is
+    /// answered done: its start is refused and never runs.
     pub(crate) async fn stop_command(
         &self,
         params: StopCommandParams,
@@ -116,6 +117,13 @@ impl CodexDriver {
             }
             return Ok(StoppedCommandParties::default());
         };
+        // A start still held for its before-capture is answered with an error and never runs;
+        // the stop answers once its window closed empty.
+        if let Some(settled) = relay.stop_held_start(&command.executor_process_id) {
+            // The hold's task drops its sender once settled, so the wait ends as it closes.
+            settled.await.unwrap_or_default();
+            return Ok(StoppedCommandParties::default());
+        }
         let executor = relay.executor();
         // Taken first, so a process that ends during the read below is still seen.
         let exited = executor

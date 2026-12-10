@@ -1,7 +1,8 @@
 //! The loopback WebSocket the Codex service reaches the relay on: one listener for the relay's
 //! life, each connection admitted by the token of one environment and attached onto the executor
-//! beside the others as that environment's, its messages handed to the relay one by one while the
-//! executor's messages are written to it apart, so neither side's full queue holds up the other's.
+//! beside the others as that environment's, the session environment it serves carried from its
+//! handshake, its messages handed to the relay one by one while the executor's messages are written
+//! to it apart, so neither side's full queue holds up the other's.
 //! A connection closes once the executor lets its queue go, and its socket's end is the relay's to
 //! let go.
 
@@ -23,6 +24,7 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
 use tokio_util::sync::CancellationToken;
 
 use crate::exec_relay::CodexExecRelay;
+use crate::exec_relay::session_environments::SessionEnvironment;
 
 /// How many of the executor's messages wait for one client before more wait in its spill.
 const CLIENT_QUEUE_CAPACITY: usize = 256;
@@ -31,10 +33,12 @@ const CLIENT_QUEUE_CAPACITY: usize = 256;
 const ACCEPT_RETRY_FIRST: Duration = Duration::from_millis(10);
 const ACCEPT_RETRY_LONGEST: Duration = Duration::from_secs(1);
 
-// One environment the relay admits: the token its connections present and its id.
+// One environment the relay admits: the token its connections present, its id, and the session
+// environment it is, `None` for the service's own.
 struct AdmittedEnvironment {
     token: BearerToken,
     environment_id: Arc<str>,
+    session_environment: Option<SessionEnvironment>,
 }
 
 // The environments the relay admits now, each by its own token.
@@ -71,14 +75,21 @@ impl RelayEndpoint {
         format!("ws://{}", self.address)
     }
 
-    /// Admits the environment `environment_id` by `token` from now on, in place of any token it
-    /// was admitted by before.
-    pub(super) fn admit(&self, environment_id: &str, token: BearerToken) {
+    /// Admits the environment `environment_id`, the session environment `session_environment`
+    /// or, for `None`, the service's own, by `token` from now on, in place of any token it was
+    /// admitted by before.
+    pub(super) fn admit(
+        &self,
+        environment_id: &str,
+        session_environment: Option<SessionEnvironment>,
+        token: BearerToken,
+    ) {
         let mut environments = lock(&self.environments);
         environments.retain(|admitted| &*admitted.environment_id != environment_id);
         environments.push(AdmittedEnvironment {
             token,
             environment_id: environment_id.into(),
+            session_environment,
         });
     }
 
@@ -162,7 +173,12 @@ async fn serve_connection(
         admitted = lock(&environments)
             .iter()
             .find(|environment| environment.token.admits(authorization))
-            .map(|environment| Arc::clone(&environment.environment_id));
+            .map(|environment| {
+                (
+                    Arc::clone(&environment.environment_id),
+                    environment.session_environment,
+                )
+            });
         if admitted.is_some() {
             return Ok(response);
         }
@@ -181,14 +197,15 @@ async fn serve_connection(
             return;
         }
     };
-    let (Some(attached), Some(environment)) = (relay.upgrade(), admitted) else {
+    let (Some(attached), Some((environment, session_environment))) = (relay.upgrade(), admitted)
+    else {
         return;
     };
     let (to_client, mut for_client) = mpsc::channel::<String>(CLIENT_QUEUE_CAPACITY);
     let closed = CancellationToken::new();
     // The executor keeps the queue's only sender, so its detach or end closes the connection.
     let Some((executor, connection)) =
-        attached.attach_client(to_client, closed.clone(), environment)
+        attached.attach_client(to_client, closed.clone(), environment, session_environment)
     else {
         return;
     };

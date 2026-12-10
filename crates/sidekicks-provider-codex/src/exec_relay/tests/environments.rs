@@ -359,6 +359,7 @@ fn attach(
             client,
             CancellationToken::new(),
             CODEX_RELAY_ENVIRONMENT_ID.into(),
+            None,
         )
         .expect("an executor runs")
 }

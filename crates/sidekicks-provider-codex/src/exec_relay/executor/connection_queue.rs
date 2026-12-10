@@ -14,6 +14,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 
 use super::{CodexExecutor, RelayConnectionId};
+use crate::exec_relay::session_environments::SessionEnvironment;
 
 /// How long a connection's writer may take nothing from its full queue before it is let go.
 pub(in crate::exec_relay) const QUEUE_STALL_BOUND: Duration = Duration::from_secs(10);
@@ -36,11 +37,13 @@ pub(super) enum HandOn {
 }
 
 /// One connection's queue toward its socket, which its own task drains, the token that tells its
-/// socket to close once it fell behind its bound, and the environment whose token admitted it.
+/// socket to close once it fell behind its bound, and the environment whose token admitted it,
+/// with the session environment it is, `None` for the service's own.
 pub(super) struct ConnectionQueue {
     lines: mpsc::Sender<String>,
     closed: CancellationToken,
     environment: Arc<str>,
+    session_environment: Option<SessionEnvironment>,
     spill: VecDeque<String>,
     spill_bytes: usize,
     // Whether a task hands the spill on, holding a line of it the while.
@@ -48,16 +51,19 @@ pub(super) struct ConnectionQueue {
 }
 
 impl ConnectionQueue {
-    /// The queue onto `lines`, closing through `closed`, of a connection `environment` admitted.
+    /// The queue onto `lines`, closing through `closed`, of a connection `environment` admitted,
+    /// the session environment `session_environment` or the service's own for `None`.
     pub(super) fn new(
         lines: mpsc::Sender<String>,
         closed: CancellationToken,
         environment: Arc<str>,
+        session_environment: Option<SessionEnvironment>,
     ) -> Self {
         Self {
             lines,
             closed,
             environment,
+            session_environment,
             spill: VecDeque::new(),
             spill_bytes: 0,
             is_draining: false,
@@ -147,6 +153,17 @@ impl CodexExecutor {
                 false
             }
         }
+    }
+
+    /// The session environment whose token admitted the connection `connection`; `None` for the
+    /// service's own environment, or once the connection went.
+    pub(in crate::exec_relay) fn session_environment_of(
+        &self,
+        connection: RelayConnectionId,
+    ) -> Option<SessionEnvironment> {
+        lock(&self.clients)
+            .get(&connection)
+            .and_then(|queue| queue.session_environment)
     }
 
     // Lets the connection `connection` go, its writer having taken nothing for the stall bound.

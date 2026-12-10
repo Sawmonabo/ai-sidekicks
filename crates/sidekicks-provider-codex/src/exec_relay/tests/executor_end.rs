@@ -29,6 +29,7 @@ async fn an_ended_executor_s_commands_end_and_its_requests_are_answered() {
             client,
             CancellationToken::new(),
             CODEX_RELAY_ENVIRONMENT_ID.into(),
+            None,
         )
         .expect("an executor runs");
 
@@ -126,6 +127,7 @@ async fn an_ended_executor_ends_each_streamed_body_and_fires_each_kept_watch() {
             client,
             CancellationToken::new(),
             CODEX_RELAY_ENVIRONMENT_ID.into(),
+            None,
         )
         .expect("an executor runs");
 

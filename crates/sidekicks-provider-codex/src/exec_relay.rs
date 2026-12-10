@@ -12,8 +12,8 @@
 //! the executor. A method the relay does not carry specially goes on for the executor to answer,
 //! and a client's notification other than `initialized` is dropped, so no connection's message
 //! closes the executor's one connection. Every other message passes unchanged but two: a command's
-//! start, rewritten to run under the command wrapper, and a terminate, held until the wrapper ended
-//! the command.
+//! start, rewritten to run under the command wrapper and, from a session's conversation, held until
+//! its before-capture is written, and a terminate, held until the wrapper ended the command.
 //! A command whose service was restarted while it ran is ended by the relay at its process's end,
 //! since the new service never reports the old one's items. A dropped connection's hold ends at
 //! its window, or once its environment opens afresh, ending every process it kept but a command
@@ -56,7 +56,8 @@ use self::executor::{
 };
 use self::message::{MessageHead, RoutedMessage};
 use self::methods::{ClientMethod, INITIALIZED_METHOD};
-use self::session_environments::SessionEnvironment;
+use self::session_environments::{SessionEnvironment, SessionEnvironmentKind};
+use self::start_rewrite::HeldStart;
 use crate::app_server_protocol::EnvironmentAddParams;
 use crate::service::home::CodexHomeKind;
 use crate::service::registry::home_exec_switches;
@@ -159,6 +160,8 @@ pub(crate) struct CodexExecRelay {
     channels: Mutex<HashMap<SessionId, Arc<OnceCell<Arc<SessionChannel>>>>>,
     // The sessions' environments, each set once it was added since the service's start.
     session_environments: Mutex<HashMap<SessionEnvironment, Arc<OnceCell<()>>>>,
+    // The starts held until their before-capture, by the relay's id for their process.
+    held_starts: Mutex<HashMap<String, HeldStart>>,
     // The process starts Codex sent through the relay, which a test reads.
     #[cfg(test)]
     process_starts: AtomicU64,
@@ -203,6 +206,7 @@ impl CodexExecRelay {
             commands: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             session_environments: Mutex::new(HashMap::new()),
+            held_starts: Mutex::new(HashMap::new()),
             #[cfg(test)]
             process_starts: AtomicU64::new(0),
         })
@@ -256,17 +260,21 @@ impl CodexExecRelay {
             endpoint.retire_every_token();
         }
         lock(&self.session_environments).clear();
-        self.environment(CODEX_RELAY_ENVIRONMENT_ID)
+        self.environment(None)
     }
 
-    /// Admits the environment `environment_id` by a token of its own, minted now in place of any
-    /// it had, and answers what `environment/add` hands the service for it; each connection that
-    /// token admits serves that environment. Fails with `CodexError::Transport` when the token
-    /// cannot be minted or the relay has not started.
+    /// Admits the session environment `session_environment` or, for `None`, the service's own by
+    /// a token of its own, minted now in place of any it had, and answers what `environment/add`
+    /// hands the service for it; each connection that token admits serves that environment. Fails
+    /// with `CodexError::Transport` when the token cannot be minted or the relay has not started.
     pub(crate) fn environment(
         &self,
-        environment_id: &str,
+        session_environment: Option<SessionEnvironment>,
     ) -> Result<EnvironmentAddParams, CodexError> {
+        let environment_id = session_environment.map_or_else(
+            || CODEX_RELAY_ENVIRONMENT_ID.to_owned(),
+            |environment| environment.environment_id(),
+        );
         let token = BearerToken::mint().map_err(|error| CodexError::Transport {
             detail: "The Codex relay's token could not be minted.".to_owned(),
             cause: Some(Box::new(error)),
@@ -277,11 +285,11 @@ impl CodexExecRelay {
             detail: "The Codex relay has not started.".to_owned(),
             cause: None,
         })?;
-        endpoint.admit(environment_id, token);
+        endpoint.admit(&environment_id, session_environment, token);
         Ok(EnvironmentAddParams {
             auth_bearer_token: Some(auth_bearer_token),
             connect_timeout_ms: None,
-            environment_id: environment_id.to_owned(),
+            environment_id,
             exec_server_url: endpoint.url(),
             skills: None,
             websocket_request_id: None,
@@ -333,26 +341,31 @@ impl CodexExecRelay {
         self.close_session_channel(session_id, &channel).await
     }
 
-    /// Attaches `client`, the queue of a connection `environment`'s token admitted, onto the
-    /// running executor, answering the executor and the connection's id; `None` while no executor
-    /// runs. `closed` is cancelled once the queue falls behind its bound, for the connection to
-    /// close.
+    /// Attaches `client`, the queue of a connection `environment`'s token admitted, the session
+    /// environment `session_environment` or the service's own for `None`, onto the running
+    /// executor, answering the executor and the connection's id; `None` while no executor runs.
+    /// `closed` is cancelled once the queue falls behind its bound, for the connection to close.
     fn attach_client(
         &self,
         client: mpsc::Sender<String>,
         closed: CancellationToken,
         environment: Arc<str>,
+        session_environment: Option<SessionEnvironment>,
     ) -> Option<(Arc<CodexExecutor>, RelayConnectionId)> {
         let executor = lock(&self.executor).clone()?;
-        let connection = executor.attach_client(client, closed, environment)?;
+        let connection =
+            executor.attach_client(client, closed, environment, session_environment)?;
         Some((executor, connection))
     }
 
     /// Lets the connection `connection`, whose socket closed, go from `executor`, holding a
     /// session it opened for its resume until [`DETACHED_CONNECTION_HOLD`] has passed; a
     /// connection that opened none has its live processes ended at once, as a hold's end does.
+    /// Each start it sent that is still held for its before-capture is refused and never runs.
     async fn let_go(&self, executor: &Arc<CodexExecutor>, connection: RelayConnectionId) {
-        match executor.detach_client(connection) {
+        let detached = executor.detach_client(connection);
+        self.stop_held_starts_of(connection);
+        match detached {
             DetachedClient::Held(hold) => self.end_hold_at_its_window(executor, hold),
             DetachedClient::Released(processes) => {
                 self.end_unowned_processes(executor, processes).await;
@@ -365,11 +378,12 @@ impl CodexExecRelay {
     /// opened, or resumed with a dropped connection's processes, a missing-path watch joins the
     /// executor's one on a task of its own, every other request goes on under a relay id and the
     /// relay's id for any process, file or http request it names, for the executor to answer, a
-    /// start and a terminate through their tasks, and an answer only to a request asked of the
-    /// connection. A request the relay carries specially whose params do not read is answered
-    /// `-32602`, a line that is no message `-32600`, and a relayed request once the executor ended
-    /// the error naming its end; a notification is dropped, since the relay sent its own
-    /// `initialized` and the executor closes its one connection at any other.
+    /// start and a terminate through their tasks, a start from a session's conversation held until
+    /// its before-capture, and an answer only to a request asked of the connection. A request the
+    /// relay carries specially whose params do not read is answered `-32602`, a line that is no
+    /// message `-32600`, and a relayed request once the executor ended the error naming its end; a
+    /// notification is dropped, since the relay sent its own `initialized` and the executor closes
+    /// its one connection at any other.
     async fn take_client_message(
         &self,
         executor: &Arc<CodexExecutor>,
@@ -451,7 +465,23 @@ impl CodexExecRelay {
             ClientMethod::ProcessStart => {
                 #[cfg(test)]
                 self.process_starts.fetch_add(1, Ordering::Relaxed);
-                tokio::spawn(relay.forward_process_start(Arc::clone(executor), line, is_minted));
+                // A start under a live process's id, which the executor refuses, is not held, so
+                // a stop of that process never takes it for this start.
+                let is_held = is_minted
+                    && executor
+                        .session_environment_of(connection)
+                        .is_some_and(|environment| {
+                            environment.kind == SessionEnvironmentKind::Conversation
+                        });
+                let held = is_held
+                    .then(|| relay.hold_session_start(connection, &line))
+                    .flatten();
+                tokio::spawn(relay.forward_process_start(
+                    Arc::clone(executor),
+                    line,
+                    is_minted,
+                    held,
+                ));
             }
             ClientMethod::ProcessTerminate => {
                 tokio::spawn(relay.forward_terminate(Arc::clone(executor), line));

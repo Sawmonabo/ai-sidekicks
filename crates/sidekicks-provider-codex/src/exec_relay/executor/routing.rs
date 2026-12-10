@@ -148,6 +148,18 @@ impl CodexExecutor {
         }
     }
 
+    /// Answers the client's request whose relay id is `id`, as compact JSON, with `message` as the
+    /// executor answers a start it refuses, routed as its own refusal would be, so the request is
+    /// never sent on: its connection gets it under its own id and its watcher hears it refused.
+    pub(in crate::exec_relay) fn refuse_client_request(&self, id: &str, message: &str) {
+        let id = RawValue::from_string(id.to_owned()).expect("a request's id was read as JSON");
+        let refusal = json!({ "id": id, "error": {
+            "code": JsonRpcErrorCode::InvalidRequest.code(),
+            "message": message,
+        }});
+        self.take_line(&refusal.to_string());
+    }
+
     // The executor's answer `line` to the client's `request` under the client's own id, the table
     // its method names kept in step, and what the answer began for no one: a file opened after its
     // connection went, and a process started once its connection or its hold was gone.
