@@ -355,6 +355,7 @@ mod tests {
         let folders = CodexProfileFolders {
             working_directory: PathBuf::from("/work/app-feature"),
             git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
+            worktree_record: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             command_channel_folder: PathBuf::from("/work/channel"),
@@ -502,6 +503,7 @@ mod tests {
         let folders = CodexProfileFolders {
             working_directory: PathBuf::from("/work/app-feature"),
             git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
+            worktree_record: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             command_channel_folder: PathBuf::from("/work/channel"),

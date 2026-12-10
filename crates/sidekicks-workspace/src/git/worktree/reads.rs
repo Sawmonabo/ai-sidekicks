@@ -38,9 +38,9 @@ pub(crate) const BRANCH_REF_PREFIX: &str = "refs/heads/";
 /// The folder in a repository's git common folder that holds a record per linked tree.
 pub(crate) const LINKED_RECORDS_FOLDER_NAME: &str = "worktrees";
 /// The file in a linked tree's record that names the tree's `.git` file.
-pub(crate) const RECORD_GITDIR_FILE_NAME: &str = "gitdir";
+pub const RECORD_GITDIR_FILE_NAME: &str = "gitdir";
 /// The file in a linked tree's record that names the repository's git common folder.
-pub(crate) const RECORD_COMMONDIR_FILE_NAME: &str = "commondir";
+pub const RECORD_COMMONDIR_FILE_NAME: &str = "commondir";
 /// The file in a linked tree's record that keeps the tree locked; `worktree add` writes it first
 /// and removes it once the tree is made, before the checkout hook runs.
 pub(crate) const RECORD_LOCK_FILE_NAME: &str = "locked";

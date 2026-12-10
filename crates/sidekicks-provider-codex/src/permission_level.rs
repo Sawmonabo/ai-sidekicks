@@ -14,6 +14,9 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::command::channel::REQUESTS_FOLDER;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
+use sidekicks_workspace::git::worktree::reads::{
+    RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
+};
 use strum::VariantArray;
 
 use crate::config_read::permission_profiles::{
@@ -24,6 +27,9 @@ use crate::config_read::permission_profiles::{
 /// Hex digits of the repository root's SHA-256 a profile name keeps: enough that two repositories
 /// the person works in never share a name.
 const REPOSITORY_HASH_LENGTH: usize = 16;
+
+/// The settings file in a linked worktree's own record, which git reads for that worktree alone.
+const WORKTREE_CONFIG_FILE_NAME: &str = "config.worktree";
 
 /// Who Codex routes an ask to (`ApprovalsReviewer`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -142,6 +148,9 @@ pub(crate) struct CodexProfileFolders {
     /// The repository's git folder, absolute: the common one for a linked worktree. `None`
     /// outside a repository.
     pub(crate) git_common_folder: Option<PathBuf>,
+    /// A linked worktree's own record under the common git folder, absolute, which holds its own
+    /// `HEAD`, `index` and `FETCH_HEAD`. `None` in the repository's own checkout and outside one.
+    pub(crate) worktree_record: Option<PathBuf>,
     /// The credential paths no level may read, absolute.
     pub(crate) deny_paths: Vec<PathBuf>,
     /// The denies of the profile the person's own Codex settings select, which every level below
@@ -408,7 +417,9 @@ fn insert_personal_deny(
 
 /// The per-repository entries at Sandboxed: the git folder is writable so a commit lands without
 /// asking, while its `hooks` and `config`, and a linked worktree's `.git` pointer, stay read-only,
-/// so no agent plants a hook or repoints the hooks path.
+/// so no agent plants a hook or repoints the hooks path. A linked worktree's own record is
+/// writable by an entry of its own, which outranks the read-only mount Codex gives the folder the
+/// pointer names, while the record's links back to the repository and its settings stay read-only.
 fn compose_repository_entries(folders: &CodexProfileFolders) -> Vec<(String, CodexPathAccess)> {
     let Some(git_common_folder) = folders.git_common_folder.as_deref() else {
         return Vec::new();
@@ -429,6 +440,19 @@ fn compose_repository_entries(folders: &CodexProfileFolders) -> Vec<(String, Cod
     if pointer != git_common_folder {
         entries.push((compose_path_key(&pointer), CodexPathAccess::Read));
     }
+    if let Some(worktree_record) = folders.worktree_record.as_deref() {
+        entries.push((compose_path_key(worktree_record), CodexPathAccess::Write));
+        for name in [
+            RECORD_COMMONDIR_FILE_NAME,
+            RECORD_GITDIR_FILE_NAME,
+            WORKTREE_CONFIG_FILE_NAME,
+        ] {
+            entries.push((
+                compose_path_key(&worktree_record.join(name)),
+                CodexPathAccess::Read,
+            ));
+        }
+    }
     entries
 }
 
@@ -445,11 +469,13 @@ mod tests {
     use sidekicks_provider::command::channel::REQUESTS_FOLDER;
 
     use super::{
-        CodexPathAccess, CodexFilesystemPermission, CodexPersonalDeny, CodexProfileFolders,
+        CodexFilesystemPermission, CodexPathAccess, CodexPersonalDeny, CodexProfileFolders,
         compose_codex_permission_config, compose_codex_profile_name,
     };
 
     const COMMAND_CHANNEL_FOLDER: &str = "/data/command-channels/session";
+
+    const WORKTREE_RECORD: &str = "/work/repo/.git/worktrees/feature";
 
     const DAEMON_PROFILE_LEVELS: [PermissionLevel; 4] = [
         PermissionLevel::Readonly,
@@ -466,6 +492,7 @@ mod tests {
         CodexProfileFolders {
             working_directory: working_directory.to_path_buf(),
             git_common_folder: Some(PathBuf::from("/work/repo/.git")),
+            worktree_record: Some(PathBuf::from(WORKTREE_RECORD)),
             deny_paths,
             personal_denies: Vec::new(),
             command_channel_folder: PathBuf::from(COMMAND_CHANNEL_FOLDER),
@@ -499,8 +526,7 @@ mod tests {
                 &config.permissions[&compose_codex_profile_name(level, &worktree)].filesystem;
             assert_eq!(
                 filesystem[&key(&channel_folder)],
-        CodexFilesystemPermission, CodexPathAccess, CodexPersonalDeny, CodexProfileFolders,
-        compose_codex_permission_config, compose_codex_profile_name,
+                plain(CodexPathAccess::Write),
                 "{level:?} keeps the commands from the channel"
             );
             for denied in &deny_paths {
@@ -527,14 +553,22 @@ mod tests {
 
         let name = compose_codex_profile_name(PermissionLevel::Sandboxed, &without_denies);
         let filesystem = &config.permissions[&name].filesystem;
-        assert_eq!(
-            filesystem[&key(&git_common_folder)],
-            plain(CodexPathAccess::Write)
-        );
+        let worktree_record = PathBuf::from(WORKTREE_RECORD);
+        for writable in [&git_common_folder, &worktree_record] {
+            assert_eq!(
+                filesystem[&key(writable)],
+                plain(CodexPathAccess::Write),
+                "sandboxed commands cannot write {}",
+                writable.display()
+            );
+        }
         for protected in [
             git_common_folder.join("hooks"),
             git_common_folder.join("config"),
             worktree_directory.join(".git"),
+            worktree_record.join("commondir"),
+            worktree_record.join("gitdir"),
+            worktree_record.join("config.worktree"),
         ] {
             assert_eq!(
                 filesystem[&key(&protected)],

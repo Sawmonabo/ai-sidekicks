@@ -19,9 +19,13 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SessionEnvironment, build_conversation_command_environment,
 };
+use sidekicks_workspace::git::GIT_ENTRY_NAME;
+use sidekicks_workspace::git::worktree::reads::read_record_named_by;
 
 use crate::DESCRIPTOR;
-use crate::config_read::permission_profiles::{read_codex_folder_permissions, resolve_active_denies};
+use crate::config_read::permission_profiles::{
+    read_codex_folder_permissions, resolve_active_denies,
+};
 use crate::exec_relay::compose_codex_command_channel_folder;
 use crate::permission_level::{CodexPersonalDeny, CodexProfileFolders};
 use crate::service::registry::CodexServiceRegistry;
@@ -77,7 +81,8 @@ impl CodexSessionEstablishment {
     /// The settings a session's conversation runs with and its step bound, resolved afresh at
     /// every start and resume, with its helpers' role files written again. Fails with
     /// `CodexError::DriverConfig` with no posture, since every conversation runs at a level, and as
-    /// the context, the credential list, the environment or the role files fail.
+    /// the context, the credential list, the read of the working folder's `.git` entry, the
+    /// environment or the role files fail.
     pub(super) async fn compose_thread_settings(
         &self,
         request: CodexSettingsRequest<'_>,
@@ -98,6 +103,10 @@ impl CodexSessionEstablishment {
             &context.working_directory,
         )
         .await?;
+        let git_entry = context.working_directory.join(GIT_ENTRY_NAME);
+        let worktree_record = read_record_named_by(&git_entry).await.map_err(|error| {
+            config_error("workingDirectory", "the worktree's own git folder", error)
+        })?;
         // The account's own Codex home is the commands' too.
         let codex_home = context
             .account_folders
@@ -146,6 +155,7 @@ impl CodexSessionEstablishment {
             profile_folders: CodexProfileFolders {
                 working_directory: context.working_directory,
                 git_common_folder: context.git_common_folder,
+                worktree_record,
                 // Codex denies a folder's whole tree and a file alike by its path.
                 deny_paths: credential_policy
                     .deny_paths

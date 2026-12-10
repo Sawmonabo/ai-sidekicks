@@ -666,6 +666,7 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
         profile_folders: CodexProfileFolders {
             working_directory: PathBuf::from("/work/repository"),
             git_common_folder: None,
+            worktree_record: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             command_channel_folder: PathBuf::from("/data/command-channels/session"),

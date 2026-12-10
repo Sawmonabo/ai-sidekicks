@@ -347,6 +347,7 @@ mod tests {
         let folders = CodexProfileFolders {
             working_directory: PathBuf::from("/work/app.feature"),
             git_common_folder: Some(PathBuf::from("/work/app/.git")),
+            worktree_record: None,
             deny_paths: vec![PathBuf::from("/home/person/.ssh")],
             personal_denies: Vec::new(),
             command_channel_folder: PathBuf::from("/data/command-channels/session"),

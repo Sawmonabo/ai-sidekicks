@@ -106,6 +106,7 @@ pub(crate) fn read_only_profile(folder: &Path) -> String {
         &CodexProfileFolders {
             working_directory: folder.join("work"),
             git_common_folder: None,
+            worktree_record: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             command_channel_folder: folder.join("command-channel"),
