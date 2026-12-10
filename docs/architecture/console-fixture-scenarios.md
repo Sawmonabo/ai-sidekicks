@@ -234,7 +234,7 @@ Each scenario is a screen state to reach and what must be true once it is reache
 | General, update failed | An update that could not be verified and was not installed |
 | General, editor gone | The chosen editor no longer on this machine: dimmed and read as not installed in the list, and the row saying files open in the system default |
 | General, reading settings | The machine's settings file still being read: the controls it keeps draw nothing and no changed mark, and after the short delay each of their rows reads `Loading…` |
-| General, settings unreadable | The machine's settings file that could not be read: each of the controls it keeps reads `Couldn't load settings` with `Try again` as the faint word |
+| General, settings unreadable | The machine's settings file that could not be read: each of the controls it keeps reads `Couldn't load settings` in the secondary ink, with `Try again` as the faint word once the app's own tries are spent |
 | General, file repaired | Defaults used, the file written out again, and the page saying both |
 | Providers, no provider-level setting | A provider that exposes no provider-level setting at all |
 | Providers, tool not installed | The command-line tool reading `Not installed.` with `Install` beside it |
