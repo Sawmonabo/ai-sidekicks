@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -54,7 +54,6 @@ use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
-use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::session_posture::SessionPostureSource;
 use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
@@ -84,9 +83,9 @@ pub mod resumed_runs;
 pub mod test_opening;
 
 /// The statements the provider sessions' reads prepare: a session's state, its live runs and their
-/// open turns, their bindings, its mode, its level, its kept schedules and its place, the provider
-/// binding of a run being opened, and the read of the helpers a relaunch re-attaches.
-pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 9 + HELPER_REATTACH_STATEMENT_CAPACITY;
+/// open turns, their bindings, its mode, its level, its kept schedules and its place, and the read
+/// of the helpers a relaunch re-attaches.
+pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 8 + HELPER_REATTACH_STATEMENT_CAPACITY;
 
 /// What a session's provider session opens with, composed from the session's lead as its log
 /// stands now.
@@ -212,22 +211,6 @@ pub struct ProviderSessions {
     unclosed_forks: Mutex<HashMap<SessionId, Arc<dyn ProviderDriver>>>,
     // The account switch each start waits on and each resume failed on a removed account asks.
     account_starts: PortRegistration<Arc<dyn SessionAccountStarts>>,
-    // The runs a start is opening, which a resume leaves to their own starts.
-    runs_being_opened: OnceLock<Arc<dyn RunsBeingOpened>>,
-}
-
-/// The runs a start in this daemon is opening, an admission's or a daemon's turn's, from before
-/// the run is written starting until its driver has it: a resume that names one leaves it to that
-/// start while it holds no binding.
-pub(crate) trait RunsBeingOpened: Send + Sync {
-    /// Whether a start is opening `run_id`.
-    fn is_being_opened(&self, run_id: RunId) -> bool;
-}
-
-impl RunsBeingOpened for RunEngine {
-    fn is_being_opened(&self, run_id: RunId) -> bool {
-        self.is_start_in_flight(run_id)
-    }
 }
 
 impl ProviderSessions {
@@ -239,15 +222,7 @@ impl ProviderSessions {
             handed_continues: Mutex::new(HashMap::new()),
             unclosed_forks: Mutex::new(HashMap::new()),
             account_starts: PortRegistration::new("session account starts"),
-            runs_being_opened: OnceLock::new(),
         }
-    }
-
-    /// Registers the runs a start is opening; a later registration is ignored, since the queue
-    /// registers its run engine once.
-    pub(crate) fn register_runs_being_opened(&self, runs: Arc<dyn RunsBeingOpened>) {
-        // The first registration stands; the queue registers its run engine at its build.
-        let _registered = self.runs_being_opened.set(runs).is_ok();
     }
 
     /// Registers the account switch every start waits on while a sign-in or a reset holds its

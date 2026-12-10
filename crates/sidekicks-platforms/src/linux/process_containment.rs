@@ -18,7 +18,7 @@
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -27,8 +27,7 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::sys::prctl::{set_child_subreaper, set_dumpable};
 use nix::sys::signal::Signal;
-use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-use nix::unistd::Pid;
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use sha2::{Digest as _, Sha256};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -207,25 +206,41 @@ impl Drop for ShellCgroup {
 
 /// Reaps every child the main thread lists that has ended other than `command`, a child the
 /// caller waits on itself, passing again after any reap, since one `SIGCHLD` may stand for several
-/// ends; the reads are of `/proc`, which never wait on a device. Each is reaped by its own id
-/// alone, so no other child's exit is taken. Fails with the read's or the wait's error, and the
-/// next signal tries again.
+/// ends; the reads are of `/proc`, which never wait on a device. Each is reaped through a
+/// descriptor pinned while the main thread still lists it, so a child the spawner started under an
+/// id a reaped orphan left never has its exit taken. Fails with the read's or the wait's error, and
+/// the next signal tries again.
 pub(crate) fn reap_ended_orphans(command: Option<u32>) -> io::Result<()> {
     while reap_listed_ended_orphans(command)? > 0 {}
     Ok(())
 }
 
 // Reaps each child the main thread lists that has ended, `command` aside, without waiting;
-// answers how many it reaped.
+// answers how many it reaped. Each is pinned, then reaped through its pin only while the main
+// thread still lists it after the pin, so the pin names the orphan the first listing saw.
 fn reap_listed_ended_orphans(command: Option<u32>) -> io::Result<usize> {
-    let mut reaped = 0;
+    let mut pinned: Vec<PinnedProcess> = Vec::new();
     for orphan in list_taken_in_orphans()? {
-        if Some(orphan) == command {
-            continue;
+        if Some(orphan) != command
+            && let Some(process) = pin_running_process(orphan)?
+        {
+            pinned.push(process);
         }
-        let pid = Pid::from_raw(i32::try_from(orphan).map_err(io::Error::other)?);
+    }
+    if pinned.is_empty() {
+        return Ok(0);
+    }
+    let listed = list_taken_in_orphans()?;
+    let mut reaped = 0;
+    for orphan in pinned
+        .iter()
+        .filter(|process| listed.contains(&process.id()))
+    {
         let status = loop {
-            match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            match waitid(
+                Id::PIDFd(orphan.descriptor.as_fd()),
+                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG,
+            ) {
                 Ok(status) => break Some(status),
                 // Already reaped, by a wait on the group it ran in.
                 Err(Errno::ECHILD) => break None,

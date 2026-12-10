@@ -50,6 +50,18 @@ impl SwitchAccountStarts {
     }
 }
 
+// A provider's place among the follows a failed resume asked, let go as it drops.
+struct AskedFollow<'follow> {
+    switch: &'follow AccountSwitch,
+    provider: &'follow ProviderId,
+}
+
+impl Drop for AskedFollow<'_> {
+    fn drop(&mut self) {
+        lock(&self.switch.follows_asked).remove(self.provider);
+    }
+}
+
 impl AccountSwitch {
     /// Moves each of `provider`'s leads that follows its current account and stands on another
     /// onto it, for `actor`, on a task of its own: once no sign-in or reset holds the current
@@ -199,8 +211,13 @@ impl SessionAccountStarts for SwitchAccountStarts {
             if !lock(&switch.follows_asked).insert(provider.clone()) {
                 return;
             }
+            // Let go however the follow ends, an abort among them, so a later failed resume asks
+            // again.
+            let _asked = AskedFollow {
+                switch: &switch,
+                provider: &provider,
+            };
             switch.follow_current(provider.clone(), actor).await;
-            lock(&switch.follows_asked).remove(&provider);
         }));
     }
 }
