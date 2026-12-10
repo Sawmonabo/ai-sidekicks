@@ -67,14 +67,17 @@ export class WaitingRowsChannel {
   }
 }
 
-/** The line that names the words of the person's own prompt hook, which blocked a message. */
-export function blockedByHookLine(hookWords: string): string {
-  return `Blocked by hook · ${hookWords}`;
+/**
+ * The line that names the words of the person's own prompt hook, which blocked a message, with a
+ * plain stand-in where the hook gave none.
+ */
+export function blockedByHookLine(hookWords: string | undefined): string {
+  return `Blocked by hook · ${hookWords ?? "A prompt hook refused this message"}`;
 }
 
 /**
  * The reason line under a waiting row whose delivery failed, the same for every kind of item: the
- * hook's own words for one the person's prompt hook blocked, the cause for a compaction that did
+ * hook's own words, where it gave any, for one the person's prompt hook blocked, the cause for a compaction that did
  * not compact where one is known, `Timed out` for a message past the delivery timeout, and no line
  * for a failed delivery.
  */

@@ -74,7 +74,9 @@ async fn a_handed_message_the_provider_settles_reads_its_settlement_and_lets_its
     hand(&fixture).await;
     settle(&fixture).await;
     let reason = QueueItemNotDeliveredReason::RefusedByHook {
-        words: FreeFormText::new("No secrets in prompts".to_owned()).expect("the hook's words"),
+        words: Some(
+            FreeFormText::new("No secrets in prompts".to_owned()).expect("the hook's words"),
+        ),
     };
 
     let message_id = item.id.text();

@@ -12,6 +12,7 @@ use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::{ProviderTurnId, TurnUsageUpdate};
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
@@ -121,7 +122,7 @@ pub(crate) async fn apply_codex_routed_frames(
                         intake,
                         SessionMessageReading::Refused {
                             message_id: message_id.to_string(),
-                            reason: Some(words.into_string()),
+                            reason: words.map(FreeFormText::into_string),
                             drop_reason: None,
                         },
                     );

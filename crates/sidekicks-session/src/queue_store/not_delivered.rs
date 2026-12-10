@@ -39,7 +39,7 @@ pub(super) fn reason_bindings(
             None,
         ),
         Some(QueueItemNotDeliveredReason::RefusedByHook { words }) => {
-            (None, Some(words.as_str()), None)
+            (None, words.as_ref().map(FreeFormText::as_str), None)
         }
         Some(QueueItemNotDeliveredReason::NotCompacted { compaction }) => (
             None,
@@ -79,7 +79,7 @@ pub(super) fn read_reason(row: &Row<'_>) -> rusqlite::Result<Option<QueueItemNot
                 provider_failure_detail,
             })
         }
-        (Some(QueueItemNotDeliveredKind::RefusedByHook), None, Some(words), None) => {
+        (Some(QueueItemNotDeliveredKind::RefusedByHook), None, words, None) => {
             Some(QueueItemNotDeliveredReason::RefusedByHook { words })
         }
         (Some(QueueItemNotDeliveredKind::NotCompacted), None, None, Some(compaction)) => {

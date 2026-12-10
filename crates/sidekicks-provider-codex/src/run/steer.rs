@@ -7,7 +7,7 @@
 //! with the words of the hook handlers that refused it, and the steers a pause or a retry stopped
 //! the turn under go back to the queue.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -15,7 +15,7 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
 use tokio::sync::oneshot;
 
@@ -38,13 +38,6 @@ const CODEX_STEER_TURN_GONE_MESSAGES: [&str; 4] = [
     "compact turn",
 ];
 
-/// What a refused steer reads when its hook gave no words of its own.
-static BLOCKED_STEER_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
-    LazyLock::new(|| {
-        FreeFormText::new("A prompt hook refused this message.".to_owned())
-            .expect("the fallback is non-blank and within the cap")
-    });
-
 /// One steer registered on its record and waiting to be written, off the session's task.
 pub(crate) struct CodexSteerSend {
     connection: Arc<CodexAppServerConnection>,
@@ -62,8 +55,11 @@ pub(crate) struct CodexSteerSend {
 /// words, and those a pause or a retry stopped the turn under, which the queue gives back.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CodexEndedTurnSteers {
-    /// The refused steers' messages and their hooks' words, in send order.
-    pub(crate) refused: Vec<(QueueItemId, FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>)>,
+    /// The refused steers' messages and their hooks' words where they gave any, in send order.
+    pub(crate) refused: Vec<(
+        QueueItemId,
+        Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    )>,
     /// The messages of the steers Codex dropped unsent, in send order.
     pub(crate) dropped: Vec<QueueItemId>,
 }
@@ -251,10 +247,7 @@ pub(crate) fn take_blocked_codex_steers(
         let Some(Some(words)) = prompts.get(place + 1) else {
             return true;
         };
-        refused.push((
-            *message_id,
-            bound_failure_detail(words, BLOCKED_STEER_FALLBACK.clone()),
-        ));
+        refused.push((*message_id, bound_provider_words(words)));
         false
     });
     let dropped = match ending {

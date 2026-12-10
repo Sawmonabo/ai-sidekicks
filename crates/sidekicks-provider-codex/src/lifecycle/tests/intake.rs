@@ -183,6 +183,7 @@ fn refused_words(session: &LiveCodexSession) -> Vec<(String, String)> {
             let QueueItemNotDeliveredReason::RefusedByHook { words } = reason else {
                 panic!("each steer is refused by its hook");
             };
+            let words = words.as_ref().expect("each hook here gives its words");
             (message_id.clone(), words.as_str().to_owned())
         })
         .collect()

@@ -96,9 +96,9 @@ export type QueueItemNotDeliveredReason =
   | {
       kind: "refusedByHook";
       /**
-       * The hook's own words.
+       * The hook's own words, where it gave any.
        */
-      words: string;
+      words?: string;
     }
   | {
       kind: "notCompacted";

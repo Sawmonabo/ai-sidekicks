@@ -129,8 +129,14 @@ pub enum QueueItemNotDeliveredReason {
     },
     /// The person's own `UserPromptSubmit` hook refused it.
     RefusedByHook {
-        /// The hook's own words.
-        words: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// The hook's own words, where it gave any.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+        words: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// The held compaction did not compact.
     NotCompacted {
