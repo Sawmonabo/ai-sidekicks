@@ -212,9 +212,9 @@ impl QueueAdmission {
     /// Waits while `item_id`, the opening of the queued run `run_id`, stays handed to the provider,
     /// which starts a turn of its own with it that a run of its own takes: until a lead run holds
     /// the session's turn or the hand ends, read again at each change of the session's runs and
-    /// at the end of that hand. Answers `false` once the daemon's stop or the session's close ends the
-    /// wait, which leaves the run as it is. Never called under the session's queue lock; fails as
-    /// a read fails.
+    /// at the end of that hand. Answers `false` once the daemon's stop or the session's close ends
+    /// the wait, which leaves the run as it is. Never called under the session's queue lock; fails
+    /// as a read fails.
     pub(super) async fn wait_out_handed_opening(
         &self,
         session_id: SessionId,

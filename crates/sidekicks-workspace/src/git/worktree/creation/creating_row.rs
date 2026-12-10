@@ -9,7 +9,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventLinkage;
 
-use super::{CreateWorktreeInput, WorktreeCreationError, event_input, mark_failed_statement};
+use super::{
+    CreateWorktreeInput, WorktreeCreationError, branch_ref_name, event_input, mark_failed_statement,
+};
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
 use crate::git::worktree::naming::WorktreeName;
 use crate::git::worktree::rows::{
@@ -61,8 +63,7 @@ impl<'a> CreatingRow<'a> {
     ) -> Result<NameHold, WorktreeCreationError> {
         let fs_root = FilesystemPath::new(name.folder_path.to_string_lossy().into_owned())
             .map_err(WorktreeCreationError::FolderText)?;
-        let branch_name = GitRefName::new(name.branch_name.clone())
-            .expect("a branch name git's rule took is text");
+        let branch_name = branch_ref_name(name);
         let worktree_id = self.input.worktree_id;
         if self.is_written {
             let moved = self

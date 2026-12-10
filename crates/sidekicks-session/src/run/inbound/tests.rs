@@ -32,10 +32,10 @@ use crate::checkpoints::schema::schema_parts as checkpoint_schema_parts;
 use crate::questions::schema::schema_parts;
 use crate::run::engine::RunEngine;
 use crate::run::engine::test_fixture::{
-    append, insert_run, stored_run_state, test_choices, test_engine,
+    append, held_driver, insert_run, stored_run_state, test_choices, test_engine,
 };
 use crate::run::engine::tests::{
-    DRIVER_HOLD, SETTLE_WAIT, continue_request, held_driver, turn_completed_at, turn_started_at,
+    DRIVER_HOLD, SETTLE_WAIT, continue_request, turn_completed_at, turn_started_at,
 };
 use crate::run::epochs::{EpochBinding, ExecutionEpochs};
 use crate::run::state_change::RunWriteCompanions;

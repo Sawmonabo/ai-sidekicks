@@ -18,7 +18,8 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use super::creating_row::{CreatingRow, NameHold};
 use super::undo::{delete_new_branch, undo_unrecorded_tree};
 use super::{
-    MadeTree, NameCollision, WorktreeCreationError, create_failed, refused, with_undo_failures,
+    MadeTree, NameCollision, WorktreeCreationError, branch_ref_name, create_failed, refused,
+    with_undo_failures,
 };
 use crate::git::branch_name_pattern::read_branch_name_refusal;
 use crate::git::process::{
@@ -121,8 +122,7 @@ impl NameWalk<'_> {
                     NameCollision::Refuse => {
                         return Err(WorktreeRefusal::BranchCollision {
                             repo_mount_id: self.mount.id,
-                            branch_name: GitRefName::new(name.branch_name.clone())
-                                .expect("a branch name git's rule took is text"),
+                            branch_name: branch_ref_name(&name),
                         }
                         .into());
                     }
@@ -206,8 +206,7 @@ impl NameWalk<'_> {
         if self.has_live_worktree_on(&name.branch_name).await? {
             return Err(WorktreeRefusal::BranchCollision {
                 repo_mount_id: self.mount.id,
-                branch_name: GitRefName::new(name.branch_name.clone())
-                    .expect("a branch name git's rule took is text"),
+                branch_name: branch_ref_name(name),
             }
             .into());
         }

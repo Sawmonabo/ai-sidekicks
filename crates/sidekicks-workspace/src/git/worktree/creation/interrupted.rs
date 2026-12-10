@@ -4,12 +4,15 @@
 //! it. A tree a record of the repository names at the row's folder, one git left locked or without
 //! its `.git` included, is undone as a failed creation is: its folder and record removed, the
 //! branch its creation made deleted, then the row marked `failed`, and the row stays `creating`
-//! for the next start when the removal fails. A folder no record names is no tree this creation
-//! made, so it stays, and the row is marked `failed`, which no sweep reads. A row whose folder is
-//! gone, or whose mount is no longer attached, is retired, so the sweep settles it; for a folder
-//! gone from an attached mount, git's records naming it are removed first, since no sweep reads a
-//! record of a missing folder, and the row stays `creating` for the next start when they cannot
-//! be.
+//! for the next start when the removal fails. git makes the folder after its record's lock and
+//! before the record names it, so an add killed between is undone the same way through the record
+//! it was adding, its folder removed only while empty. Any other folder at the row's path is no
+//! tree this creation made, so it stays, and the row is marked `failed`, which no sweep reads. A
+//! row whose folder is gone, or whose mount is no longer attached, is retired, so the sweep
+//! settles it; for a folder gone from an attached mount, git's records naming it are removed
+//! first, since no sweep reads a record of a missing folder, and so are the record an add killed
+//! before the folder was adding and the branch that add made, which no retirement removes; the
+//! row stays `creating` for the next start when they cannot be.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -20,11 +23,13 @@ use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
 
-use super::undo::{delete_new_branch, remove_tree_without_git, remove_unrecorded_tree};
+use super::undo::{
+    delete_new_branch, remove_tree_being_added, remove_tree_without_git, remove_unrecorded_tree,
+};
 use super::{WorktreeCreationError, WorktreeCreator, mark_failed_statement};
 use crate::git::process::read_git_common_folder;
 use crate::git::worktree::service::{RecordRetirementOptions, WorktreeServiceError};
-use crate::git::worktree::tree_records::has_record_naming;
+use crate::git::worktree::tree_records::{find_record_being_added, has_record_naming};
 
 static SELECT_CREATING_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -101,8 +106,9 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
     }
 
     // Undoes the tree of one `creating` row while a record of its repository names it on an
-    // attached mount, marks the row `failed` where a folder no record names stands there, and
-    // otherwise retires the row, once the records of a folder gone from an attached mount are
+    // attached mount, or the record git was adding for it is left, marks the row `failed` where
+    // any other folder stands there, and otherwise retires the row, once the records of a folder
+    // gone from an attached mount, the one being added among them, and that add's branch are
     // removed; answers each step's failure.
     async fn settle_interrupted_creation(
         &self,
@@ -126,19 +132,30 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         if is_present && let Some(mount) = &mount {
             let place = mount.place.as_ref();
             let repository = Path::new(mount.canonical_root.as_str());
-            // git writes a tree's record before its folder, so a folder no record names is not
-            // this creation's.
-            let is_named =
+            let common_folder =
                 match read_git_common_folder(&self.deps.git, place, repository, None).await {
-                    Ok(common_folder) => match has_record_naming(&common_folder, &folder).await {
-                        Ok(is_named) => is_named,
-                        Err(failure) => return vec![failure.into()],
-                    },
+                    Ok(common_folder) => common_folder,
                     Err(failure) => return vec![failure.into()],
                 };
-            if is_named {
-                let mut failures =
-                    remove_unrecorded_tree(&self.deps.git, place, repository, &folder).await;
+            let is_named = match has_record_naming(&common_folder, &folder).await {
+                Ok(is_named) => is_named,
+                Err(failure) => return vec![failure.into()],
+            };
+            let being_added = if is_named {
+                None
+            } else {
+                match find_record_being_added(&common_folder, &folder).await {
+                    Ok(being_added) => being_added,
+                    Err(failure) => return vec![failure.into()],
+                }
+            };
+            if is_named || being_added.is_some() {
+                let mut failures = match &being_added {
+                    Some(record_folder) => remove_tree_being_added(&folder, record_folder).await,
+                    None => {
+                        remove_unrecorded_tree(&self.deps.git, place, repository, &folder).await
+                    }
+                };
                 failures.extend(
                     delete_new_branch(&self.deps.git, place, repository, row.branch_name.as_str())
                         .await,
@@ -160,12 +177,36 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         // The records go first: a row retired before them would leave no `creating` row for the
         // next start to retry a failed removal from.
         if let Some(mount) = &mount {
+            let place = mount.place.as_ref();
             let repository = Path::new(mount.canonical_root.as_str());
             if let Err(record_failures) =
-                remove_tree_without_git(&self.deps.git, mount.place.as_ref(), repository, &folder)
-                    .await
+                remove_tree_without_git(&self.deps.git, place, repository, &folder).await
             {
                 return record_failures;
+            }
+            let common_folder =
+                match read_git_common_folder(&self.deps.git, place, repository, None).await {
+                    Ok(common_folder) => common_folder,
+                    Err(failure) => return vec![failure.into()],
+                };
+            match find_record_being_added(&common_folder, &folder).await {
+                Ok(Some(record_folder)) => {
+                    let mut failures = remove_tree_being_added(&folder, &record_folder).await;
+                    failures.extend(
+                        delete_new_branch(
+                            &self.deps.git,
+                            place,
+                            repository,
+                            row.branch_name.as_str(),
+                        )
+                        .await,
+                    );
+                    if !failures.is_empty() {
+                        return failures;
+                    }
+                }
+                Ok(None) => {}
+                Err(failure) => return vec![failure.into()],
             }
         }
         worktrees

@@ -1,7 +1,6 @@
 //! What the engine's tests and the session's other tests share: a stand-in interventions service,
 //! the turns, events and limits they build, the cuts they hold, and the driver starts they run.
 
-use std::error::Error;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -12,19 +11,16 @@ use futures::future::BoxFuture;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::events::{AgentTurnCompletedPayload, AgentTurnStartedPayload};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{LimitInterruptRecord, RunLimit};
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::cost::TokensPerRun;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::run::posture::compose_execution_posture;
 use sidekicks_provider::run::start_request::DriverStep;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_std::mutex_lock::lock;
@@ -34,13 +30,13 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
-use tokio::sync::oneshot;
 
 use crate::run::engine::RunEngine;
 use crate::run::engine::limits::LimitStop;
+use crate::run::engine::test_fixture::turn_start;
 use crate::run::engine::turns::StepCount;
 use crate::run::limit_interrupter::{HandedCut, LimitInterruptFailure, LimitInterrupter};
-use crate::run::start_request::{RunContinueRequest, RunTurnStart};
+use crate::run::start_request::RunContinueRequest;
 
 /// Bounds a start or a continue, the call made while its driver is held and a hand on a task of
 /// its own, so a call that waits on nothing, or a hand that never comes, fails the test.
@@ -338,24 +334,6 @@ pub(crate) fn hold_cut(
     }
 }
 
-/// A turn start of `run_id`, read-only at the root, whose driver starts the turn as `start_driver`
-/// does and whose turn interrupt succeeds at once.
-pub(super) fn turn_start(
-    run_id: RunId,
-    start_driver: impl Fn(ExecutionPosture) -> DriverStep + Send + Sync + 'static,
-) -> RunTurnStart {
-    RunTurnStart {
-        run_id,
-        workspace_id: None,
-        execution_posture: compose_execution_posture(
-            PermissionLevel::Readonly,
-            FilesystemPath::new("/".to_owned()).expect("the root is a path"),
-        ),
-        start_driver: Box::new(start_driver),
-        interrupt_driver: Box::new(|| async { Ok(()) }.boxed()),
-    }
-}
-
 /// A continue of the interrupted `run_id` from an admitted message, its turn started as
 /// [`turn_start`] starts it.
 pub(crate) fn continue_request(
@@ -371,32 +349,4 @@ pub(crate) fn continue_request(
 /// A driver start that starts the turn at once.
 pub(super) fn started_turn(_resolved_posture: ExecutionPosture) -> DriverStep {
     async { Ok(()) }.boxed()
-}
-
-/// A driver start that is held once it begins: the start, which reports on the receiver that it
-/// began and then waits until the sender releases it. It starts one turn.
-pub(crate) fn held_driver() -> (
-    impl Fn(ExecutionPosture) -> DriverStep + Send + Sync + 'static,
-    oneshot::Receiver<()>,
-    oneshot::Sender<()>,
-) {
-    let (driver_started, driver_has_started) = oneshot::channel::<()>();
-    let (release_driver, driver_released) = oneshot::channel::<()>();
-    let held = Mutex::new(Some((driver_started, driver_released)));
-    let start_driver = move |_resolved_posture: ExecutionPosture| {
-        let (started, released) = held
-            .lock()
-            .expect("the test's driver is not poisoned")
-            .take()
-            .expect("the driver starts one turn");
-        async move {
-            started
-                .send(())
-                .expect("the test waits for the driver's start");
-            released.await?;
-            Ok::<(), Box<dyn Error + Send + Sync>>(())
-        }
-        .boxed()
-    };
-    (start_driver, driver_has_started, release_driver)
 }

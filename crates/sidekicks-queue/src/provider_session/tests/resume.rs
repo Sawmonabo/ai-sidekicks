@@ -42,10 +42,10 @@ const CRON: &str = "0 9 * * 1";
 // The provider's answer for each run a resume named reaches the resumed runs' ingress before the
 // resumed binding is recorded, whether the driver answers on the binding the queue minted or a
 // process already up answers on its own; the run the admission opens the session for, its start in
-// flight, is named to the provider, so a process starts for it, and the ingress leaves it to its
-// own start. Killed by the ingress called after the binding's record (the minted binding has its
-// row as the ingress reads), by the already-up branch skipping the ingress (its runs never arrive),
-// and by the admitted run left out of the resume.
+// flight, is named to the provider, so a process starts for it. Killed by the ingress called
+// after the binding's record (the minted binding has its row as the ingress reads), by the
+// already-up branch skipping the ingress (its runs never arrive), and by the admitted run left out
+// of the resume.
 #[rstest]
 #[case::minted(false)]
 #[case::already_up(true)]
@@ -166,7 +166,7 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
 // recording the opening (the open resumes a second time), and by an opening not telling the idle
 // sleep (the session is not followed awake). A run a start is opening with no binding yet, which
 // the wake's resume names as it ran between that start's `starting` write and its open, still
-// binds to the woken process; the ingress leaves it to that start.
+// binds to the woken process.
 #[tokio::test]
 async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
     let resumes = Arc::new(Mutex::new(Vec::new()));
