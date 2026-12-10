@@ -57,7 +57,9 @@ pub async fn check_binding_switch(
         || target.effort.is_some()
         || target.output_speed.is_some()
         || target.larger_window.is_some();
-    if names_catalog_axis {
+    // A provider move that names no model keeps the current one, so the target must list it.
+    let keeps_model_across_move = is_provider_moved && target.model_id.is_none();
+    if names_catalog_axis || keeps_model_across_move {
         // Only the agent's own provider reads its catalog against the session and its account.
         let (session_id, provider_account_id) = if is_provider_moved {
             (None, None)
@@ -70,9 +72,12 @@ pub async fn check_binding_switch(
                 provider_account_id,
             })
             .await?;
-        // A model the catalog does not list may still run; the provider's own check decides it,
-        // its window, its effort and its speed when the switch applies.
+        // A model the request names that the catalog does not list may still run; the provider's
+        // own check decides it, its window, its effort and its speed when the switch applies.
         let is_model_listed = rows.iter().any(|row| row.id.as_str() == model_id.as_str());
+        if keeps_model_across_move {
+            ProviderAxisInvalid::check_model_listed(agent_id, model_id.as_str(), is_model_listed)?;
+        }
         if let Some(Some(window)) = target.larger_window
             && is_model_listed
         {
@@ -229,8 +234,9 @@ mod tests {
     // Each row is killed by dropping its check: the unregistered provider, the speed flag (whose
     // catalog read the mock refuses), the listed model's effort and speed, the larger window; by
     // refusing a model the catalog does not list, or its window; by taking the narrowest boundary
-    // across a provider move; and by reading another provider's catalog against this session's
-    // account.
+    // across a provider move; by reading another provider's catalog against this session's
+    // account; and by not reading the target's catalog on a bare provider move, or not refusing
+    // a kept model it does not list, or taking the target's default model.
     #[rstest]
     #[case::unregistered_provider(
         AgentBindingSwitchTarget {
@@ -285,6 +291,16 @@ mod tests {
         },
         2, false, Some(vec![row("model-a", &["high"])]),
         Ok(AgentBindingSwitchBoundary::RunBoundary)
+    )]
+    #[case::provider_move_keeping_a_listed_model(
+        AgentBindingSwitchTarget { provider_name: Some(second_provider()), ..no_move() },
+        2, false, Some(vec![row("model-a", &["high"])]),
+        Ok(AgentBindingSwitchBoundary::RunBoundary)
+    )]
+    #[case::provider_move_keeping_an_unlisted_model(
+        AgentBindingSwitchTarget { provider_name: Some(second_provider()), ..no_move() },
+        2, false, Some(vec![row("model-b", &["high"])]),
+        Err((RefusalCode::AgentProviderAxisInvalid, Some(("modelId", json!("model-a")))))
     )]
     #[tokio::test]
     async fn a_switch_is_checked_on_every_axis_it_names(

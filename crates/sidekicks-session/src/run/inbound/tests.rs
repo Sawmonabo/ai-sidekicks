@@ -43,6 +43,7 @@ use crate::transcript::reasoning::read_reasoning;
 
 mod after_run;
 mod parent_correction;
+mod reroute;
 /// A run-state stream no one reads.
 pub(crate) struct UnreadRunStates;
 

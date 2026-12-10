@@ -11,7 +11,8 @@
 //! them with its body. A session notice or session row belongs to no execution and is appended as
 //! it is, and so is a run's row that lands after its run, unstamped, whatever its binding's cursor
 //! holds, unless the log shows its tool call opened in a turn an undo superseded: then it is
-//! absorbed.
+//! absorbed. A provider's move of the rest of the session onto another model lands the lead's
+//! binding on that model in the move's own write.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -117,6 +118,9 @@ struct PendingAppend {
     // one: the earlier parts of a reasoning text too long for one entry, or the earlier accounts'
     // costs of one priced request.
     preceding_events: Vec<(SessionEvent, Option<String>)>,
+    // On a reroute row, the leg it arrived on: a session-long one of the lead moves the lead's
+    // model just before it, in its write.
+    reroute_leg: Option<RuntimeBindingId>,
     // On a piece of a reply or of reasoning, its run and where it arrived: its write is refused
     // once the run has ended and no turn of it is open, and the piece absorbed.
     piece_of: Option<PieceDelivery>,
@@ -145,6 +149,7 @@ impl AfterRunAppend {
             },
             source: self.source,
             preceding_events: Vec::new(),
+            reroute_leg: is_reroute(&self.event).then(|| self.binding_id.clone()),
             piece_of: None,
         }
     }
@@ -261,6 +266,7 @@ impl RunInboundDispatch {
             mut linkage,
             source,
             preceding_events,
+            reroute_leg,
             piece_of,
         } = append;
         let piece_run_id = piece_of
@@ -279,6 +285,12 @@ impl RunInboundDispatch {
                 Some(body) => draft.with_content_body(body),
                 None => draft,
             });
+        }
+        if let Some(leg_id) = &reroute_leg
+            && let Some(changed) = self.engine.session_reroute_change(leg_id, &event).await
+        {
+            let draft = SessionEventDraft::of_session(session_id, &changed)?;
+            linkage.preceding_events.push(draft);
         }
         let draft = SessionEventDraft::of_session(session_id, &event)?;
         // Only a piece's write carries the live guard; another write's statement at its index
@@ -449,6 +461,7 @@ impl RunInboundDispatch {
                 };
                 let transactional_prelude = late_row_statements(&row);
                 let (session_id, event, source) = row.into_event(possible_source(attribution));
+                let reroute_leg = is_reroute(&event).then(|| binding.binding_id.clone());
                 return Ok(Attributed::Append(Box::new(PendingAppend {
                     session_id,
                     event,
@@ -458,6 +471,7 @@ impl RunInboundDispatch {
                     },
                     source,
                     preceding_events: Vec::new(),
+                    reroute_leg,
                     piece_of,
                 })));
             }
@@ -505,6 +519,7 @@ impl RunInboundDispatch {
                     linkage: body_linkage(Some(last)),
                     source,
                     preceding_events,
+                    reroute_leg: None,
                     piece_of: Some(piece_of),
                 })));
             }
@@ -802,6 +817,11 @@ fn tool_call_opening_of(row: &LateAppendableRow) -> Option<(RunId, String)> {
     Some((run_id, tool_call_id?.as_str().to_owned()))
 }
 
+// Whether `event` is a reroute, whose leg goes with it so a session-long one can move the lead.
+fn is_reroute(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::AgentTurnRerouted(_))
+}
+
 // A row to append as it was attributed, after `preceding`, events with no body written before it
 // in the same write.
 fn appended(
@@ -820,6 +840,7 @@ fn appended(
             .into_iter()
             .map(|preceding| (preceding, None))
             .collect(),
+        reroute_leg: None,
         piece_of: None,
     }))
 }

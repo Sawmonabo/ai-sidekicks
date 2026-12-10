@@ -20,6 +20,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::events::SessionLifecycleChangePayload;
 use sidekicks_contracts::session::id::{SessionId, UserId};
 use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_mcp::binding::store::{McpBindingStore, open_first_observation_drain};
@@ -51,7 +52,7 @@ use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::plan_holds::PlanHolds;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
-use sidekicks_session::run::engine::test_fixture::insert_run;
+use sidekicks_session::run::engine::test_fixture::{TEST_MACHINE_DEVICE, insert_run};
 use sidekicks_session::run::epochs::ExecutionEpochs;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -374,6 +375,8 @@ async fn fixture() -> Fixture {
             Arc::new(|_process_id| Ok(None)),
         )),
         machine,
+        machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
+            .expect("the test names a device"),
         shell_lines: Arc::new(ShellLineReadingBound::new(1 << 20)),
         background_work: Arc::new(BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS)),
         authorizer: Arc::new(Authorizer::load_built_in().expect("the built-in rules load")),

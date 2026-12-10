@@ -759,7 +759,7 @@ impl AccountSwitch {
             .list_modes(ListModesParams {
                 session_id: None,
                 provider_account_id: Some(to.clone()),
-                model: Some(lead.lead.running_model.clone()),
+                model: Some(lead.lead.binding.model_id.clone()),
             })
             .await
         {

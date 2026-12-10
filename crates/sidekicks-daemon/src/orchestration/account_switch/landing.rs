@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingContinuity, AgentBindingSwitchAccountState, AgentBindingSwitchFailureReason,
     AgentBindingSwitchTarget, AgentProviderBindingChangeFailedPayload,
-    AgentProviderBindingChangedPayload,
+    AgentProviderBindingChangedPayload, mint_switch_id,
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -24,7 +24,7 @@ use sidekicks_store::events::session::appender::{
 };
 
 use super::{AccountSwitch, LandingLead};
-use crate::orchestration::binding_switch::{account_state_of, mint_switch_id};
+use crate::orchestration::binding_switch::account_state_of;
 
 impl AccountSwitch {
     // A lead whose move landed on `to`, a switch's or one a driver reported: its settlement by

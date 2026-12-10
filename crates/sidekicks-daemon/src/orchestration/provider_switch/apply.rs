@@ -176,8 +176,8 @@ impl ProviderSwitches {
     }
 
     // Appends `event` with, in its write, the compare-and-set that clears `switch_id` from
-    // `agent_id`'s row, then `patch`; answers false, with nothing written, when the switch has left
-    // the row.
+    // `agent_id`'s row, then `patch`, and keeps a committed move of the lead as the last pick;
+    // answers false, with nothing written, when the switch has left the row.
     async fn commit_settlement(
         &self,
         session_id: SessionId,
@@ -199,7 +199,10 @@ impl ProviderSwitches {
             )
             .await;
         match appended {
-            Ok(_receipt) => Ok(true),
+            Ok(_receipt) => {
+                self.keep_lead_move_as_last_pick(event).await;
+                Ok(true)
+            }
             Err(error) if error.refused_statement_index() == Some(SWITCH_STANDS_INDEX) => Ok(false),
             Err(error) => Err(error.into()),
         }
@@ -305,9 +308,8 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::json;
     use sidekicks_contracts::agent::provider_binding::{
-        AgentBindingSwitchAccountState, AgentBindingSwitchBoundary, AgentBindingSwitchDisposition,
-        AgentBindingSwitchFailureReason, AgentBindingSwitchPending, AgentBindingSwitchTarget,
-        PendingSwitchStatus, SwitchId,
+        AgentBindingSwitchAccountState, AgentBindingSwitchDisposition,
+        AgentBindingSwitchFailureReason, AgentBindingSwitchTarget, mint_switch_id,
     };
     use sidekicks_contracts::event::registry::SessionEventType;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -325,11 +327,10 @@ mod tests {
         bind_run_to_first_provider, first_provider, new_run_id,
     };
     use sidekicks_session::agents::projection::test_fixture::{run_statements, write_log_row};
-    use sidekicks_session::agents::projection::{StoredPendingSwitch, write_pending_switch};
+    use sidekicks_session::agents::projection::write_pending_switch;
 
     use super::{SwitchSettlement, failure_of};
-    use crate::orchestration::binding_switch::mint_switch_id;
-    use crate::orchestration::provider_switch::tests::{Fixture, MODEL, pending_ids};
+    use crate::orchestration::provider_switch::tests::{Fixture, MODEL, newer_switch, pending_ids};
 
     // The agent's model, listing only the `low` effort.
     fn low_effort_catalog() -> Vec<ProviderModel> {
@@ -355,30 +356,6 @@ mod tests {
             .expect("the log reads")
             .collect::<Result<_, _>>()
             .expect("each type reads")
-    }
-
-    // A pending switch to the `low` effort, as another device's acceptance stores it.
-    fn newer_switch(switch_id: &SwitchId) -> StoredPendingSwitch {
-        StoredPendingSwitch {
-            switch: AgentBindingSwitchPending {
-                status: PendingSwitchStatus::Value,
-                switch_id: switch_id.clone(),
-                applies_at: AgentBindingSwitchBoundary::TurnBoundary,
-                interrupt_requested: false,
-                pending_axes: AgentBindingSwitchTarget {
-                    provider_name: None,
-                    model_id: None,
-                    provider_account_id: None,
-                    effort: Some(test_token("low")),
-                    output_speed: None,
-                    options: None,
-                    larger_window: None,
-                },
-                replaced_switch_id: None,
-            },
-            actor: serde_json::from_value(json!("device-2")).expect("the test names a device"),
-            interrupt_dispatch: None,
-        }
     }
 
     // What a settlement in the case table comes to.

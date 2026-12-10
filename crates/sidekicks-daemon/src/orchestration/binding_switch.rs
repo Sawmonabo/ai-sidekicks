@@ -1,15 +1,9 @@
-//! What every switch of an agent's binding settles with: its fresh switch id, and the state of the
-//! account a refusal of the target names.
+//! What a failed switch of an agent's binding settles with: the state of the account a refusal of
+//! the target names.
 
-use sidekicks_contracts::agent::provider_binding::{AgentBindingSwitchAccountState, SwitchId};
+use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchAccountState;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
-
-/// A fresh switch id, minted as a UUID, for a switch of an agent's binding.
-pub(crate) fn mint_switch_id() -> SwitchId {
-    SwitchId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a switch id")
-}
 
 /// The state a failed move's refusal names of the account: `reauthRequired` for a gone sign-in,
 /// `homeMissing` for a gone home, `notRegistered` for no account registered or the one named not

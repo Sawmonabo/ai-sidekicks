@@ -26,6 +26,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::turn_attribution::{EpochPosition, transcript_run_stamp_at};
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -77,6 +78,7 @@ mod host;
 mod interrupt_hands;
 mod limits;
 mod live;
+mod model_reroute;
 mod parent_correction;
 mod provider_started;
 mod resumed;
@@ -105,9 +107,10 @@ pub(crate) mod usage_tallies;
 /// turn in flight, a restart's re-arm of a live run (its newest open turn with its steps, and the
 /// session's step bound), a provider subagent's node by its provider's id, the run a provider's
 /// helper was dispatched beneath, a turn start's reads of the message that opened it and of where
-/// its run stands (the run's rollbacks, and its turn starts and steers), and a late row's
-/// reads of the tool call it closes, of its run's superseded turns and of its binding.
-pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 35 + RUN_AGENT_STATEMENT_CAPACITY;
+/// its run stands (the run's rollbacks, and its turn starts and steers), a late row's reads of
+/// the tool call it closes, of its run's superseded turns and of its binding, and a session-long
+/// reroute's read of the session's lead.
+pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 36 + RUN_AGENT_STATEMENT_CAPACITY;
 
 // Reads of a live run before a guarded append gives up on a run that keeps moving under it.
 const LIVE_APPEND_ATTEMPTS: usize = 3;
@@ -158,6 +161,8 @@ pub struct RunEngineDeps {
     /// The answers to a provider's choice that got no reply back, which the run's choice resolver
     /// holds and a run's end writes as its choice's settlement once a report showed one taken.
     pub held_choice_answers: Arc<HeldChoiceAnswers>,
+    /// The machine's device, the actor of a lead's model move a provider's reroute makes.
+    pub machine_device_id: DeviceId,
 }
 
 // An interrupt that waits before it is routed: for a continue to settle, or for a start past its
@@ -188,6 +193,7 @@ pub struct RunEngine {
     providers: Arc<ProviderRegistry>,
     plan_holds: Arc<dyn PlanHolds>,
     held_choice_answers: Arc<HeldChoiceAnswers>,
+    machine_device_id: DeviceId,
     // The interventions service, which carries out the interrupt of each limit stop. It holds the
     // engine, so the engine holds it weakly.
     limit_interrupter: SetOnce<Weak<dyn LimitInterrupter>>,
@@ -226,6 +232,7 @@ impl RunEngine {
             providers,
             plan_holds,
             held_choice_answers,
+            machine_device_id,
         } = deps;
         let appender = Arc::new(SessionEventAppender::new(
             event_log,
@@ -243,6 +250,7 @@ impl RunEngine {
             providers,
             plan_holds,
             held_choice_answers,
+            machine_device_id,
             limit_interrupter: SetOnce::new(),
             interrupt_queue: SetOnce::new(),
             session_postures: SetOnce::new(),

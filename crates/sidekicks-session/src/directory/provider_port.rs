@@ -298,11 +298,7 @@ impl SessionDirectoryProviderPort {
             .await?
             .ok_or(SessionDirectoryProviderPortError::NoLead { session_id })?;
         let standing = self.read_standing_opening(session_id).await?;
-        let SessionLead {
-            agent_id,
-            binding,
-            running_model,
-        } = lead;
+        let SessionLead { agent_id, binding } = lead;
         let row_values = row_values_of(&standing.provider_settings, &binding.provider_name);
         let helpers_at_once = standing
             .provider_knobs
@@ -331,7 +327,7 @@ impl SessionDirectoryProviderPort {
             session_id,
             agent_id,
             config: Map::new(),
-            model: running_model,
+            model: binding.model_id,
             effort: binding.effort,
             larger_window: binding.larger_window,
             execution_posture: Some(standing.execution_posture),

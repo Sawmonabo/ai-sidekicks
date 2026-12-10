@@ -21,8 +21,7 @@ use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_ipc::presence::PresenceRegister;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder};
-use sidekicks_mcp::client::McpClient;
-use sidekicks_mcp::client::dispatch::McpToolDispatch;
+use sidekicks_mcp::client::{McpClient, dispatch::McpToolDispatch};
 use sidekicks_mcp::inventory_service::McpInventoryService;
 use sidekicks_mcp::mutation::service::McpMutationService;
 use sidekicks_mcp::sign_in::service::SignInService;
@@ -439,6 +438,7 @@ pub(crate) async fn register_method_inputs(
             Arc::new(read_process_peak_bytes),
         )),
         machine: machine.clone(),
+        machine_device_id: machine_device_id.clone(),
         shell_lines,
         background_work: Arc::clone(&providers.background_work),
         authorizer,

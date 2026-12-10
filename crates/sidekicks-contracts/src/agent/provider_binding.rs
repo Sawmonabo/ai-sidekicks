@@ -17,6 +17,7 @@ use crate::schema::push_all_of;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::wire::id::mint_uuid_v7;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::literal;
@@ -35,6 +36,11 @@ ts_constants! {
 
 /// The daemon-minted id that pairs a switch's acknowledgment with its settlement.
 pub type SwitchId = FreeFormText<AGENT_SWITCH_ID_MAX_LEN>;
+
+/// A fresh switch id, minted as a UUID, for a switch of an agent's binding.
+pub fn mint_switch_id() -> SwitchId {
+    SwitchId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a switch id")
+}
 
 /// How the conversation crossed the switch: `inPlace`, the same provider carried it on; or
 /// `brief`, a switch across providers that started from a hand-over brief with the old

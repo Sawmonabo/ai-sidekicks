@@ -18,6 +18,7 @@ use sidekicks_artifact::publish::ArtifactPublishService;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_platforms::{Spawner, WallClock};
 use sidekicks_policy::authorizer::Authorizer;
@@ -142,6 +143,8 @@ pub(crate) struct SessionServiceStart {
     pub(crate) memory_gate: Arc<MemoryGate>,
     /// This machine, whose providers keep the rules made here.
     pub(crate) machine: LocalMachine,
+    /// This machine's device, the actor of what the machine itself records.
+    pub(crate) machine_device_id: DeviceId,
     /// The one bound on shell-line reads.
     pub(crate) shell_lines: Arc<ShellLineReadingBound>,
     /// Every provider's background work, which the permission check refuses.
@@ -352,6 +355,7 @@ pub(crate) fn build_session_services(
         processes,
         memory_gate,
         machine,
+        machine_device_id,
         shell_lines,
         background_work,
         authorizer,
@@ -465,6 +469,7 @@ pub(crate) fn build_session_services(
                 providers: Arc::clone(&providers),
                 plan_holds,
                 held_choice_answers: Arc::clone(&held_choice_answers),
+                machine_device_id,
             },
             engine.clone(),
         );

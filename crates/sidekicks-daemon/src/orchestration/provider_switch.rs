@@ -17,7 +17,7 @@ use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::methods::{AgentConfigUpdateRequest, AgentConfigUpdateResponse};
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingSwitchDisposition, AgentBindingSwitchPending, AgentBindingSwitchTarget,
-    PendingSwitchStatus,
+    PendingSwitchStatus, mint_switch_id,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
@@ -41,14 +41,16 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraftError,
 };
 
-use crate::orchestration::binding_switch::mint_switch_id;
+use crate::daemon::machine_settings::file::MachineSettingsFile;
 
 pub(crate) mod apply;
+mod last_used;
 
 /// The acceptance and settlement of agents' binding switches, one for the daemon; see the module
 /// doc.
 pub(crate) struct ProviderSwitches {
-    /// The daemon's read connections, which read the agent's row and its own leg.
+    /// The daemon's read connections, which read the agent's row, its own leg and the session's
+    /// lead.
     pub(crate) pool: Arc<DatabaseReadPool>,
     /// The one writer, which stores or clears the pending switch.
     pub(crate) writer: Arc<DatabaseWriter>,
@@ -60,6 +62,9 @@ pub(crate) struct ProviderSwitches {
     pub(crate) providers: Arc<ProviderRegistry>,
     /// One lock per agent, held from the second read of its row until its write commits.
     pub(crate) locks: KeyedLock<AgentId>,
+    /// The machine settings file, which keeps the binding a settled switch moves the lead to as
+    /// the last-used pick.
+    pub(crate) settings_file: Arc<MachineSettingsFile>,
 }
 
 /// Why a switch was not accepted or settled: refused, or its row, its own leg or the accounts
@@ -256,13 +261,17 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use sidekicks_contracts::agent::definition::AgentId;
-    use sidekicks_contracts::agent::provider_binding::{AgentBindingSwitchDisposition, SwitchId};
+    use sidekicks_contracts::agent::provider_binding::{
+        AgentBindingSwitchBoundary, AgentBindingSwitchDisposition, AgentBindingSwitchPending,
+        AgentBindingSwitchTarget, PendingSwitchStatus, SwitchId,
+    };
     use sidekicks_contracts::provider::account::record::ProviderAccountId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_provider::driver::CurrentProviderAccount;
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
+    use sidekicks_provider::driver::registry::test_token;
     use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::driver::test_registry::{
         TestProviderAccounts, registry_of_first_provider,
@@ -271,7 +280,7 @@ mod tests {
         binding, binding_changed, project, session_created,
     };
     use sidekicks_session::agents::projection::{
-        AgentRow, agents_projection_statements, read_agent_row,
+        AgentRow, StoredPendingSwitch, agents_projection_statements, read_agent_row,
     };
     use sidekicks_std::keyed_lock::KeyedLock;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -283,14 +292,17 @@ mod tests {
     use sidekicks_store::events::session::appender::SessionEventAppender;
     use sidekicks_store::events::session::followers::SessionEventFollowers;
     use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+    use tempfile::TempDir;
 
     use super::{ProviderSwitchError, ProviderSwitches};
+    use crate::daemon::machine_settings::file::{MachineSettingsFile, machine_settings_file_path};
     use crate::daemon::schema::schema_parts;
 
     /// The model the agent's binding names.
     pub(super) const MODEL: &str = "model-a";
 
-    // The statements the switches' pool prepares: the agent's row and its own leg.
+    // The statements the switches' pool prepares: the agent's row, its own leg (its runs, then
+    // their newest resumable binding) and the session's lead.
     const READ_STATEMENT_CAPACITY: usize = 4;
 
     /// The agent a fixture's driver is built for, and the database file its rows are in.
@@ -310,6 +322,8 @@ mod tests {
         pub(super) switches: ProviderSwitches,
         pub(super) session_id: SessionId,
         pub(super) agent_id: AgentId,
+        // The folder the switches' settings file is in, kept for the fixture's life.
+        _settings_folder: TempDir,
     }
 
     impl Fixture {
@@ -364,6 +378,7 @@ mod tests {
                 read_damaged_from_sequence: None,
             }));
             let current = ProviderAccountId::new("account-1".to_owned()).expect("an account id");
+            let settings_folder = tempfile::tempdir().expect("a scratch folder is made");
             let switches = ProviderSwitches {
                 pool: Arc::new(DatabaseReadPool::new(
                     database.path(),
@@ -379,12 +394,16 @@ mod tests {
                 )),
                 providers: Arc::new(registry_of_first_provider(Arc::new(driver))),
                 locks: KeyedLock::new(),
+                settings_file: Arc::new(MachineSettingsFile::new(machine_settings_file_path(
+                    settings_folder.path(),
+                ))),
             };
             Self {
                 database,
                 switches,
                 session_id,
                 agent_id,
+                _settings_folder: settings_folder,
             }
         }
 
@@ -420,6 +439,30 @@ mod tests {
             self.row()
                 .pending_switch
                 .map(|pending| pending.switch.switch_id)
+        }
+    }
+
+    /// A pending switch `switch_id` to the `low` effort, as another device's acceptance stores it.
+    pub(super) fn newer_switch(switch_id: &SwitchId) -> StoredPendingSwitch {
+        StoredPendingSwitch {
+            switch: AgentBindingSwitchPending {
+                status: PendingSwitchStatus::Value,
+                switch_id: switch_id.clone(),
+                applies_at: AgentBindingSwitchBoundary::TurnBoundary,
+                interrupt_requested: false,
+                pending_axes: AgentBindingSwitchTarget {
+                    provider_name: None,
+                    model_id: None,
+                    provider_account_id: None,
+                    effort: Some(test_token("low")),
+                    output_speed: None,
+                    options: None,
+                    larger_window: None,
+                },
+                replaced_switch_id: None,
+            },
+            actor: serde_json::from_value(json!("device-2")).expect("the test names a device"),
+            interrupt_dispatch: None,
         }
     }
 

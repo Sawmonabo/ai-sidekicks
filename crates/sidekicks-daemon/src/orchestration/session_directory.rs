@@ -377,7 +377,7 @@ impl SessionDirectory {
                         state,
                         project,
                         provider: lead.binding.provider_name,
-                        model: lead.running_model.as_str().to_owned(),
+                        model: lead.binding.model_id.as_str().to_owned(),
                     });
                 }
                 Ok::<_, SessionDirectoryError>(sessions)

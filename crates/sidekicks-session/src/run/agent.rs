@@ -2,15 +2,14 @@
 //! the one minted from a saved definition with it, else the session's lead, for a lead run queued
 //! before a run named its agent; the binding that agent runs on now, from its `agents` row; the
 //! account that event admitted the run against; the session's lead, which `session.created` names,
-//! with the binding and the model it runs on now; and whether the log names an agent at all.
+//! with the binding it runs on now; and whether the log names an agent at all.
 
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
+use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::event::usage::ModelRerouteScope;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
@@ -77,20 +76,18 @@ static SELECT_LEAD_AGENT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The bindings the agent of the CTE `born` (its `sequence`, `agent_id`, `binding` and `model`)
-// took, as the CTE `bindings` of its `sequence`, `binding` and `model`: its birth's, then each of
-// its landed switches in the session's readable log, each switch's `to` with the account it pins,
-// never the one it landed on, so an agent that follows the current account still follows it.
+// The bindings the agent of the CTE `born` (its `sequence`, `agent_id` and `binding`) took, as the
+// CTE `bindings` of its `sequence` and `binding`: its birth's, then each of its landed switches in
+// the session's readable log, each switch's `to` with the account it pins, never the one it landed
+// on, so an agent that follows the current account still follows it.
 fn agent_bindings_cte(born: &str) -> String {
     let binding_changed = SessionEventType::AgentProviderBindingChanged.as_str();
     let readable_changed = readable_event_sql("changed");
     format!(
         "bindings AS (
-    SELECT sequence, binding, model FROM {born}
+    SELECT sequence, binding FROM {born}
     UNION ALL
-    SELECT changed.sequence,
-           json_extract(changed.payload, '$.to'),
-           json_extract(changed.payload, '$.to.modelId')
+    SELECT changed.sequence, json_extract(changed.payload, '$.to')
       FROM session_events AS changed JOIN {born}
      WHERE changed.session_id = @session_id AND changed.type = '{binding_changed}'
        AND json_extract(changed.payload, '$.agentId') = {born}.agent_id
@@ -98,46 +95,25 @@ fn agent_bindings_cte(born: &str) -> String {
     )
 }
 
-// The lead as the session's readable log leaves it: its agent, which `session.created` names; its
-// binding, from the newest of that event and the lead's landed switches, each switch's `to` with
-// the account it pins, never the one it landed on, so a lead that follows the current account
-// still follows it; and the model it runs on, from the newest of those and the provider's moves
-// of the rest of the session onto another model, of the lead's turns or of no agent's. A row
-// before the session's creation sorts behind its own, so it moves nothing.
+// The lead as the session's readable log leaves it: its agent, which `session.created` names; and
+// its binding, from the newest of that event and the lead's landed switches, each switch's `to`
+// with the account it pins, never the one it landed on, so a lead that follows the current account
+// still follows it.
 static SELECT_SESSION_LEAD_SQL: LazyLock<String> = LazyLock::new(|| {
     let session_created = SessionEventType::SessionCreated.as_str();
-    let turn_rerouted = SessionEventType::AgentTurnRerouted.as_str();
-    let session_scope =
-        serde_json::to_value(ModelRerouteScope::Session).expect("a closed word serializes");
-    let session_scope = session_scope
-        .as_str()
-        .expect("a closed word serializes as text");
     let readable_born = readable_event_sql("born");
-    let readable_rerouted = readable_event_sql("rerouted");
     let bindings = agent_bindings_cte("lead");
     format!(
         "WITH lead AS (
     SELECT born.sequence AS sequence,
            json_extract(born.payload, '$.mainAgent.agentId') AS agent_id,
-           json_extract(born.payload, '$.mainAgent.binding') AS binding,
-           json_extract(born.payload, '$.mainAgent.binding.modelId') AS model
+           json_extract(born.payload, '$.mainAgent.binding') AS binding
       FROM session_events AS born
      WHERE born.session_id = @session_id AND born.type = '{session_created}'
        AND {readable_born}),
-  {bindings},
-  models AS (
-    SELECT sequence, model FROM bindings
-    UNION ALL
-    SELECT rerouted.sequence, json_extract(rerouted.payload, '$.toModel')
-      FROM session_events AS rerouted JOIN lead
-     WHERE rerouted.session_id = @session_id AND rerouted.type = '{turn_rerouted}'
-       AND json_extract(rerouted.payload, '$.scope') = '{session_scope}'
-       AND (json_extract(rerouted.payload, '$.agentId') IS NULL
-            OR json_extract(rerouted.payload, '$.agentId') = lead.agent_id)
-       AND {readable_rerouted})
+  {bindings}
 SELECT lead.agent_id,
-       (SELECT binding FROM bindings ORDER BY sequence DESC LIMIT 1),
-       (SELECT model FROM models ORDER BY sequence DESC LIMIT 1)
+       (SELECT binding FROM bindings ORDER BY sequence DESC LIMIT 1)
   FROM lead"
     )
 });
@@ -178,14 +154,11 @@ pub struct SessionLead {
     /// The binding it runs on now; `provider_account_id` is the account it is pinned to, `None`
     /// for the provider's current account, which a run's admission resolves.
     pub binding: AgentProviderBinding,
-    /// The model it runs on now: its binding's, or the one the provider moved the rest of the
-    /// session onto since.
-    pub running_model: ProviderToken,
 }
 
 /// The session's lead, read from the log's events before `read_bound` outside its skipped ranges;
 /// `None` for a session whose readable log holds no `session.created`. Fails when SQLite refuses
-/// the read or a stored id, binding or model does not read as its type.
+/// the read or a stored id or binding does not read as its type.
 pub fn read_session_lead(
     reader: &Connection,
     session_id: &SessionId,
@@ -204,7 +177,6 @@ pub fn read_session_lead(
                     binding: text_column(row, 1, |text| {
                         serde_json::from_str(&text).map_err(StoredJsonFault::from)
                     })?,
-                    running_model: text_column(row, 2, ProviderToken::new)?,
                 })
             },
         )
@@ -237,8 +209,8 @@ pub struct UnreadableSessionLead {
 
 /// Every active session whose lead runs on `provider` and follows its current account, pinned to
 /// none, in id order, each lead read from its log outside the skipped ranges
-/// `read_damaged_from_sequence` answers; a session whose stored id, binding or model does not
-/// read stands as an [`UnreadableSessionLead`] in its place, so the rest still read. Fails as
+/// `read_damaged_from_sequence` answers; a session whose stored id or binding does not read
+/// stands as an [`UnreadableSessionLead`] in its place, so the rest still read. Fails as
 /// SQLite fails to list the sessions.
 pub fn read_provider_session_leads(
     reader: &Connection,
@@ -560,14 +532,6 @@ mod tests {
             );
         }
 
-        fn reroute(&mut self, agent_id: Option<&str>, scope: &str, model: &str) {
-            let mut payload = json!({ "toModel": model, "scope": scope });
-            if let Some(agent_id) = agent_id {
-                payload["agentId"] = json!(agent_id);
-            }
-            self.write(SessionEventType::AgentTurnRerouted, &payload);
-        }
-
         fn lead(&self) -> SessionLead {
             let read_bound = session_read_bound(|_| None, &self.session_id, None);
             read_session_lead(&self.connection, &self.session_id, read_bound)
@@ -582,7 +546,7 @@ mod tests {
         binding
     }
 
-    // Read after each row: (provider, account, running model).
+    // Read after each row: (provider, account, model).
     fn standing(lead: &SessionLead) -> (String, Option<String>, String) {
         (
             lead.binding.provider_name.as_str().to_owned(),
@@ -590,15 +554,14 @@ mod tests {
                 .provider_account_id
                 .as_ref()
                 .map(|account| account.as_str().to_owned()),
-            lead.running_model.as_str().to_owned(),
+            lead.binding.model_id.as_str().to_owned(),
         )
     }
 
-    // Killed by the agent check dropped from the switch or the reroute, by the scope check dropped,
-    // by the account a switch landed on read as the account it pins, and by the running model read
-    // from the binding alone.
+    // Killed by the agent check dropped from the switch, and by the account a switch landed on
+    // read as the account it pins.
     #[test]
-    fn the_lead_moves_with_its_own_switches_and_session_long_reroutes_only() {
+    fn the_lead_moves_with_its_own_switches_only() {
         let (first, second) = (STAND_IN_PROVIDERS[0].id, STAND_IN_PROVIDERS[1].id);
         let lead = mint_uuid_v7().to_string();
         let other = mint_uuid_v7().to_string();
@@ -612,26 +575,12 @@ mod tests {
         assert_eq!(standing(&log.lead()), born);
 
         log.switch(&other, &binding(second, "model-x"), "account-x");
-        log.reroute(Some(&other), "session", "model-x");
-        assert_eq!(standing(&log.lead()), born, "another agent's moves");
+        assert_eq!(standing(&log.lead()), born, "another agent's move");
 
         log.switch(&lead, &binding(second, "model-b"), "account-1");
         let switched = (second.to_owned(), None, "model-b".to_owned());
         assert_eq!(standing(&log.lead()), switched, "a follower stays one");
 
-        log.reroute(None, "session", "model-c");
-        let rerouted = (second.to_owned(), None, "model-c".to_owned());
-        assert_eq!(standing(&log.lead()), rerouted, "a session-long move");
-
-        log.reroute(Some(&lead), "turn", "model-d");
-        log.reroute(Some(&lead), "local", "model-d");
-        assert_eq!(
-            standing(&log.lead()),
-            rerouted,
-            "a turn's or a helper's move"
-        );
-
-        log.reroute(Some(&lead), "session", "model-e");
         log.switch(
             &lead,
             &pinned_binding(first, "model-f", "account-p"),

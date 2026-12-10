@@ -249,7 +249,7 @@ async fn list_modes(
             Some(lead) => ListModesParams {
                 session_id: Some(session_id),
                 provider_account_id: lead.binding.provider_account_id,
-                model: Some(lead.running_model),
+                model: Some(lead.binding.model_id),
             },
             None => ListModesParams {
                 session_id: None,

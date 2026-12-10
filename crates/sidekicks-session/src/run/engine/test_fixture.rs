@@ -11,6 +11,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::test_registry::test_driver_services;
 use sidekicks_provider::run::posture::ExecutionPostureService;
@@ -28,6 +29,9 @@ use crate::run::provider_choice::{PROVIDER_CHOICE_STATEMENT_CAPACITY, ProviderCh
 #[cfg(test)]
 use crate::run::restart::read_is_run_stopping;
 use crate::run::session_posture::SessionPostureSource;
+
+/// The machine's device a test engine records as the actor of what the machine itself does.
+pub const TEST_MACHINE_DEVICE: &str = "machine-device";
 
 /// An engine on `database`, appending through `event_log`, with no registered driver, no
 /// interventions service, no plan holds and its posture files under `home`; a test makes the
@@ -102,6 +106,8 @@ fn build_test_engine(
         providers: Arc::new(providers),
         plan_holds,
         held_choice_answers: Arc::new(HeldChoiceAnswers::default()),
+        machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
+            .expect("the test names a device"),
     };
     Arc::new_cyclic(|this| {
         let mut engine = RunEngine::new(deps, this.clone());
