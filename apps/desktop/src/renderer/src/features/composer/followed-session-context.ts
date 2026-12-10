@@ -1,6 +1,6 @@
-// One session's context reading as the composer last heard it, from which `/compact` learns when
-// its compaction started. The follow that feeds it is `hooks/useFollowedSessionContext.ts`'s, so a
-// holder a discarded render made owns no stream.
+// One session's context reading as the composer last heard it, which the context ring draws and
+// from which `/compact` learns when its compaction started. The follow that feeds it is
+// `hooks/useFollowedSessionContext.ts`'s, so a holder a discarded render made owns no stream.
 
 import type { SessionContextReading } from "@ai-sidekicks/contracts/session/inspector";
 
@@ -26,6 +26,12 @@ export class FollowedSessionContext {
     this.#reading = frame.kind === "read" ? frame.reading : undefined;
     this.#changes.emit();
   };
+
+  /** The newest reading, or `undefined` before the first one and after a lost stream. */
+  public readNewest = (): SessionContextReading | undefined => this.#reading;
+
+  /** Call `onChange` after each frame taken, until the returned call stops it. */
+  public subscribe = (onChange: () => void): Unsubscribe => this.#changes.subscribe(onChange);
 
   /**
    * Wait for a compaction to start: a reading that is compacting right after a known one that was

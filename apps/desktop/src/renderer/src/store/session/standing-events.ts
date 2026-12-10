@@ -1,5 +1,4 @@
-// The newest event of each kind a standing fact is read from, held apart from the window: a run's
-// newest window measurement and compaction, the session's newest compaction no run held, a shell's
+// The newest event of each kind a standing fact is read from, held apart from the window: a shell's
 // newest change of holder, each event that brought an agent into the session, each agent's newest
 // switch of provider binding, the newest notice a session banner stands on, each mount's newest
 // change of health, and the session's newest change of the move waiting for its run to end. The
@@ -18,11 +17,6 @@ import { TERMINAL_CONTROL_CHANGED_EVENT } from "@ai-sidekicks/contracts/terminal
 
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import type { ProjectedSessionEvent } from "./entities/vocabulary.js";
-import {
-  CONTEXT_COMPACTED_EVENT_KIND,
-  CONTEXT_WINDOW_EVENT_KIND,
-  readContextWindow,
-} from "./events/context-window-reading.js";
 import { readResolvedAgentId } from "./events/run/entity-body.js";
 import { RUN_QUEUED_EVENT_KIND } from "./events/run/state-kinds.js";
 
@@ -90,14 +84,6 @@ const UNNAMED_SUBJECT = "";
 /** What a standing event is about, or `undefined` for an event no standing fact reads. */
 function standingSubjectOf(event: ProjectedSessionEvent): string | undefined {
   switch (event.kind) {
-    // A row that measures no window never stands over an older one that did.
-    case CONTEXT_WINDOW_EVENT_KIND:
-      return readContextWindow(event) === undefined
-        ? undefined
-        : readWireString(event.payload?.["runId"]);
-    // A compaction no run held is the session's own.
-    case CONTEXT_COMPACTED_EVENT_KIND:
-      return readWireString(event.payload?.["runId"]) ?? UNNAMED_SUBJECT;
     // Readable or not: an unreadable change is what keeps a shell's lease unread.
     case TERMINAL_CONTROL_CHANGED_EVENT:
       return readWireString(event.payload?.["terminalId"]) ?? UNNAMED_SUBJECT;

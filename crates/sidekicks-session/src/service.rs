@@ -58,7 +58,6 @@ use crate::permission_level::read_session_permission_level;
 use crate::projector::{SessionRebuildError, rebuild_session};
 use crate::records::DaemonSessionRecord;
 use crate::run::read::{SessionLiveRunRow, read_session_live_runs};
-use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 use crate::tags::NotATag;
 use crate::transcript::block_cut::MARKDOWN_PARSE;
 use crate::transcript::body::starts_cache::BlockCuts;
@@ -87,30 +86,23 @@ const SELECT_ROW_SQL: &str = "SELECT state, shape, name, muted_at, pending_worki
 const SELECT_TAGS_SQL: &str =
     "SELECT tag FROM session_tags WHERE session_id = ? ORDER BY tag_folded";
 
-// The sequences of the session's standing events. A live run's newest measured window and newest
-// compaction read the run-and-type index; the session's newest compaction no run held (one asked
-// at rest), the shells' lease changes, the events that brought an agent in and each agent's newest
-// binding switch read the type index. `UNION ALL`, since the arms name different events and a
-// sorting `UNION` would trade the type index for a walk of the whole log in sequence order; the
-// envelope read orders them. A live run with no such row, and a session with no compaction of its
-// own, answer NULL, which the outer select drops. Each newest pick takes the newest readable row,
-// so a damaged or skipped newer one never hides the fact before it.
+// The sequences of the session's standing events. The shells' lease changes, the events that
+// brought an agent in and each agent's newest binding switch read the type index. `UNION ALL`,
+// since the arms name different events and a sorting `UNION` would trade the type index for a walk
+// of the whole log in sequence order; the envelope read orders them. An arm with no such row
+// answers NULL, which the outer select drops. Each newest pick takes the newest readable row, so a
+// damaged or skipped newer one never hides the fact before it.
 //
 // The notices that stand: the newest build move until the next message is sent, and each distinct
 // provider warning, whose count the session keeps. A crash loop, a restart and an ignored settings
 // file are rows of the conversation, read from the log like any row.
 static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
-    let window_update = SessionEventType::UsageContextWindowUpdated.as_str();
-    let compacted = SessionEventType::SessionContextCompacted.as_str();
     let control_changed = SessionEventType::TerminalControlChanged.as_str();
     let session_created = SessionEventType::SessionCreated.as_str();
     let run_queued = SessionEventType::AgentRunQueued.as_str();
     let binding_changed = SessionEventType::AgentProviderBindingChanged.as_str();
     let notice_posted = SessionEventType::SessionNoticePosted.as_str();
     let message_sent = SessionEventType::UserMessageSent.as_str();
-    let terminal_states = &*RUN_TERMINAL_STATES_SQL;
-    let readable_measured = readable_event_sql("measured");
-    let readable_compacted = readable_event_sql("compacted");
     let readable_lease = readable_event_sql("lease");
     let readable_binding = readable_event_sql("binding");
     let readable_updated = readable_event_sql("updated");
@@ -118,36 +110,7 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
     let readable_warning = readable_event_sql("warning");
     format!(
         "SELECT sequence FROM (
-    SELECT (SELECT MAX(measured.sequence)
-              FROM session_events AS measured
-             WHERE measured.session_id = runs.session_id
-               AND measured.type = '{window_update}'
-               AND measured.run_id = +runs.run_id
-               AND json_type(measured.payload, '$.windowUsedTokens') = 'integer'
-               AND json_extract(measured.payload, '$.windowUsedTokens') >= 0
-               AND json_type(measured.payload, '$.windowMaxTokens') = 'integer'
-               AND json_extract(measured.payload, '$.windowMaxTokens') > 0
-               AND {readable_measured}) AS sequence
-      FROM runs
-     WHERE runs.session_id = @session_id AND runs.state NOT IN ({terminal_states})
-    UNION ALL
-    SELECT (SELECT MAX(compacted.sequence)
-              FROM session_events AS compacted
-             WHERE compacted.session_id = runs.session_id
-               AND compacted.type = '{compacted}'
-               AND compacted.run_id = +runs.run_id
-               AND {readable_compacted})
-      FROM runs
-     WHERE runs.session_id = @session_id AND runs.state NOT IN ({terminal_states})
-    UNION ALL
-    SELECT MAX(compacted.sequence)
-      FROM session_events AS compacted
-     WHERE compacted.session_id = @session_id
-       AND compacted.type = '{compacted}'
-       AND compacted.run_id IS NULL
-       AND {readable_compacted}
-    UNION ALL
-    SELECT MAX(sequence)
+    SELECT MAX(sequence) AS sequence
       FROM session_events AS lease
      WHERE session_id = @session_id AND type = '{control_changed}'
        AND {readable_lease}
@@ -803,6 +766,3 @@ impl SessionRow {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

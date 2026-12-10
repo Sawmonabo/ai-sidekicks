@@ -1,16 +1,17 @@
 // The composer toolbar's row: the row of chips at its left, and at its right the cluster that
-// never folds, Attach and the context ring drawn from a reading the caller has folded, so the
-// toolbar over an open session and the composer's resting space draw the same box.
+// never folds, Attach and the context ring drawn from the session's reading the caller hands in,
+// so the toolbar over an open session and the composer's resting space draw the same box.
 
-import type { ContextWindowReading } from "#renderer/store/session/events/context-window-reading.js";
+import type { SessionContextReading } from "@ai-sidekicks/contracts/session/inspector";
+
 import { ContextRing } from "../context-ring/ContextRing.js";
 
 import "./ComposerToolbar.css";
 
 /** What the meter strip draws. */
 export interface ComposerMeterStripProps {
-  /** The newest reading for the addressed run, or `undefined` while there is none. */
-  readonly contextReading: ContextWindowReading | undefined;
+  /** The session's newest context reading, or `undefined` while there is none. */
+  readonly contextReading: SessionContextReading | undefined;
   /** The row of chips, absent in the resting space. */
   readonly chips?: React.ReactNode;
   /** The Attach control, absent in the resting space. */

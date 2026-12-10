@@ -362,34 +362,25 @@ describe("a read places a window whose rows imply entities", () => {
 describe("the standing events stand whatever rows the window holds", () => {
   it("keeps the newest of each kind from the read and the stream past a release", () => {
     const store = new SessionStore({ sessionId: "session-1" });
-    const measuredAt = (sequence: number, runId: string): ProjectedSessionEvent =>
-      eventOfKind("session-1", "usage.contextWindow.updated", sequence, {
-        runId,
-        windowUsedTokens: 10,
-        windowMaxTokens: 100,
-      });
     store.initialize({
       shape: "project",
       cursor: 3,
       entities: [],
       // The birth row lies below the window; only the read carries it.
       standingEvents: [eventOfKind("session-1", "session.created", 1, { sessionId: "session-1" })],
-      transcript: [measuredAt(2, "run-a"), eventAt(3)],
+      // A standing row the read's transcript carries stands past the release too.
+      transcript: [
+        eventOfKind("session-1", "terminal.control.changed", 2, { terminalId: "shell-2" }),
+        eventAt(3),
+      ],
     });
-    // A row that measures nothing never stands over the one that did.
-    store.applyBatch([
-      eventOfKind("session-1", "usage.contextWindow.updated", 4, {
-        runId: "run-a",
-        exceeded: true,
-      }),
-      eventAt(5),
-    ]);
+    store.applyBatch([eventAt(4), eventAt(5)]);
     store.releaseBeyondNewest(1);
     const switchedAt = (sequence: number, agentId: string): ProjectedSessionEvent =>
       eventOfKind("session-1", "agent.providerBinding.changed", sequence, { agentId });
     store.applyBatch([
-      measuredAt(6, "run-b"),
-      eventOfKind("session-1", "terminal.control.changed", 7, { terminalId: "shell-1" }),
+      eventOfKind("session-1", "terminal.control.changed", 6, { terminalId: "shell-1" }),
+      eventAt(7),
       // Each agent's newest switch stands: the lead's second replaces its first.
       switchedAt(8, "agent-lead"),
       switchedAt(9, "agent-helper"),
@@ -399,7 +390,7 @@ describe("the standing events stand whatever rows the window holds", () => {
     expect(store.snapshot().transcript.map((event) => event.sequence)).toStrictEqual([5]);
     expect(store.snapshot().transcriptTail.following).toBe("detached");
     expect(store.snapshot().standingEvents.map((event) => event.sequence)).toStrictEqual([
-      1, 2, 6, 7, 9, 10,
+      1, 2, 6, 9, 10,
     ]);
   });
 });

@@ -1,34 +1,69 @@
-// The context-window meter: how full the conversation is. Labeled "conversation", not "budget" or
-// "usage", which would read as money. The bar is the last reading the daemon sent, never a
-// prediction, and never changes color or adds a sentence with fullness. A payload missing a member
-// yields no reading, rendered as the "not checked" empty state. A model-default window is said in
-// a note beside the bar, since a provider-reported window is a measurement and a default is not.
+// The context ring: how full the session's conversation is, as one figure and one meter, gray at
+// every fullness and never a sentence. The figure is the provider's own used share, `0` while it
+// has reported no usage, and a faint notch on the arc marks where the session compacts. It takes no
+// press until the compaction popover it opens exists.
 
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import type { ContextWindowReading } from "#renderer/store/session/events/context-window-reading.js";
-import { ContextRingReading } from "./ContextRingReading.js";
+import type { SessionContextReading } from "@ai-sidekicks/contracts/session/inspector";
+
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 
 import "./ContextRing.css";
 
-/** What the meter draws. */
+/** What the ring draws. */
 export interface ContextRingProps {
-  /** The newest reading, or `undefined` while the daemon has sent none. */
-  readonly reading: ContextWindowReading | undefined;
+  /** The session's newest context reading, or `undefined` before its first one. */
+  readonly reading: SessionContextReading | undefined;
 }
 
-/** The newest context reading as a bar and figures, or the not-checked empty state. */
+/**
+ * The ring at the reading's used share with its notch at the bound, named by its hover; before a
+ * reading, `0` with no notch and no hover, since no bound has reached the window yet.
+ */
 export function ContextRing(props: ContextRingProps): React.JSX.Element {
-  if (props.reading === undefined) {
-    return (
-      <Nothing
-        kind="not-checked"
-        title="Conversation fullness has not been reported."
-        detail={
-          "The meter draws the background service's own reading and never " +
-          "estimates one from the messages on screen."
-        }
-      />
-    );
+  const { reading } = props;
+  const usedPercent = Math.round(reading?.usage?.usedPercent ?? 0);
+  const boundPercent = reading?.compaction.boundPercent;
+  const meter = (
+    // Named by its hover, the ring is one image; with no reading its figure is its only text.
+    <span className="meridian-context-ring" role={reading === undefined ? undefined : "img"}>
+      <span className="meridian-context-ring__figure">{String(usedPercent)}</span>
+      <svg className="meridian-context-ring__meter" viewBox="0 0 16 16" aria-hidden="true">
+        <circle {...RING_CIRCLE} className="meridian-context-ring__track" />
+        <circle
+          {...RING_CIRCLE}
+          className="meridian-context-ring__fill"
+          strokeDasharray={`${String(usedPercent)} ${String(RING_PATH_LENGTH)}`}
+        />
+        {boundPercent === undefined ? null : (
+          <circle
+            {...RING_CIRCLE}
+            className="meridian-context-ring__notch"
+            strokeDasharray={`${String(NOTCH_LENGTH)} ${String(RING_PATH_LENGTH)}`}
+            // A dash starts where the circle does; a negative offset moves it on to the bound.
+            strokeDashoffset={-boundPercent}
+          />
+        )}
+      </svg>
+    </span>
+  );
+  if (boundPercent === undefined) {
+    return meter;
   }
-  return <ContextRingReading reading={props.reading} />;
+  return (
+    <HoverLabel
+      text={`Context ${String(usedPercent)}% · compacts at ${String(Math.round(boundPercent))}%`}
+      textRole="name"
+    >
+      {meter}
+    </HoverLabel>
+  );
 }
+
+// The circle's length in the units its dashes are drawn in, so a percent is a dash length.
+const RING_PATH_LENGTH = 100;
+
+// The notch's length along the arc, in percent of the ring.
+const NOTCH_LENGTH = 1;
+
+// The one circle the track, the fill and the notch are each drawn on.
+const RING_CIRCLE = { cx: 8, cy: 8, r: 6, pathLength: RING_PATH_LENGTH } as const;

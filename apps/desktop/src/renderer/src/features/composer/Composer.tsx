@@ -145,11 +145,12 @@ export function MessageComposer(props: ComposerProps): React.JSX.Element {
         sendLine={sendController.send}
       />
       {wireSessionId === undefined || staging === undefined ? (
-        <ComposerToolbar {...props} />
+        <ComposerToolbar {...props} sessionContext={sessionContext} />
       ) : (
         <>
           <ComposerToolbar
             {...props}
+            sessionContext={sessionContext}
             chips={
               <>
                 <SpeedChip bridge={props.bridge} sessionId={wireSessionId} heldDraft={heldDraft} />
