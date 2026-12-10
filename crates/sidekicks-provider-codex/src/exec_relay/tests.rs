@@ -37,6 +37,7 @@ mod missing_watches;
 mod processes;
 mod start_hold;
 mod starts;
+mod write_hold;
 
 /// How long a client attached to the executor waits for each line the relay owes it.
 const LINE_WAIT: Duration = Duration::from_secs(5);
@@ -150,6 +151,7 @@ fn relay_reporting_to(
         input_waits: Arc::new(SystemInputWaitReader { spawner }),
         command_output,
         command_capture: Arc::new(PortRegistration::new("command capture")),
+        edit_checkpoint: Arc::new(PortRegistration::new("edit checkpoint")),
         wrapper_program: std::env::current_exe().expect("the wrapper stand-in's path"),
         askpass_program: {
             let askpass = folder.join("askpass");

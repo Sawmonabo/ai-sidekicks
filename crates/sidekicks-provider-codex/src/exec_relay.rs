@@ -11,9 +11,11 @@
 //! ids come back to it alone under its own ids; every connection's missing-path watch joins one on
 //! the executor. A method the relay does not carry specially goes on for the executor to answer,
 //! and a client's notification other than `initialized` is dropped, so no connection's message
-//! closes the executor's one connection. Every other message passes unchanged but two: a command's
-//! start, rewritten to run under the command wrapper and, from a session's conversation, held until
-//! its before-capture is written, and a terminate, held until the wrapper ended the command.
+//! closes the executor's one connection. A file write from a session's conversation is held until
+//! its file's copy is kept, and a read of a path it holds waits behind it. Every other message
+//! passes unchanged but two: a command's start, rewritten to run under the command wrapper and,
+//! from a session's conversation, held until its before-capture is written, and a terminate, held
+//! until the wrapper ended the command.
 //! A command whose service was restarted while it ran is ended by the relay at its process's end,
 //! since the new service never reports the old one's items. A dropped connection's hold ends at
 //! its window, or once its environment opens afresh, ending every process it kept but a command
@@ -40,6 +42,7 @@ use sidekicks_provider::command::channel::records::LineCapture;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::command::waiting_checks::InputWaitReader;
 use sidekicks_provider::port::command_capture::CommandCapture;
+use sidekicks_provider::port::edit_checkpoint::EditCheckpoint;
 use sidekicks_provider::port::running_command_publisher::{
     ProviderCommandEnd, RunningCommandPublisher as _,
 };
@@ -58,6 +61,7 @@ use self::message::{MessageHead, RoutedMessage};
 use self::methods::{ClientMethod, INITIALIZED_METHOD};
 use self::session_environments::{SessionEnvironment, SessionEnvironmentKind};
 use self::start_rewrite::HeldStart;
+use self::write_hold::WriteHolds;
 use crate::app_server_protocol::EnvironmentAddParams;
 use crate::service::home::CodexHomeKind;
 use crate::service::registry::home_exec_switches;
@@ -72,6 +76,7 @@ mod methods;
 pub(crate) mod session_environments;
 mod start_rewrite;
 mod terminate_hold;
+mod write_hold;
 
 /// The id of the service's own environment on the relay, which each session's environment's id
 /// begins with.
@@ -94,6 +99,8 @@ pub(crate) struct CodexExecRelayDependencies {
     pub(crate) command_output: Arc<PortRegistration<Arc<RunningCommandSets>>>,
     /// The capture around each line's command a channel's wrapper runs.
     pub(crate) command_capture: Arc<PortRegistration<Arc<dyn CommandCapture>>>,
+    /// The keeping of each file's copy before a session's file write reaches the executor.
+    pub(crate) edit_checkpoint: Arc<PortRegistration<Arc<dyn EditCheckpoint>>>,
     /// The command wrapper's link, absolute.
     pub(crate) wrapper_program: PathBuf,
     /// The command askpass's link, absolute.
@@ -162,6 +169,8 @@ pub(crate) struct CodexExecRelay {
     session_environments: Mutex<HashMap<SessionEnvironment, Arc<OnceCell<()>>>>,
     // The starts held until their before-capture, by the relay's id for their process.
     held_starts: Mutex<HashMap<String, HeldStart>>,
+    // The file writes held until their copies are kept, by canonical path.
+    write_holds: Arc<WriteHolds>,
     // The process starts Codex sent through the relay, which a test reads.
     #[cfg(test)]
     process_starts: AtomicU64,
@@ -207,6 +216,7 @@ impl CodexExecRelay {
             channels: Mutex::new(HashMap::new()),
             session_environments: Mutex::new(HashMap::new()),
             held_starts: Mutex::new(HashMap::new()),
+            write_holds: Arc::default(),
             #[cfg(test)]
             process_starts: AtomicU64::new(0),
         })
@@ -461,6 +471,11 @@ impl CodexExecRelay {
                 return;
             }
         };
+        if let Some(name) = message.method.as_deref()
+            && self.take_file_touch(executor, connection, name, &line)
+        {
+            return;
+        }
         match method {
             ClientMethod::ProcessStart => {
                 #[cfg(test)]

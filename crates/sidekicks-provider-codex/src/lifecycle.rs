@@ -274,6 +274,7 @@ impl CodexDriver {
             input_waits: Arc::clone(&services.input_waits),
             command_output: Arc::clone(&services.ports.command_output),
             command_capture: Arc::clone(&services.ports.command_capture),
+            edit_checkpoint: Arc::clone(&services.ports.edit_checkpoint),
             wrapper_program: command_wrapper_program_path(&link_folder),
             askpass_program: command_askpass_program_path(&link_folder),
             tasks: tasks.clone(),
