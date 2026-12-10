@@ -25,9 +25,9 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 
-/// The statements `approval.list` prepares on a read connection: whether the session exists, and
-/// its asks.
-pub(crate) const APPROVAL_METHODS_STATEMENT_CAPACITY: usize = 2;
+/// The statements `approval.list` prepares on a read connection: whether the session exists, the
+/// place of the ask a page continues after, and its asks.
+pub(crate) const APPROVAL_METHODS_STATEMENT_CAPACITY: usize = 3;
 
 /// What the approval methods read and act through.
 pub(crate) struct ApprovalMethodSources {
@@ -43,7 +43,8 @@ pub(crate) struct ApprovalMethodSources {
     pub(crate) queue: Arc<RunQueue>,
 }
 
-/// A read of the session's asks did not run: a fault in the daemon.
+/// A read of the session's asks did not run: a cursor the session does not hold, else a fault in
+/// the daemon.
 #[derive(Debug, thiserror::Error)]
 enum ApprovalListReadError {
     /// SQLite refused the session's read.
@@ -107,12 +108,23 @@ pub(crate) fn register_approval_methods(
 
 impl From<ApprovalListReadError> for HandlerError {
     fn from(error: ApprovalListReadError) -> Self {
-        Self::Internal(Box::new(error))
+        match error {
+            ApprovalListReadError::Projection(ApprovalProjectionReadError::Refused(refusal)) => {
+                Self::Refused(refusal)
+            }
+            fault @ (ApprovalListReadError::Read(_)
+            | ApprovalListReadError::Projection(
+                ApprovalProjectionReadError::Database(_)
+                | ApprovalProjectionReadError::Measure(_)
+                | ApprovalProjectionReadError::StateAndAnswerDisagree { .. },
+            )
+            | ApprovalListReadError::Pool(_)) => Self::Internal(Box::new(fault)),
+        }
     }
 }
 
-// The session's asks, read with the session's existence in one read, so a session the daemon does
-// not hold is refused rather than answered with no asks.
+// One page of the session's asks, read with the session's existence in one read, so a session the
+// daemon does not hold is refused rather than answered with no asks.
 async fn list_approvals(
     pool: &DatabaseReadPool,
     request: ApprovalListRequest,

@@ -562,7 +562,7 @@ impl PermissionAsks {
         };
         let made_rule = match stored.asked_scope() {
             Some(scope) => Some(ProviderAnswerRule {
-                rule: rule_of(scope, ToolCallActionKind::from(&action)),
+                rule: rule_of(scope, action.rule_kind()),
                 project_folders: match scope.kind {
                     RememberedScopeKind::Project => {
                         self.deps
@@ -621,7 +621,7 @@ impl PermissionAsks {
             });
         };
         let made_rule = ProviderAnswerRule {
-            rule: rule_of(scope, ToolCallActionKind::from(action)),
+            rule: rule_of(scope, action.rule_kind()),
             project_folders: Vec::new(),
         };
         Ok(self.deps.rules.record(stored, &made_rule).await?)

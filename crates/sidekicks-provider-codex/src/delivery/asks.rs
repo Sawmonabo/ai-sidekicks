@@ -815,6 +815,7 @@ fn compose_correction_key(action: &ProviderAskAction) -> Option<String> {
         },
         ProviderAskAction::CommandInput { .. }
         | ProviderAskAction::FileRead { .. }
+        | ProviderAskAction::Search { .. }
         | ProviderAskAction::Network { .. }
         | ProviderAskAction::Tool { .. } => None,
     }

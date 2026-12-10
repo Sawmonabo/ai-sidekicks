@@ -10,7 +10,6 @@ use sidekicks_contracts::approval::{
     ApprovalCategory, ApprovalDecision, ApprovalRequestId, ApprovalResolveRequest,
     RememberedRuleSense, RememberedScopeKind,
 };
-use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -174,7 +173,7 @@ impl CheckFixture {
             rule: ProviderAskRule {
                 kind: RememberedScopeKind::Session,
                 sense,
-                action: ToolCallActionKind::from(&action),
+                action: action.rule_kind(),
                 subject: subject.to_owned(),
             },
             project_folders: Vec::new(),

@@ -2,8 +2,8 @@
 //! approval pipeline asks the person and answers through the driver's `respond_to_request`.
 
 use std::error::Error;
+use std::iter;
 use std::path::PathBuf;
-use std::slice;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -20,9 +20,9 @@ pub mod test_port;
 
 /// What the held call would do, read by the driver from its provider's own ask: run a command,
 /// send input to the running command the ask's tool call names, change files, read one file or
-/// folder, reach a host, or call a tool none of those covers. Its kind without the subject, as a
-/// standing rule names it, is [`ToolCallActionKind`], spelled as the approval store writes it;
-/// the store keeps the whole action as JSON tagged by its `kind`, and the approval row carries it
+/// folder, search for a pattern, reach a host, or call a tool none of those covers. Its kind
+/// without the subject is [`ToolCallActionKind`], spelled as the approval store writes it; the
+/// store keeps the whole action as JSON tagged by its `kind`, and the approval row carries it
 /// typed as [`ApprovalAction`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -51,6 +51,13 @@ pub enum ProviderAskAction {
     FileRead {
         /// The file or folder.
         path: String,
+    },
+    /// Search files for a pattern.
+    Search {
+        /// The pattern searched for.
+        pattern: String,
+        /// The folder searched, where the provider named one; absent, its working folder.
+        path: Option<String>,
     },
     /// Reach a host.
     Network {
@@ -192,32 +199,38 @@ impl ProviderAskAction {
             Self::CommandInput { .. }
             | Self::FileChange { .. }
             | Self::FileRead { .. }
+            | Self::Search { .. }
             | Self::Network { .. }
             | Self::Tool { .. } => None,
         }
     }
 
     /// What the action acts on, each text whole as the driver read it: the one command line,
-    /// input, path read, address reached (its host where no address was sent) or tool name, or
-    /// each path a file change touches.
-    pub fn targets(&self) -> &[String] {
+    /// input, path read, address reached (its host where no address was sent) or tool name, each
+    /// path a file change touches, or a search's pattern and then the folder it names.
+    pub fn targets(&self) -> Vec<&str> {
         match self {
-            Self::Command { command } => slice::from_ref(command),
-            Self::CommandInput { input } => slice::from_ref(input),
-            Self::FileChange { paths } => paths,
-            Self::FileRead { path } => slice::from_ref(path),
-            Self::Network { host, url } => slice::from_ref(url.as_ref().unwrap_or(host)),
-            Self::Tool { tool_name } => slice::from_ref(tool_name),
+            Self::Command { command } => vec![command.as_str()],
+            Self::CommandInput { input } => vec![input.as_str()],
+            Self::FileChange { paths } => paths.iter().map(String::as_str).collect(),
+            Self::FileRead { path } => vec![path.as_str()],
+            Self::Search { pattern, path } => iter::once(pattern)
+                .chain(path)
+                .map(String::as_str)
+                .collect(),
+            Self::Network { host, url } => vec![url.as_deref().unwrap_or(host)],
+            Self::Tool { tool_name } => vec![tool_name.as_str()],
         }
     }
 
     /// The command or path a person may correct before approving the action, and which an ask
-    /// carrying out a correction must name exactly: a command, a read's path, or a change's one
-    /// path; `None` for any other action, which takes no correction.
+    /// carrying out a correction must name exactly: a command, a read's path, a search's folder,
+    /// or a change's one path; `None` for any other action, which takes no correction.
     pub fn corrected_subject(&self) -> Option<&str> {
         match self {
             Self::Command { command } => Some(command),
             Self::FileRead { path } => Some(path),
+            Self::Search { path, .. } => path.as_deref(),
             Self::FileChange { paths } => match paths.as_slice() {
                 [only] => Some(only),
                 [] | [_, _, ..] => None,
@@ -225,16 +238,34 @@ impl ProviderAskAction {
             Self::CommandInput { .. } | Self::Network { .. } | Self::Tool { .. } => None,
         }
     }
+
+    /// The kind a standing rule on the action covers: a search's is the read of the folder it
+    /// names, or the tool itself where it names none, as its provider matches a search against
+    /// its read rules or its tool's bare name; every other action's is its own kind.
+    pub fn rule_kind(&self) -> ToolCallActionKind {
+        match self {
+            Self::Search { path: Some(_), .. } => ToolCallActionKind::FileRead,
+            Self::Search { path: None, .. } => ToolCallActionKind::Tool,
+            Self::Command { .. }
+            | Self::CommandInput { .. }
+            | Self::FileChange { .. }
+            | Self::FileRead { .. }
+            | Self::Network { .. }
+            | Self::Tool { .. } => ToolCallActionKind::from(self),
+        }
+    }
 }
 
 impl From<&ProviderAskAction> for ToolCallActionKind {
-    /// The kind of action `action` would take, as a standing rule names it.
+    /// The kind of action `action` would take; a standing rule on it covers
+    /// [`ProviderAskAction::rule_kind`].
     fn from(action: &ProviderAskAction) -> Self {
         match action {
             ProviderAskAction::Command { .. } => Self::Command,
             ProviderAskAction::CommandInput { .. } => Self::CommandInput,
             ProviderAskAction::FileChange { .. } => Self::FileChange,
             ProviderAskAction::FileRead { .. } => Self::FileRead,
+            ProviderAskAction::Search { .. } => Self::Search,
             ProviderAskAction::Network { .. } => Self::Network,
             ProviderAskAction::Tool { .. } => Self::Tool,
         }
@@ -246,7 +277,7 @@ impl From<&ProviderAskAction> for ApprovalAction {
     fn from(action: &ProviderAskAction) -> Self {
         Self {
             kind: ToolCallActionKind::from(action),
-            targets: action.targets().to_vec(),
+            targets: action.targets().into_iter().map(str::to_owned).collect(),
         }
     }
 }

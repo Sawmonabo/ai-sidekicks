@@ -29,7 +29,7 @@ use sidekicks_contracts::approval::{
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
-use sidekicks_contracts::provider::tool_call::{ToolCallActionKind, ToolCallId};
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -61,8 +61,8 @@ use tokio_util::sync::CancellationToken;
 
 use self::step_action::{StepActionAsk, StepGate};
 use crate::ask_description::{
-    AskDescriptionError, ProviderAskDescription, bounded_wire_text, derive_rule_subject,
-    describe_provider_ask, may_allow_stand, may_allow_stand_over, read_command_line,
+    ProviderAskDescription, bounded_wire_text, derive_ask_rule_subject, describe_provider_ask,
+    may_allow_stand, may_allow_stand_over, read_command_line,
 };
 use crate::callback_tool_approvals::decided_outcome;
 use crate::provider_ask_answers::{ProviderAskAnswer, answer_provider_ask};
@@ -148,9 +148,6 @@ pub enum PermissionCheckError {
     /// The card, or a correction's one use, could not be recorded.
     #[error(transparent)]
     Approval(#[from] ApprovalServiceError),
-    /// The ask could not be described for its card.
-    #[error(transparent)]
-    Description(#[from] AskDescriptionError),
     /// SQLite refused a read.
     #[error("a read of the session failed")]
     Read(#[from] rusqlite::Error),
@@ -217,7 +214,7 @@ struct AskReading {
     command_refusal: Option<&'static str>,
     subject: Option<String>,
     may_allow_stand: bool,
-    description: Result<ProviderAskDescription, AskDescriptionError>,
+    description: ProviderAskDescription,
 }
 
 impl PermissionCheck {
@@ -244,7 +241,7 @@ impl PermissionCheck {
                 AskReading {
                     command_refusal: line
                         .and_then(|line| refuse_background_work(&background_work, reader, line)),
-                    subject: derive_rule_subject(line, &read_ask.action),
+                    subject: derive_ask_rule_subject(line, &read_ask),
                     may_allow_stand: may_allow_stand(reader, line, &read_ask),
                     description: describe_provider_ask(reader, line, &read_ask),
                 }
@@ -268,13 +265,7 @@ impl PermissionCheck {
             Some(subject) => {
                 self.deps
                     .rules
-                    .find_rule(
-                        ask.session_id,
-                        ToolCallActionKind::from(&ask.action),
-                        subject,
-                        None,
-                        false,
-                    )
+                    .find_rule(ask.session_id, ask.action.rule_kind(), subject, None, false)
                     .await?
             }
             None => None,
@@ -307,7 +298,7 @@ impl PermissionCheck {
             return Ok(ProviderAskVerdict::AnsweredByRule(rule));
         }
         refuse_withdrawn(withdrawal)?;
-        let description = reading.description?;
+        let description = reading.description;
         let card = self
             .deps
             .approvals
@@ -458,7 +449,7 @@ impl PermissionCheck {
                     .rules
                     .find_rule(
                         ask.session_id,
-                        ToolCallActionKind::from(&ask.action),
+                        ask.action.rule_kind(),
                         rule_subject,
                         ask.tool_server_tool.as_ref(),
                         true,
@@ -505,6 +496,7 @@ impl PermissionCheck {
             | ProviderAskAction::CommandInput { .. }
             | ProviderAskAction::FileChange { .. }
             | ProviderAskAction::FileRead { .. }
+            | ProviderAskAction::Search { .. }
             | ProviderAskAction::Network { .. } => None,
         };
         let requested_by = match ask.requested_by {

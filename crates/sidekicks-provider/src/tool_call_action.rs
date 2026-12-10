@@ -40,6 +40,7 @@ pub fn compose_ask_tool_call_action(
         ProviderAskAction::CommandInput { input } => Some(input.as_str()),
         ProviderAskAction::FileChange { paths } => paths.first().map(String::as_str),
         ProviderAskAction::FileRead { path } => Some(path.as_str()),
+        ProviderAskAction::Search { pattern, .. } => Some(pattern.as_str()),
         ProviderAskAction::Network { host, .. } => Some(host.as_str()),
         ProviderAskAction::Tool {
             tool_name: asked_tool,

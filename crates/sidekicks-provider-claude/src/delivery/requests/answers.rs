@@ -275,12 +275,12 @@ fn with_edited_action(
     let mut input = ask.input.clone();
     let member = match &ask.action {
         ProviderAskAction::Command { .. } => "command",
-        ProviderAskAction::FileChange { .. } | ProviderAskAction::FileRead { .. } => {
-            CLAUDE_PATH_MEMBERS
-                .into_iter()
-                .find(|member| input.get(*member).is_some_and(Value::is_string))
-                .ok_or(ClaudeAskAnswerError::CorrectionUnfit)?
-        }
+        ProviderAskAction::FileChange { .. }
+        | ProviderAskAction::FileRead { .. }
+        | ProviderAskAction::Search { .. } => CLAUDE_PATH_MEMBERS
+            .into_iter()
+            .find(|member| input.get(*member).is_some_and(Value::is_string))
+            .ok_or(ClaudeAskAnswerError::CorrectionUnfit)?,
         ProviderAskAction::CommandInput { .. }
         | ProviderAskAction::Network { .. }
         | ProviderAskAction::Tool { .. } => return Err(ClaudeAskAnswerError::CorrectionUnfit),

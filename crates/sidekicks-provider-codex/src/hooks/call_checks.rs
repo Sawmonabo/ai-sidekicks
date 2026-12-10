@@ -282,6 +282,7 @@ impl CodexCallChecks {
             ProviderAskAction::Command { .. }
             | ProviderAskAction::CommandInput { .. }
             | ProviderAskAction::FileRead { .. }
+            | ProviderAskAction::Search { .. }
             | ProviderAskAction::Network { .. }
             | ProviderAskAction::Tool { .. } => vec![action.clone()],
         };

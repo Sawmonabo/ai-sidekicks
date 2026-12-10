@@ -839,7 +839,7 @@ fn rule_row_of(row: &Row<'_>) -> rusqlite::Result<RuleRow> {
         session_id: session_id_of(row)?,
         rule_id: text_column(row, 1, |text| RememberedRuleId::new(&text))?,
         remembered_scope: text_column(row, 2, |text| serde_json::from_str(&text))?,
-        action: ToolCallActionKind::from(&action),
+        action: action.rule_kind(),
         category: text_column(row, 4, closed_word)?,
         scope: text_column(row, 5, ApprovalScope::new)?,
         granted_at: text_column(row, 6, WireInstant::try_from)?,

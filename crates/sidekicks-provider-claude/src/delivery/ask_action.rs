@@ -53,7 +53,7 @@ pub(crate) fn read_claude_ask_action(
 }
 
 /// What a call to `tool_name` with `input` would do, as its ask names it: a command, a changed or
-/// read file, a fetched host, else the tool itself.
+/// read file, a search's pattern and folder, a fetched address, else the tool itself.
 pub(super) fn read_action(tool_name: &str, input: &Map<String, Value>) -> ProviderAskAction {
     if tool_name == CLAUDE_SHELL_TOOL_NAME
         && let Some(command) = read_non_empty_string(input, "command")
@@ -72,11 +72,19 @@ pub(super) fn read_action(tool_name: &str, input: &Map<String, Value>) -> Provid
             paths: vec![path.to_owned()],
         };
     }
-    if let Some(path) =
-        read_path_member(tool_name).and_then(|member| read_non_empty_string(input, member))
+    if tool_name == "Read"
+        && let Some(path) = read_non_empty_string(input, "file_path")
     {
         return ProviderAskAction::FileRead {
             path: path.to_owned(),
+        };
+    }
+    if matches!(tool_name, "Grep" | "Glob")
+        && let Some(pattern) = read_non_empty_string(input, "pattern")
+    {
+        return ProviderAskAction::Search {
+            pattern: pattern.to_owned(),
+            path: read_non_empty_string(input, "path").map(str::to_owned),
         };
     }
     if tool_name == "WebFetch"
@@ -90,14 +98,5 @@ pub(super) fn read_action(tool_name: &str, input: &Map<String, Value>) -> Provid
     }
     ProviderAskAction::Tool {
         tool_name: tool_name.to_owned(),
-    }
-}
-
-// The input member naming the one file a tool reads or the folder it searches under.
-fn read_path_member(tool_name: &str) -> Option<&'static str> {
-    match tool_name {
-        "Read" => Some("file_path"),
-        "Glob" | "Grep" => Some("path"),
-        _ => None,
     }
 }

@@ -82,7 +82,8 @@ CREATE INDEX idx_approval_requests_run ON approval_requests(run_id);
 -- One pending card per workflow wait, so a second raise for one wait finds the open card.
 CREATE UNIQUE INDEX idx_approval_requests_open_wait ON approval_requests(session_id, wait_id)
   WHERE wait_id IS NOT NULL AND state = '{pending}';
-CREATE INDEX idx_approval_requests_session ON approval_requests(session_id);
+-- A session's asks in the order a page of them is read.
+CREATE INDEX idx_approval_requests_session ON approval_requests(session_id, created_at, id);
 CREATE INDEX idx_approval_requests_state ON approval_requests(state) WHERE state = '{pending}';
 -- One request per ask id. The id is minted once for each provider ask the intake takes; a
 -- provider's resent ask is matched to the one it holds in memory, or, with none held, to its

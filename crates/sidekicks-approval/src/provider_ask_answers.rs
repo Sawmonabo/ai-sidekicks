@@ -48,6 +48,7 @@ pub(crate) async fn answer_provider_ask(
         }
         ProviderAskAction::FileChange { paths } => paths,
         ProviderAskAction::FileRead { path } => std::slice::from_ref(path),
+        ProviderAskAction::Search { path, .. } => path.as_slice(),
         ProviderAskAction::CommandInput { .. }
         | ProviderAskAction::Network { .. }
         | ProviderAskAction::Tool { .. } => &[],

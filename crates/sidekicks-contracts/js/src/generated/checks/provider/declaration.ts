@@ -14,10 +14,10 @@ import type {
 import { validatePlace } from "../place.js";
 
 // prettier-ignore
-const pattern36 = new RegExp("^[a-z][A-Za-z0-9]{0,63}$", "u");
+const pattern37 = new RegExp("^[a-z][A-Za-z0-9]{0,63}$", "u");
 /** Checks that a value is a {@link ProviderDeclarationId}. */
 // prettier-ignore
-export const validateProviderDeclarationId: CompiledSchemaCheck<ProviderDeclarationId> = /* @__PURE__ */ Object.assign(function (this: any, data: any, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}: any = {}): data is ProviderDeclarationId {let vErrors: any = null;let errors: any = 0;const evaluated0: any = validateProviderDeclarationId.evaluated;if(evaluated0.dynamicProps){evaluated0.props = undefined;}if(evaluated0.dynamicItems){evaluated0.items = undefined;}if(errors === 0){if(typeof data === "string"){if(!pattern36.test(data)){validateProviderDeclarationId.errors = [{instancePath,schemaPath:"#/pattern",keyword:"pattern",params:{pattern: "^[a-z][A-Za-z0-9]{0,63}$"}}];return false;}}else {validateProviderDeclarationId.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "string"}}];return false;}}validateProviderDeclarationId.errors = vErrors;return errors === 0;}, { evaluated: {"dynamicProps":false,"dynamicItems":false} as any });
+export const validateProviderDeclarationId: CompiledSchemaCheck<ProviderDeclarationId> = /* @__PURE__ */ Object.assign(function (this: any, data: any, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}: any = {}): data is ProviderDeclarationId {let vErrors: any = null;let errors: any = 0;const evaluated0: any = validateProviderDeclarationId.evaluated;if(evaluated0.dynamicProps){evaluated0.props = undefined;}if(evaluated0.dynamicItems){evaluated0.items = undefined;}if(errors === 0){if(typeof data === "string"){if(!pattern37.test(data)){validateProviderDeclarationId.errors = [{instancePath,schemaPath:"#/pattern",keyword:"pattern",params:{pattern: "^[a-z][A-Za-z0-9]{0,63}$"}}];return false;}}else {validateProviderDeclarationId.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "string"}}];return false;}}validateProviderDeclarationId.errors = vErrors;return errors === 0;}, { evaluated: {"dynamicProps":false,"dynamicItems":false} as any });
 // prettier-ignore
 const func2 = ucs2length;
 // prettier-ignore
