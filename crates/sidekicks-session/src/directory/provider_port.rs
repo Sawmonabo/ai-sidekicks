@@ -33,7 +33,7 @@ use sidekicks_mcp::binding::session_tool_servers::{
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverResumeResult, SessionAccountPin, SessionToolServer,
+    CreateSessionParams, DriverResumeResult, RequestedEffort, SessionAccountPin, SessionToolServer,
     SubagentDefinition, SubagentPolicy,
 };
 use sidekicks_provider::driver::{
@@ -328,7 +328,7 @@ impl SessionDirectoryProviderPort {
             agent_id,
             config: Map::new(),
             model: binding.model_id,
-            effort: binding.effort,
+            effort: binding.effort.map(RequestedEffort::from_token),
             larger_window: binding.larger_window,
             execution_posture: Some(standing.execution_posture),
             mode: standing.mode,

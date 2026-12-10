@@ -37,6 +37,8 @@ ts_constants! {
     AGENT_DEFINITION_RESOLUTION_REFUSED_CODE = RefusalCode::AgentDefinitionResolutionRefused;
     /// The agent hue wheel's twelve steps by token name, in wheel order.
     AGENT_ACCENT_HUES = AgentAccentHue::VARIANTS;
+    /// The `effort` value of the effort control's automatic level: the model's own default level.
+    AUTO_EFFORT = binding::AUTO_EFFORT;
 }
 
 branded_uuid_id! {

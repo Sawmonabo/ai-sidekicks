@@ -16,6 +16,10 @@ use crate::wire::text::FreeFormText;
 /// because the vocabulary is the provider's.
 pub type ProviderToken = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
 
+/// The `effort` value of the effort control's automatic level on every provider: the model runs at
+/// its own default level. The daemon reads it where a stored effort enters the driver contract.
+pub const AUTO_EFFORT: &str = "auto";
+
 /// The schema of a provider token or `null`, for a binding member a macro declares.
 pub(crate) type NullableProviderToken = crate::wire::NullableSchema<ProviderToken>;
 

@@ -53,10 +53,12 @@ use crate::driver::mcp_server::status::McpServerStatusProducer;
 use crate::driver::session_control::held_run_continue::HeldRunContinue;
 
 pub mod auth_probe;
+mod effort;
 mod held_calls;
 pub mod held_run_continue;
 mod subagent_policy;
 
+pub use self::effort::RequestedEffort;
 pub use self::held_calls::{HeldCallsSettle, SettleHeldToolCallsParams};
 pub use self::subagent_policy::{SubagentDefinition, SubagentPolicy};
 
@@ -78,9 +80,10 @@ pub struct CreateSessionParams {
     /// The session's model. A provider that takes it at process start applies a usage-credits
     /// prompt's `switchDefault` to this session alone, never to the account's saved default.
     pub model: ProviderToken,
-    /// The lead's reasoning effort, which the start refuses `agent.providerAxisInvalid` on the
-    /// effort axis when the provider lists the model without that level; `None` checks none.
-    pub effort: Option<ProviderToken>,
+    /// The lead's reasoning effort, sent at the start as each provider's wire takes it; the start
+    /// refuses `agent.providerAxisInvalid` on the effort axis when the provider lists the model
+    /// without that level, or without any level for the model's default; `None` checks none.
+    pub effort: Option<RequestedEffort>,
     /// The larger window chosen for the model, in tokens, as recorded when it was picked; `None`
     /// runs the model's default window. A provider whose model id names the window refuses one.
     pub larger_window: Option<SafeInt<1>>,
@@ -161,6 +164,9 @@ pub struct ResumeSessionParams {
     /// The agent's accepted output-speed level; left out, the leg would relaunch at the
     /// provider's default.
     pub output_speed: Option<ProviderToken>,
+    /// The agent's effort as it stands now; left out, the leg would relaunch at the provider's
+    /// default.
+    pub effort: Option<RequestedEffort>,
     /// The agent's session option values; an option left out would relaunch at the provider's
     /// default.
     pub options: Vec<ProviderOptionSetting>,

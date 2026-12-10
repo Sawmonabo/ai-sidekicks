@@ -15,7 +15,9 @@ use sidekicks_contracts::wire::integer::SafeInt;
 
 use crate::driver::idle_sleep::KeptSchedule;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
-use crate::driver::session_control::{LiveRunResume, ResumeSessionParams, SubagentPolicy};
+use crate::driver::session_control::{
+    LiveRunResume, RequestedEffort, ResumeSessionParams, SubagentPolicy,
+};
 use crate::runtime_binding::store::RuntimeBinding;
 
 /// The function legs a relaunch opens fresh for a resumed leg, apart from the stored legs.
@@ -39,10 +41,10 @@ pub struct RuntimeBindingNotResumable {
 }
 
 /// Rebuilds a resumed leg's params from its stored binding, with the provider's recovery data on
-/// it, and the session's lead, model, recorded larger window, mode, permission level's posture,
-/// option values, row values, callback tools, helper policy, kept schedules and live runs, as they
-/// stand now, the resumed process to run under `binding_id`, with no function legs, which a
-/// relaunch that opens them sets after.
+/// it, and the session's lead, model, recorded larger window, the agent's effort, mode, permission
+/// level's posture, option values, row values, callback tools, helper policy, kept schedules and
+/// live runs, as they stand now, the resumed process to run under `binding_id`, with no function
+/// legs, which a relaunch that opens them sets after.
 /// Fails with [`RuntimeBindingNotResumable`] when the binding has no resume handle.
 #[expect(
     clippy::too_many_arguments,
@@ -55,6 +57,7 @@ pub fn compose_resume_session_params(
     binding_id: RuntimeBindingId,
     model: ProviderToken,
     larger_window: Option<SafeInt<1>>,
+    effort: Option<RequestedEffort>,
     mode: SessionMode,
     execution_posture: ExecutionPosture,
     options: Vec<ProviderOptionSetting>,
@@ -83,6 +86,7 @@ pub fn compose_resume_session_params(
         // The level the session was last moved to, which may differ from the one it launched at.
         execution_posture: Some(execution_posture),
         output_speed: spawn_config.output_speed,
+        effort,
         options,
         row_values,
         callback_tools,

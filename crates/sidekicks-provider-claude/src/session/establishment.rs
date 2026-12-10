@@ -26,8 +26,8 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverResumeResult, ProviderSessionHandle, SessionToolServer,
-    SubagentPolicy,
+    CreateSessionParams, DriverResumeResult, ProviderSessionHandle, RequestedEffort,
+    SessionToolServer, SubagentPolicy,
 };
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
 use sidekicks_provider::run::posture::CredentialPolicyResolveError;
@@ -129,7 +129,7 @@ pub(crate) struct ClaudeSessionEstablishment {
 // Whether the model the process runs, and the effort the lead asked for, are checked against the
 // catalog it declared.
 enum ClaudeModelCheck {
-    Checked { effort: Option<String> },
+    Checked { effort: Option<RequestedEffort> },
     Unchecked,
 }
 
@@ -200,7 +200,7 @@ pub(crate) struct ClaudeSpawnRequest {
     /// The Ultracode value the agent asked for; `None` keeps Claude Code's own.
     pub(crate) ultracode: Option<bool>,
     /// The lead's effort, checked against the model's levels; `None` checks none.
-    pub(crate) effort: Option<String>,
+    pub(crate) effort: Option<RequestedEffort>,
     /// The turn of the run in progress a resume's process continues; `None` for a create and a
     /// resume naming no run in progress.
     pub(crate) continued_turn: Option<ClaudeContinuedTurn>,
@@ -242,7 +242,7 @@ impl ClaudeSessionEstablishment {
             provider_account_id: params.provider_account_id,
             ultracode: requested_claude_ultracode(&params.options),
             row_values: params.row_values,
-            effort: params.effort.map(FreeFormText::into_string),
+            effort: params.effort,
             continued_turn: None,
             conversation_home: None,
             began_at: Timestamp::now(),

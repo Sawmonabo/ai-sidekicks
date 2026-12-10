@@ -16,6 +16,7 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::{LeadBindingCheckParams, ListModelsParams};
 use crate::driver::error_causes::ProviderAxisInvalid;
 use crate::driver::registry::ProviderRegistry;
+use crate::driver::session_control::RequestedEffort;
 
 /// Checks every axis `target` names against the provider it lands on before anything of the
 /// switch is spent, and answers where the switch applies: the end of the run in flight when the
@@ -92,7 +93,7 @@ pub async fn check_binding_switch(
             if let Some(effort) = &target.effort {
                 ProviderAxisInvalid::check_effort(
                     agent_id,
-                    effort.as_str(),
+                    &RequestedEffort::from_token(effort.clone()),
                     row.effort_levels.as_deref(),
                 )?;
             }
@@ -232,7 +233,8 @@ mod tests {
     }
 
     // Each row is killed by dropping its check: the unregistered provider, the speed flag (whose
-    // catalog read the mock refuses), the listed model's effort and speed, the larger window; by
+    // catalog read the mock refuses), the listed model's effort (a level, or `auto` where the model
+    // lists levels) and speed, the larger window; by admitting `auto` on a model with no levels; by
     // refusing a model the catalog does not list, or its window; by taking the narrowest boundary
     // across a provider move; by reading another provider's catalog against this session's
     // account; and by not reading the target's catalog on a bare provider move, or not refusing
@@ -259,6 +261,16 @@ mod tests {
         AgentBindingSwitchTarget { effort: Some(test_token("turbo")), ..no_move() },
         1, false, Some(vec![row("model-a", &["low", "high"])]),
         Err((RefusalCode::AgentProviderAxisInvalid, Some(("effort", json!("turbo")))))
+    )]
+    #[case::auto_on_a_model_listing_levels(
+        AgentBindingSwitchTarget { effort: Some(test_token("auto")), ..no_move() },
+        1, false, Some(vec![row("model-a", &["low", "high"])]),
+        Ok(AgentBindingSwitchBoundary::TurnBoundary)
+    )]
+    #[case::auto_on_a_model_with_no_levels(
+        AgentBindingSwitchTarget { effort: Some(test_token("auto")), ..no_move() },
+        1, false, Some(vec![ProviderModel { effort_levels: None, ..row("model-a", &[]) }]),
+        Err((RefusalCode::AgentProviderAxisInvalid, Some(("effort", json!("auto")))))
     )]
     #[case::speed_neither_row_nor_driver_lists(
         AgentBindingSwitchTarget { output_speed: Some(test_token("warp")), ..no_move() },

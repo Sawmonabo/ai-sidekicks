@@ -248,7 +248,7 @@ impl CodexSessionEstablishment {
                 if let Some(row) = find_codex_model_row(&catalog, &settings.model) {
                     ProviderAxisInvalid::check_effort(
                         params.agent_id,
-                        effort.as_str(),
+                        effort,
                         row.effort_levels.as_deref(),
                     )
                     .map_err(|invalid| CodexError::Driver(invalid.into()))?;

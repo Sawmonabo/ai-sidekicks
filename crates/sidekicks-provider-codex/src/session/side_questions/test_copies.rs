@@ -59,6 +59,7 @@ pub(crate) fn resting_session(session_id: SessionId, folder: &Path) -> ResumeSes
             FilesystemPath::new(folder.display().to_string()).expect("the folder is a path"),
         )),
         output_speed: None,
+        effort: None,
         options: Vec::new(),
         row_values: Record::default(),
         callback_tools: None,

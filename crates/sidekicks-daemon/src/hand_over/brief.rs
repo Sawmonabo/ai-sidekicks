@@ -286,6 +286,7 @@ mod tests {
                 mode: SessionMode::Build,
                 execution_posture: None,
                 output_speed: None,
+                effort: None,
                 options: Vec::new(),
                 row_values: Record::default(),
                 callback_tools: None,

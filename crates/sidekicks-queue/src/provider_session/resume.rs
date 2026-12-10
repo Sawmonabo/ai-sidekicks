@@ -134,6 +134,7 @@ impl ProviderSessions {
             binding_id.clone(),
             opening.create_params.model,
             opening.create_params.larger_window,
+            opening.create_params.effort,
             mode,
             execution_posture.clone(),
             opening.create_params.options,

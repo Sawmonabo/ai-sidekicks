@@ -184,6 +184,8 @@ pub(super) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<Resume
         output_speed: settings
             .applied_output_speed
             .and_then(|level| FreeFormText::new(level).ok()),
+        // Claude Code's start sends no effort to its process, so its relaunch carries none.
+        effort: None,
         options: relaunch_claude_options(settings.ultracode_requested),
         row_values: live.requested_spawn.row_values.clone(),
         callback_tools: live.requested_spawn.callback_tools.clone(),

@@ -135,6 +135,7 @@ pub fn compose_test_resume_params(
         mint_runtime_binding_id(),
         FreeFormText::new("gpt-5".to_owned()).expect("a model"),
         None,
+        None,
         SessionMode::Build,
         compose_execution_posture(
             PermissionLevel::Readonly,

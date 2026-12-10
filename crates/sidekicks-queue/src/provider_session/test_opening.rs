@@ -33,7 +33,9 @@ use sidekicks_provider::driver::capabilities::{
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::driver::session_control::{CreateSessionParams, SessionAccountPin};
+use sidekicks_provider::driver::session_control::{
+    CreateSessionParams, RequestedEffort, SessionAccountPin,
+};
 use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::run::posture::{ExecutionPostureService, compose_execution_posture};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
@@ -119,7 +121,9 @@ pub fn test_opening_composer() -> ProviderSessionOpeningComposer {
                         .expect("a minted UUID is an agent id"),
                     config: Map::new(),
                     model: ProviderToken::new("test-model".to_owned()).expect("a model token"),
-                    effort: None,
+                    effort: Some(RequestedEffort::Level(
+                        ProviderToken::new("high".to_owned()).expect("an effort token"),
+                    )),
                     larger_window: None,
                     execution_posture: Some(compose_execution_posture(
                         PermissionLevel::Readonly,

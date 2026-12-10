@@ -17,8 +17,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::idle_sleep::{KeptSchedule, SessionSleepState};
+use sidekicks_provider::driver::registry::test_token;
 use sidekicks_provider::driver::session_control::{
-    ProviderTurnAnswer, ResumedRunAnswer, SessionToolServer,
+    ProviderTurnAnswer, RequestedEffort, ResumedRunAnswer, SessionToolServer,
 };
 use sidekicks_provider::driver::test_registry::{first_provider, new_run_id};
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
@@ -216,6 +217,7 @@ async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
 // taking the woken process's leg on the same binding with it. Killed by the compose opening the
 // legs of the binding it composes for. The stored resume's opening takes the set its leg stored, so
 // it waits on no first fill of the tool-server table; killed by a resume that composes its own.
+// The composed resume carries the lead's effort from its opening; killed by passing none.
 #[tokio::test]
 async fn only_a_relaunch_opens_status_legs_and_a_composed_resume_opens_none() {
     let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |_, _| {}).await;
@@ -251,6 +253,11 @@ async fn only_a_relaunch_opens_status_legs_and_a_composed_resume_opens_none() {
         .expect("the side question's source composes")
         .expect("the session ran");
 
+    assert_eq!(
+        stored.params.effort,
+        Some(RequestedEffort::Level(test_token("high"))),
+        "the composed resume carries the lead's effort from its opening"
+    );
     assert!(stored.params.on_mcp_server_status.is_none());
     assert!(side_question.resume.on_mcp_server_status.is_none());
     assert_eq!(lock(&opening.handed_ids).len(), 0, "a compose opened legs");
