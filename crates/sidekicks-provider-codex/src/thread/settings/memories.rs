@@ -21,7 +21,7 @@ pub(crate) const CODEX_MEMORIES_FEATURE: &str = codex_memories_feature!();
 pub(crate) const CODEX_MEMORIES_FEATURE_KEY: &str = concat!("features.", codex_memories_feature!());
 
 /// Codex's config path of whether a conversation is given the memories it holds.
-const CODEX_USE_MEMORIES_KEY: &str = "memories.use_memories";
+pub(crate) const CODEX_USE_MEMORIES_KEY: &str = "memories.use_memories";
 
 /// Codex's config path of whether a conversation feeds the memories Codex generates.
 const CODEX_GENERATE_MEMORIES_KEY: &str = "memories.generate_memories";
@@ -29,7 +29,7 @@ const CODEX_GENERATE_MEMORIES_KEY: &str = "memories.generate_memories";
 /// The memory keys a conversation's `config` carries for the switch `auto_memory`: both false for
 /// Off; both true for On, with the memories feature turned on for that conversation alone; none
 /// where the switch was never set.
-pub(super) fn compose_codex_memory_config(auto_memory: Option<bool>) -> Map<String, Value> {
+pub(crate) fn compose_codex_memory_config(auto_memory: Option<bool>) -> Map<String, Value> {
     let mut config = Map::new();
     if let Some(switch) = auto_memory {
         config.insert(CODEX_USE_MEMORIES_KEY.to_owned(), Value::Bool(switch));

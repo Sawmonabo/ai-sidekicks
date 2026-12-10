@@ -146,9 +146,9 @@ pub(super) fn codex_memory_import_stores(
     }])
 }
 
-// `value`, Codex's effective config, read as `Shape`; fails with the path of a value of a type
-// Codex does not read there, never the value, which may be a secret.
-fn read_effective_config<Shape: DeserializeOwned>(value: Value) -> io::Result<Shape> {
+/// `value`, Codex's effective config, read as `Shape`; fails with the path of a value of a type
+/// Codex does not read there, never the value, which may be a secret.
+pub(crate) fn read_effective_config<Shape: DeserializeOwned>(value: Value) -> io::Result<Shape> {
     serde_path_to_error::deserialize(value).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -171,7 +171,7 @@ async fn read_personal_memory_store(
         .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
             let connection = service.connection()?;
             let config = read_codex_config::<Value>(&connection, None, false).await?;
-            let is_memory_feature_on = read_memory_feature_switch(&connection).await?;
+            let is_memory_feature_on = read_memory_feature_switch(&connection, None).await?;
             Ok((config.config, is_memory_feature_on))
         })
         .await
@@ -180,13 +180,15 @@ async fn read_personal_memory_store(
     Ok(resolve_codex_memory_store(personal_home, settings).await)
 }
 
-// Whether Codex has the memory feature on, as the `memories` row of the feature list it gives for
-// no conversation reports it, the config it loads for no project folder deciding; off where the
-// list ends with no such row, since Codex lists every feature it has. Fails as a request fails,
-// and with `CodexError::Transport` for a page it cannot read or a page naming the cursor it was
-// sent.
-async fn read_memory_feature_switch(
+/// Whether Codex has the memory feature on, as the `memories` row of the feature list it gives for
+/// the loaded conversation `thread_id` reports it, that conversation's config deciding, or for no
+/// conversation, the config it loads for no project folder deciding; off where the
+/// list ends with no such row, since Codex lists every feature it has. Fails as a request fails,
+/// and with `CodexError::Transport` for a page it cannot read or a page naming the cursor it was
+/// sent.
+pub(crate) async fn read_memory_feature_switch(
     connection: &CodexAppServerConnection,
+    thread_id: Option<String>,
 ) -> Result<bool, CodexError> {
     let mut cursor = None;
     loop {
@@ -196,7 +198,7 @@ async fn read_memory_feature_switch(
                 &ExperimentalFeatureListParams {
                     cursor: cursor.clone(),
                     limit: None,
-                    thread_id: None,
+                    thread_id: thread_id.clone(),
                 },
             )
             .await?;

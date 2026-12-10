@@ -15,6 +15,7 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::SessionAccountPin;
+use sidekicks_provider::driver::session_inspector::InspectedSession;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
@@ -155,6 +156,15 @@ impl CodexConversationHome {
             Some(SWITCHING_CONVERSATION_HOME) => Self::Switching,
             _ => Self::Account,
         }
+    }
+
+    /// The home holding an inspected `session`'s conversation while no live view shows it: the
+    /// one its latest binding's recovery data names, else the one its account pin picks.
+    pub(crate) fn of_inspected(session: &InspectedSession) -> Self {
+        session
+            .runtime_metadata
+            .as_ref()
+            .map_or(Self::for_pin(session.account_pin), Self::read)
     }
 
     /// Writes the home into recovery data `runtime_metadata`: the switching home by name, the

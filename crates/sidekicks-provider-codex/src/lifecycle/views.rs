@@ -120,10 +120,6 @@ impl CodexSessionViews {
 
     /// The instruction files and folder `session_id`'s conversation was last named, kept past its
     /// record; `None` before any record of it was shown, and after its close or purge.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the session inspector's memory read calls it")
-    )]
     pub(crate) fn thread_paths(&self, session_id: SessionId) -> Option<CodexThreadPaths> {
         lock(&self.thread_paths).get(&session_id).cloned()
     }

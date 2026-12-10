@@ -737,8 +737,8 @@ pub(super) fn compose_hook_answerers(
     ]
 }
 
-// A failure the caller cannot act on beyond reporting it.
-fn internal(error: impl std::error::Error + Send + Sync + 'static) -> DriverError {
+/// A failure the caller cannot act on beyond reporting it.
+pub(crate) fn internal(error: impl std::error::Error + Send + Sync + 'static) -> DriverError {
     DriverError::Internal(Box::new(error))
 }
 

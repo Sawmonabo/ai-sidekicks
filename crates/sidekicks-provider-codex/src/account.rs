@@ -43,7 +43,7 @@ pub(crate) mod auth_file;
 pub(super) mod helper_mode;
 mod limits;
 pub(crate) mod login;
-mod memory;
+pub(crate) mod memory;
 mod sign_in;
 mod sign_out;
 pub(crate) mod switch;

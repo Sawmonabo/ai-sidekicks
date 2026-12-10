@@ -8,9 +8,11 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_inspector::InspectedSession;
 
 use super::CodexDriver;
+use super::views::CodexConversationView;
 use crate::DESCRIPTOR;
 use crate::service::home::CodexConversationHome;
 use crate::service::hook_listing::{CodexListedConversation, list_session_hooks_on};
+use crate::service::supervisor::CodexService;
 
 impl CodexDriver {
     /// The session's Hooks section: every hook, warning and error Codex lists for its loaded
@@ -24,19 +26,7 @@ impl CodexDriver {
     ) -> Result<SessionHookListResponse, DriverError> {
         let folder = session.working_folder.to_string_lossy().into_owned();
         let live = self.views.conversation(session.session_id);
-        let service = match &live {
-            Some(view) => Arc::clone(&view.service),
-            None => {
-                // The home the session's own row names, else the one its account pin picks.
-                let home = session.runtime_metadata.as_ref().map_or(
-                    CodexConversationHome::for_pin(session.account_pin),
-                    CodexConversationHome::read,
-                );
-                self.registry
-                    .service_for_conversation(&session.provider_account_id, home)
-                    .await?
-            }
-        };
+        let service = self.inspected_service(session, live.as_ref()).await?;
         let hook_commands = service.hook_commands();
         // A conversation whose reply named no folder is listed by the session's folder alone.
         let conversation = live.as_ref().and_then(|view| {
@@ -60,5 +50,26 @@ impl CodexDriver {
             errors: None,
             policy: None,
         })
+    }
+
+    /// The service holding `session`'s conversation: `live`'s, the session's live view, else the
+    /// one on the home [`CodexConversationHome::of_inspected`] picks, started where it is down.
+    /// Fails as that start fails.
+    pub(crate) async fn inspected_service(
+        &self,
+        session: &InspectedSession,
+        live: Option<&CodexConversationView>,
+    ) -> Result<Arc<CodexService>, DriverError> {
+        match live {
+            Some(view) => Ok(Arc::clone(&view.service)),
+            None => {
+                self.registry
+                    .service_for_conversation(
+                        &session.provider_account_id,
+                        CodexConversationHome::of_inspected(session),
+                    )
+                    .await
+            }
+        }
     }
 }

@@ -5,8 +5,8 @@
 //! side questions and the throwaway conversations they and its naming run on a connection of
 //! their own, its recovery when its service ends or moves, the cut of its conversation back to an
 //! earlier turn, the slots its transitions are claimed in, the live turn of each thread its stream
-//! carries, and the delivery of another session's message, a wake-up or a reminder with the reply
-//! chain it carries.
+//! carries, the delivery of another session's message, a wake-up or a reminder with the reply
+//! chain it carries, and its Memory read.
 
 pub(super) mod background_terminals;
 pub(super) mod calls;
@@ -21,6 +21,7 @@ pub(super) mod helper_roles;
 pub(super) mod history;
 pub(super) mod inbound;
 pub(super) mod lifecycle_call;
+mod memory;
 pub(super) mod owed_turn_ends;
 pub(super) mod peer_delivery;
 pub(super) mod purge;
