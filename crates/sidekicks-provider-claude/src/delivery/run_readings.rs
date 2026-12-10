@@ -407,6 +407,19 @@ impl ClaudeStreamSession {
         }
     }
 
+    /// Settles `run_id` as ended outside a turn's own end: its open turn, where the stream holds
+    /// one, goes with its route and readings.
+    pub(crate) fn settle_run_ended_outside_turn(
+        &mut self,
+        routes: &ClaudeRunRoutes,
+        run_id: RunId,
+    ) {
+        if self.turn.as_ref().is_some_and(|turn| turn.run_id == run_id) {
+            self.turn = None;
+        }
+        self.settle_ended_run(routes, run_id, ClaudeEndedAs::Ended, false);
+    }
+
     /// Takes the continuable run as a turn of `run_id` opens, forgetting it when the turn is
     /// another run's; answers whether this turn is the one Claude Code started with the steers the
     /// run kept, which continues it.

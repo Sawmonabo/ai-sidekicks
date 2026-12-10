@@ -68,6 +68,7 @@ mod goals;
 mod helper_messages;
 mod helper_runs;
 mod message_frames;
+pub(crate) mod resumed_conversation;
 pub(crate) mod resumes;
 mod rows;
 mod run_end;

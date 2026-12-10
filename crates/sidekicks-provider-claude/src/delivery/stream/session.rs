@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -106,6 +106,11 @@ pub(crate) struct ClaudeSessionStream {
     // What the stream reads of the session's compactions, behind a lock never held across an
     // await.
     pub(super) compaction: Mutex<ClaudeCompactionReading>,
+    // The conversation a resume brought the process up on, until a lead frame names its session.
+    pub(super) resumed_conversation: Mutex<Option<String>>,
+    // Whether that frame named another conversation, after which nothing of the process reaches
+    // the session.
+    pub(super) is_answering_other_conversation: AtomicBool,
 }
 
 /// Every live session's stream, by session.
@@ -158,6 +163,8 @@ impl ClaudeSessionStream {
             lead_turn_ends: watch::Sender::new(0),
             file_tool_writes,
             compaction: Mutex::default(),
+            resumed_conversation: Mutex::new(None),
+            is_answering_other_conversation: AtomicBool::new(false),
         }
     }
 

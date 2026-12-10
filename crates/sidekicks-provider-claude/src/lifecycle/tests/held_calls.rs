@@ -179,7 +179,7 @@ async fn a_persons_close_stops_each_surviving_task_before_its_process_ends(
     let while_held = async {
         poll_until(
             || channel.writes(),
-            |writes| writes.contains(&ScriptedWrite::Terminate),
+            |writes| writes.contains(&ScriptedWrite::Close),
         )
         .await;
         assert_eq!(stopped_tasks(&channel), ["task-A"]);

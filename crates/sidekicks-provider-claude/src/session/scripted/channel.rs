@@ -38,8 +38,10 @@ pub(crate) enum ScriptedWrite {
     },
     /// A user message line, as it serializes on the wire.
     User(Value),
-    /// The process was stopped.
+    /// The process was stopped, ending a running turn.
     Terminate,
+    /// The process was closed as a session closes, its input ended first.
+    Close,
 }
 
 /// How the scripted process answers one control request.
@@ -149,9 +151,10 @@ impl ScriptedChannel {
             .into_iter()
             .filter_map(|write| match write {
                 ScriptedWrite::Answer { request_id, answer } => Some((request_id, answer)),
-                ScriptedWrite::Control(_) | ScriptedWrite::User(_) | ScriptedWrite::Terminate => {
-                    None
-                }
+                ScriptedWrite::Control(_)
+                | ScriptedWrite::User(_)
+                | ScriptedWrite::Terminate
+                | ScriptedWrite::Close => None,
             })
             .collect()
     }
@@ -169,7 +172,8 @@ impl ScriptedChannel {
                 ScriptedWrite::Control(request) => Some(request),
                 ScriptedWrite::Answer { .. }
                 | ScriptedWrite::User(_)
-                | ScriptedWrite::Terminate => None,
+                | ScriptedWrite::Terminate
+                | ScriptedWrite::Close => None,
             })
             .collect()
     }
@@ -182,7 +186,8 @@ impl ScriptedChannel {
                 ScriptedWrite::User(frame) => Some(frame),
                 ScriptedWrite::Control(_)
                 | ScriptedWrite::Answer { .. }
-                | ScriptedWrite::Terminate => None,
+                | ScriptedWrite::Terminate
+                | ScriptedWrite::Close => None,
             })
             .collect()
     }
@@ -293,7 +298,7 @@ impl ClaudeProcessChannel for ScriptedChannel {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        self.record(ScriptedWrite::Terminate);
+        self.record(ScriptedWrite::Close);
         let hold = lock(&self.close_holds).pop_front();
         async move {
             if let Some(hold) = hold {

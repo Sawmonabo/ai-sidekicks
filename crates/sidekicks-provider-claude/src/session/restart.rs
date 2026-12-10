@@ -638,6 +638,24 @@ impl ClaudeSessionRestarts {
         Some(self.resume(relaunch, is_recorded).await)
     }
 
+    /// Stops `live`'s process, whose resume ran another conversation, while it is still the
+    /// session's: off the session's task, whose end the close waits on, ending the turn it runs at
+    /// once rather than at the close's deadline, and never restarted, since resuming the same
+    /// conversation again would be answered the same way.
+    pub(crate) fn close_other_conversation(self: &Arc<Self>, live: &Arc<LiveClaudeSession>) {
+        let Some(close) = self.slots.begin_close_of(live) else {
+            return;
+        };
+        let restarts = Arc::clone(self);
+        let live = Arc::clone(live);
+        tokio::spawn(async move {
+            live.channel.terminate().await;
+            close
+                .retire_for_bring_up(&restarts.routes, &restarts.ports)
+                .await;
+        });
+    }
+
     // Takes `live`'s slot for a close that keeps its conversation; `None` once the process is no
     // longer the session's or the daemon stops.
     fn begin_own_close(&self, live: &Arc<LiveClaudeSession>) -> Option<ClaudeSlotClose> {

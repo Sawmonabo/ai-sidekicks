@@ -5,9 +5,11 @@
 //! the turn; a request goes through the daemon's hooks or on to the requests, an edit's copy or a
 //! command's window and its answer spawned off the task, a command's window closed off it at its
 //! post-tool hook, and a shell call the background-work hook denies left with no note or window;
-//! the exit forgets everything the process held. What no closer reached is closed at its caller's
-//! end: the lead's foreground commands at its turn's end, a helper's at the helper's end, and
-//! every command of the process, background ones too, at the process's end.
+//! the exit forgets everything the process held. A resumed process's lead frames wait until one
+//! names the session it runs: one naming another conversation, or none named in time, fails the
+//! run holding the turn and stops the process, and nothing of it is taken. What no closer reached
+//! is closed at its caller's end: the lead's foreground commands at its turn's end, a helper's at
+//! the helper's end, and every command of the process, background ones too, at the process's end.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -34,6 +36,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use tokio::time::Instant;
 
+use self::conversation_hold::{ClaudeConversationHold, ClaudeHeldArrival};
 use super::{
     ClaudeOwnDelivery, ClaudeRoutedFrame, ClaudeSessionArrival, ClaudeSessionArrivalHandler,
 };
@@ -80,6 +83,8 @@ use crate::session::state::LiveClaudeSession;
 use crate::session::tool_server_calls::ClaudeToolServerCalls;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::telemetry::ClaudeExports;
+
+mod conversation_hold;
 
 /// What every session's task shares.
 pub(crate) struct ClaudeSessionTaskServices {
@@ -168,6 +173,8 @@ pub(crate) struct ClaudeSessionTask {
     // The turn-ending `result` the stream set aside, whose settlement, the next `Terminal`
     // arrival, does not run.
     is_settlement_withheld: bool,
+    // What a resumed process sent before naming the session it runs.
+    hold: ClaudeConversationHold,
 }
 
 impl ClaudeSessionTask {
@@ -183,6 +190,7 @@ impl ClaudeSessionTask {
             stream,
             tool_server_calls: ClaudeToolServerCalls::default(),
             is_settlement_withheld: false,
+            hold: ClaudeConversationHold::default(),
         }
     }
 
@@ -198,14 +206,72 @@ impl ClaudeSessionTask {
             .map(ExecutionPosture::permission_level)
     }
 
-    // Whether the session's slot still binds this process's channel: a process it no longer binds
-    // was retired by a close or a rewind, and acts on nothing of the session.
+    // Whether the session's slot still binds this process's channel and the process runs the
+    // conversation it was resumed on: a process the slot no longer binds was retired by a close or
+    // a rewind, and one running another conversation is being closed; neither acts on anything of
+    // the session.
     fn is_bound(&self) -> bool {
+        !self.stream.is_answering_other_conversation()
+            && self
+                .services
+                .self_started
+                .start
+                .slots
+                .binds_channel(self.live.session_id, &self.live.channel)
+    }
+
+    async fn take_routed_frame(&mut self, routed: ClaudeRoutedFrame) {
+        // Held until the `Terminal` the reader queued behind the frame.
+        if self.take_frame(routed).await {
+            self.is_settlement_withheld = true;
+        }
+    }
+
+    async fn take_turn_end(&mut self) {
+        if self.is_settlement_withheld {
+            self.is_settlement_withheld = false;
+            return;
+        }
+        // A turn's end on a process the slot no longer binds settles nothing of the session.
+        if !self.is_bound() {
+            return;
+        }
+        self.stream.forget_lead_helper_calls();
+        // Taken at every turn's end, so no turn's reading reaches a later compaction.
+        let compaction_end = self.stream.take_compaction_turn_end();
+        let settlement = &self.services.settlement;
+        settlement.settle_turn(&self.live, compaction_end).await;
         self.services
-            .self_started
-            .start
-            .slots
-            .binds_channel(self.live.session_id, &self.live.channel)
+            .restarts
+            .start_moves_waiting_for_turn(&self.live);
+    }
+
+    // A run's end the daemon settled or a cut's answer delivered, or one a withdrawn steer left,
+    // may let its hold go with no turn's settlement after it, which a move parked waits for; a
+    // process the slot no longer binds still answers a dispatch's caller, but starts no move and
+    // sends no cut.
+    async fn take_delivery(&self, delivery: ClaudeOwnDelivery) {
+        let can_release_hold = matches!(
+            delivery,
+            ClaudeOwnDelivery::DaemonEnd { .. }
+                | ClaudeOwnDelivery::CarriedRelease { .. }
+                | ClaudeOwnDelivery::TooLongEnd { .. }
+        );
+        let too_long_run = self
+            .services
+            .delivery
+            .take_own_delivery(&self.stream, delivery, self.is_bound())
+            .await;
+        if let Some(run_id) = too_long_run {
+            self.services
+                .cuts
+                .hand_back_too_long_turn(Arc::clone(&self.live), run_id);
+        }
+        if can_release_hold && self.is_bound() {
+            self.services
+                .restarts
+                .start_moves_waiting_for_turn(&self.live);
+        }
     }
 
     // Takes one frame, answering whether it was a turn-ending `result` the stream set aside.
@@ -762,67 +828,43 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
     fn arrive(&mut self, arrival: ClaudeSessionArrival) -> BoxFuture<'_, ()> {
         async move {
             match arrival {
-                ClaudeSessionArrival::Frame(routed) => {
-                    // Held until the `Terminal` the reader queued behind the frame.
-                    if self.take_frame(*routed).await {
-                        self.is_settlement_withheld = true;
-                    }
+                ClaudeSessionArrival::Frame(routed) => self.arrive_frame(routed).await,
+                ClaudeSessionArrival::Terminal if self.hold.is_holding() => {
+                    self.hold_arrival(ClaudeHeldArrival::Terminal).await;
                 }
-                ClaudeSessionArrival::Terminal if self.is_settlement_withheld => {
-                    self.is_settlement_withheld = false;
-                }
-                // A turn's end on a process the slot no longer binds settles nothing of the
-                // session.
-                ClaudeSessionArrival::Terminal if !self.is_bound() => {}
-                ClaudeSessionArrival::Terminal => {
-                    self.stream.forget_lead_helper_calls();
-                    // Taken at every turn's end, so no turn's reading reaches a later compaction.
-                    let compaction_end = self.stream.take_compaction_turn_end();
-                    let settlement = &self.services.settlement;
-                    settlement.settle_turn(&self.live, compaction_end).await;
-                    self.services
-                        .restarts
-                        .start_moves_waiting_for_turn(&self.live);
-                }
+                ClaudeSessionArrival::Terminal => self.take_turn_end().await,
+                // A process running another conversation asks the person nothing while it closes.
+                ClaudeSessionArrival::Request(_)
+                    if self.stream.is_answering_other_conversation() => {}
                 ClaudeSessionArrival::Request(event) => self.take_request(event).await,
-                ClaudeSessionArrival::Exit(end) => self.end(&end).await,
-                ClaudeSessionArrival::Deliver(delivery) => {
-                    // A run's end the daemon settled or a cut's answer delivered, or one a
-                    // withdrawn steer left, may let its hold go with no turn's settlement after
-                    // it, which a move parked waits for; a process the slot no longer binds still
-                    // answers a dispatch's caller, but starts no move and sends no cut.
-                    let can_release_hold = matches!(
-                        delivery,
-                        ClaudeOwnDelivery::DaemonEnd { .. }
-                            | ClaudeOwnDelivery::CarriedRelease { .. }
-                            | ClaudeOwnDelivery::TooLongEnd { .. }
-                    );
-                    let too_long_run = self
-                        .services
-                        .delivery
-                        .take_own_delivery(&self.stream, delivery, self.is_bound())
-                        .await;
-                    if let Some(run_id) = too_long_run {
-                        self.services
-                            .cuts
-                            .hand_back_too_long_turn(Arc::clone(&self.live), run_id);
-                    }
-                    if can_release_hold && self.is_bound() {
-                        self.services
-                            .restarts
-                            .start_moves_waiting_for_turn(&self.live);
-                    }
+                // A process that ended before naming a conversation named no other one.
+                ClaudeSessionArrival::Exit(end) => {
+                    self.take_held_arrivals().await;
+                    self.end(&end).await;
                 }
+                ClaudeSessionArrival::Deliver(delivery) if self.hold.is_holding() => {
+                    self.hold_arrival(ClaudeHeldArrival::Deliver(delivery))
+                        .await;
+                }
+                ClaudeSessionArrival::Deliver(delivery) => self.take_delivery(delivery).await,
             }
         }
         .boxed()
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.stream.next_deadline()
+        let held = self.hold.deadline();
+        self.stream.next_deadline().into_iter().chain(held).min()
     }
 
     fn deadline_reached(&mut self, now: Instant) -> BoxFuture<'_, ()> {
-        async move { self.services.delivery.deliver_due(&self.stream, now).await }.boxed()
+        async move {
+            // A resumed process that named no session within the request deadline is unconfirmed.
+            if self.hold.deadline().is_some_and(|deadline| deadline <= now) {
+                self.settle_unconfirmed_conversation().await;
+            }
+            self.services.delivery.deliver_due(&self.stream, now).await;
+        }
+        .boxed()
     }
 }

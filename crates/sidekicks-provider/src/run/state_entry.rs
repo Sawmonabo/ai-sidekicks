@@ -1,10 +1,11 @@
 //! The run state change a driver reports: the state the run enters with what that state's event
-//! carries, and the expected state and failure category the driver decided it from. The run engine
-//! builds the whole write from it.
+//! carries, and the expected state, failure category and recovery condition the driver decided it
+//! from. The run engine builds the whole write from it.
 
 use sidekicks_contracts::orchestration::InterruptReason;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::{ProcessExit, RunFailureCategory, StopTrigger};
 use sidekicks_contracts::run::events::RunStateChangeState;
@@ -75,8 +76,8 @@ pub struct ProviderProcessExit {
 }
 
 /// One state change a driver reports on a run: the state it enters with what that state's event
-/// carries, and the failure category it carries. With `expected_state`, the change is refused
-/// unless the run is in that state when it is read.
+/// carries, and the failure category and recovery condition it carries. With `expected_state`, the
+/// change is refused unless the run is in that state when it is read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunStateReport {
     /// The run.
@@ -85,17 +86,21 @@ pub struct RunStateReport {
     pub expected_state: Option<RunState>,
     /// Why the run failed.
     pub failure_category: Option<RunFailureCategory>,
+    /// Why the run needs recovery before it can go on.
+    pub recovery_condition: Option<RecoveryCondition>,
     /// The state it enters and that state's own members.
     pub entry: RunStateEntry,
 }
 
 impl RunStateReport {
-    /// A change of `run_id` into `entry`, from whatever state it is in, with no failure category.
+    /// A change of `run_id` into `entry`, from whatever state it is in, with no failure category
+    /// or recovery condition.
     pub fn new(run_id: RunId, entry: RunStateEntry) -> Self {
         Self {
             run_id,
             expected_state: None,
             failure_category: None,
+            recovery_condition: None,
             entry,
         }
     }

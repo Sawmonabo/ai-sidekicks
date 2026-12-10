@@ -91,7 +91,7 @@ async fn a_failed_bring_up_frees_its_claim_and_a_close_waits_for_one_in_flight()
             .await
     });
     settle().await;
-    assert!(!channel.writes().contains(&ScriptedWrite::Terminate));
+    assert!(!channel.writes().contains(&ScriptedWrite::Close));
 
     drop(release);
     create
@@ -103,7 +103,7 @@ async fn a_failed_bring_up_frees_its_claim_and_a_close_waits_for_one_in_flight()
         .expect("the close runs")
         .expect("the close succeeds");
 
-    assert!(channel.writes().contains(&ScriptedWrite::Terminate));
+    assert!(channel.writes().contains(&ScriptedWrite::Close));
     assert!(fixture.driver.starts_process(session_id));
 }
 

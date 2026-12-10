@@ -239,19 +239,20 @@ impl RunStateChange {
 }
 
 impl From<RunStateReport> for RunStateChange {
-    /// The change a driver reported, with no recovery condition.
+    /// The change a driver reported.
     fn from(report: RunStateReport) -> Self {
         let RunStateReport {
             run_id,
             expected_state,
             failure_category,
+            recovery_condition,
             entry,
         } = report;
         Self {
             run_id,
             expected_state,
             failure_category,
-            recovery_condition: None,
+            recovery_condition,
             entry,
         }
     }

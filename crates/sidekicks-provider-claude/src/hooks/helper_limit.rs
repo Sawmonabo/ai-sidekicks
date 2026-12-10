@@ -446,9 +446,10 @@ mod tests {
             .into_iter()
             .filter_map(|write| match write {
                 ScriptedWrite::Answer { request_id, .. } => Some(request_id),
-                ScriptedWrite::Control(_) | ScriptedWrite::User(_) | ScriptedWrite::Terminate => {
-                    None
-                }
+                ScriptedWrite::Control(_)
+                | ScriptedWrite::User(_)
+                | ScriptedWrite::Terminate
+                | ScriptedWrite::Close => None,
             })
             .collect()
     }

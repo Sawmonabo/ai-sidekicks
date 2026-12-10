@@ -552,6 +552,9 @@ impl ClaudeSessionEstablishment {
             let before = stream.continue_turn(&turn.run, turn.turn_number, turn.provider_turn_id);
             stream.confirm_continued_turn(before);
         }
+        if let ClaudeConversationStart::Resume { resume_handle } = &conversation {
+            stream.expect_resumed_conversation(resume_handle.clone());
+        }
         // The calls the resumed conversation held, rebuilt before its process can end one: its
         // kept files are the resumed conversation's, a fork's predecessor's for a fork.
         if let ClaudeConversationStart::Resume { resume_handle }

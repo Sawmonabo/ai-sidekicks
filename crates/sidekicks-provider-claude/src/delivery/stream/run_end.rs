@@ -518,17 +518,7 @@ impl ClaudeDeliveryStream {
         }
         failure.end.set_conversation_failure(conversation_failure);
         let routes = &self.dependencies.routes;
-        {
-            let mut readings = session.lock();
-            if readings
-                .turn
-                .as_ref()
-                .is_some_and(|turn| turn.run_id == run_id)
-            {
-                readings.turn = None;
-            }
-            readings.settle_ended_run(routes, run_id, ClaudeEndedAs::Ended, false);
-        }
+        session.lock().settle_run_ended_outside_turn(routes, run_id);
         if is_landed {
             routes.retire_run_turn(session.session_id);
             session.lock_prompts().forget_session(session.session_id);

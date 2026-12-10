@@ -30,6 +30,7 @@ use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::SCRIPTED_PROVIDER_SESSION_ID;
 use super::channel::{ScriptedAnswer, ScriptedChannel};
 use crate::account::credentials::{
     CLAUDE_CREDENTIALS_FILE, SECURE_STORAGE_FOLDER_VARIABLE, claude_keychain_account,
@@ -76,6 +77,19 @@ pub(crate) struct ScriptedStartRecord {
     pub(crate) account: ClaudeProcessAccount,
     /// The environment it starts with.
     pub(crate) environment: Vec<(String, String)>,
+}
+
+impl ScriptedStartRecord {
+    /// The session its frames name, as Claude Code's name the conversation the process runs: the
+    /// one a resume brought it up on, else the scripted session.
+    pub(crate) fn frame_session_id(&self) -> &str {
+        match &self.conversation {
+            ClaudeConversationStart::Resume { resume_handle } => resume_handle,
+            ClaudeConversationStart::New { .. }
+            | ClaudeConversationStart::Unkept { .. }
+            | ClaudeConversationStart::Fork { .. } => SCRIPTED_PROVIDER_SESSION_ID,
+        }
+    }
 }
 
 /// What one one-turn process the driver asked for starts with, and how far it may act.

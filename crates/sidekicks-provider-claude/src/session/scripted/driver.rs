@@ -580,9 +580,12 @@ impl ScriptedDriver {
         exit_scripted_process(&*start.listener);
     }
 
-    /// Hands the lead `result` that ends the session's turn to the process `start` brought up.
+    /// Hands the lead `result` that ends the session's turn to the process `start` brought up,
+    /// after a `system/init` naming the conversation it runs, as Claude Code's does.
     pub(crate) fn end_turn(&self, start: &ScriptedStartRecord, session_id: SessionId) {
-        end_turn_of(&self.driver, start, session_id, init());
+        let mut init_frame = init();
+        init_frame["session_id"] = json!(start.frame_session_id());
+        end_turn_of(&self.driver, start, session_id, init_frame);
     }
 }
 

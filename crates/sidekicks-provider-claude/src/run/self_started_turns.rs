@@ -109,7 +109,13 @@ impl ClaudeSelfStartedTurns {
         let Err(error) = started else {
             return;
         };
-        report(live, "no run could open for it", &describe_error(&error));
+        let cause = describe_error(&error);
+        report(
+            live,
+            CLAUDE_TURN_START_FRAME_KIND,
+            "no run could open for it",
+            &cause,
+        );
         // A run that started meanwhile holds the turn and takes its frames; a command's hold alone
         // leaves the turn running with no run, so it is interrupted. A process that is not the
         // session's live one is left to the transition that holds its slot.
@@ -117,7 +123,13 @@ impl ClaudeSelfStartedTurns {
             return;
         }
         if let Err(error) = send_claude_interrupt(live, false).await {
-            report(live, "its interrupt failed", &describe_error(&error));
+            let cause = describe_error(&error);
+            report(
+                live,
+                CLAUDE_TURN_START_FRAME_KIND,
+                "its interrupt failed",
+                &cause,
+            );
         }
     }
 }
@@ -136,13 +148,16 @@ impl Drop for ClaudeOpeningHold<'_> {
     }
 }
 
-fn report(live: &LiveClaudeSession, what: &str, cause: &str) {
+/// Records `what` became of a turn no run of the daemon's held on `live`'s process, read off a
+/// frame of `raw_wire_type`, and why: one Claude Code started by itself, or one a resumed process
+/// ran on a conversation other than the one resumed.
+pub(crate) fn report(live: &LiveClaudeSession, raw_wire_type: &str, what: &str, cause: &str) {
     emit_driver_diagnostic(&DriverDiagnosticRecord {
         provider: DESCRIPTOR.provider_id(),
         provider_account_id: Some(live.admitted_provider_account_id()),
         kind: DriverDiagnosticKind::UnmappedWireKind,
-        raw_wire_type: Some(CLAUDE_TURN_START_FRAME_KIND.to_owned()),
-        disposition_reason: format!("a turn Claude Code started by itself: {what}"),
+        raw_wire_type: Some(raw_wire_type.to_owned()),
+        disposition_reason: format!("a turn no run of the daemon's held: {what}"),
         details: Map::from_iter([
             (
                 "sessionId".to_owned(),

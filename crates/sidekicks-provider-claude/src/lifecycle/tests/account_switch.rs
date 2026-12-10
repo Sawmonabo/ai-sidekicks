@@ -29,9 +29,7 @@ use crate::session::restart::ClaudeSessionStanding;
 use crate::session::scripted::channel::ScriptedChannel;
 use crate::session::scripted::driver::ScriptedDriver;
 use crate::session::scripted::starts::ScriptedStartRecord;
-use crate::session::scripted::{
-    SCRIPTED_PROVIDER_SESSION_ID, binding_id, hand_scripted_frame, settle,
-};
+use crate::session::scripted::{binding_id, hand_scripted_frame, settle};
 
 // A driver with one session open on the default account's store, the account `to` registered as
 // `to_mode` says, the rows of the session's resting binding and its lead run's binding, each
@@ -202,7 +200,7 @@ async fn a_login_refusal_after_the_move_hands_the_previous_account_back() {
             "retry_delay_ms": 500,
             "error_status": 401,
             "error": "authentication_failed",
-            "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+            "session_id": relaunched.frame_session_id(),
         }),
     );
     settle().await;
