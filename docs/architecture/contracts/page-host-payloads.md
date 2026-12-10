@@ -192,19 +192,18 @@ interface PreviewDevServer {
 // rectangle, else on the one it overlaps most; an element under an overlay is not told apart. A
 // reference is valid ONLY for the snapshot generation that minted it, which is why the send names
 // its generation, refused with `preview.mark.snapshotNotHeld` once the daemon no longer holds it.
-interface PreviewMark {
-  kind: "comment" | "box" | "stroke";
-  // Present on a comment and a box, absent on a stroke.
-  number?: number;
-  // The person's words, on a comment.
-  text?: string;
-  // Page coordinates in viewport CSS pixels. A stroke carries its points; a comment and a box carry
-  // their rectangle.
-  rect?: { x: number; y: number; width: number; height: number };
-  points?: Array<{ x: number; y: number }>;
-  // A stroke's color, taken from the hue slider when it was drawn; comments and boxes take the accent.
-  color?: string;
-}
+// Page coordinates are viewport CSS pixels. A comment and a box are numbered and carry the
+// person's note, `null` where they wrote none; a stroke is never numbered and carries its color,
+// taken from the hue slider when it was drawn, while comments and boxes take the accent.
+type PreviewMark =
+  | { kind: "comment"; number: number; note: string | null; point: { x: number; y: number } }
+  | {
+      kind: "box";
+      number: number;
+      note: string | null;
+      rect: { x: number; y: number; width: number; height: number };
+    }
+  | { kind: "stroke"; points: Array<{ x: number; y: number }>; color: string };
 // The snapshot `preview.mark.snapshot` took and the daemon holds, one per page, until the send.
 interface PreviewMarkSnapshotResponse {
   snapshotGeneration: number;
