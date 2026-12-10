@@ -3,7 +3,8 @@
 // rule, and `Details`. Picking a row moves the session there, at once when idle or when the run
 // ends, and a refused move is said on the row pressed; a removal confirms in the row's place and
 // leaves `<name> removed · Put back` behind. The move that waits for the run's end is the
-// session's, read from its store, so every window of the session draws it and drops it alike.
+// session's, read from its store, so every window of the session draws it and drops it alike; one
+// the service drops because its tree was removed is said on that tree's row as a refused pick is.
 
 import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
@@ -34,6 +35,7 @@ import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { selectPendingWorkingFolder } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import { useMoveRefusal, type RemovedTreeMove } from "../hooks/useMoveRefusal.js";
 import { useWorktreeStatus } from "../hooks/useWorktreeStatus.js";
 import { moveRefusalLine, type MovedTree } from "../move-refusal.js";
 import { NewWorktreeForm } from "./NewWorktreeForm.js";
@@ -70,7 +72,6 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
   const [standIn, setStandIn] = useState<RowStandIn | undefined>(undefined);
   const [isMakingNew, setIsMakingNew] = useState(false);
   const [refusal, setRefusal] = useState<ExtendedRefusal | undefined>(undefined);
-  const [moveRefusal, setMoveRefusal] = useState<MoveRefusal | undefined>(undefined);
   const pendingMove = useSessionStore(props.sessionStore, selectPendingWorkingFolder);
   // The trees are read to name the pending move's folder too, with the popover open or closed.
   const { reading, lastStatus, readAgain } = useWorktreeStatus(
@@ -78,6 +79,21 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
     props.project,
     props.sessionId,
     { isOpen, openingCount, pendingPath: pendingMove?.path },
+  );
+  // A dropped move's tree is named as the strip last read it, else by its folder's own name.
+  const [moveRefusal, setMoveRefusal] = useMoveRefusal<MoveRefusal>(
+    props.sessionStore,
+    (removedTreeMove) => {
+      const tree = {
+        path: removedTreeMove.path,
+        name: folderNameAt(removedTreeMove.path, lastStatus, props.project),
+      };
+      return {
+        row: rowAt(tree.path, lastStatus, props.project),
+        attempt: removedTreeMove,
+        line: moveRefusalLine({ kind: "treeRemoved" }, tree),
+      };
+    },
   );
   // `row` is the row pressed, where a refusal is said. A move left waiting reaches the chip and
   // the rows through the session's store, as one asked from another window does.
@@ -88,7 +104,11 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
     }).then((reply) => {
       setMoveRefusal(
         reply.status === "refused"
-          ? { row, refusal: reply.refusal, line: moveRefusalLine(reply.refusal, tree) }
+          ? {
+              row,
+              attempt: reply.refusal,
+              line: moveRefusalLine({ kind: "refused", refusal: reply.refusal }, tree),
+            }
           : undefined,
       );
     });
@@ -143,14 +163,14 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
         </span>
       ) : null}
       {moveRefusal !== undefined && isSameRow(moveRefusal.row, row) ? (
-        <InlineRefusal {...moveRefusal.line} attempt={moveRefusal.refusal} />
+        <InlineRefusal {...moveRefusal.line} attempt={moveRefusal.attempt} />
       ) : null}
     </>
   );
   const pendingName =
     pendingMove === undefined
       ? undefined
-      : pendingFolderName(pendingMove.path, lastStatus, props.project);
+      : folderNameAt(pendingMove.path, lastStatus, props.project);
   const chipWords =
     pendingName === undefined
       ? props.currentName
@@ -379,10 +399,13 @@ type PickedRow = { readonly kind: "root" } | { readonly kind: "worktree"; readon
 
 const ROOT_ROW: PickedRow = { kind: "root" };
 
-/** A move the daemon refused: the row it was pressed on, the refusal, and the line it reads. */
+/**
+ * A move that did not happen: the row its line is on, the attempt it answers (the refusal or the
+ * dropped move; a new value reads the line out again), and the line.
+ */
 interface MoveRefusal {
   readonly row: PickedRow;
-  readonly refusal: ExtendedRefusal;
+  readonly attempt: ExtendedRefusal | RemovedTreeMove;
   readonly line: Pick<Refusal, "code" | "detail">;
 }
 
@@ -407,10 +430,10 @@ function rowAt(
 }
 
 /**
- * The name the chip gives the pending move's folder: the name a read of the trees gives it, else
- * the project's for its own checkout, else the folder's own name.
+ * The name the strip gives the folder at `path`: the name a read of the trees gives it, else the
+ * project's for its own checkout, else the folder's own name.
  */
-function pendingFolderName(
+function folderNameAt(
   path: string,
   status: WorktreeStatusReadResponse | undefined,
   project: ProjectListEntry,

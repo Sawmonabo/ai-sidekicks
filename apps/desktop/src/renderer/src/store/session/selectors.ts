@@ -1,11 +1,12 @@
 // The narrow reads a view may make of a session store's state: the transcript, the standing
-// events, the pending working-folder move, a whole partition or one entity, never a composed
-// whole-pane object, so `useSyncExternalStore` bails on `Object.is` for every kind the last
-// transition did not touch.
+// events, the pending working-folder move and the one dropped for a removed tree, a whole
+// partition or one entity, never a composed whole-pane object, so `useSyncExternalStore` bails on
+// `Object.is` for every kind the last transition did not touch.
 //
 // No selector checks a wire body: a validating body read needs the canonical shape, which only the
 // daemon service owns, so a store hook that wants one takes it as an injected reader.
 
+import type { SessionPendingWorkingFolderChangedPayload } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionRecord, SessionShape } from "@ai-sidekicks/contracts/session/methods";
 
 import { payloadOf, type ProjectedSessionEvent, type StoredEntity } from "./entities/vocabulary.js";
@@ -34,15 +35,26 @@ export function selectSessionShape(state: SessionStoreState): SessionShape | und
 export function selectPendingWorkingFolder(
   state: SessionStoreState,
 ): NonNullable<SessionRecord["pendingWorkingFolder"]> | undefined {
-  const read = state.pendingWorkingFolderRead;
-  const changed = state.standingEvents.find(
-    (event) => event.kind === PENDING_WORKING_FOLDER_EVENT_KIND,
-  );
+  const changed = pendingWorkingFolderChangeAfterRead(state);
   const pending =
-    changed !== undefined && (read === undefined || changed.sequence > read.readThroughSequence)
-      ? payloadOf(changed, PENDING_WORKING_FOLDER_EVENT_KIND)?.pendingWorkingFolder
-      : read?.pendingWorkingFolder;
+    changed === undefined
+      ? state.pendingWorkingFolderRead?.pendingWorkingFolder
+      : payloadOf(changed, PENDING_WORKING_FOLDER_EVENT_KIND)?.pendingWorkingFolder;
   return pending ?? undefined;
+}
+
+/**
+ * The pending move the service dropped because the tree it went to was removed, while the change
+ * event that reports it lies past the read, else `undefined`. It is the stored payload's own
+ * member, so its identity marks the one drop.
+ */
+export function selectRemovedTreeMove(
+  state: SessionStoreState,
+): SessionPendingWorkingFolderChangedPayload["removedTreeMove"] {
+  const changed = pendingWorkingFolderChangeAfterRead(state);
+  return changed === undefined
+    ? undefined
+    : payloadOf(changed, PENDING_WORKING_FOLDER_EVENT_KIND)?.removedTreeMove;
 }
 
 /** The events the newest batch admitted, the transcript's tail held or not. */
@@ -71,4 +83,18 @@ export function selectPartition(
 /** One entity, or `undefined` when the store has never seen it. */
 export function selectEntity(state: SessionStoreState, ref: EntityRef): StoredEntity | undefined {
   return state.partitions[ref.kind][ref.id];
+}
+
+// The newest change of the pending move where it lies past the read, which it then stands over.
+function pendingWorkingFolderChangeAfterRead(
+  state: SessionStoreState,
+): ProjectedSessionEvent | undefined {
+  const read = state.pendingWorkingFolderRead;
+  const changed = state.standingEvents.find(
+    (event) => event.kind === PENDING_WORKING_FOLDER_EVENT_KIND,
+  );
+  return changed !== undefined &&
+    (read === undefined || changed.sequence > read.readThroughSequence)
+    ? changed
+    : undefined;
 }
