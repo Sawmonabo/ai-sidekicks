@@ -7,5 +7,4 @@ import type { McpManagedLayerKind } from "@ai-sidekicks/contracts/mcp/server";
 export const MCP_MANAGED_LAYER_WORDS: Readonly<Record<McpManagedLayerKind, string>> = {
   deviceManagement: "managed profile",
   organizationCloud: "organization policy",
-  userPolicy: "user policy",
 };

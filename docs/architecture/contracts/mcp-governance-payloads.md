@@ -204,12 +204,8 @@ interface McpServerLegStatus {
 // Where a provider's own configuration takes a declaration's place, switches it off or keeps it
 // out: a project root or settings file at a path, or a managed layer the provider reads from no
 // file: an administrator's `deviceManagement` (a device-management profile) or
-// `organizationCloud` (the policy the provider fetches for the organization), or `userPolicy`, a
-// policy the person's own account writes, which the provider applies only where no administrator's
-// source is present.
-type McpOverrideOrigin =
-  | PlacedPath
-  | { managedLayer: "deviceManagement" | "organizationCloud" | "userPolicy" };
+// `organizationCloud` (the policy the provider fetches for the organization).
+type McpOverrideOrigin = PlacedPath | { managedLayer: "deviceManagement" | "organizationCloud" };
 
 // The policy that keeps a server out of a provider's sessions: a list of refused servers names it;
 // a list of the only admitted servers is in force and leaves it out; a lock admits only plugins'
