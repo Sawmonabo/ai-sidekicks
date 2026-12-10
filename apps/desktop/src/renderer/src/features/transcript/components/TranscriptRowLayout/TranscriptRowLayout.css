@@ -66,28 +66,6 @@
   line-height: var(--meridian-reading-line-height);
 }
 
-.meridian-transcript-row-layout__meta {
-  display: flex;
-  align-items: center;
-  gap: var(--meridian-space-2);
-  margin-block-end: var(--meridian-space-1);
-}
-
-.meridian-transcript-row-layout__superseded-mark {
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-xs);
-}
-
-/* A superseded turn is dimmed, never removed or struck through: the row still says what
-   happened. */
-.meridian-transcript-row-layout--superseded .meridian-transcript-row-layout__body {
-  opacity: 0.62;
-}
-
-.meridian-transcript-row-layout--superseded .meridian-transcript-row-layout__edge {
-  opacity: 0.45;
-}
-
 /* A row's secondary controls, and on a reply its time, sit in its footer under the body. */
 .meridian-transcript-row-layout__footer {
   display: flex;

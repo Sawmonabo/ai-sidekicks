@@ -153,7 +153,6 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
       agentHueStep={hueStepOf(props.agentHue)}
       occurredAtIso={props.row.timestamp}
       authorLabel={props.row.actor ?? rowKind.label}
-      isSuperseded={props.isSuperseded}
       footer={footer}
       timePlacement={isReply ? (replyText.hasText ? "footer" : "none") : "gutter"}
       footerVisibility={isReply ? "always" : "on-hover"}

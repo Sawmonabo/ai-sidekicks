@@ -52,7 +52,6 @@ export function ToolRow(props: ToolRowProps): React.JSX.Element {
       agentHueStep={hueStepOf(props.agentHue)}
       occurredAtIso={props.row.timestamp}
       authorLabel={props.row.actor ?? kind.label}
-      isSuperseded={props.isSuperseded}
     >
       {/* A space between two of the header's parts draws nothing in its flex row; it keeps them
             apart in text copied out of it. */}

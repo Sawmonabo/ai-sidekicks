@@ -26,8 +26,6 @@ export interface SystemMessageProps {
   readonly systemMessage: SystemMessageReading;
   /** The actor's allocated hue, or `undefined` on an unattributed row. */
   readonly agentHue?: AgentHueAssignment | undefined;
-  /** Whether a rollback later in the log put this system message behind it. */
-  readonly isSuperseded?: boolean | undefined;
   /** Whether the row's summary is open under it; held by the feed, so it outlives the row. */
   readonly isSummaryOpen: boolean;
   /** Opens or closes the row's summary, by the row's id. */
@@ -50,7 +48,6 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
     <TranscriptRowLayout
       agentHueStep={hueStepOf(props.agentHue)}
       occurredAtIso={systemMessage.timestamp}
-      {...(props.isSuperseded === undefined ? {} : { isSuperseded: props.isSuperseded })}
     >
       <p
         className={

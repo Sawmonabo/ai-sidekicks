@@ -17,7 +17,6 @@ import { joinIntoPieces, type PiecedText } from "#renderer/lib/text/pieces.js";
 import { formatClockTime, formatWireString } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
-import { SUPERSEDED_MARK_LABEL } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { type RowRevealContextValue } from "../reveal/components/RowRevealProvider.js";
 import { publishedTextOf, type PublishedText } from "#renderer/lib/text/published.js";
 import { withoutResidualEscapesInPieces } from "../rows/ansi/escape-sequences.js";
@@ -155,7 +154,6 @@ function readRowTextAtOnce(rowKey: string, sources: RowTextSources): SelectedPar
   if (systemMessage !== undefined) {
     return plainPart([
       clockTimeOf(systemMessage.timestamp, sources),
-      ...supersededMark(transcriptWindow.supersededRowIds.has(row.id)),
       // The last lines a dead provider process printed, and an open summary, are part of the row
       // as it is drawn.
       ...systemMessageLinesOf(systemMessage, sources.openedSummaryRowIds.has(row.id)),
@@ -202,7 +200,6 @@ function readToolRowText(
   const heading = [
     row.actor ?? describeRowKind("tool-call").label,
     clockTimeOf(row.timestamp, sources),
-    ...supersededMark(sources.transcriptWindow.supersededRowIds.has(row.id)),
     toolRowHeadingText(toolRowHeadingOf(row, row.content)),
   ].join("\n");
   const body = rowBodyOf(row, sources);
@@ -225,11 +222,6 @@ function plainPart(lines: readonly string[]): SelectedPart {
 /** A row's time as its layout draws it. */
 function clockTimeOf(timestamp: string, sources: RowTextSources): string {
   return formatWireString(formatClockTime(timestamp, sources.clockLocale));
-}
-
-/** The mark a superseded row draws above its body. */
-function supersededMark(isSuperseded: boolean): readonly string[] {
-  return isSuperseded ? [SUPERSEDED_MARK_LABEL] : [];
 }
 
 /**

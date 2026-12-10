@@ -76,7 +76,6 @@ function renderMessageCard(
             row={row}
             rowKind={rowKind}
             agentHue={undefined}
-            isSuperseded={false}
             density="expanded"
             footnotes={new FootnoteRegistry()}
             thinkingRow={undefined}

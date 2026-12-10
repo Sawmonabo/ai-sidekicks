@@ -4,8 +4,8 @@
 // renderer, owner-scoped: the same owner may re-register (a hot reload), a different owner is
 // refused by name.
 // The props carry decisions the list makes, not facts a row holds: `agentHue` comes from
-// `AgentHueAllocator` over the session log, `isSuperseded` is the row's superseded mark read by
-// the list, and `density` is whether a person folded the row.
+// `AgentHueAllocator` over the session log, `isSuperseded` is whether a rollback cut the row,
+// read by the list, and `density` is whether a person folded the row.
 
 import { type DiagramPictures } from "#renderer/components/Markdown/diagram/pictures.js";
 import { type AgentHueAssignment } from "#renderer/styles/agent-hue.js";

@@ -23,11 +23,10 @@ function sourcesHolding(
 ): Parameters<typeof readRowText>[1] {
   const transcriptWindow: Pick<
     TranscriptWindowModel,
-    "runGroupByHeaderKey" | "rowsByKey" | "supersededRowIds" | "systemMessageByRowId"
+    "runGroupByHeaderKey" | "rowsByKey" | "systemMessageByRowId"
   > = {
     runGroupByHeaderKey: new Map(),
     rowsByKey: new Map([[row.id, row]]),
-    supersededRowIds: new Set(),
     systemMessageByRowId: new Map(),
   };
   const reveal: Pick<RowRevealContextValue, "publishedTextFor" | "drawnReplyText"> = {

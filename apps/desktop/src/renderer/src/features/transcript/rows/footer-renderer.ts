@@ -1,7 +1,7 @@
 // The row footer renderer: where a row-level control another feature owns sits (the edit
 // control on a user message). It is a second registry beside the row renderer so that feature
 // need not own every row body, and the row hands the owner's element to `MessageRow` as its
-// edit control. The contract carries only the row and its superseded ranking, no caller or
+// edit control. The contract carries only the row and whether a rollback cut it, no caller or
 // run state: whether a person may edit is a daemon predicate, not something computed here.
 
 import { SingleEntryRegistry } from "#renderer/lib/single-entry-registry.js";

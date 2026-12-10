@@ -202,7 +202,6 @@ describe("a selection across the conversation", () => {
               row={asked}
               rowKind={askedKind}
               agentHue={undefined}
-              isSuperseded={false}
               density="expanded"
               footnotes={new FootnoteRegistry()}
               thinkingRow={undefined}
@@ -213,7 +212,6 @@ describe("a selection across the conversation", () => {
             <ToolRow
               row={ran}
               agentHue={undefined}
-              isSuperseded={false}
               density="expanded"
               footnotes={new FootnoteRegistry()}
               onDensityToggle={() => undefined}
@@ -254,7 +252,6 @@ describe("a selection across the conversation", () => {
             <ToolRow
               row={ran}
               agentHue={undefined}
-              isSuperseded={false}
               density="expanded"
               footnotes={new FootnoteRegistry()}
               onDensityToggle={() => undefined}
@@ -304,7 +301,6 @@ describe("a selection across the conversation", () => {
               row={reply}
               rowKind={replyKind}
               agentHue={undefined}
-              isSuperseded={false}
               density="expanded"
               footnotes={new FootnoteRegistry()}
               thinkingRow={undefined}

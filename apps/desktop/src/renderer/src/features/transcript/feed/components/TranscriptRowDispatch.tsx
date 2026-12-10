@@ -92,7 +92,6 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
       <SystemMessage
         systemMessage={systemMessage}
         agentHue={agentHue}
-        isSuperseded={isSuperseded}
         // Read from the session's folds, not the row, so an opened summary stays open when its
         // row scrolls out of the drawn window and back.
         isSummaryOpen={props.openedSummaryRowIds.has(projected.id)}

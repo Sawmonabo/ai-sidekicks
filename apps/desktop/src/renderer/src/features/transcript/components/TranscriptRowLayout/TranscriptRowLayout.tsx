@@ -30,11 +30,7 @@ export interface TranscriptRowLayoutProps {
   readonly timePlacement?: "gutter" | "footer" | "none";
   /** Whether the footer is revealed on hover and focus (the default) or always drawn. */
   readonly footerVisibility?: "on-hover" | "always";
-  readonly isSuperseded?: boolean;
 }
-
-/** The mark a superseded row draws above its body. */
-export const SUPERSEDED_MARK_LABEL = "Superseded";
 
 /** One transcript row: leading edge, actor and time gutter, body, and a footer. */
 export function TranscriptRowLayout(props: TranscriptRowLayoutProps): React.JSX.Element {
@@ -66,7 +62,6 @@ export function TranscriptRowLayout(props: TranscriptRowLayoutProps): React.JSX.
   const className = [
     "meridian-transcript-row-layout",
     isAttributed ? "" : "meridian-transcript-row-layout--unattributed",
-    props.isSuperseded === true ? "meridian-transcript-row-layout--superseded" : "",
   ]
     .filter((part) => part !== "")
     .join(" ");
@@ -90,16 +85,7 @@ export function TranscriptRowLayout(props: TranscriptRowLayoutProps): React.JSX.
         )}
         {timePlacement === "gutter" ? time : null}
       </div>
-      <div className="meridian-transcript-row-layout__body">
-        {props.isSuperseded === true ? (
-          <div className="meridian-transcript-row-layout__meta">
-            <span className="meridian-transcript-row-layout__superseded-mark">
-              {SUPERSEDED_MARK_LABEL}
-            </span>
-          </div>
-        ) : null}
-        {props.children}
-      </div>
+      <div className="meridian-transcript-row-layout__body">{props.children}</div>
       {props.footer !== undefined || timePlacement === "footer" ? (
         <div className={footerClassName}>
           {timePlacement === "footer" ? time : null}

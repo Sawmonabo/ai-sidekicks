@@ -158,7 +158,6 @@ function Conversation(props: { readonly rows: typeof ROWS }): React.JSX.Element 
                 row={row}
                 rowKind={rowKind}
                 agentHue={undefined}
-                isSuperseded={false}
                 density="expanded"
                 footnotes={new FootnoteRegistry()}
                 thinkingRow={undefined}
