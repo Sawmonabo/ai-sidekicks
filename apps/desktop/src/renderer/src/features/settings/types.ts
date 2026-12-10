@@ -73,7 +73,7 @@ export interface SettingsPageContext {
    * render the same value.
    */
   readonly mainProcessState: MainProcessState;
-  /** This window's act for choosing a color scheme, which asks main to keep it. */
+  /** This window's act for choosing a color scheme, which main puts in force at once and saves. */
   readonly chooseScheme: (preference: SchemePreference) => void;
   /**
    * This window's one reading of the updater, bound by the window so the rail's Settings dot and

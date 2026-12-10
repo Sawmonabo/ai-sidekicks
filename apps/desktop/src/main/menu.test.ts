@@ -1,5 +1,5 @@
-// The View menu reports a scheme it could not save. Developer tools are only offered in a
-// development build.
+// The View menu ticks a picked scheme and logs one it could not save. Developer tools are only
+// offered in a development build.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -36,7 +36,7 @@ async function installDevToolsMenu() {
   installApplicationMenu(
     { scheme: "system", chooseScheme: () => Promise.resolve(), subscribe: () => () => {} },
     { write: () => {} },
-    { announceUnkeptScheme: () => {}, toggleDeveloperTools },
+    { toggleDeveloperTools },
     CHECKOUT,
     MAC_MAIN_OPERATING_SYSTEM,
   );
@@ -64,7 +64,7 @@ function clickScheme(label: string): void {
 }
 
 describe("the View menu's color scheme", () => {
-  it("moves its tick once a pick is written, and puts it back, logged and announced, when one is not", async () => {
+  it("moves its tick to a pick, logs one it could not save, and is not rebuilt for a text size", async () => {
     const { KeptAppearance } = await import("./appearance/kept-record.js");
     const { installApplicationMenu } = await import("./menu.js");
     const { MAC_MAIN_OPERATING_SYSTEM } = await import("./operating-system/mac.js");
@@ -80,11 +80,10 @@ describe("the View menu's color scheme", () => {
       nativeTheme: electronMock.nativeTheme as never,
     });
     const logged: MainDiagnosticEntry[] = [];
-    const announceUnkeptScheme = vi.fn();
     installApplicationMenu(
       appearance,
       { write: (entry) => logged.push(entry) },
-      { announceUnkeptScheme, toggleDeveloperTools: () => {} },
+      { toggleDeveloperTools: () => {} },
       CHECKOUT,
       MAC_MAIN_OPERATING_SYSTEM,
     );
@@ -95,25 +94,22 @@ describe("the View menu's color scheme", () => {
     await vi.waitFor(() => {
       expect(tickedScheme()).toBe("Dark");
     });
-    expect(announceUnkeptScheme).not.toHaveBeenCalled();
 
-    const installedBefore = electronMock.installedMenuTemplates.length;
     clickScheme("Light");
+    // Written once the first write has settled.
+    await vi.waitFor(() => {
+      expect(writes).toHaveLength(2);
+    });
     writes[1]?.fail(new Error("no space left on device"));
     await vi.waitFor(() => {
-      expect(electronMock.installedMenuTemplates.length).toBe(installedBefore + 1);
+      expect(logged).toMatchObject([
+        { level: "error", source: "main/menu", message: expect.stringContaining("no space left") },
+      ]);
     });
-
-    expect(tickedScheme()).toBe("Dark");
-    expect(appearance.scheme).toBe("dark");
-    expect(logged).toMatchObject([
-      { level: "error", source: "main/menu", message: expect.stringContaining("no space left") },
-    ]);
-    expect(announceUnkeptScheme).toHaveBeenCalledOnce();
 
     const installedBeforeTextSize = electronMock.installedMenuTemplates.length;
     const textSizeKept = appearance.choose(
-      { theme: "meridian", scheme: "dark", textSize: 20, transcriptWidth: 57.5 },
+      { theme: "meridian", scheme: "light", textSize: 20, transcriptWidth: 57.5 },
       THEME_GROUNDS.meridian,
     );
     writes[2]?.land();

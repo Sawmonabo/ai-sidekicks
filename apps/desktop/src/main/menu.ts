@@ -1,9 +1,9 @@
 // One static template of Electron's own role menus; the operating system supplies the menus around
 // File, Edit, View and Window, the About panel's options and the developer-tools row's keys. The
 // View menu carries the color-scheme choice with the one in force ticked, so the template is
-// rebuilt whenever the kept scheme changes, and again when a pick is not kept: Electron ticks a
-// radio row as it is clicked, and the tick goes back to the scheme in force while main's
-// diagnostic log says why and the window used last says so on its banner. About is the system's
+// rebuilt whenever the scheme in force changes, which a pick does at the press. A pick that could
+// not be saved stays in force and ticked until the next launch, main's diagnostic log says why,
+// and Settings › Appearance draws the line under its scheme tiles. About is the system's
 // own panel, filled once before the first install with the running app's name and version. A
 // development build's View menu also toggles the console document's developer tools in the window
 // the row was chosen in, never the focused page's, which can be a Preview page.
@@ -28,16 +28,16 @@ const SCHEME_CHOICES: readonly { readonly scheme: SchemePreference; readonly lab
 
 /**
  * Fills the About panel, builds and installs the application menu, and rebuilds the menu when the
- * kept scheme changes. Call once, inside `app.whenReady()`, after the renderer protocol is
- * installed, so no accelerator can fire against an uninstalled scheme. A pick that is not kept is
- * written to `log` and announced through `openWindows` to the console document, which also opens
- * a window's developer tools in a development build; `location` finds a file the About panel
- * shows, and `operatingSystem` supplies the system's menus and panel options.
+ * scheme in force changes. Call once, inside `app.whenReady()`, after the renderer protocol is
+ * installed, so no accelerator can fire against an uninstalled scheme. A pick that could not be
+ * saved is written to `log`; `openWindows` opens a window's developer tools in a development
+ * build, `location` finds a file the About panel shows, and `operatingSystem` supplies the
+ * system's menus and panel options.
  */
 export function installApplicationMenu(
   appearance: Pick<KeptAppearance, "scheme" | "chooseScheme" | "subscribe">,
   log: Pick<MainDiagnosticLog, "write">,
-  openWindows: Pick<OpenWindows, "announceUnkeptScheme" | "toggleDeveloperTools">,
+  openWindows: Pick<OpenWindows, "toggleDeveloperTools">,
   location: InstallLocation,
   operatingSystem: Pick<MainOperatingSystem, "applicationMenu">,
 ): void {
@@ -74,11 +74,9 @@ export function installApplicationMenu(
         level: "error",
         source: "main/menu",
         message:
-          `the View menu's ${scheme} color scheme was not kept, so ${appearance.scheme} stays: ` +
-          describeFailure(failure),
+          `the View menu's ${scheme} color scheme was not saved, so it lasts until the next ` +
+          `launch: ${describeFailure(failure)}`,
       });
-      openWindows.announceUnkeptScheme();
-      install();
     });
   };
   install();

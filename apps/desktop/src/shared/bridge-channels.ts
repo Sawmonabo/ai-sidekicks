@@ -72,7 +72,7 @@ export const DAEMON_SUBSCRIPTION_VALUE_CHANNEL = "daemon.subscriptionValue";
 /** The channel main tells a page one of its subscriptions ended on, tagged with it. */
 export const DAEMON_SUBSCRIPTION_END_CHANNEL = "daemon.subscriptionEnd";
 
-/** The channel main pushes the appearance record on, to the console document. */
+/** The channel main pushes the appearance painted now on, to the console document. */
 export const APPEARANCE_VALUE_CHANNEL = "window.appearance";
 
 /** The channel main asks the console document on to open a window again, carrying its id. */
@@ -83,9 +83,6 @@ export const REOPEN_WINDOW_CHANNEL = "window.reopen";
  * the one main held for it.
  */
 export const NAVIGATION_REQUEST_CHANNEL = "window.navigationRequest";
-
-/** The channel main tells the console document on that a View-menu scheme pick was not saved. */
-export const UNKEPT_SCHEME_CHANNEL = "window.unkeptScheme";
 
 /** The channel main pushes the machine's region and clock on, to the console document. */
 export const MACHINE_CLOCK_CHANNEL = "app.machineClock";
@@ -161,8 +158,6 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
   "window.endSafeStart": [BRIDGE_CHANNELS.endSafeStart],
   // Pushed by main alone, on `REOPEN_WINDOW_CHANNEL`: the page asks nothing.
   "window.subscribeToReopenRequest": [],
-  // Pushed by main alone, on `UNKEPT_SCHEME_CHANNEL`: the page asks nothing.
-  "window.subscribeToUnkeptScheme": [],
   // The request main held reads first; every later one is pushed on `NAVIGATION_REQUEST_CHANNEL`.
   "window.subscribeToNavigationRequest": [BRIDGE_CHANNELS.readNavigationRequest],
   // Pushed by main alone, on `MACHINE_CLOCK_CHANNEL`: the first delivery is the preload's newest.

@@ -42,8 +42,8 @@ export interface ScreenContext {
   /** The settings page last open on this device, which Settings records as its page changes. */
   readonly lastSettingsPage: LastSettingsPage;
   /**
-   * This window's one act for choosing a color scheme: it asks main, which keeps the appearance,
-   * and says so on the window's banner when main refuses.
+   * This window's one act for choosing a color scheme: it asks main, which puts it in force at once
+   * and saves it; a failed save is drawn on Settings › Appearance alone.
    */
   readonly chooseScheme: (preference: SchemePreference) => void;
   /** This window's one reading of the updater, which the rail's Settings dot and Settings read. */

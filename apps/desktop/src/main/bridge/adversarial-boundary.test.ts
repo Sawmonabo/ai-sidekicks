@@ -154,7 +154,7 @@ async function openBoundary(): Promise<BoundarySubject> {
         windowActs.appearanceChoices.push({ choice, grounds });
         return Promise.resolve();
       },
-      record: DEFAULT_APPEARANCE_RECORD,
+      painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
     },
     openWindows: {
       windowWithId: () =>

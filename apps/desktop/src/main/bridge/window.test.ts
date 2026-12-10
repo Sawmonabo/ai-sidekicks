@@ -4,9 +4,8 @@
 // naming one window acts on that window alone, its floor held within the display it is on as it
 // moves and as displays change, the window shrunk to that display when it no longer fits, and
 // brings it forward through main's reveal path and pastes into its document; the end of a safe
-// start reaches main's registry; main's ask to reopen a window and its word that a menu scheme was
-// not kept reach the page; and every member, the read of a held navigation request among them,
-// answers the console document alone.
+// start reaches main's registry; main's ask to reopen a window reaches the page; and every member,
+// the read of a held navigation request among them, answers the console document alone.
 
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -19,12 +18,11 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 
-import type { AppearanceRecord } from "#shared/appearance.js";
+import type { PaintedAppearance } from "#shared/appearance.js";
 import {
   BRIDGE_CHANNELS,
   NAVIGATION_REQUEST_CHANNEL,
   REOPEN_WINDOW_CHANNEL,
-  UNKEPT_SCHEME_CHANNEL,
 } from "#shared/bridge-channels.js";
 import type { NavigationRequest } from "#shared/preload-api.js";
 import { createElectronMock } from "#test/helpers/electron/mock/module.js";
@@ -186,13 +184,15 @@ describe("the window members", () => {
     const { windowBridge, main } = await connectWindowBridge();
 
     await windowBridge.setAppearance(CHOICE, GROUNDS);
-    const deliveries: AppearanceRecord[] = [];
-    windowBridge.subscribeAppearance((record) => {
-      deliveries.push(record);
+    const deliveries: PaintedAppearance[] = [];
+    windowBridge.subscribeAppearance((painted) => {
+      deliveries.push(painted);
     });
 
     await vi.waitFor(() => {
-      expect(deliveries).toStrictEqual([{ ...CHOICE, grounds: GROUNDS }]);
+      expect(deliveries).toStrictEqual([
+        { record: { ...CHOICE, grounds: GROUNDS }, schemeSaveFailure: null },
+      ]);
     });
     expect(JSON.parse(await readFile(main.appearanceFilePath, "utf8"))).toStrictEqual({
       ...CHOICE,
@@ -266,28 +266,20 @@ describe("the window members", () => {
     expect(main.pastes).toBe(1);
   });
 
-  it("end a safe start, and hand the page main's ask to reopen a window and its unkept scheme", async () => {
+  it("end a safe start, and hand the page main's ask to reopen a window", async () => {
     const { windowBridge, main } = await connectWindowBridge();
     const reopened: string[] = [];
     const stopHearing = windowBridge.subscribeToReopenRequest((windowId) =>
       reopened.push(windowId),
     );
-    let unkeptSchemes = 0;
-    const stopHearingUnkept = windowBridge.subscribeToUnkeptScheme(() => {
-      unkeptSchemes += 1;
-    });
 
     await windowBridge.endSafeStart();
     main.pushListeners.get(REOPEN_WINDOW_CHANNEL)?.({}, OPEN_WINDOW_ID);
-    main.pushListeners.get(UNKEPT_SCHEME_CHANNEL)?.({}, undefined);
     stopHearing();
-    stopHearingUnkept();
     main.pushListeners.get(REOPEN_WINDOW_CHANNEL)?.({}, "window/w-9");
-    main.pushListeners.get(UNKEPT_SCHEME_CHANNEL)?.({}, undefined);
 
     expect(main.safeStartEnds).toBe(1);
     expect(reopened).toStrictEqual([OPEN_WINDOW_ID]);
-    expect(unkeptSchemes).toBe(1);
   });
 
   it("hand the page main's held navigation request once, though the first subscription left while it was read", async () => {

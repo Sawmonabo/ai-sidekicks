@@ -1,5 +1,5 @@
-// The bridge's `window` members main answers: the appearance the renderer chose, the current
-// appearance record a subscription starts from, a window's minimum size, held within the work area
+// The bridge's `window` members main answers: the appearance the renderer chose, the appearance
+// painted now that a subscription starts from, a window's minimum size, held within the work area
 // of the display the window is on as it moves (`../windows/floor.ts`), a window brought forward, a
 // paste into a window, the widths a window with no kept place opens at, the end of a safe start,
 // and the navigation request main held. Only the console document asks, and it names the window by
@@ -10,7 +10,7 @@
 import { screen, type IpcMainInvokeEvent } from "electron";
 import * as z from "zod/mini";
 
-import type { AppearanceRecord } from "#shared/appearance.js";
+import type { PaintedAppearance } from "#shared/appearance.js";
 import { BRIDGE_CHANNELS } from "#shared/bridge-channels.js";
 import type { NavigationRequest } from "#shared/preload-api.js";
 import type { WindowDefaultSizes, WindowSize } from "#shared/window/size.js";
@@ -24,7 +24,7 @@ import { bringWindowForward } from "../windows/reveal.js";
 
 /** What the `window` members act on, and the window the platform's dialogs are sheeted on. */
 export interface WindowHandlerContext {
-  readonly appearance: Pick<KeptAppearance, "choose" | "record">;
+  readonly appearance: Pick<KeptAppearance, "choose" | "painted">;
   readonly openWindows: Pick<
     OpenWindows,
     | "windowWithId"
@@ -92,9 +92,9 @@ export function windowAnswers(
       const { choice, grounds } = appearanceRequestSchema.parse(request);
       return context.appearance.choose(choice, grounds);
     },
-    [BRIDGE_CHANNELS.readAppearance]: (event): AppearanceRecord => {
+    [BRIDGE_CHANNELS.readAppearance]: (event): PaintedAppearance => {
       requireConsoleDocument(event);
-      return context.appearance.record;
+      return context.appearance.painted;
     },
     [BRIDGE_CHANNELS.readNavigationRequest]: (event): NavigationRequest | null => {
       requireConsoleDocument(event);

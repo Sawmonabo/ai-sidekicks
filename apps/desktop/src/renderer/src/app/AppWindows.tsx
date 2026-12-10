@@ -43,7 +43,6 @@ import { useUiStateStore } from "./hooks/useUiStateStore.js";
 import { useWindowDiagnostics } from "./hooks/useWindowDiagnostics.js";
 import { useWindowStores } from "./hooks/useWindowStores.js";
 import { AppWindow, type AppStores } from "./AppWindow.js";
-import { discloseUnkeptMenuSchemes } from "./unkept-scheme.js";
 
 /** What the bootstrap hands the app once the bridge has resolved. */
 export interface AppWindowsProps {
@@ -124,11 +123,6 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   const hasAppAnswered = hasServiceAnswered && providerSections.state.status !== "reading";
   const windowStoreUsedLast = useCallback(() => windowStores.list()[0]?.store, [windowStores]);
   useMarkdownWorkerWake(sessionStoreRegistry, windows);
-  // A View-menu scheme main could not save is told on the window used last.
-  useEffect(
-    () => discloseUnkeptMenuSchemes(bridge.window, windowStoreUsedLast),
-    [bridge, windowStoreUsedLast],
-  );
   const documentUsedLast = useCallback(
     (): Document | undefined => openWindows.list()[0]?.window.document,
     [openWindows],

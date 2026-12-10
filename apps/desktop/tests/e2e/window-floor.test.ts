@@ -87,11 +87,11 @@ async function holdFloorAt(appUnderTest: AppUnderTest, textSize: TextSize): Prom
 async function chooseTextSize(consolePage: Page, textSize: TextSize): Promise<void> {
   await consolePage.evaluate(async (size) => {
     const windowBridge = (window as unknown as { desktopBridge: PreloadApi }).desktopBridge.window;
-    // The subscription's first delivery is the record main keeps.
+    // The subscription's first delivery is what main paints now.
     const record = await new Promise<AppearanceRecord>((resolve) => {
       const stopHearing = windowBridge.subscribeAppearance((heard) => {
         queueMicrotask(stopHearing);
-        resolve(heard);
+        resolve(heard.record);
       });
     });
     const { grounds, ...choice } = record;

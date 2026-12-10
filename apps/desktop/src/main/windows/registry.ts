@@ -31,13 +31,12 @@ import type {
 } from "electron";
 
 import type { MachineClock } from "#shared/app-facts.js";
-import type { AppearanceRecord } from "#shared/appearance.js";
+import type { PaintedAppearance } from "#shared/appearance.js";
 import {
   APPEARANCE_VALUE_CHANNEL,
   MACHINE_CLOCK_CHANNEL,
   NAVIGATION_REQUEST_CHANNEL,
   REOPEN_WINDOW_CHANNEL,
-  UNKEPT_SCHEME_CHANNEL,
 } from "#shared/bridge-channels.js";
 import type { NavigationRequest } from "#shared/preload-api.js";
 import { consoleWindowId, isConsoleWindowId } from "#shared/window/frame-name.js";
@@ -67,7 +66,7 @@ import { bringWindowForward } from "./reveal.js";
 export interface OpenWindowsOptions {
   readonly placeFile: Pick<WindowPlaceFile, "readSync" | "writeSync">;
   readonly screen: Pick<Screen, "getDisplayMatching" | "getPrimaryDisplay">;
-  readonly appearance: Pick<KeptAppearance, "ground" | "record" | "subscribe">;
+  readonly appearance: Pick<KeptAppearance, "ground" | "painted" | "subscribe">;
   /** Main's diagnostic log, where a window's failures are recorded. */
   readonly log: Pick<MainDiagnosticLog, "write" | "drain" | "lastWriteFailure">;
   /** Where the renderer's loss goes on to the background service's diagnostic log. */
@@ -119,7 +118,7 @@ export class OpenWindows {
   #isRecoveryPending = false;
   /** Whether the renderer loaded now is a safe start, during which no kept place changes. */
   #isSafeStart = false;
-  #pushedRecord: AppearanceRecord;
+  #pushedAppearance: PaintedAppearance;
   /** The machine's region and clock after its last change; `undefined` before any. */
   #machineClock: MachineClock | undefined;
   /** The id of the console window used last; a fresh one on a first launch. */
@@ -150,7 +149,7 @@ export class OpenWindows {
     const kept = this.#placeFile.readSync();
     this.#places = new Map(kept.places);
     this.#consoleWindowUsedLast = kept.windowUsedLast ?? consoleWindowId(randomUUID());
-    this.#pushedRecord = this.#appearance.record;
+    this.#pushedAppearance = this.#appearance.painted;
     this.#appearance.subscribe(() => {
       this.#paintGrounds();
       this.#pushAppearance();
@@ -256,14 +255,6 @@ export class OpenWindows {
    */
   public setDefaultSizes(sizes: WindowDefaultSizes): void {
     this.#defaultSizes = sizes;
-  }
-
-  /**
-   * Tells the console document that a color scheme picked from the View menu was not saved, so
-   * the window used last says so on its banner.
-   */
-  public announceUnkeptScheme(): void {
-    this.#sendToConsoleDocument(UNKEPT_SCHEME_CHANNEL, undefined);
   }
 
   /**
@@ -712,14 +703,14 @@ export class OpenWindows {
     }
   }
 
-  /** The record to the console document, once per change of the record itself. */
+  /** What is painted to the console document, once per change of it. */
   #pushAppearance(): void {
-    const record = this.#appearance.record;
-    if (record === this.#pushedRecord) {
+    const painted = this.#appearance.painted;
+    if (painted === this.#pushedAppearance) {
       return;
     }
-    this.#pushedRecord = record;
-    this.#sendToConsoleDocument(APPEARANCE_VALUE_CHANNEL, record);
+    this.#pushedAppearance = painted;
+    this.#sendToConsoleDocument(APPEARANCE_VALUE_CHANNEL, painted);
   }
 
   #sendToConsoleDocument(channel: string, value: unknown): void {

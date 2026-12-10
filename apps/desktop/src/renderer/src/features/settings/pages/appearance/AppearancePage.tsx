@@ -3,7 +3,8 @@
 // It chooses through the window's scheme act and reads the scheme applied on the document
 // root, holding no scheme of its own, so it cannot disagree with what the window paints
 // (including after the palette's `Color scheme` row moves it). `"system"` is the attribute's
-// absence, as the window writes it.
+// absence, as the window writes it. A scheme main could not save stays in force, and the one line
+// that says so is drawn under the tiles for as long as main holds the failure.
 
 import "./AppearancePage.css";
 
@@ -14,12 +15,15 @@ import { RadioGroup } from "@base-ui/react/radio-group";
 import { Radio } from "@base-ui/react/radio";
 
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import type { AppearanceMembers } from "#renderer/services/window/appearance-client.js";
 import { ChangedFromDefaultMark } from "../../components/ChangedFromDefaultMark.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
 import type { SettingsControl } from "../../types.js";
 import { APPEARANCE_CONTROLS, COLOR_SCHEME_HEADING, COLOR_SCHEME_HINT } from "./controls.js";
+import { useSchemeSaveFailure } from "./hooks/useSchemeSaveFailure.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { SCHEME_ATTRIBUTE } from "#shared/appearance.js";
+import { SCHEME_ATTRIBUTE, type SchemeSaveFailure } from "#shared/appearance.js";
 import {
   SYSTEM_SCHEME_PREFERENCE,
   isSchemePreference,
@@ -42,6 +46,8 @@ const SCHEME_OPTIONS: readonly SchemeOption[] = [
 export interface AppearancePageProps {
   /** This window's act for choosing a color scheme. */
   readonly chooseScheme: (preference: SchemePreference) => void;
+  /** The `window` members that hear why main could not save the scheme in force. */
+  readonly appearanceMembers: AppearanceMembers;
 }
 
 /** The appearance settings page: the color-scheme choice, read from its window's root. */
@@ -53,6 +59,7 @@ export function AppearancePage(props: AppearancePageProps): ReactNode {
   );
   const read = useCallback(() => readAppliedScheme(root), [root]);
   const appliedScheme = useSyncExternalStore(subscribe, read, read);
+  const schemeSave = useSchemeSaveFailure(props.appearanceMembers);
 
   return (
     <div className="meridian-settings-page">
@@ -88,6 +95,13 @@ export function AppearancePage(props: AppearancePageProps): ReactNode {
             </label>
           ))}
         </RadioGroup>
+        {schemeSave.failure === null ? null : (
+          <InlineRefusal
+            code="scheme-not-saved"
+            detail={SCHEME_SAVE_FAILURE_LINES[schemeSave.failure]}
+            isStanding={schemeSave.isStanding}
+          />
+        )}
         <p className="meridian-settings-page__aside">{COLOR_SCHEME_HINT}</p>
         {appliedScheme === undefined ? (
           <Nothing
@@ -136,3 +150,9 @@ function readAppliedScheme(root: HTMLElement): SchemePreference | undefined {
   }
   return isSchemePreference(applied) ? applied : undefined;
 }
+
+/** The line under the tiles for each reason main could not save the scheme. */
+const SCHEME_SAVE_FAILURE_LINES: Readonly<Record<SchemeSaveFailure, string>> = {
+  noPermission: "Couldn't save color scheme · No permission to write",
+  unexplained: "Couldn't save color scheme",
+};

@@ -1,6 +1,7 @@
 // The appearance record: the theme, the color scheme, the text size, the transcript width and the
-// current theme's two grounds, and the root element main stamps them on and the renderer keeps
-// current. Main and the renderer both read these values, so they are declared here once.
+// current theme's two grounds, the appearance painted from it with why its scheme was not saved,
+// and the root element main stamps them on and the renderer keeps current. Main and the renderer
+// both read these values, so they are declared here once.
 
 import { formatPaintedHex } from "./color.js";
 import {
@@ -64,6 +65,21 @@ export const DEFAULT_APPEARANCE_RECORD: AppearanceRecord = {
   transcriptWidth: 57.5,
   grounds: THEME_GROUNDS.meridian,
 };
+
+/**
+ * Why main could not save the color scheme in force: the person may not write the file, or a
+ * failure with no cause in plain words.
+ */
+export type SchemeSaveFailure = "noPermission" | "unexplained";
+
+/**
+ * What every window paints and main pushes to it: the record in force, whose scheme moves at the
+ * press, and why that scheme is not saved, `null` while the saved one is in force or none failed.
+ */
+export interface PaintedAppearance {
+  readonly record: AppearanceRecord;
+  readonly schemeSaveFailure: SchemeSaveFailure | null;
+}
 
 /** The part of the record a person chooses; the grounds come from the theme. */
 export type AppearanceChoice = Pick<

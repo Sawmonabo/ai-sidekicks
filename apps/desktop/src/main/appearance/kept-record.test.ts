@@ -1,9 +1,10 @@
 // The appearance record across a restart: a choice is written to `appearance.json`, read back
 // before the next start's first window, and drives the platform scheme, the first frame's ground
 // and the stamp on the served document's root. A missing, unreadable or broken file reads as the
-// default appearance and never stops a start; a broken one is rewritten as it. A choice is in
-// force only once written, the choices made during one write are written as their last, a View-menu
-// pick never carries in a choice whose write failed, and a listener that throws stops nothing.
+// default appearance and never stops a start; a broken one is rewritten as it. A picked scheme is
+// in force at the press and stays in force when its save fails, its cause held until a later save;
+// the choices made during one write are written as their last, a View-menu pick never carries in a
+// choice whose write failed, and a listener that throws stops nothing.
 // The folder is flushed after each write's rename only where the operating system answers so.
 
 import { openSync } from "node:fs";
@@ -90,15 +91,23 @@ interface HeldWrite {
   readonly fail: (failure: Error) => void;
 }
 
-/** A kept appearance over a file whose every write waits in `writes` until the case settles it. */
+/**
+ * A kept appearance over a file whose every write waits in `writes` until the case settles it, and
+ * the record the file holds once the last write that landed is in.
+ */
 function startOverHeldWrites(nativeTheme = createNativeTheme()) {
   const writes: HeldWrite[] = [];
+  let fileRecord: AppearanceRecord = DEFAULT_APPEARANCE_RECORD;
   const appearance = new KeptAppearance({
     file: {
       readSync: () => DEFAULT_APPEARANCE_RECORD,
       write: (record) =>
         new Promise<void>((resolve, reject) => {
-          writes.push({ record, land: resolve, fail: reject });
+          const land = (): void => {
+            fileRecord = record;
+            resolve();
+          };
+          writes.push({ record, land, fail: reject });
         }),
     },
     nativeTheme: nativeTheme as never,
@@ -107,7 +116,7 @@ function startOverHeldWrites(nativeTheme = createNativeTheme()) {
   appearance.subscribe(() => {
     changes += 1;
   });
-  return { appearance, writes, changeCount: () => changes };
+  return { appearance, writes, changeCount: () => changes, fileRecord: () => fileRecord };
 }
 
 /** How many times a write opened the record's folder, which it does only to flush it. */
@@ -194,26 +203,18 @@ for (const { title, operatingSystem, canRunHere } of folderFlushAnswers()) {
 }
 
 describe("a choice", () => {
-  it("is in force only once written, and a run of quick ones is written as its first and last", async () => {
-    const nativeTheme = createNativeTheme();
-    const { appearance, writes, changeCount } = startOverHeldWrites(nativeTheme);
+  it("made during a write is written as the last of a run of quick ones", async () => {
+    const { appearance, writes } = startOverHeldWrites();
 
     const first = appearance.choose(CHOICE, GROUNDS);
     // Made while the first is written: the middle one is never written, and the View menu's pick
     // keeps the text size and width of the choice before it.
     const middle = appearance.choose({ ...CHOICE, textSize: 20 }, GROUNDS);
     const last = appearance.chooseScheme("light");
-
     expect(writes.map(({ record }) => record)).toStrictEqual([{ ...CHOICE, grounds: GROUNDS }]);
-    expect(appearance.record).toStrictEqual(DEFAULT_APPEARANCE_RECORD);
-    expect(nativeTheme.themeSource).toBe("system");
-    expect(changeCount()).toBe(0);
 
     writes[0]?.land();
     await first;
-    expect(appearance.record).toStrictEqual({ ...CHOICE, grounds: GROUNDS });
-    expect(nativeTheme.themeSource).toBe("dark");
-    expect(changeCount()).toBe(1);
 
     const lastRecord = { ...CHOICE, textSize: 20, scheme: "light", grounds: GROUNDS };
     expect(writes.map(({ record }) => record)).toStrictEqual([
@@ -223,54 +224,33 @@ describe("a choice", () => {
     writes[1]?.land();
     await Promise.all([middle, last]);
     expect(appearance.record).toStrictEqual(lastRecord);
-    expect(changeCount()).toBe(2);
   });
 
-  it("keeps a waiting View-menu pick when a renderer record with the kept scheme follows it", async () => {
-    const { appearance, writes } = startOverHeldWrites();
-    const kept = appearance.choose(CHOICE, GROUNDS);
-    writes[0]?.land();
-    await kept;
-
-    const running = appearance.choose({ ...CHOICE, transcriptWidth: 50 }, GROUNDS);
-    const menuPick = appearance.chooseScheme("light");
-    // The renderer's record carries the scheme it last heard, the kept one.
-    const rendererChoice = appearance.choose({ ...CHOICE, textSize: 20 }, GROUNDS);
-    writes[1]?.land();
-    await running;
-
-    const keptBoth = { ...CHOICE, textSize: 20, scheme: "light", grounds: GROUNDS };
-    expect(writes[2]?.record).toStrictEqual(keptBoth);
-    writes[2]?.land();
-    await Promise.all([menuPick, rendererChoice]);
-    expect(appearance.record).toStrictEqual(keptBoth);
-
-    // A renderer record that changes the scheme itself replaces the waiting pick.
-    const laterRunning = appearance.choose({ ...CHOICE, transcriptWidth: 50 }, GROUNDS);
-    void appearance.chooseScheme("dark");
-    void appearance.choose({ ...CHOICE, scheme: "system" }, GROUNDS);
-    writes[3]?.land();
-    await laterRunning;
-    expect(writes[4]?.record).toStrictEqual({ ...CHOICE, scheme: "system", grounds: GROUNDS });
-  });
-
-  it("whose write fails is refused, and the record, the platform scheme and the listeners stand", async () => {
+  it("of a scheme whose save fails stays in force with the file unchanged, its cause held until a later pick saves", async () => {
     const nativeTheme = createNativeTheme();
-    const { appearance, writes, changeCount } = startOverHeldWrites(nativeTheme);
+    const { appearance, writes, fileRecord } = startOverHeldWrites(nativeTheme);
+    const picked = { ...DEFAULT_APPEARANCE_RECORD, scheme: "dark" };
 
     const refused = appearance.chooseScheme("dark");
-    writes[0]?.fail(new Error("no space left on device"));
+    expect(appearance.painted).toStrictEqual({ record: picked, schemeSaveFailure: null });
+    writes[0]?.fail(Object.assign(new Error("permission denied"), { code: "EACCES" }));
+    await expect(refused).rejects.toThrow("permission denied");
 
-    await expect(refused).rejects.toThrow("no space left on device");
-    expect(appearance.record).toStrictEqual(DEFAULT_APPEARANCE_RECORD);
-    expect(nativeTheme.themeSource).toBe("system");
-    expect(changeCount()).toBe(0);
+    expect(appearance.painted).toStrictEqual({ record: picked, schemeSaveFailure: "noPermission" });
+    expect(nativeTheme.themeSource).toBe("dark");
+    expect(fileRecord()).toStrictEqual(DEFAULT_APPEARANCE_RECORD);
 
-    // The next choice is written as usual.
-    const next = appearance.chooseScheme("light");
-    writes[1]?.land();
-    await next;
-    expect(appearance.scheme).toBe("light");
+    // A failure whose code has no plain words holds no cause.
+    const unexplained = appearance.chooseScheme("light");
+    writes[1]?.fail(Object.assign(new Error("no space left on device"), { code: "ENOSPC" }));
+    await expect(unexplained).rejects.toThrow("no space left on device");
+    expect(appearance.painted.schemeSaveFailure).toBe("unexplained");
+
+    const saved = appearance.chooseScheme("dark");
+    writes[2]?.land();
+    await saved;
+    expect(appearance.painted).toStrictEqual({ record: picked, schemeSaveFailure: null });
+    expect(fileRecord()).toStrictEqual(picked);
   });
 
   it("picked from the View menu during a write that fails is kept without the failed choice", async () => {
@@ -304,11 +284,13 @@ describe("a choice", () => {
       heardAfter += 1;
     });
 
-    const kept = appearance.choose(CHOICE, GROUNDS);
+    // The scheme in force, so only the write tells the listeners.
+    const sameScheme = { ...CHOICE, scheme: "system" } as const;
+    const kept = appearance.choose(sameScheme, GROUNDS);
     writes[0]?.land();
 
     await expect(kept).resolves.toBeUndefined();
-    expect(appearance.record).toStrictEqual({ ...CHOICE, grounds: GROUNDS });
+    expect(appearance.record).toStrictEqual({ ...sameScheme, grounds: GROUNDS });
     expect([changeCount(), heardAfter]).toStrictEqual([1, 1]);
     // The failure is not dropped: it is thrown again on its own task.
     expect(thrownLater).toHaveLength(1);

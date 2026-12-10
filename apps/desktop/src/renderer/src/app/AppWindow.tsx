@@ -45,7 +45,6 @@ import { useWindowFocusRefresh } from "./hooks/useWindowFocusRefresh.js";
 import { useWindowCommands } from "./hooks/useWindowCommands.js";
 import { useWindowTitle } from "./hooks/useWindowTitle.js";
 import { AppRouter } from "./AppRouter.js";
-import { chooseNextColorScheme, discloseUnkeptScheme } from "./unkept-scheme.js";
 import { windowMountPoint } from "./window/document.js";
 
 /** The stores every window shares, which the app keeps for as long as it runs. */
@@ -141,14 +140,14 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
 
   const chooseScheme = useCallback(
     (preference: SchemePreference) => {
-      discloseUnkeptScheme(appearance.chooseScheme(preference), frameStore);
+      appearance.chooseScheme(preference);
     },
-    [appearance, frameStore],
+    [appearance],
   );
 
   const cycleColorScheme = useCallback(() => {
-    chooseNextColorScheme(appearance, frameStore);
-  }, [appearance, frameStore]);
+    appearance.chooseNextScheme();
+  }, [appearance]);
 
   // The window's one reading of the updater, which the rail's Settings dot and Settings › General
   // read.

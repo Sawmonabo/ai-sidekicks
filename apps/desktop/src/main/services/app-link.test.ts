@@ -89,7 +89,7 @@ async function startLinkHandler(commandLine: readonly string[] = []) {
     screen,
     appearance: {
       ground: THEME_GROUNDS.meridian.light,
-      record: DEFAULT_APPEARANCE_RECORD,
+      painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
       subscribe: () => () => undefined,
     },
     log,
@@ -100,7 +100,10 @@ async function startLinkHandler(commandLine: readonly string[] = []) {
   installAppLinkHandler({ app: app as never, windows: openWindows, log });
   const readHeld = windowAnswers(
     {
-      appearance: { choose: vi.fn(), record: DEFAULT_APPEARANCE_RECORD },
+      appearance: {
+        choose: vi.fn(),
+        painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
+      },
       openWindows,
     },
     MAC_MAIN_OPERATING_SYSTEM,

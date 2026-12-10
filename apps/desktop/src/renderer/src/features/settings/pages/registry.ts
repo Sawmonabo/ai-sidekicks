@@ -269,7 +269,11 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
       keywords: ["theme", "dark", "light", "color", "scheme", "contrast", "display"],
       note: "How the app looks.",
       controls: Object.values(APPEARANCE_CONTROLS),
-      render: (context) => createElement(AppearancePage, { chooseScheme: context.chooseScheme }),
+      render: (context) =>
+        createElement(AppearancePage, {
+          chooseScheme: context.chooseScheme,
+          appearanceMembers: context.bridge.window,
+        }),
     },
     {
       pageId: "notifications",

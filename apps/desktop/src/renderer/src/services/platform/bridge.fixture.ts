@@ -10,7 +10,7 @@
 
 import type { AppFacts } from "#shared/app-facts.js";
 import { ClipboardPieces } from "#shared/clipboard-pieces.js";
-import { DEFAULT_APPEARANCE_RECORD, type AppearanceRecord } from "#shared/appearance.js";
+import { DEFAULT_APPEARANCE_RECORD, type PaintedAppearance } from "#shared/appearance.js";
 import { editorEntriesOf } from "#shared/editor-catalog.js";
 import { consoleWindowId } from "#shared/window/frame-name.js";
 import type {
@@ -74,8 +74,11 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
   const scenarioEngine = new ScenarioEngine({ scenario: options.scenario });
   const updaterState: UpdateState = options.scenario.updaterState ?? { status: "idle" };
   let keyboardMap: KeyboardMap = {};
-  let appearanceRecord: AppearanceRecord = DEFAULT_APPEARANCE_RECORD;
-  const appearanceHandlers = new Set<(record: AppearanceRecord) => void>();
+  let paintedAppearance: PaintedAppearance = {
+    record: DEFAULT_APPEARANCE_RECORD,
+    schemeSaveFailure: null,
+  };
+  const appearanceHandlers = new Set<(painted: PaintedAppearance) => void>();
   const clipboardPieces = new ClipboardPieces();
   // The late copy whose text the system clipboard holds, the one fact of a clipboard a fixture
   // keeps.
@@ -184,19 +187,22 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
     window: {
       lastUsedWindowId: FIXTURE_WINDOW_ID,
       setAppearance: async (choice, grounds): Promise<void> => {
-        const record: AppearanceRecord = { ...choice, grounds };
-        appearanceRecord = record;
+        const painted: PaintedAppearance = {
+          record: { ...choice, grounds },
+          schemeSaveFailure: null,
+        };
+        paintedAppearance = painted;
         for (const handler of appearanceHandlers) {
-          handler(record);
+          handler(painted);
         }
       },
       subscribeAppearance: (handler): Unsubscribe => {
         // A wrapper per subscription, so the same function subscribed twice is two subscriptions.
-        const subscription = (record: AppearanceRecord): void => {
-          handler(record);
+        const subscription = (painted: PaintedAppearance): void => {
+          handler(painted);
         };
         appearanceHandlers.add(subscription);
-        subscription(appearanceRecord);
+        subscription(paintedAppearance);
         return () => {
           appearanceHandlers.delete(subscription);
         };
@@ -217,8 +223,6 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
       },
       // A fixture runs no main to ask for a window; the harness opens every one itself.
       subscribeToReopenRequest: (): Unsubscribe => () => undefined,
-      // A fixture runs no main and no View menu, so no pick goes unkept.
-      subscribeToUnkeptScheme: (): Unsubscribe => () => undefined,
       // A fixture launch is given no link and runs no main to hand one over.
       subscribeToNavigationRequest: (): Unsubscribe => () => undefined,
     },

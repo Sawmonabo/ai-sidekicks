@@ -97,9 +97,9 @@ describe.skipIf(!bundleIsBuilt)("end-to-end — the bridge surface", () => {
         const bridge = (window as unknown as { desktopBridge: PreloadApi }).desktopBridge;
         const readKept = (): Promise<AppearanceRecord> =>
           new Promise((resolve) => {
-            const stop = bridge.window.subscribeAppearance((record) => {
+            const stop = bridge.window.subscribeAppearance((painted) => {
               stop();
-              resolve(record);
+              resolve(painted.record);
             });
           });
         const kept = await readKept();

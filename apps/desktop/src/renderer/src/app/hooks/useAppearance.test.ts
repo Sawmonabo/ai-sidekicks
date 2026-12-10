@@ -1,8 +1,7 @@
-// Open windows follow main's kept scheme. A refused write leaves the scheme in force and raises
-// a banner in the requesting window.
+// Open windows follow the scheme main paints, and the platform's under `system`.
 
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { FrameWindows } from "#test/helpers/frame-windows.js";
 import { OpenWindowFrames } from "#renderer/lib/open-window-frames.js";
@@ -10,13 +9,12 @@ import { OpenWindows } from "#renderer/services/window/open-windows.js";
 
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { AppearanceMembers } from "#renderer/services/window/appearance-client.js";
-import { WindowStore } from "#renderer/store/window/store.js";
 import {
   RESOLVED_SCHEME_ATTRIBUTE,
   SCHEME_ATTRIBUTE,
   type AppearanceRecord,
+  type PaintedAppearance,
 } from "#shared/appearance.js";
-import { discloseUnkeptScheme } from "../unkept-scheme.js";
 import { useAppearance } from "./useAppearance.js";
 
 const KEPT: AppearanceRecord = {
@@ -48,10 +46,10 @@ function turnPlatformScheme(scheme: "light" | "dark"): void {
 }
 
 /** Main's `window` members, delivering only what the case sends, and the window's appearance. */
-function renderAppearance(setAppearance: AppearanceMembers["setAppearance"]) {
-  const handlers = new Set<(record: AppearanceRecord) => void>();
+function renderAppearance() {
+  const handlers = new Set<(painted: PaintedAppearance) => void>();
   const members: AppearanceMembers = {
-    setAppearance,
+    setAppearance: async () => undefined,
     subscribeAppearance: (handler) => {
       handlers.add(handler);
       return () => {
@@ -59,7 +57,6 @@ function renderAppearance(setAppearance: AppearanceMembers["setAppearance"]) {
       };
     },
   };
-  const frameStore = new WindowStore();
   const bridge = { window: members } as unknown as PlatformBridge;
   const openWindows = new OpenWindows({
     openWindow: frameWindows.open,
@@ -67,22 +64,22 @@ function renderAppearance(setAppearance: AppearanceMembers["setAppearance"]) {
     frames: new OpenWindowFrames(),
   });
   const first = openWindows.open("window/first").window.document.documentElement;
-  const { result } = renderHook(() => useAppearance(bridge, openWindows));
+  renderHook(() => useAppearance(bridge, openWindows));
   const deliver = (record: AppearanceRecord): void => {
     act(() => {
       for (const handler of handlers) {
-        handler(record);
+        handler({ record, schemeSaveFailure: null });
       }
     });
   };
   const openLater = (): HTMLElement =>
     openWindows.open("window/later").window.document.documentElement;
-  return { result, frameStore, deliver, first, openLater };
+  return { deliver, first, openLater };
 }
 
 describe("the app's appearance", () => {
   it("keeps the root's resolved scheme on the platform's under system, and on the record's otherwise", () => {
-    const { deliver, first, openLater } = renderAppearance(async () => undefined);
+    const { deliver, first, openLater } = renderAppearance();
 
     deliver({ ...KEPT, scheme: "system" });
     expect(first.getAttribute(RESOLVED_SCHEME_ATTRIBUTE)).toBe("light");
@@ -97,26 +94,5 @@ describe("the app's appearance", () => {
 
     deliver({ ...KEPT, scheme: "light" });
     expect(first.getAttribute(RESOLVED_SCHEME_ATTRIBUTE)).toBe("light");
-  });
-
-  it("leaves the root as main kept it and says so on the banner when main refuses", async () => {
-    const { result, frameStore, deliver, first } = renderAppearance(async () => {
-      throw new Error("no space left on device");
-    });
-    deliver(KEPT);
-
-    act(() => {
-      discloseUnkeptScheme(result.current.chooseScheme("light"), frameStore);
-    });
-
-    await vi.waitFor(() => {
-      expect(frameStore.getState().banners).toMatchObject([
-        {
-          code: "scheme-not-kept",
-          detail: "Couldn't save the color scheme, so it did not change.",
-        },
-      ]);
-    });
-    expect(first.getAttribute(SCHEME_ATTRIBUTE)).toBe("dark");
   });
 });

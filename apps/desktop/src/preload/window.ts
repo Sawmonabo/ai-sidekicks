@@ -3,13 +3,12 @@
 // current value, and a navigation request's the one main held, when it held one
 // (`./navigation-requests.ts`).
 
-import type { AppearanceRecord } from "#shared/appearance.js";
+import type { PaintedAppearance } from "#shared/appearance.js";
 import {
   APPEARANCE_VALUE_CHANNEL,
   BRIDGE_CHANNELS,
   NAVIGATION_REQUEST_CHANNEL,
   REOPEN_WINDOW_CHANNEL,
-  UNKEPT_SCHEME_CHANNEL,
 } from "#shared/bridge-channels.js";
 import type { NavigationRequest, PreloadApi } from "#shared/preload-api.js";
 import { MainPushes } from "./main-pushes.js";
@@ -24,17 +23,13 @@ export function createWindowBridge(
   ipc: Pick<PreloadIpc, "invoke" | "on">,
   lastUsedWindowId: string,
 ): PreloadApi["window"] {
-  const appearance = new MainPushes<AppearanceRecord>();
-  ipc.on(APPEARANCE_VALUE_CHANNEL, (_event, record) => {
-    appearance.deliver(record as AppearanceRecord);
+  const appearance = new MainPushes<PaintedAppearance>();
+  ipc.on(APPEARANCE_VALUE_CHANNEL, (_event, painted) => {
+    appearance.deliver(painted as PaintedAppearance);
   });
   const reopenRequests = new MainPushes<string>();
   ipc.on(REOPEN_WINDOW_CHANNEL, (_event, windowId) => {
     reopenRequests.deliver(windowId as string);
-  });
-  const unkeptSchemes = new MainPushes<undefined>();
-  ipc.on(UNKEPT_SCHEME_CHANNEL, () => {
-    unkeptSchemes.deliver(undefined);
   });
   const navigationRequests = new NavigationRequests(
     async () =>
@@ -51,7 +46,7 @@ export function createWindowBridge(
     subscribeAppearance: (handler) =>
       appearance.subscribe(
         handler,
-        async () => (await ipc.invoke(BRIDGE_CHANNELS.readAppearance)) as AppearanceRecord,
+        async () => (await ipc.invoke(BRIDGE_CHANNELS.readAppearance)) as PaintedAppearance,
       ),
     setMinimumSize: async (windowId, size): Promise<void> => {
       await ipc.invoke(BRIDGE_CHANNELS.setMinimumSize, { windowId, size });
@@ -69,7 +64,6 @@ export function createWindowBridge(
       await ipc.invoke(BRIDGE_CHANNELS.endSafeStart);
     },
     subscribeToReopenRequest: (handler) => reopenRequests.subscribe(handler),
-    subscribeToUnkeptScheme: (handler) => unkeptSchemes.subscribe(handler),
     subscribeToNavigationRequest: (handler) => navigationRequests.subscribe(handler),
   };
 }

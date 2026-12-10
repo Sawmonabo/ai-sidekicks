@@ -77,7 +77,7 @@ async function createRegistry(platform: NodeJS.Platform) {
     screen,
     appearance: {
       ground: THEME_GROUNDS.meridian.light,
-      record: DEFAULT_APPEARANCE_RECORD,
+      painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
       subscribe: () => () => undefined,
     },
     log,

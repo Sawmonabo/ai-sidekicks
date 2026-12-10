@@ -34,7 +34,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 
 import type { AppFacts, MachineClock } from "./app-facts.js";
-import type { AppearanceChoice, AppearanceGrounds, AppearanceRecord } from "./appearance.js";
+import type { AppearanceChoice, AppearanceGrounds, PaintedAppearance } from "./appearance.js";
 import type { DaemonSubscriptionEnd } from "./daemon/forwarding.js";
 import type {
   DaemonParams,
@@ -642,12 +642,16 @@ export interface PreloadApi {
      */
     readonly lastUsedWindowId: string;
     /**
-     * The appearance chosen and its theme's two grounds: main sets the platform scheme, ticks the
-     * View menu, paints first frames from the grounds and keeps the record.
+     * The appearance chosen and its theme's two grounds: main puts a new scheme in force at once,
+     * ticks the View menu, paints first frames from the grounds and keeps the record. Rejects when
+     * the record could not be saved; a new scheme stays in force all the same.
      */
     setAppearance(choice: AppearanceChoice, grounds: AppearanceGrounds): Promise<void>;
-    /** The appearance record on every change, the first delivery the kept one. */
-    subscribeAppearance(handler: (record: AppearanceRecord) => void): Unsubscribe;
+    /**
+     * The appearance painted, with why its scheme was not saved, on every change; the first
+     * delivery the one painted now.
+     */
+    subscribeAppearance(handler: (painted: PaintedAppearance) => void): Unsubscribe;
     /** The smallest size one window may shrink to. */
     setMinimumSize(windowId: string, size: WindowSize): Promise<void>;
     /**
@@ -675,11 +679,6 @@ export interface PreloadApi {
      * or a second launch.
      */
     subscribeToReopenRequest(handler: (windowId: string) => void): Unsubscribe;
-    /**
-     * Main's word that a color scheme picked from the View menu could not be saved, so the scheme
-     * in force stays.
-     */
-    subscribeToUnkeptScheme(handler: () => void): Unsubscribe;
     /**
      * Main's ask to bring a session or a workflow run forward. A request that came before the
      * subscription, a link that launched the app among them, is the first delivery.
@@ -776,7 +775,6 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
       setDefaultSizes: () => stubThrow("window.setDefaultSizes"),
       endSafeStart: () => stubThrow("window.endSafeStart"),
       subscribeToReopenRequest: () => stubThrow("window.subscribeToReopenRequest"),
-      subscribeToUnkeptScheme: () => stubThrow("window.subscribeToUnkeptScheme"),
       subscribeToNavigationRequest: () => stubThrow("window.subscribeToNavigationRequest"),
     },
     app: {

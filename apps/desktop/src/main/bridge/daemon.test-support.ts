@@ -228,7 +228,10 @@ export async function bridgeOver(daemon: ScriptedDaemon): Promise<PreloadApi> {
 /** A window context whose every member is a stand-in that answers nothing. */
 export function idleWindowContext(): WindowHandlerContext {
   return {
-    appearance: { choose: vi.fn(), record: DEFAULT_APPEARANCE_RECORD },
+    appearance: {
+      choose: vi.fn(),
+      painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
+    },
     openWindows: {
       windowWithId: vi.fn(),
       documentOfWindow: vi.fn(),

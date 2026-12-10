@@ -59,7 +59,10 @@ beforeEach(async () => {
     log,
     appDiagnosticRelay: { reportFromWindow: vi.fn() },
     windowContext: {
-      appearance: { choose: vi.fn(), record: DEFAULT_APPEARANCE_RECORD },
+      appearance: {
+        choose: vi.fn(),
+        painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
+      },
       openWindows: {
         windowWithId: vi.fn(),
         documentOfWindow: vi.fn(),
