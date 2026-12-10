@@ -23,9 +23,10 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::account::auth_file::{CodexAuthFile, read_codex_auth_file};
-use crate::account::{CodexAccountLegs, account_service_home, switch};
+use crate::account::{CodexAccountLegs, switch};
 use crate::auth_status::{CODEX_AUTH_PROBE_TIMEOUT, CodexAccountReading, read_codex_account};
 use crate::rate_limits::{CodexRateLimitFiling, CodexRateLimitRead};
+use crate::service::home::{CodexServiceHome, codex_account_home_kind};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
@@ -50,25 +51,35 @@ enum LimitsRead {
 /// answers a sign-in it reads no limits for, an API key with no usage address among them, with a
 /// refusal that reads out of scope. The sign-in reads as gone when the home's account read finds
 /// none signed in, or on the second read in a row that needed a renewal, had the sign-in refused
-/// by the usage server and left the home's `auth.json` unchanged. Fails when the home's
-/// `auth.json` cannot be read, the service cannot start, the read gets no answer, its reset
-/// credits cannot be kept, or the switching service carrying the account refuses or never answers
-/// the renewed sign-in handed to it.
+/// by the usage server and left the home's `auth.json` unchanged. Fails when the account cannot be
+/// read from the registry, the home's `auth.json` cannot be read, the service cannot start, the
+/// read gets no answer, its reset credits cannot be kept, or the switching service carrying the
+/// account refuses or never answers the renewed sign-in handed to it.
 pub(super) async fn observe_codex_limits(
     legs: &CodexAccountLegs,
     provider_account_id: ProviderAccountId,
     folders: ProviderAccountFolders,
 ) -> Result<ProviderObservation, DriverError> {
+    // An API-key account's read runs on its own kind of home, whose service is handed the key.
+    let mode = legs
+        .accounts()?
+        .read(provider_account_id.clone())
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .observed_auth_mode;
     let codex_home = folders.configuration_folder;
     let before = read_codex_auth_file(&codex_home)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let home = CodexServiceHome {
+        codex_home: codex_home.clone(),
+        kind: codex_account_home_kind(provider_account_id.clone(), mode),
+    };
     let read = legs
         .registry
-        .read_on_home(
-            account_service_home(provider_account_id.clone(), codex_home.clone()),
-            |service| async move { read_limits(&legs.rate_limits, &service).await },
-        )
+        .read_on_home(home, |service| async move {
+            read_limits(&legs.rate_limits, &service).await
+        })
         .await?;
     let (observation, reset_credits, is_sign_in_refused) = match read {
         LimitsRead::Read { read, account } if !read.windows.is_empty() => (

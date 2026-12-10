@@ -242,15 +242,23 @@ pub(crate) async fn resolve_codex_account_home(
         .read_observed_auth_mode(provider_account_id.clone())
         .await
         .map_err(DriverError::Internal)?;
-    let kind = if mode == Some(ProviderAuthMode::ApiKey) {
-        CodexHomeKind::ApiKeyAccount(provider_account_id.clone())
-    } else {
-        CodexHomeKind::Account(provider_account_id.clone())
-    };
     Ok(CodexServiceHome {
         codex_home: folders.configuration_folder,
-        kind,
+        kind: codex_account_home_kind(provider_account_id.clone(), mode),
     })
+}
+
+/// The kind of the home the app manages for `provider_account_id`'s account, which signs in as
+/// `mode` reads: the API-key kind for a pasted key, else the plain account kind.
+pub(crate) fn codex_account_home_kind(
+    provider_account_id: ProviderAccountId,
+    mode: Option<ProviderAuthMode>,
+) -> CodexHomeKind {
+    if mode == Some(ProviderAuthMode::ApiKey) {
+        CodexHomeKind::ApiKeyAccount(provider_account_id)
+    } else {
+        CodexHomeKind::Account(provider_account_id)
+    }
 }
 
 // The Codex folder the login shell's `CODEX_HOME` names; `None` where it names none, Codex's
