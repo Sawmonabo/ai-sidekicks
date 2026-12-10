@@ -13,10 +13,10 @@ import { validateSessionId } from "../session/id.js";
 import { validateMcpBindingScope } from "./server.js";
 
 // prettier-ignore
-const schema162: any = {"description":"How a sign-in ended.","type":"string","enum":["success","failure"]};
+const schema165: any = {"description":"How a sign-in ended.","type":"string","enum":["success","failure"]};
 /** Checks that a value is a {@link McpServerSignInOutcome}. */
 // prettier-ignore
-export const validateMcpServerSignInOutcome: CompiledSchemaCheck<McpServerSignInOutcome> = /* @__PURE__ */ Object.assign(function (this: any, data: any, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}: any = {}): data is McpServerSignInOutcome {let vErrors: any = null;let errors: any = 0;const evaluated0: any = validateMcpServerSignInOutcome.evaluated;if(evaluated0.dynamicProps){evaluated0.props = undefined;}if(evaluated0.dynamicItems){evaluated0.items = undefined;}if(typeof data !== "string"){validateMcpServerSignInOutcome.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "string"}}];return false;}if(!((data === "success") || (data === "failure"))){validateMcpServerSignInOutcome.errors = [{instancePath,schemaPath:"#/enum",keyword:"enum",params:{allowedValues: schema162.enum}}];return false;}validateMcpServerSignInOutcome.errors = vErrors;return errors === 0;}, { evaluated: {"dynamicProps":false,"dynamicItems":false} as any });
+export const validateMcpServerSignInOutcome: CompiledSchemaCheck<McpServerSignInOutcome> = /* @__PURE__ */ Object.assign(function (this: any, data: any, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}: any = {}): data is McpServerSignInOutcome {let vErrors: any = null;let errors: any = 0;const evaluated0: any = validateMcpServerSignInOutcome.evaluated;if(evaluated0.dynamicProps){evaluated0.props = undefined;}if(evaluated0.dynamicItems){evaluated0.items = undefined;}if(typeof data !== "string"){validateMcpServerSignInOutcome.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "string"}}];return false;}if(!((data === "success") || (data === "failure"))){validateMcpServerSignInOutcome.errors = [{instancePath,schemaPath:"#/enum",keyword:"enum",params:{allowedValues: schema165.enum}}];return false;}validateMcpServerSignInOutcome.errors = vErrors;return errors === 0;}, { evaluated: {"dynamicProps":false,"dynamicItems":false} as any });
 // prettier-ignore
 const func2 = ucs2length;
 // prettier-ignore

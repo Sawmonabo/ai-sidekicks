@@ -1,7 +1,6 @@
 //! The messages the daemon wrote to each Claude Code session's live process and has not yet
 //! reported taken, the newest one per session and those that wait to open its next turn: a
-//! conversation cut names the newest as the last one Claude Code saw, and a turn too long for the
-//! context window hands it back to the person.
+//! conversation cut names the newest as the last one Claude Code saw.
 //! The earliest signal that Claude Code took a message reports it once, under the run it was
 //! written for and saying whether this process wrote it; a steer not yet taken keeps its run going
 //! into Claude Code's next turn.
@@ -131,7 +130,8 @@ impl ClaudeSentPrompts {
     }
 
     /// Claude Code dropped `message_uuid` before taking it (`discarded`, `refused`, `cancelled`,
-    /// an interrupt receipt's `cancelled` list): it is settled with no report.
+    /// an interrupt receipt's `cancelled` list): it is settled with no report. A message it already
+    /// took stays in its conversation when its command ends `cancelled`, so it is kept as written.
     pub(crate) fn record_dropped(&mut self, session_id: SessionId, message_uuid: &str) {
         self.settle_untaken(session_id, message_uuid);
     }
@@ -150,7 +150,14 @@ impl ClaudeSentPrompts {
         session_id: SessionId,
         message_uuid: &str,
     ) -> Option<UnreportedPrompt> {
-        if let Some(written) = self.written_by_session.get_mut(&session_id) {
+        // A message settled already was taken, a drop having left the list before, and a taken
+        // message stays in Claude Code's conversation, so it can still be newest.
+        let is_settled = !self
+            .settled_by_session
+            .entry(session_id)
+            .or_default()
+            .insert(message_uuid.to_owned());
+        if !is_settled && let Some(written) = self.written_by_session.get_mut(&session_id) {
             written.retain(|uuid| uuid != message_uuid);
         }
         if let Some(unopened) = self.unopened_by_session.get_mut(&session_id) {
@@ -159,10 +166,6 @@ impl ClaudeSentPrompts {
         if let Some(openings) = self.daemon_openings_by_session.get_mut(&session_id) {
             openings.remove(message_uuid);
         }
-        self.settled_by_session
-            .entry(session_id)
-            .or_default()
-            .insert(message_uuid.to_owned());
         self.unreported.remove(message_uuid)
     }
 

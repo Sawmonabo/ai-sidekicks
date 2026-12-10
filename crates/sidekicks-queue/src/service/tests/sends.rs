@@ -620,7 +620,8 @@ pub(super) fn queue_item_id_of(queued: &AgentQueueItemCreateResponse) -> QueueIt
         | AgentQueueItemCreateResponse::Admitted { queue_item_id, .. } => *queue_item_id,
         other @ (AgentQueueItemCreateResponse::Superseded { .. }
         | AgentQueueItemCreateResponse::Canceled { .. }
-        | AgentQueueItemCreateResponse::NotDelivered { .. }) => {
+        | AgentQueueItemCreateResponse::NotDelivered { .. }
+        | AgentQueueItemCreateResponse::HandedBack { .. }) => {
             panic!("the send waits or is admitted: {other:?}")
         }
     }

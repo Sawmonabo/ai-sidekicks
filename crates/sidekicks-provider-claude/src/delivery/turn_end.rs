@@ -2,7 +2,8 @@
 //! the turn's end: the driver's interrupt and a step-limit stop end it interrupted, a pause that
 //! took effect leaves the run paused, a refusal no other model took fails it refused, a declared
 //! failure or `is_error` fails it with Claude Code's own words, and a turn too long for the window
-//! even after compaction fails naming the message that goes back to the person.
+//! even after compaction fails naming the message its `result` names, the one its cut goes back to
+//! and that goes back to the person.
 
 use std::str::FromStr;
 
@@ -15,7 +16,8 @@ use sidekicks_contracts::run::events::TurnEndCause;
 use sidekicks_contracts::run::failure_cause::{ProviderFailureOrigin, RunFailureCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::session::restore::SessionRestoreFailure;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_contracts::wire::{BoolLiteral, True};
 use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
@@ -119,8 +121,6 @@ pub(crate) struct ClaudeTurnEndMarks {
     pub(crate) refusal: Option<RunFailureCause>,
     /// Claude Code spent its own retries on the turn.
     pub(crate) is_retries_spent: bool,
-    /// The newest message the session was sent, which a turn too long to fit hands back.
-    pub(crate) newest_message_id: Option<String>,
 }
 
 /// A turn's end as its `result` and marks compose it.
@@ -133,12 +133,17 @@ pub(crate) struct ClaudeTurnEnd {
     pub(crate) outcome: TurnOutcome,
     /// Whether it is the end of the daemon's own interrupt, which the daemon may have written.
     pub(crate) is_daemon_interrupt_end: bool,
-    /// The turn did not fit even after compaction, so Claude Code keeps a message turns fail on.
-    pub(crate) is_too_long: bool,
 }
 
 // The `origin` kind of a turn Claude Code started by itself to report a task's notification.
 const TASK_NOTIFICATION_ORIGIN: &str = "task-notification";
+
+// Why the conversation still holds a turn too long for the window whose `result` named no message:
+// nothing names where a cut would go back to.
+const CLAUDE_UNNAMED_TOO_LONG_TURN: &str = "Claude Code named no message for the turn";
+
+// Why the conversation still holds a turn too long for the window when nothing gave a reason.
+const CLAUDE_UNEXPLAINED_CONVERSATION_FAILURE: &str = "Claude Code gave no reason";
 
 /// Whether a lead `result` is one Claude Code wrote for a task's notification with no model turn
 /// and no message, as a relaunched or forked process does before any input for a task the last
@@ -168,9 +173,7 @@ pub(crate) fn read_claude_result_message_uuids(text: &str) -> Vec<String> {
 /// The message a lead `result` names as the input of the turn it ends, by its `user_message_uuid`,
 /// as Claude Code names a command's own turn; `None` when it names none or no uuid.
 pub(crate) fn read_claude_result_user_message_uuid(text: &str) -> Option<Uuid> {
-    read_result_naming(text)
-        .and_then(|naming| naming.user_message_uuid)
-        .and_then(|named| Uuid::parse_str(&named).ok())
+    read_result_naming(text).and_then(ResultNaming::into_user_message_uuid)
 }
 
 /// Composes the end one settling `result` frame of `run_id`, read as `kind`, asks for under
@@ -197,7 +200,6 @@ pub(crate) fn compose_claude_turn_end(
         )),
         outcome,
         is_daemon_interrupt_end,
-        is_too_long: false,
     };
     if marks.is_interrupted {
         return interrupted(None, TurnOutcome::Interrupted(None), true);
@@ -234,15 +236,20 @@ pub(crate) fn compose_claude_turn_end(
         ),
         None if unlisted_subtype.is_some() || is_declared_failure(frame) => {
             let cause = if is_too_long {
-                marks
-                    .newest_message_id
-                    .and_then(|message_id| FreeFormText::new(message_id).ok())
-                    .map(
-                        |returned_message_id| RunFailureCause::ContextWindowExceeded {
-                            origin: ProviderFailureOrigin::Value,
-                            returned_message_id,
-                        },
-                    )
+                let returned_message_id = <ResultNaming as Lenient>::read(frame)
+                    .ok()
+                    .flatten()
+                    .and_then(ResultNaming::into_user_message_uuid)
+                    .and_then(|uuid| FreeFormText::new(uuid.to_string()).ok());
+                // A turn naming no message has nothing its cut could go back to.
+                let conversation_failure = returned_message_id
+                    .is_none()
+                    .then(|| claude_conversation_failure(CLAUDE_UNNAMED_TOO_LONG_TURN.to_owned()));
+                Some(RunFailureCause::ContextWindowExceeded {
+                    origin: ProviderFailureOrigin::Value,
+                    returned_message_id,
+                    conversation_failure,
+                })
             } else {
                 marks
                     .is_retries_spent
@@ -294,14 +301,69 @@ pub(crate) fn compose_claude_turn_end(
             change: None,
             outcome,
             is_daemon_interrupt_end: false,
-            is_too_long: false,
         };
     }
     ClaudeTurnEnd {
         change: Some(change),
         outcome,
         is_daemon_interrupt_end: false,
-        is_too_long: is_too_long && is_failed,
+    }
+}
+
+/// Why the conversation still holds a turn too long for the window, in `reason`'s words, or
+/// saying no reason was given where `reason` is empty.
+pub(crate) fn claude_conversation_failure(reason: String) -> SessionRestoreFailure {
+    SessionRestoreFailure {
+        reason: NonEmptyText::new(reason).unwrap_or_else(|| {
+            NonEmptyText::new(CLAUDE_UNEXPLAINED_CONVERSATION_FAILURE.to_owned())
+                .expect("a fixed reason has words")
+        }),
+    }
+}
+
+impl ClaudeTurnEnd {
+    /// The message a turn too long for the window even after compaction names, which its cut goes
+    /// back to; `None` for any other end, and for such a turn naming no message.
+    pub(crate) fn too_long_message(&self) -> Option<&str> {
+        let Some(RunFailureCause::ContextWindowExceeded {
+            returned_message_id,
+            ..
+        }) = self.failure_cause()
+        else {
+            return None;
+        };
+        returned_message_id.as_ref().map(FreeFormText::as_str)
+    }
+
+    /// Writes whether the cut of a turn too long for the window left the conversation holding the
+    /// turn: `None` once it landed, else why not.
+    pub(crate) fn set_conversation_failure(&mut self, failure: Option<SessionRestoreFailure>) {
+        if let Some(RunStateEntry::Failed {
+            failure_cause:
+                Some(RunFailureCause::ContextWindowExceeded {
+                    conversation_failure,
+                    ..
+                }),
+            ..
+        }) = self.change.as_mut().map(|change| &mut change.entry)
+        {
+            *conversation_failure = failure;
+        }
+    }
+
+    fn failure_cause(&self) -> Option<&RunFailureCause> {
+        let RunStateEntry::Failed { failure_cause, .. } = &self.change.as_ref()?.entry else {
+            return None;
+        };
+        failure_cause.as_ref()
+    }
+}
+
+impl ResultNaming {
+    // The `user_message_uuid` the `result` names, read as a uuid.
+    fn into_user_message_uuid(self) -> Option<Uuid> {
+        self.user_message_uuid
+            .and_then(|named| Uuid::parse_str(&named).ok())
     }
 }
 

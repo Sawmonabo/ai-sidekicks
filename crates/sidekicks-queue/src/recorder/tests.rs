@@ -350,7 +350,8 @@ fn summary_id(summary: &QueueItemSummary) -> QueueItemId {
             | QueueMessageSummary::Admitted { id, .. }
             | QueueMessageSummary::Superseded { id, .. }
             | QueueMessageSummary::Canceled { id, .. }
-            | QueueMessageSummary::NotDelivered { id, .. },
+            | QueueMessageSummary::NotDelivered { id, .. }
+            | QueueMessageSummary::HandedBack { id, .. },
         ) => *id,
         QueueItemSummary::Review(_)
         | QueueItemSummary::Compaction(_)

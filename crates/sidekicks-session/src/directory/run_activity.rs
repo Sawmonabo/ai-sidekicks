@@ -91,6 +91,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::AgentQueueItemSuperseded
         | SessionEventType::AgentQueueItemCanceled
         | SessionEventType::AgentQueueItemNotDelivered
+        | SessionEventType::AgentQueueItemHandedBack
         | SessionEventType::AgentInterventionRequested
         | SessionEventType::AgentInterventionAccepted
         | SessionEventType::AgentInterventionApplied

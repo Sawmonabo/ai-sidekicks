@@ -1,7 +1,10 @@
 //! The end of a run that never left `queued`: stopped once the person removed every message it
 //! waited for, stopped once a newer lead run, a turn its provider started, took the session's turn,
 //! or failed with every message not delivered, the messages' outcomes in the run's own write; and
-//! a single message's move to not delivered.
+//! a single message's move to not delivered, or, where the provider refused its turn's start as too
+//! long, back to the person.
+
+use std::error::Error;
 
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::control::{RunFailureCategory, StopTrigger};
@@ -21,7 +24,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::WriteStatement;
 
 use super::QueueAdmission;
-use crate::delivery::run_end::outcome_companions;
+use crate::delivery::run_end::{failed_delivery_outcome, outcome_companions};
 use crate::error::QueueError;
 use crate::recorder::QueueRecordError;
 
@@ -119,6 +122,25 @@ impl QueueAdmission {
             .record_outcome(
                 item,
                 QueueItemOutcome::NotDelivered { reason },
+                &WireInstant::now(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Moves `opening`, whose turn's start or continue failed with `error`, out of the queue in a
+    /// write of its own: a person's message the provider refused as longer than it takes in one
+    /// message is handed back, anything else not delivered. Fails as the write fails.
+    pub(super) async fn record_failed_opening(
+        &self,
+        opening: &QueueItemRecord,
+        error: &(dyn Error + Send + Sync + 'static),
+    ) -> Result<(), QueueError> {
+        self.deps
+            .recorder
+            .record_outcome(
+                opening,
+                failed_delivery_outcome(opening, error),
                 &WireInstant::now(),
             )
             .await?;

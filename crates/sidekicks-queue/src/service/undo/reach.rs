@@ -3,9 +3,10 @@
 //! the group the provider's cut takes it with, the group's first: the first message's own
 //! checkpoint, or the one the start of the turn wrote where the group begins at the turn's
 //! opening; what stands there; and the person's messages it takes back, read from the daemon's own
-//! queue items in send order.
+//! queue items in send order. A run's newest turn its provider refused as too long for the context
+//! window is read the same way, from that turn's own start.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
@@ -26,12 +27,12 @@ use sidekicks_contracts::wire::text::is_blank;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::checkpoints::store::kept::{
-    CheckpointReadError, checkpoints_reached_from, lead_message_checkpoint_before, read_checkpoint,
-    reopening_turn_numbers, sent_message_checkpoint, turn_start_checkpoint,
+    CheckpointReadError, lead_message_checkpoint_before, read_checkpoint, sent_message_checkpoint,
+    turn_start_checkpoint,
 };
 use sidekicks_session::checkpoints::store::{Checkpoint, StoredCheckpoint};
 use sidekicks_session::driver_resolution::resolve_live_run_driver;
-use sidekicks_session::queue_store::{QueueItemBody, QueueItemReader, QueueMessageBody};
+use sidekicks_session::queue_store::{QueueItemBody, QueueMessageBody};
 use sidekicks_session::run::read::read_run_provider;
 use sidekicks_session::run::superseded::SupersededTurnsReadError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -42,9 +43,13 @@ use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, SessionEventReads, readable_event_sql, session_read_bound,
 };
 
+use self::cut_messages::read_cut_messages;
 use super::ConversationCutError;
 use crate::error::QueueError;
 use crate::service::RunQueue;
+
+pub(super) mod cut_messages;
+pub(crate) mod refused_turn;
 
 // The session's lead runs made after `@run_id` that have left `queued`, oldest first: a run id is
 // a UUIDv7, so the ids' order is the order the runs were made.
@@ -74,22 +79,6 @@ static STEERED_TURN_SQL: LazyLock<String> = LazyLock::new(|| {
     AND json_extract(steer.payload, '$.messageId') = @message_id
   ORDER BY steer.sequence DESC
   LIMIT 1",
-        SessionEventType::AgentTurnSteered.as_str(),
-        readable_event_sql("steer"),
-    )
-});
-
-// The queue items of the messages that landed in turn `@turn_number` of `@run_id` naming the group
-// start of kind `@kind` at the queue item `@group_message_id` (empty for the turn's opening).
-static GROUP_MEMBERS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT json_extract(steer.payload, '$.messageId')
-  FROM session_events AS steer
-  WHERE steer.session_id = @session_id AND steer.run_id = @run_id AND steer.type = '{}'
-    AND {}
-    AND json_extract(steer.payload, '$.turnNumber') = @turn_number
-    AND json_extract(steer.payload, '$.cutGroupStart.kind') = @kind
-    AND ifnull(json_extract(steer.payload, '$.cutGroupStart.messageId'), '') = @group_message_id",
         SessionEventType::AgentTurnSteered.as_str(),
         readable_event_sql("steer"),
     )
@@ -241,14 +230,20 @@ enum CheckpointEvent {
     TurnStart,
 }
 
-/// What the read of an undo's messages found.
-pub(super) struct CutMessagesRead {
-    /// What opened the turn the reach goes back to the start of, where it does.
+// What a reach goes back to and the person's messages it takes, read from the pressed message.
+struct ReachMessages {
+    // The checkpoint the reach goes back to.
+    checkpoint: Checkpoint,
+    // The person's messages it takes, in send order.
+    cut_messages: Vec<CutMessage>,
+    // What opened the turn the reach goes back to the start of, where it does.
     opening: Option<TurnOpening>,
-    /// Whether that opening is a message whose own row the reach stands at.
+    // Whether that opening is a message whose own row the reach stands at.
     is_opened_by_its_row: bool,
-    /// The person's messages the undo takes back, in send order.
-    pub(super) cut_messages: Vec<CutMessage>,
+    // The pressed message and its group.
+    pressed_group: PressedGroup,
+    // The start of the turn the group begins at, where it was read.
+    group_turn_start: Option<StoredCheckpoint>,
 }
 
 impl UndoReach {
@@ -440,7 +435,73 @@ fn read_reach(
         }
     };
     let run_id = pressed.run_id;
-    let later_run_ids = reader
+    let later_run_ids = read_later_run_ids(reader, session_id, run_id)?;
+    let driver = match scope {
+        SessionRestoreScope::ConversationAndFiles | SessionRestoreScope::Conversation => {
+            Some(read_run_driver(reader, providers, run_id)?)
+        }
+        SessionRestoreScope::Files => None,
+    };
+    let ReachMessages {
+        checkpoint,
+        cut_messages,
+        opening,
+        is_opened_by_its_row,
+        pressed_group,
+        group_turn_start,
+    } = read_reach_messages(
+        reader,
+        read_damaged,
+        session_id,
+        pressed,
+        &later_run_ids,
+        driver.is_some(),
+    )?;
+    let pressed_message_id = pressed_group.pressed_message_id;
+    // A turn whose start stands at a row of its own is cut before through the pressed message,
+    // which the provider's cut takes with that turn's opening.
+    let message_id = match &opening {
+        Some(TurnOpening::Queued { queue_item_id, .. }) if is_opened_by_its_row => *queue_item_id,
+        Some(TurnOpening::Queued { .. } | TurnOpening::Unqueued) | None => pressed_message_id,
+    };
+    let (message_turn_id, message_turn_opener_id) = if driver.is_some() {
+        (
+            read_provider_turn_id(reader, read_damaged, session_id, &checkpoint)?,
+            read_turn_opener_id(
+                reader,
+                session_id,
+                &checkpoint,
+                message_id,
+                group_turn_start.as_ref(),
+            )?,
+        )
+    } else {
+        (None, None)
+    };
+    Ok(ReachRead {
+        reach: UndoReach {
+            checkpoint,
+            message_id,
+            pressed_message_id,
+            opening,
+            cut_messages,
+        },
+        later_run_ids,
+        driver,
+        message_turn_id,
+        message_turn_opener_id,
+        pressed_group,
+    })
+}
+
+// The session's lead runs made after `run_id` that have left `queued`, oldest first, which a cut
+// from a point in `run_id` takes whole.
+fn read_later_run_ids(
+    reader: &Connection,
+    session_id: SessionId,
+    run_id: RunId,
+) -> Result<Vec<RunId>, ConversationCutError> {
+    Ok(reader
         .prepare_cached(&LATER_LEAD_RUNS_SQL)
         .and_then(|mut statement| {
             statement
@@ -453,16 +514,34 @@ fn read_reach(
                 )?
                 .collect::<rusqlite::Result<Vec<RunId>>>()
         })
-        .map_err(QueueError::from)?;
-    let driver = match scope {
-        SessionRestoreScope::ConversationAndFiles | SessionRestoreScope::Conversation => {
-            let bound = read_run_provider(reader, &run_id)
-                .map_err(QueueError::from)?
-                .map(|bound| bound.provider);
-            Some(resolve_live_run_driver(providers, run_id, bound).map_err(QueueError::from)?)
-        }
-        SessionRestoreScope::Files => None,
-    };
+        .map_err(QueueError::from)?)
+}
+
+// The driver of `run_id`'s provider, which the provider's read and the cut go through.
+fn read_run_driver(
+    reader: &Connection,
+    providers: &ProviderRegistry,
+    run_id: RunId,
+) -> Result<Arc<dyn ProviderDriver>, ConversationCutError> {
+    let bound = read_run_provider(reader, &run_id)
+        .map_err(QueueError::from)?
+        .map(|bound| bound.provider);
+    Ok(resolve_live_run_driver(providers, run_id, bound).map_err(QueueError::from)?)
+}
+
+/// What a reach from `pressed`, the checkpoint of one of the person's messages, goes back to and
+/// the person's messages it takes, through the whole of each of `later_run_ids`; with
+/// `has_conversation`, the group the provider's cut takes the message with goes too. Fails with
+/// `MessageNotQueued` for a message no queue item holds, or a read's failure.
+fn read_reach_messages(
+    reader: &Connection,
+    read_damaged: &DamagedFromSequenceReader,
+    session_id: SessionId,
+    pressed: Checkpoint,
+    later_run_ids: &[RunId],
+    has_conversation: bool,
+) -> Result<ReachMessages, ConversationCutError> {
+    let run_id = pressed.run_id;
     let pressed_message_id =
         match read_checkpoint_events(reader, read_damaged, session_id, &[&pressed])?
             .remove(&i64::from(pressed.message_sequence))
@@ -475,7 +554,7 @@ fn read_reach(
     // Where the group the provider's cut takes the pressed message with begins, in the turn it
     // landed in, which the conversation's undo goes back to the start of; the files alone are
     // exact.
-    let group = if driver.is_some() {
+    let group = if has_conversation {
         reader
             .prepare_cached(&STEERED_TURN_SQL)
             .and_then(|mut statement| {
@@ -551,195 +630,17 @@ fn read_reach(
         read_damaged,
         session_id,
         &checkpoint,
-        &later_run_ids,
-        &pressed_group,
-        driver.is_some(),
-    )?;
-    // A turn whose start stands at a row of its own is cut before through the pressed message,
-    // which the provider's cut takes with that turn's opening.
-    let message_id = match &read.opening {
-        Some(TurnOpening::Queued { queue_item_id, .. }) if read.is_opened_by_its_row => {
-            *queue_item_id
-        }
-        Some(TurnOpening::Queued { .. } | TurnOpening::Unqueued) | None => pressed_message_id,
-    };
-    let (message_turn_id, message_turn_opener_id) = if driver.is_some() {
-        (
-            read_provider_turn_id(reader, read_damaged, session_id, &checkpoint)?,
-            read_turn_opener_id(
-                reader,
-                session_id,
-                &checkpoint,
-                message_id,
-                group_turn_start.as_ref(),
-            )?,
-        )
-    } else {
-        (None, None)
-    };
-    Ok(ReachRead {
-        reach: UndoReach {
-            checkpoint,
-            message_id,
-            pressed_message_id,
-            opening: read.opening,
-            cut_messages: read.cut_messages,
-        },
         later_run_ids,
-        driver,
-        message_turn_id,
-        message_turn_opener_id,
+        &pressed_group,
+        has_conversation,
+    )?;
+    Ok(ReachMessages {
+        checkpoint,
+        cut_messages: read.cut_messages,
+        opening: read.opening,
+        is_opened_by_its_row: read.is_opened_by_its_row,
         pressed_group,
-    })
-}
-
-/// The person's messages an undo to `checkpoint` takes back, from `checkpoint`'s run position on
-/// and the whole of each of `later_run_ids`, read from the daemon's own queue items, with what
-/// opened the turn the undo goes back to the start of, as `pressed_group` names them: read with
-/// the reach, and again under the cut's hold, so a member of the pressed message's group that
-/// landed since goes with the group's words. `has_conversation` says the conversation is in
-/// scope. Fails with `MessageNotQueued` for a message no queue item holds, or a read's failure.
-pub(super) fn read_cut_messages(
-    reader: &Connection,
-    read_damaged: &DamagedFromSequenceReader,
-    session_id: SessionId,
-    checkpoint: &Checkpoint,
-    later_run_ids: &[RunId],
-    pressed_group: &PressedGroup,
-    has_conversation: bool,
-) -> Result<CutMessagesRead, ConversationCutError> {
-    let PressedGroup {
-        pressed,
-        pressed_message_id,
-        group,
-        turn_opening_id,
-    } = pressed_group;
-    let pressed_message_id = *pressed_message_id;
-    let run_id = pressed.run_id;
-    let group_members = |turn_number: SafeInt<1>, start: &GroupStart| {
-        let (kind, group_message_id) = start.stored();
-        reader
-            .prepare_cached(&GROUP_MEMBERS_SQL)
-            .and_then(|mut statement| {
-                statement
-                    .query_map(
-                        named_params! {
-                            "@session_id": session_id.text().as_str(),
-                            "@run_id": run_id.text().as_str(),
-                            "@turn_number": i64::from(turn_number),
-                            "@kind": kind,
-                            "@group_message_id": group_message_id,
-                            "@read_bound": session_read_bound(read_damaged, &session_id, None),
-                        },
-                        |row| text_column(row, 0, |text| QueueItemId::new(&text)),
-                    )?
-                    .collect::<rusqlite::Result<HashSet<_>>>()
-            })
-            .map_err(QueueError::from)
-    };
-    // The other members of the pressed message's group, which the resend carries with it: those
-    // of the group its landing names where the undo goes back before it, else, with the
-    // conversation in scope, those that name the pressed message as their group's first, or,
-    // where it opened its turn, those that name that turn's opening, with those that name the
-    // opening of each later turn that reopened it, as a retry turn does.
-    let grouped: HashSet<QueueItemId> = match group {
-        Some((turn_number, start)) if checkpoint.checkpoint_id != pressed.checkpoint_id => {
-            group_members(*turn_number, start)?
-        }
-        None if has_conversation => {
-            let led = group_members(
-                pressed.turn_number,
-                &GroupStart::Message(pressed_message_id),
-            )?;
-            let opens_turn = led.is_empty()
-                && turn_start_checkpoint(reader, session_id, run_id, pressed.turn_number)
-                    .map_err(QueueError::from)?
-                    .is_some_and(|start| start.checkpoint.checkpoint_id == pressed.checkpoint_id);
-            let mut grouped = if opens_turn {
-                group_members(pressed.turn_number, &GroupStart::TurnOpening)?
-            } else {
-                led
-            };
-            for turn_number in
-                reopening_turn_numbers(reader, session_id, run_id, pressed_message_id)
-                    .map_err(QueueError::from)?
-            {
-                grouped.extend(group_members(turn_number, &GroupStart::TurnOpening)?);
-            }
-            grouped
-        }
-        Some(_) | None => HashSet::new(),
-    };
-    let is_turn_reach = checkpoint.checkpoint_id != pressed.checkpoint_id;
-    // The pressed message's run is read by run position, as its rollback cuts it, so a message
-    // sent before the reach's that landed after it comes back too, and one sent after it that
-    // landed in a turn before it, as a priority steer into the turn before, stays in the
-    // conversation the cut leaves and out of the draft.
-    let reached =
-        checkpoints_reached_from(reader, read_damaged, session_id, checkpoint, later_run_ids)
-            .map_err(cut_error_of)?;
-    let reached: Vec<&Checkpoint> = reached.iter().map(|stored| &stored.checkpoint).collect();
-    let at_sequence = read_checkpoint_events(reader, read_damaged, session_id, &reached)?;
-    let is_resent = |cut: &Checkpoint, queue_item_id: QueueItemId| {
-        if is_turn_reach || !grouped.is_empty() {
-            cut.checkpoint_id == checkpoint.checkpoint_id
-                || (cut.run_id == run_id && grouped.contains(&queue_item_id))
-        } else {
-            cut.checkpoint_id == pressed.checkpoint_id
-        }
-    };
-    let items = QueueItemReader::new(reader);
-    let read_body = |queue_item_id: QueueItemId| -> Result<QueueItemBody, ConversationCutError> {
-        Ok(items
-            .get(&queue_item_id)
-            .map_err(QueueError::from)?
-            .ok_or(ConversationCutError::MessageNotQueued)?
-            .body)
-    };
-    let mut opening = None;
-    let mut is_opened_by_its_row = false;
-    let mut cut_messages = Vec::new();
-    for cut in reached {
-        let is_reach = is_turn_reach && cut.checkpoint_id == checkpoint.checkpoint_id;
-        let queue_item_id = match at_sequence.get(&i64::from(cut.message_sequence)) {
-            Some(CheckpointEvent::Sent(Some(queue_item_id))) => *queue_item_id,
-            Some(CheckpointEvent::TurnStart) => {
-                if is_reach {
-                    opening = Some(match *turn_opening_id {
-                        Some(queue_item_id) => TurnOpening::Queued {
-                            queue_item_id,
-                            kind: QueuedOpeningKind::of(&read_body(queue_item_id)?),
-                        },
-                        None => TurnOpening::Unqueued,
-                    });
-                }
-                continue;
-            }
-            Some(CheckpointEvent::Sent(None)) | None => {
-                return Err(ConversationCutError::MessageNotQueued);
-            }
-        };
-        let body = read_body(queue_item_id)?;
-        if is_reach {
-            is_opened_by_its_row = true;
-            opening = Some(TurnOpening::Queued {
-                queue_item_id,
-                kind: QueuedOpeningKind::of(&body),
-            });
-        }
-        // A review or a plan's message is the daemon's, not the person's words.
-        if let QueueItemBody::Message(body) = body {
-            cut_messages.push(CutMessage {
-                queue_item_id,
-                body,
-                is_resent: is_resent(cut, queue_item_id),
-            });
-        }
-    }
-    Ok(CutMessagesRead {
-        opening,
-        is_opened_by_its_row,
-        cut_messages,
+        group_turn_start,
     })
 }
 
@@ -849,8 +750,8 @@ fn read_message_before(
     }))
 }
 
-// The cut's refusal for a failed read of the reach's checkpoints.
-fn cut_error_of(error: SupersededTurnsReadError) -> ConversationCutError {
+/// The cut's refusal for a failed read of the reach's checkpoints.
+pub(super) fn cut_error_of(error: SupersededTurnsReadError) -> ConversationCutError {
     match error {
         SupersededTurnsReadError::Database(error) => QueueError::from(error).into(),
         SupersededTurnsReadError::Rollback(error) => ConversationCutError::Rollback(error),

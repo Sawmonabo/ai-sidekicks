@@ -91,6 +91,7 @@ import type {
   AgentQueueItemAdmittedPayload,
   AgentQueueItemCanceledPayload,
   AgentQueueItemCreatedPayload,
+  AgentQueueItemHandedBackPayload,
   AgentQueueItemNotDeliveredPayload,
   AgentQueueItemSupersededPayload,
   UserMessageSentPayload,
@@ -240,6 +241,7 @@ export const SESSION_EVENT_TYPES = [
   "agent.queueItem.superseded",
   "agent.queueItem.canceled",
   "agent.queueItem.notDelivered",
+  "agent.queueItem.handedBack",
   "mcp.server.signIn.completed",
   "cloud.task.updated",
   "session.restore.completed",
@@ -573,6 +575,10 @@ export type SessionEvent =
   | {
       type: "agent.queueItem.notDelivered";
       payload: AgentQueueItemNotDeliveredPayload;
+    }
+  | {
+      type: "agent.queueItem.handedBack";
+      payload: AgentQueueItemHandedBackPayload;
     }
   | {
       type: "mcp.server.signIn.completed";

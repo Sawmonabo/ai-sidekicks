@@ -583,7 +583,6 @@ methods! {
                 AgentQueueItemRunChanged,
                 SkillPathRefused,
                 SessionMessageResetRefused,
-                SessionMessageTooLarge,
                 SessionWorkingFolderMissing,
                 SessionWorkingFolderIdentityMismatch,
                 SessionWorktreeBranchGone,
@@ -690,7 +689,6 @@ methods! {
                 AgentQueueItemNotFound,
                 AgentQueueItemChangeRefused,
                 AgentQueueItemPersistenceUnavailable,
-                SessionMessageTooLarge,
             ],
         },
         /// Interrupts one live child of a run.

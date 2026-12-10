@@ -3,9 +3,10 @@
 //! with ends `stopped` in the same write.
 
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCancelRequest, AgentQueueItemCancelResponse, AgentQueueItemCanceledState,
-    AgentQueueItemChangeRefusedReason, PlanMessageKind, QueueItemId,
+    PlanMessageKind, QueueItemId,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
@@ -82,7 +83,10 @@ impl RunQueue {
             RecordedQueueItemState::NotDelivered { .. }
             | RecordedQueueItemState::Admitted
             | RecordedQueueItemState::Superseded
-            | RecordedQueueItemState::Canceled => return Err(left_queue_refusal(&item).into()),
+            | RecordedQueueItemState::Canceled
+            | RecordedQueueItemState::HandedBack { .. } => {
+                return Err(left_queue_refusal(&item).into());
+            }
         }
         let withdrawal = self
             .delivery
@@ -162,7 +166,8 @@ impl RunQueue {
             Some(
                 RecordedQueueItemState::Queued
                 | RecordedQueueItemState::NotDelivered { .. }
-                | RecordedQueueItemState::Superseded,
+                | RecordedQueueItemState::Superseded
+                | RecordedQueueItemState::HandedBack { .. },
             )
             | None => Err(error.into()),
         }

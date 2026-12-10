@@ -589,9 +589,10 @@ refusal_codes! {
     /// A message, a steer or a queued message whose first token is `/clear`, `/reset` or `/new`,
     /// refused before any of it reaches the provider, since a session is never reset in place.
     SessionMessageResetRefused = "session.message.resetRefused" (InvalidArgument, 422);
-    /// The session's provider refused a message, a steer or a queued message as longer than its
-    /// own limit, so none of it reached the conversation (`data.fields`:
-    /// `SessionMessageTooLargeDetails`).
+    /// The session's provider refused a message at its turn's start or as a steer as longer than
+    /// its own limit, so none of it reached the conversation (`data.fields`:
+    /// `SessionMessageTooLargeDetails`): a driver raises it to the queue, which hands the message
+    /// back to the person.
     SessionMessageTooLarge = "session.message.tooLarge" (ResourceExhausted, 413);
     /// A mode the session's provider refused to move to, sent on `session.mode.update`: the mode
     /// stays where it was.

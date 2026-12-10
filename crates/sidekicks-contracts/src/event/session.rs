@@ -69,6 +69,7 @@ use crate::run::provider_choice::{
     AgentRunRefusalChoiceRequestedPayload, AgentRunRefusalChoiceResolvedPayload,
     AgentRunUsageCreditsChoiceRequestedPayload, AgentRunUsageCreditsChoiceResolvedPayload,
 };
+use crate::run::queue::hand_back::AgentQueueItemHandedBackPayload;
 use crate::run::queue::{
     AgentQueueItemAdmittedPayload, AgentQueueItemCanceledPayload, AgentQueueItemCreatedPayload,
     AgentQueueItemNotDeliveredPayload, AgentQueueItemSupersededPayload, UserMessageSentPayload,
@@ -365,6 +366,9 @@ session_events! {
     AgentQueueItemCanceled(AgentQueueItemCanceledPayload) = "agent.queueItem.canceled",
     /// Emitted when a taken message could not be delivered, with the reason.
     AgentQueueItemNotDelivered(AgentQueueItemNotDeliveredPayload) = "agent.queueItem.notDelivered",
+    /// Emitted when the provider refused a message, which goes back to the person as a failed send,
+    /// with why.
+    AgentQueueItemHandedBack(AgentQueueItemHandedBackPayload) = "agent.queueItem.handedBack",
     /// Emitted when an MCP server sign-in ends, in success or failure.
     McpServerSignInCompleted(McpServerSignInCompletedPayload) = "mcp.server.signIn.completed",
     /// Emitted when a cloud task is sent, changes state or is brought back.

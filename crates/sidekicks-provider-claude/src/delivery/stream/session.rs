@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
@@ -15,7 +16,7 @@ use sidekicks_provider::driver::diagnostics::OnceReportedDiagnostics;
 use sidekicks_provider::tool_call_arguments::ToolCallArgumentStore;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{oneshot, watch};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use super::compaction::ClaudeCompactionReading;
 use crate::delivery::commands::ClaudeHeldCommand;
@@ -96,6 +97,9 @@ pub(crate) struct ClaudeSessionStream {
     pub(super) tool_call_arguments: ToolCallArgumentStore,
     // Whether a continue's write is under way, which holds the frames back until it settles.
     is_continue_pending: Arc<watch::Sender<bool>>,
+    // How many lead `result`s ending a turn the stream has taken, or process ends, which a stop
+    // waiting for the turn it stopped watches.
+    lead_turn_ends: watch::Sender<u64>,
     // The file-tool calls the lead and the helpers opened on a path, each until the chat versions
     // have recorded its settle, off the session's task.
     pub(super) file_tool_writes: ClaudeFileToolWrites,
@@ -151,6 +155,7 @@ impl ClaudeSessionStream {
             result_pricing: Mutex::default(),
             tool_call_arguments,
             is_continue_pending: Arc::new(watch::Sender::new(false)),
+            lead_turn_ends: watch::Sender::new(0),
             file_tool_writes,
             compaction: Mutex::default(),
         }
@@ -162,6 +167,30 @@ impl ClaudeSessionStream {
         let mut is_continue_pending = self.is_continue_pending.subscribe();
         // The sender lives with the stream, so the wait ends only once no continue is pending.
         drop(is_continue_pending.wait_for(|is_pending| !is_pending).await);
+    }
+
+    /// Counts a lead turn's end taken, its `result` or its process's end, waking a stop that waits
+    /// for it.
+    pub(super) fn note_lead_turn_end(&self) {
+        self.lead_turn_ends.send_modify(|count| *count += 1);
+    }
+
+    /// Answers once the turn of `run_id` open as this is called has ended, its `result` taken or
+    /// its process ended; at once where no turn of the run is open, and at `deadline` at the
+    /// latest.
+    pub(crate) async fn when_open_turn_ended(&self, run_id: RunId, deadline: Duration) {
+        // Taken before the turn is read, so an end taken in between still wakes the wait.
+        let mut ends = self.lead_turn_ends.subscribe();
+        let mark = *ends.borrow_and_update();
+        let is_open = self
+            .lock()
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.run_id == run_id);
+        if is_open {
+            // The deadline passed, or the signal gone with the stream, ends the wait as its end.
+            drop(timeout(deadline, ends.wait_for(|count| *count != mark)).await);
+        }
     }
 
     /// Where the process keeps its tool servers' background calls.

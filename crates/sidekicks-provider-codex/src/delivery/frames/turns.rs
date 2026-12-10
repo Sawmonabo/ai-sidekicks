@@ -1,15 +1,16 @@
 //! A turn's frames: its start, which opens its execution and its numbered turn on the run; its
-//! end, which ends a live turn's run through the session's terminal gate, a held continuation's or
-//! held helper's as the daemon's with its run left live, and empties an interrupted turn's task
-//! list; its errors, which the end's failure reads and whose retries file a retried request's row;
-//! the safety hold Codex keeps on it until its answer starts; the hook runs that block its prompt;
-//! the asks it held, which its end or Codex's own settle withdraws; and the person's compaction,
-//! whose turn no run takes, and whose proven turn's end ends it.
+//! end, which ends a live turn's run through the session's terminal gate, a turn too long for the
+//! model's window cut out of the conversation first, a held continuation's or held helper's as the
+//! daemon's with its run left live, and empties an interrupted turn's task list; its errors, which
+//! the end's failure reads and whose retries file a retried request's row; the safety hold Codex
+//! keeps on it until its answer starts; the hook runs that block its prompt; the asks it held,
+//! which its end or Codex's own settle withdraws; and the person's compaction, whose turn no run
+//! takes, and whose proven turn's end ends it.
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::{ApiRetryErrorKind, UsageApiRequestRetriedPayload};
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
-use sidekicks_contracts::run::events::{CutGroupStart, RunStateChangeState, TurnEndCause};
+use sidekicks_contracts::run::events::{CutGroupStart, TurnEndCause};
 use sidekicks_contracts::session::controls::events::RunSafetyBufferingUpdatedPayload;
 use sidekicks_contracts::turn::{ProviderTurnId, TurnTasksUpdate};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -20,6 +21,7 @@ use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::{
     DeliveryBinding, DeliveryOperation, InboundDelivery, LateAppendableRow,
 };
+use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_provider::terminal_emission_gate::TerminalEmissionGate;
 use sidekicks_provider::thread_frame_router::ThreadFrameRoute;
@@ -30,7 +32,7 @@ use crate::app_server_protocol::{
 };
 use crate::delivery::failure_cause::{
     CODEX_CONTEXT_WINDOW_EXCEEDED_ERROR, CODEX_RATE_LIMIT_EXCEEDED_ERROR,
-    CODEX_USAGE_LIMIT_EXCEEDED_ERROR, read_codex_turn_failure_cause,
+    CODEX_USAGE_LIMIT_EXCEEDED_ERROR, cut_too_long_codex_turn, read_codex_turn_failure_cause,
 };
 use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDispatch, CodexPromptHookRun, CodexRunMove, CodexTurnEnding,
@@ -603,6 +605,18 @@ impl CodexFrameDelivery {
                 .as_ref()
                 .and_then(|error| error.error_kind.clone())
         });
+        let is_too_long = error_kind.as_deref() == Some(CODEX_CONTEXT_WINDOW_EXCEEDED_ERROR);
+        let failure_cause = if is_too_long {
+            None
+        } else {
+            read_codex_turn_failure_cause(
+                record,
+                turn_id,
+                error_kind.as_deref(),
+                &self.dependencies.provider_accounts,
+            )
+            .await
+        };
         let input = CodexTurnTerminalInput {
             params: frame.params,
             run_id: turn_run.run_id,
@@ -611,19 +625,21 @@ impl CodexFrameDelivery {
                 .assign_turn_epoch(turn_id, || self.mint_turn_epoch()),
             turn_number,
             route: frame.route.clone(),
-            failure_cause: read_codex_turn_failure_cause(
-                record,
-                turn_id,
-                error_kind.as_deref(),
-                &self.dependencies.provider_accounts,
-            )
-            .await,
+            failure_cause,
             fallback_detail: final_error.and_then(|error| read_provider_words(&error.message)),
         };
-        let Some(terminal) = compose_codex_turn_terminal(input, gate, &mut self.lock_diagnostics())
+        let Some(mut terminal) =
+            compose_codex_turn_terminal(input, gate, &mut self.lock_diagnostics())
         else {
             return;
         };
+        // A turn too long for the model's window is cut out of the conversation before its
+        // failure is sent, and the failure says whether the cut landed.
+        if is_too_long
+            && let RunStateEntry::Failed { failure_cause, .. } = &mut terminal.change.entry
+        {
+            *failure_cause = Some(cut_too_long_codex_turn(record, turn_id).await);
+        }
         let to = terminal.change.entry.state();
         let lifecycle = InboundDelivery::RunLifecycle {
             binding: DeliveryBinding {
@@ -643,15 +659,6 @@ impl CodexFrameDelivery {
             to,
         });
         self.dependencies.run_routes.forget_run(turn_run.run_id);
-        if to == RunStateChangeState::Failed
-            && error_kind.as_deref() == Some(CODEX_CONTEXT_WINDOW_EXCEEDED_ERROR)
-        {
-            self.dependencies.effects.cut_oversized_turn(
-                record.session_id,
-                &record.thread_id,
-                turn_id,
-            );
-        }
     }
 
     async fn send_safety_hold(

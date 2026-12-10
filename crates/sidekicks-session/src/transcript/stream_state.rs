@@ -39,10 +39,10 @@ use sidekicks_store::events::content::codec::{
 use sidekicks_store::events::session::read::{payload_damage_of, readable_event_sql};
 use sidekicks_store::transcript::rejoin::is_row_ending_event_type;
 
-use crate::run::read::RunStateReader;
+use crate::run::read::{RunStateReader, read_run_failure_cause};
 use crate::run::transitions::is_run_terminal_event_type;
 use crate::transcript::block_cut::{BlockCutError, BlockParse, StreamingBlockCut, prose_body_of};
-use crate::transcript::child_run::{read_child_counts, read_child_failure_cause};
+use crate::transcript::child_run::read_child_counts;
 use crate::transcript::projector::TRANSCRIPT_ROW_BODY_INLINE_MAX_UTF8_BYTES;
 
 // Each page event's place in the rows: the row it continues, whether it is a piece of a run's
@@ -428,7 +428,7 @@ impl TranscriptStreamState {
                 } else if !tally.is_cause_read {
                     // A turn's end framed before the run's failure, in the same write.
                     tally.failure_cause =
-                        read_child_failure_cause(reader, &event.session_id, &run_id, read_bound)?;
+                        read_run_failure_cause(reader, &event.session_id, &run_id, read_bound)?;
                     tally.is_cause_read = true;
                 }
             }

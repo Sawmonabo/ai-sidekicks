@@ -133,14 +133,7 @@ impl ClaudeDriver {
     ) -> Result<RewindConversationResult, DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
-        let result = parts
-            .cuts
-            .rewind(
-                &live,
-                &params.target_message_id,
-                &self.sources.ports.reviewer_denials,
-            )
-            .await?;
+        let result = parts.cuts.rewind(&live, &params.target_message_id).await?;
         // A landed cut lets the turn's hold go with no turn's settlement after it, and leaves the
         // conversation shorter, so its context is read again.
         if matches!(result, RewindConversationResult::Applied { .. }) {
@@ -173,10 +166,7 @@ impl ClaudeDriver {
     ) -> Result<(), DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
-        parts
-            .cuts
-            .adopt(&live, &self.sources.ports.reviewer_denials)
-            .await?;
+        parts.cuts.adopt(&live).await?;
         // The adopted cut lets the turn's hold go with no turn's settlement after it, and leaves
         // the conversation shorter, so its context is read again.
         parts.restarts.start_moves_waiting_for_turn(&live);

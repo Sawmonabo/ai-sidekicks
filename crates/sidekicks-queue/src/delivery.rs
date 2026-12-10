@@ -47,7 +47,6 @@ use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
 use crate::delivery::chain::{ChainJob, SessionChain};
-use crate::delivery::run_end::FAILED_DELIVERY;
 use crate::delivery::state::{DeliveryState, HandRoute, is_kept_by_process};
 use crate::provider_session::ProviderSessions;
 use crate::recorder::{QueueRecordError, QueueRecorder};
@@ -711,12 +710,16 @@ impl QueueDelivery {
         Ok(admitted?)
     }
 
-    // Records `item` not delivered, its delivery failed.
-    async fn record_failed(&self, item: &QueueItemRecord) -> Result<(), DeliveryError> {
+    // Records how `item` ends, its delivery failed: `outcome`, not delivered or handed back.
+    async fn record_failed(
+        &self,
+        item: &QueueItemRecord,
+        outcome: QueueItemOutcome,
+    ) -> Result<(), DeliveryError> {
         self.shared
             .deps
             .recorder
-            .record_outcome(item, FAILED_DELIVERY, &WireInstant::now())
+            .record_outcome(item, outcome, &WireInstant::now())
             .await?;
         Ok(())
     }

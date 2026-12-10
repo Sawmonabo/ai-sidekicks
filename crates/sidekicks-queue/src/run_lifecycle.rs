@@ -33,6 +33,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::ProcessGoneListener;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
+use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::pause::{RunPauseControl, RunPauseError};
 use sidekicks_session::run::read::read_run_through;
 use sidekicks_session::run::stored_state_change::{
@@ -42,6 +43,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::session::followers::CommittedEvent;
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
@@ -55,6 +57,7 @@ use crate::recorder::QueueRecorder;
 use crate::session_lock::QueueSessionLock;
 
 mod ends;
+pub(crate) mod hand_back;
 
 // The trigger of the newest interrupted end of a run; a person's interrupt stores none.
 static SELECT_INTERRUPT_TRIGGER_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -87,6 +90,10 @@ pub(crate) struct QueueRunLifecycleDeps {
     pub(crate) pauses: Arc<RunPauseControl>,
     /// The queue's own per-session lock.
     pub(crate) session_lock: Arc<QueueSessionLock>,
+    /// Rolls a failed run back to before the turn its provider cut out of its conversation.
+    pub(crate) engine: Arc<RunEngine>,
+    /// Answers where a damaged session's reads stop.
+    pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
 }
 
 // The lead's messages an ended run's end moved on, and the session and run they went to.

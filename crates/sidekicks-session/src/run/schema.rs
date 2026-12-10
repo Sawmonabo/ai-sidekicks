@@ -4,6 +4,7 @@
 //! a retried request returns.
 
 use sidekicks_contracts::run::intervention::{InterventionState, InterventionType};
+use sidekicks_contracts::run::queue::hand_back::QueueItemHandBackKind;
 use sidekicks_contracts::run::queue::{QueueItemNotDeliveredKind, QueueItemState};
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
@@ -27,6 +28,9 @@ fn runs_schema_sql() -> String {
     let not_delivered_reasons = sql_list_of_every::<QueueItemNotDeliveredKind>();
     let refused_by_hook = <&'static str>::from(QueueItemNotDeliveredKind::RefusedByHook);
     let not_compacted = <&'static str>::from(QueueItemNotDeliveredKind::NotCompacted);
+    let handed_back = <&'static str>::from(QueueItemState::HandedBack);
+    let hand_back_reasons = sql_list_of_every::<QueueItemHandBackKind>();
+    let message_too_large = <&'static str>::from(QueueItemHandBackKind::MessageTooLarge);
     let intervention_types = sql_list_of_every::<InterventionType>();
     let intervention_states = sql_list_of_every::<InterventionState>();
     let requested = <&'static str>::from(InterventionState::Requested);
@@ -57,6 +61,12 @@ CREATE TABLE queue_items (
   -- The held compaction's own refusal or failure, as JSON, present exactly on a compaction that
   -- did not compact.
   not_compacted          TEXT,
+  -- Why the provider refused a handed-back item: its turn did not fit the context window, or the
+  -- message alone passed the provider's own limit.
+  handed_back_reason     TEXT CHECK(handed_back_reason IN ({hand_back_reasons})),
+  -- The provider's limit and the message's length, as JSON, present exactly on an item handed back
+  -- as longer than the provider takes in one message.
+  handed_back_length     TEXT,
   payload                TEXT NOT NULL DEFAULT '{{}}', -- JSON
   -- The run the item is delivered into; NULL on an orchestration-authored item, which is admitted
   -- as a new run.
@@ -79,6 +89,8 @@ CREATE TABLE queue_items (
   CHECK((state = '{not_delivered}') = (not_delivered_reason IS NOT NULL)),
   CHECK((not_delivered_reason IS '{refused_by_hook}') = (not_delivered_words IS NOT NULL)),
   CHECK((not_delivered_reason IS '{not_compacted}') = (not_compacted IS NOT NULL)),
+  CHECK((state = '{handed_back}') = (handed_back_reason IS NOT NULL)),
+  CHECK((handed_back_reason IS '{message_too_large}') = (handed_back_length IS NOT NULL)),
   -- SQLite treats each NULL as distinct, so only sends dedupe.
   UNIQUE (session_id, client_idempotency_key)
 ) STRICT;

@@ -50,6 +50,7 @@ export const SESSION_EVENT_CATEGORY_RECORD = {
   "agent.queueItem.superseded": "interactiveRequest",
   "agent.queueItem.canceled": "interactiveRequest",
   "agent.queueItem.notDelivered": "interactiveRequest",
+  "agent.queueItem.handedBack": "interactiveRequest",
   "agent.intervention.requested": "interactiveRequest",
   "agent.intervention.accepted": "interactiveRequest",
   "agent.intervention.applied": "interactiveRequest",

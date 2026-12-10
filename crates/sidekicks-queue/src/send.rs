@@ -17,9 +17,8 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{
-    AgentQueueItemChangeRefusedReason, MessageContent, PlanMessage, QueueItemId,
-};
+use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
+use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, QueueItemId};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
@@ -432,7 +431,8 @@ impl QueueSends {
                 | QueueItemBody::PlanMessage { .. },
                 RecordedQueueItemState::Admitted
                 | RecordedQueueItemState::Superseded
-                | RecordedQueueItemState::Canceled,
+                | RecordedQueueItemState::Canceled
+                | RecordedQueueItemState::HandedBack { .. },
             ) => Err(left_queue_refusal(&replaces).into()),
         }
     }

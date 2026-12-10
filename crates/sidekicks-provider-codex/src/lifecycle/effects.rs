@@ -1,6 +1,6 @@
 //! What the handles built before the session pieces do through them once composed: the frame
-//! delivery's effects on the asks, the rewind and the queue, a session's disposal, and the service
-//! events, each reaching the pieces through one weak link, so no piece keeps itself alive.
+//! delivery's effects on the asks and the queue, a session's disposal, and the service events,
+//! each reaching the pieces through one weak link, so no piece keeps itself alive.
 
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -70,14 +70,6 @@ impl CodexFrameEffects for CodexDriverEffects {
     fn forget_turn_asks(&self, session_id: SessionId, turn_id: &str) {
         if let Some(parts) = self.link.parts() {
             parts.hand_off.forget_turn_asks(session_id, turn_id);
-        }
-    }
-
-    fn cut_oversized_turn(&self, session_id: SessionId, thread_id: &str, turn_id: &str) {
-        if let Some(parts) = self.link.parts() {
-            parts
-                .rewind
-                .cut_oversized_turn(session_id, thread_id, turn_id);
         }
     }
 

@@ -135,6 +135,7 @@ session_event_types! {
         AgentQueueItemSuperseded = "agent.queueItem.superseded",
         AgentQueueItemCanceled = "agent.queueItem.canceled",
         AgentQueueItemNotDelivered = "agent.queueItem.notDelivered",
+        AgentQueueItemHandedBack = "agent.queueItem.handedBack",
         AgentInterventionRequested = "agent.intervention.requested",
         AgentInterventionAccepted = "agent.intervention.accepted",
         AgentInterventionApplied = "agent.intervention.applied",

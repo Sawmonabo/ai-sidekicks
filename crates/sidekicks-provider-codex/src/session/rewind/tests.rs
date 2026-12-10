@@ -572,6 +572,5 @@ fn rewind_on(session: &TestCodexSession) -> CodexConversationRewind {
             TaskTracker::new(),
         )),
         Arc::clone(&session.run_start),
-        TaskTracker::new(),
     )
 }

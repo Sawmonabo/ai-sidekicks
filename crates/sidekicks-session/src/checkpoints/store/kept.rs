@@ -1,13 +1,14 @@
 //! The reads of the checkpoints no later undo cut away: one by the point a request names, a
-//! session's list, the one a turn's start wrote, the turns that reopened a prompt, the one before a
-//! queue item's sent prompt, the lead's last one before a point at a prompt sent through the
-//! queue, and those of the runs an undo reaches from a point on.
+//! session's list, the one a turn's start wrote, the first of a run's newest turn, the turns that
+//! reopened a prompt, the one before a queue item's sent prompt, the lead's last one before a point
+//! at a prompt sent through the queue, and those of the runs an undo reaches from a point on.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
+use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -16,8 +17,11 @@ use sidekicks_contracts::session::event_cursor::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{SessionRestoreTarget, SnapshotId};
-use sidekicks_contracts::transcript::turn_attribution::{SupersededTurns, transcript_run_stamp_at};
+use sidekicks_contracts::transcript::turn_attribution::{
+    SupersededTurns, TURN_END_EVENT_TYPES, transcript_run_stamp_at,
+};
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{safe_int_column, text_column};
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 
@@ -41,6 +45,26 @@ const TURN_START_CHECKPOINT_SQL: &str = select_checkpoints!(
     "WHERE run_id = @runId AND turn_number = @turnNumber AND session_id = @sessionId
   ORDER BY position LIMIT 1"
 );
+
+// The first checkpoint of the newest turn of `@runId`, its newest epoch's last turn at its lowest
+// position, read on the run's rows of the session's checkpoint order; none where that turn ended
+// completed, probed on the turn ends' unique index. Any completed end counts, a damaged one too,
+// so a turn that worked is never taken.
+static LAST_TURN_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT * FROM ({}) AS last
+  WHERE NOT EXISTS (SELECT 1 FROM session_events AS ended
+    WHERE ended.category = '{}' AND ended.type IN ({}) AND ended.run_id = last.run_id
+      AND ended.turn_number = last.turn_number AND ended.type = '{}')",
+        select_checkpoints!(
+            "WHERE run_id = @runId AND session_id = @sessionId
+  ORDER BY epoch DESC, turn_number DESC, position LIMIT 1"
+        ),
+        EventCategory::RunLifecycle.as_str(),
+        sql_list_of(TURN_END_EVENT_TYPES),
+        SessionEventType::AgentTurnCompleted.as_str(),
+    )
+});
 
 // The turns of `@runId` whose start reopened the prompt the queue item `@openingId` sent, read on
 // the checkpoints' turn index.
@@ -254,6 +278,34 @@ pub fn turn_start_checkpoint(
             stored_checkpoint_of,
         )
         .optional()
+}
+
+/// The first checkpoint of `run_id`'s newest turn, the one its opening or start wrote, `None` where
+/// the run holds none, that turn ended completed or a later undo cut it away, read from the log as
+/// far as `read_damaged_from_sequence` lets it read. Fails as [`list_checkpoints`] does.
+pub fn last_turn_checkpoint(
+    connection: &Connection,
+    read_damaged_from_sequence: impl Fn(&SessionId) -> Option<i64>,
+    session_id: SessionId,
+    run_id: RunId,
+) -> Result<Option<StoredCheckpoint>, SupersededTurnsReadError> {
+    let checkpoint = connection
+        .prepare_cached(&LAST_TURN_CHECKPOINT_SQL)?
+        .query_row(
+            named_params! {
+                "@sessionId": session_id.text().as_str(),
+                "@runId": run_id.text().as_str(),
+            },
+            stored_checkpoint_of,
+        )
+        .optional()?;
+    Ok(kept_of(
+        connection,
+        read_damaged_from_sequence,
+        session_id,
+        checkpoint.into_iter().collect(),
+    )?
+    .pop())
 }
 
 /// The turns of `run_id` whose start reopened the prompt the queue item `opening_id` sent, as a

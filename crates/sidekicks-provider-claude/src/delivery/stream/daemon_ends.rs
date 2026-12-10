@@ -4,7 +4,9 @@
 //! certain, dropped once the daemon's end lands, delivered as Claude Code sent it when the daemon's
 //! end did not happen, and delivered `interrupted` once Claude Code answered the interrupt. A mark
 //! is made at once under the session's readings, so a `result` already queued sees it; a
-//! settlement from off the session's task is queued, so it keeps its place among the frames.
+//! settlement from off the session's task is queued, so it keeps its place among the frames. A run
+//! whose turn did not fit the window ends once, with the failure the stream kept for it, as the cut
+//! of that turn is answered, a turn end held for an interrupt Claude Code then answered included.
 
 use std::sync::Arc;
 
@@ -12,16 +14,18 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::restore::SessionRestoreFailure;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::run::turn_end::TurnOutcome;
+use tokio::sync::oneshot;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, ClaudeSessionStreams};
 use crate::delivery::dialogs::ClaudeDialogPorts;
 use crate::delivery::run_readings::{
-    ClaudeEndedAs, ClaudeMessageKey, ClaudeStreamSession, ClaudeTurnEndDelivery,
+    ClaudeEndedAs, ClaudeMessageKey, ClaudeStreamSession, ClaudeTooLongRun, ClaudeTurnEndDelivery,
 };
 use crate::delivery::turn_end::ClaudeTurnEnd;
 use crate::run::routes::{ClaudeRunRoute, ClaudeRunRoutes};
@@ -50,7 +54,7 @@ pub(crate) enum ClaudeDaemonEndSettlement {
     /// delivered as Claude Code sent it.
     Released,
     /// Claude Code answered the interrupt: the turn end, held or still coming, is delivered
-    /// `interrupted`.
+    /// `interrupted`, but for a held turn too long for the window, which is cut and fails.
     Interrupted,
 }
 
@@ -83,14 +87,20 @@ impl ClaudeStreamSession {
             });
     }
 
-    /// Holds a turn end of a marked run until the daemon's end settles.
+    /// Holds a turn end of a marked run until the daemon's end settles; a turn too long for the
+    /// window already held stays, since it is the run's one end should the interrupt be answered.
     pub(crate) fn hold_daemon_turn_end(
         &mut self,
         run_id: RunId,
         delivery: ClaudeTurnEndDelivery,
         is_carried: bool,
     ) {
-        if let Some(marked) = self.daemon_ended.get_mut(&run_id) {
+        if let Some(marked) = self.daemon_ended.get_mut(&run_id)
+            && marked
+                .held
+                .as_ref()
+                .is_none_or(|held| held.end.too_long_message().is_none())
+        {
             marked.held = Some(delivery);
             marked.is_carried = is_carried;
         }
@@ -125,6 +135,7 @@ impl ClaudeStreamSession {
                     return None;
                 };
                 self.daemon_ended.remove(&run_id);
+                self.close_too_long_turn(run_id, &held);
                 self.settle_ended_run(
                     routes,
                     run_id,
@@ -136,6 +147,7 @@ impl ClaudeStreamSession {
             ClaudeDaemonEndSettlement::Released => {
                 let marked = self.daemon_ended.remove(&run_id)?;
                 let held = marked.held?;
+                self.close_too_long_turn(run_id, &held);
                 self.settle_ended_run(
                     routes,
                     run_id,
@@ -150,6 +162,50 @@ impl ClaudeStreamSession {
         }
     }
 
+    /// Takes the failure kept for `run_id`'s turn too long for the window, which its taker
+    /// delivers; the run's later turn ends stay dropped. `None` once taken, or for another run.
+    pub(crate) fn take_too_long_failure(&mut self, run_id: RunId) -> Option<ClaudeTurnEndDelivery> {
+        self.too_long_run
+            .as_mut()
+            .filter(|too_long| too_long.run_id == run_id)?
+            .failure
+            .take()
+    }
+
+    /// Signals whoever waits on `run_id`'s turn too long for the window that its one end is
+    /// delivered.
+    pub(crate) fn note_too_long_run_ended(&self, run_id: RunId) {
+        if let Some(too_long) = self
+            .too_long_run
+            .as_ref()
+            .filter(|too_long| too_long.run_id == run_id)
+        {
+            too_long.ended.send_replace(true);
+        }
+    }
+
+    /// Claude Code answered the interrupt of a marked run whose held turn end is a turn too long
+    /// for the window: that failure, not the interrupt, is the run's one end, so it is kept for the
+    /// cut of its turn as an unmarked run's is. Answers whether it was.
+    pub(crate) fn keep_held_too_long_end(&mut self, run_id: RunId) -> bool {
+        let is_too_long = self
+            .daemon_ended
+            .get(&run_id)
+            .and_then(|marked| marked.held.as_ref())
+            .is_some_and(|held| held.end.too_long_message().is_some());
+        if !is_too_long {
+            return false;
+        }
+        if let Some(held) = self
+            .daemon_ended
+            .remove(&run_id)
+            .and_then(|marked| marked.held)
+        {
+            self.too_long_run = Some(ClaudeTooLongRun::new(run_id, held));
+        }
+        true
+    }
+
     /// Claude Code answered the interrupt of a marked run: a turn end already held is delivered
     /// `interrupted`, and one still coming is marked to be.
     pub(crate) fn settle_interrupted_daemon_end(
@@ -162,6 +218,7 @@ impl ClaudeStreamSession {
             self.interrupted_runs.insert(run_id);
             return None;
         };
+        self.close_too_long_turn(run_id, &held);
         let interrupted = ClaudeTurnEndDelivery {
             end: ClaudeTurnEnd {
                 change: Some(RunStateReport::new(
@@ -173,7 +230,6 @@ impl ClaudeStreamSession {
                 )),
                 outcome: TurnOutcome::Interrupted(None),
                 is_daemon_interrupt_end: true,
-                is_too_long: false,
             },
             ..held
         };
@@ -184,6 +240,16 @@ impl ClaudeStreamSession {
             marked.is_carried,
         );
         Some(interrupted)
+    }
+
+    // Closes the turn kept open for a held turn too long for the window whose cut is not sent,
+    // since `held` ends the run.
+    fn close_too_long_turn(&mut self, run_id: RunId, held: &ClaudeTurnEndDelivery) {
+        if held.end.too_long_message().is_some()
+            && self.turn.as_ref().is_some_and(|turn| turn.run_id == run_id)
+        {
+            self.turn = None;
+        }
     }
 }
 
@@ -215,6 +281,80 @@ impl ClaudeSessionStream {
             .turn_number
     }
 
+    /// Whether `run_id`'s failure is held for the cut of its turn too long for the window, so no
+    /// steer is written behind that cut.
+    pub(crate) fn is_end_held_for_cut(&self, run_id: RunId) -> bool {
+        self.lock()
+            .too_long_run
+            .as_ref()
+            .is_some_and(|too_long| too_long.run_id == run_id && too_long.failure.is_some())
+    }
+
+    /// Drops the failure kept for `run_id`'s turn too long for the window, as another end of the
+    /// run is its one end; the run's later turn ends stay dropped.
+    pub(crate) fn drop_too_long_failure(&self, run_id: RunId) {
+        let mut readings = self.lock();
+        readings.take_too_long_failure(run_id);
+        readings.note_too_long_run_ended(run_id);
+    }
+
+    /// Answers once the failure held for the cut of `run_id`'s turn too long for the window is
+    /// delivered, or another end of the run took its place; at once where none is held.
+    pub(crate) async fn when_too_long_run_ended(&self, run_id: RunId) {
+        let ended = self
+            .lock()
+            .too_long_run
+            .as_ref()
+            .filter(|too_long| too_long.run_id == run_id && too_long.failure.is_some())
+            .map(|too_long| too_long.ended.subscribe());
+        if let Some(mut ended) = ended {
+            // An error is the signal gone with the session's readings, which ends the wait too.
+            drop(ended.wait_for(|is_ended| *is_ended).await);
+        }
+    }
+
+    /// The message the cut of `run_id`'s turn too long for the window goes back to, while that
+    /// run's failure is held for the cut.
+    pub(crate) fn too_long_message(&self, run_id: RunId) -> Option<String> {
+        let readings = self.lock();
+        let too_long = readings.too_long_run.as_ref()?;
+        if too_long.run_id != run_id {
+            return None;
+        }
+        too_long
+            .failure
+            .as_ref()?
+            .end
+            .too_long_message()
+            .map(str::to_owned)
+    }
+
+    /// Has the session's task end `run_id`, whose turn did not fit the window, with the failure
+    /// kept for it, once Claude Code answered that turn's cut: `conversation_failure` says why the
+    /// conversation still holds the turn, `None` once the cut landed, and the messages the landed
+    /// cut `removed` that Claude Code never reported taken are reported taken in the run's turn
+    /// first. Answers once the task has done it, or at once where the task has ended.
+    pub(crate) async fn end_too_long_run(
+        &self,
+        run_id: RunId,
+        conversation_failure: Option<SessionRestoreFailure>,
+        removed: Vec<String>,
+    ) {
+        let (ended, is_ended) = oneshot::channel();
+        let is_queued = self.arrivals().push(ClaudeSessionArrival::Deliver(
+            ClaudeOwnDelivery::TooLongEnd {
+                run_id,
+                conversation_failure,
+                removed,
+                ended,
+            },
+        ));
+        if is_queued {
+            // A task that ended first did nothing more.
+            is_ended.await.unwrap_or(());
+        }
+    }
+
     /// Marks a run whose turn the driver's own interrupt is stopping, so the turn end Claude Code
     /// then sends is delivered `interrupted`.
     pub(crate) fn mark_interrupted(&self, run_id: RunId) {
@@ -237,19 +377,25 @@ impl ClaudeSessionStream {
                 .is_some_and(|marked| marked.is_for_interrupt)
     }
 
-    /// Claude Code answered the interrupt of a marked run; settled on the session's task.
-    pub(crate) fn interrupt_daemon_end(&self, run_id: RunId) {
-        self.settle_on_task(run_id, ClaudeDaemonEndSettlement::Interrupted);
+    /// Claude Code answered the interrupt of a marked run; settled on the session's task, and
+    /// answers once it is, or at once where the task has ended.
+    pub(crate) async fn interrupt_daemon_end(&self, run_id: RunId) {
+        if let Some(settled) = self.settle_on_task(run_id, ClaudeDaemonEndSettlement::Interrupted) {
+            // A task that ended first settled nothing more.
+            settled.await.unwrap_or(());
+        }
     }
 
     /// The daemon's end of a marked run did not happen; settled on the session's task.
     pub(crate) fn release_daemon_end(&self, run_id: RunId) {
-        self.settle_on_task(run_id, ClaudeDaemonEndSettlement::Released);
+        // No caller waits for the settlement.
+        drop(self.settle_on_task(run_id, ClaudeDaemonEndSettlement::Released));
     }
 
     /// The daemon's end of a marked run landed; settled on the session's task.
     pub(crate) fn confirm_daemon_end(&self, run_id: RunId) {
-        self.settle_on_task(run_id, ClaudeDaemonEndSettlement::Confirmed);
+        // No caller waits for the settlement.
+        drop(self.settle_on_task(run_id, ClaudeDaemonEndSettlement::Confirmed));
     }
 
     /// A steer the run carried its turn over for was taken back or never written; settled on the
@@ -260,38 +406,68 @@ impl ClaudeSessionStream {
         ));
     }
 
-    fn settle_on_task(&self, run_id: RunId, settlement: ClaudeDaemonEndSettlement) {
-        self.arrivals().push(ClaudeSessionArrival::Deliver(
-            ClaudeOwnDelivery::DaemonEnd { run_id, settlement },
-        ));
+    // Queues the settlement on the session's task, answering what tells when it ran; `None`
+    // where the task has ended.
+    fn settle_on_task(
+        &self,
+        run_id: RunId,
+        settlement: ClaudeDaemonEndSettlement,
+    ) -> Option<oneshot::Receiver<()>> {
+        let (settled, is_settled) = oneshot::channel();
+        self.arrivals()
+            .push(ClaudeSessionArrival::Deliver(
+                ClaudeOwnDelivery::DaemonEnd {
+                    run_id,
+                    settlement,
+                    settled,
+                },
+            ))
+            .then_some(is_settled)
     }
 }
 
 impl ClaudeDeliveryStream {
     /// Takes one delivery a caller off the session's task queued, in its place among the frames.
+    /// Answers the run whose turn too long for the window the settlement of an interrupt left to
+    /// be cut, which the caller cuts.
+    /// A process the slot no longer binds, `is_bound` false, sends no cut, so its turn ends
+    /// `interrupted` as any other.
     pub(crate) async fn take_own_delivery(
         &self,
         session: &ClaudeSessionStream,
         delivery: ClaudeOwnDelivery,
-    ) {
+        is_bound: bool,
+    ) -> Option<RunId> {
         match delivery {
             ClaudeOwnDelivery::Dispatch { delivery, outcome } => {
                 let answered = self.send(session, *delivery, None).await;
                 // A caller that stopped waiting needs no outcome.
                 outcome.send(answered).unwrap_or(());
             }
-            ClaudeOwnDelivery::DaemonEnd { run_id, settlement } => {
+            ClaudeOwnDelivery::DaemonEnd {
+                run_id,
+                settlement,
+                settled,
+            } => {
+                let is_interrupted = settlement == ClaudeDaemonEndSettlement::Interrupted;
                 // Claude Code answered the interrupt, so no file-tool call of its turn writes on.
-                if settlement == ClaudeDaemonEndSettlement::Interrupted {
+                if is_interrupted {
                     session
                         .file_tool_writes
                         .settle_all_unread(session.session_id);
                 }
-                let settled =
+                // A turn too long for the window that ended ahead of the interrupt's answer is
+                // still in Claude Code's conversation, so it is cut, and its failure is the end.
+                if is_interrupted && is_bound && session.lock().keep_held_too_long_end(run_id) {
+                    // A caller that stopped waiting needs no answer.
+                    settled.send(()).unwrap_or(());
+                    return Some(run_id);
+                }
+                let delivered =
                     session
                         .lock()
                         .settle_daemon_end(&self.dependencies.routes, run_id, settlement);
-                if let Some(delivery) = settled {
+                if let Some(delivery) = delivered {
                     self.deliver_turn_end(session, run_id, delivery).await;
                 } else if settlement == ClaudeDaemonEndSettlement::Confirmed {
                     // The daemon's own end is written, and a turn end held for it is dropped
@@ -300,11 +476,25 @@ impl ClaudeDeliveryStream {
                         .routes
                         .note_run_end_written(session.session_id);
                 }
+                // A caller that stopped waiting needs no answer.
+                settled.send(()).unwrap_or(());
             }
             ClaudeOwnDelivery::CarriedRelease { run_id } => {
                 self.release_carried_turn(session, run_id).await;
             }
+            ClaudeOwnDelivery::TooLongEnd {
+                run_id,
+                conversation_failure,
+                removed,
+                ended,
+            } => {
+                self.end_too_long_run(session, run_id, conversation_failure, removed)
+                    .await;
+                // A caller that stopped waiting needs no answer.
+                ended.send(()).unwrap_or(());
+            }
         }
+        None
     }
 }
 

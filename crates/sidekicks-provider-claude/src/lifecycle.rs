@@ -459,6 +459,7 @@ impl ClaudeDriver {
             dialogs: Arc::clone(&dialogs),
             streams: Arc::clone(&streams),
             context_readings: Arc::clone(&context_readings),
+            reviewer_denials: Arc::clone(&ports.reviewer_denials),
         });
         let routing = Arc::new(ClaudeFrameRouting::new(
             Arc::clone(&handshakes),

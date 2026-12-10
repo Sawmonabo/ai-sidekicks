@@ -54,6 +54,10 @@ impl QueueAdmission {
         {
             return Ok(());
         }
+        self.deps
+            .refused_turn_cuts
+            .cut_refused_turn(session_id, Some(run_id))
+            .await;
         let execution_posture = self
             .deps
             .provider_sessions
@@ -142,8 +146,7 @@ impl QueueAdmission {
                 return Err(RunRefusal::TurnTaken { session_id, run_id }.into());
             }
             if current.as_ref().is_some_and(is_waiting) {
-                self.record_not_delivered(&opening, FAILED_DELIVERY_REASON)
-                    .await?;
+                self.record_failed_opening(&opening, &error).await?;
             }
             return Err(error);
         }

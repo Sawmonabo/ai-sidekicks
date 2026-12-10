@@ -2,10 +2,14 @@ use std::sync::Arc;
 
 use rstest::rstest;
 use serde_json::{Value, json};
+use sidekicks_contracts::run::failure_cause::{ProviderFailureOrigin, RunFailureCause};
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::rewind::RewindConversationResult;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::run::turn_end::TurnOutcome;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::ClaudeConversationCuts;
@@ -279,6 +283,105 @@ async fn an_undo_cut_settles_the_lead_runs_end_as_its_answer_says(#[case] settli
     assert_eq!(session.engine.moves_of_run(lead).len(), 1);
 }
 
+// Claude Code's own order, as probed: the too-long `result` naming A, then the steer B it starts a
+// turn of its own for, stopped by the cut. Killed by delivering the failure before the cut answers
+// or twice, by naming another target or last-seen message, by a cut that stops no running turn, by
+// a failure naming no message or saying the cut did not land, and by opening a turn for the steer.
+#[tokio::test(start_paused = true)]
+async fn a_turn_too_long_for_the_window_is_cut_at_its_message_before_its_failure() {
+    let session = ScriptedSession::new().await;
+    let lead = session.hold_lead_turn("lead");
+    let (message, steer) = (mint_uuid_v7().to_string(), mint_uuid_v7().to_string());
+    lock(&session.start.prompts).record_written(session.session_id, lead, &message, false);
+    session.frame(&command_lifecycle(&message, "started"));
+    session.frame(&init());
+    settle().await;
+    let open_turn_number = session
+        .stream
+        .open_turn()
+        .0
+        .and_then(|turn| turn.turn_number)
+        .expect("the lead's turn is open and numbered");
+    lock(&session.start.prompts).record_written(session.session_id, lead, &steer, true);
+    let removed = [message.clone(), steer.clone()];
+    script_cut_answers(
+        &session,
+        &[json!({"rewound": true, "removedUserMessageUuids": removed})],
+    );
+    let release_answer = session.channel.hold_next_control("rewind_conversation");
+
+    session.frame(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": true,
+        "terminal_reason": "prompt_too_long",
+        "result": "Prompt is too long",
+        "user_message_uuid": message,
+        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+    }));
+    session.frame(&command_lifecycle(&message, "cancelled"));
+    session.frame(&command_lifecycle(&steer, "started"));
+    session.frame(&init());
+    session.frame(&json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "terminal_reason": "aborted_streaming",
+        "user_message_uuid": steer,
+        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+    }));
+    session.frame(&command_lifecycle(&steer, "cancelled"));
+    settle().await;
+
+    let cuts: Vec<Value> = cut_requests(&session)
+        .into_iter()
+        .map(|request| {
+            json!([
+                request["target_message_uuid"],
+                request["last_seen_user_message_uuid"],
+                request["interrupt_if_running"],
+            ])
+        })
+        .collect();
+    assert_eq!(cuts, [json!([message, steer, true])]);
+    assert_eq!(session.engine.moves_of_run(lead), []);
+    release_answer.send(()).unwrap_or(());
+    settle().await;
+
+    let expected = RunFailureCause::ContextWindowExceeded {
+        origin: ProviderFailureOrigin::Value,
+        returned_message_id: Some(FreeFormText::new(message.clone()).expect("a uuid fits")),
+        conversation_failure: None,
+    };
+    let moves = session.engine.moves_of_run(lead);
+    assert!(
+        matches!(
+            moves.as_slice(),
+            [RunStateEntry::Failed { failure_cause: Some(cause), .. }] if *cause == expected
+        ),
+        "{moves:?}"
+    );
+    let steered: Vec<_> = session
+        .engine
+        .deliveries()
+        .into_iter()
+        .filter(|delivery| delivery.kind == "turnSteered")
+        .map(|delivery| delivery.steered_turn_number)
+        .collect();
+    assert_eq!(steered, [Some(open_turn_number)]);
+    assert_eq!(session.engine.first_daemon_turn_run(), None);
+}
+
+// Claude Code's report that the command `command_uuid` reached `state`.
+fn command_lifecycle(command_uuid: &str, state: &str) -> Value {
+    json!({
+        "type": "command_lifecycle",
+        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+        "command_uuid": command_uuid,
+        "state": state,
+    })
+}
+
 // The cuts over the scripted session's own routes, prompts, dialogs, streams and context reads.
 fn cuts_of(session: &ScriptedSession) -> Arc<ClaudeConversationCuts> {
     Arc::new(ClaudeConversationCuts {
@@ -287,6 +390,7 @@ fn cuts_of(session: &ScriptedSession) -> Arc<ClaudeConversationCuts> {
         dialogs: Arc::clone(&session.parts.run_controls.dialogs),
         streams: Arc::clone(&session.start.streams),
         context_readings: Arc::clone(&session.parts.establishment.task_services.context_readings),
+        reviewer_denials: Arc::new(PortRegistration::new("reviewer denials")),
     })
 }
 
@@ -314,12 +418,8 @@ fn spawn_rewind(session: &ScriptedSession) -> tokio::task::JoinHandle<RewindConv
     let cuts = cuts_of(session);
     let live = Arc::clone(&session.live);
     tokio::spawn(async move {
-        cuts.rewind(
-            &live,
-            TARGET_MESSAGE_ID,
-            &PortRegistration::new("reviewer denials"),
-        )
-        .await
-        .expect("the cut is answered")
+        cuts.rewind(&live, TARGET_MESSAGE_ID)
+            .await
+            .expect("the cut is answered")
     })
 }

@@ -49,7 +49,9 @@ use crate::delivery::system::{
     read_claude_provider_status, read_claude_refusal_without_fallback, read_claude_warning,
     read_claude_worker_shutdown_reason,
 };
-use crate::delivery::turn_end::{ClaudeTerminalReason, is_claude_task_notification_result};
+use crate::delivery::turn_end::{
+    ClaudeTerminalReason, claude_conversation_failure, is_claude_task_notification_result,
+};
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::rate_limit_windows::read_claude_quota_windows;
 use crate::run::routes::ClaudeBoundRun;
@@ -80,7 +82,7 @@ pub(crate) struct ClaudeFrameAfter {
     /// The model the session moved to for the rest of it, which every later process starts on.
     pub(crate) running_model: Option<String>,
     /// The run whose turn did not fit the context window even after compaction, whose message
-    /// Claude Code keeps until it is cut.
+    /// Claude Code keeps until it is cut, and whose failure the stream keeps for that cut.
     pub(crate) too_long_run: Option<RunId>,
     /// A context read the frame calls for, with the run whose turn, compaction or model switch it
     /// follows; `Some(None)` after `system/init` and a compaction no run led, which follow no run.
@@ -362,7 +364,13 @@ impl ClaudeDeliveryStream {
         }
         if is_result {
             if is_turn_ending {
-                if is_too_long_for_window(&members) {
+                // A run whose turn did not fit the window says so once; its later ends drop.
+                let is_too_long_run = session
+                    .lock()
+                    .too_long_run
+                    .as_ref()
+                    .is_some_and(|too_long| too_long.run_id == lead.run_id);
+                if is_too_long_for_window(&members) && !is_too_long_run {
                     let row = claude_exceeded_window_row(session.session_id, lead.run_id);
                     self.send_row(session, &lead, row, frame_kind).await;
                 }
@@ -377,6 +385,7 @@ impl ClaudeDeliveryStream {
                         is_reviewed,
                     )
                     .await;
+                session.note_lead_turn_end();
             }
             return after;
         }
@@ -595,10 +604,26 @@ impl ClaudeDeliveryStream {
     }
 
     /// Releases what the session streamed and buffered, as its process is gone, and forgets its
-    /// readings; the exit path ends the run its turn was on. Answers the tool-server calls the
-    /// lead and its helpers still hold, an undo's stop under way among them, each by its task,
-    /// which the caller settles.
+    /// readings; the exit path ends the run its turn was on, but for a run whose turn did not fit
+    /// the window, which ends here with its kept failure, saying the conversation still holds the
+    /// turn. Answers the tool-server calls the lead and its helpers still hold, an undo's stop
+    /// under way among them, each by its task, which the caller settles.
     pub(crate) async fn end_session(&self, session: &ClaudeSessionStream) -> ClaudeExitHolds {
+        // Why the conversation still holds a turn too long for the window whose cut Claude Code
+        // never answered, its process having ended first.
+        const CLAUDE_EXIT_BEFORE_CUT: &str = "Claude Code ended before it answered the cut";
+        // The cut can no longer answer, so the failure is handed back now, its run then no longer
+        // bound for the exit to end again.
+        let too_long_run = session
+            .lock()
+            .too_long_run
+            .as_ref()
+            .map(|too_long| too_long.run_id);
+        if let Some(run_id) = too_long_run {
+            let failure = claude_conversation_failure(CLAUDE_EXIT_BEFORE_CUT.to_owned());
+            self.end_too_long_run(session, run_id, Some(failure), Vec::new())
+                .await;
+        }
         let (pieces, released, turn) = {
             let mut readings = session.lock();
             (
@@ -615,10 +640,12 @@ impl ClaudeDeliveryStream {
         session
             .file_tool_writes
             .settle_all_unread(session.session_id);
+        session.note_lead_turn_end();
         let held = {
             let mut readings = session.lock();
             readings.daemon_ended.clear();
             readings.carried_ends.clear();
+            readings.too_long_run = None;
             readings.now_steers.clear();
             readings.turn = None;
             readings.command_tasks.forget();
@@ -761,7 +788,7 @@ fn report_engine_failure(
 }
 
 // Whether a `result` ended its turn because the conversation no longer fits the window.
-fn is_too_long_for_window(members: &Map<String, Value>) -> bool {
+pub(super) fn is_too_long_for_window(members: &Map<String, Value>) -> bool {
     read_non_empty_string(members, "terminal_reason")
         .and_then(|reason| ClaudeTerminalReason::from_str(reason).ok())
         .is_some_and(ClaudeTerminalReason::is_too_long)

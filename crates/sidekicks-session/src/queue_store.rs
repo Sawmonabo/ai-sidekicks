@@ -18,6 +18,7 @@ use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
+use sidekicks_contracts::run::queue::hand_back::QueueItemHandBackReason;
 use sidekicks_contracts::run::queue::{
     MessageContent, MessageText, PlanMessage, QueueItemId, QueueItemNotDeliveredReason,
     QueueItemState, QueuedSkillPick,
@@ -42,8 +43,10 @@ use crate::agent_tree::store::read_child_handle;
 use crate::directory::lookups::ENDED_SESSION_STATES_SQL;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
+use self::hand_back::{hand_back_bindings, read_hand_back_reason};
 use self::not_delivered::{read_reason, reason_bindings, unpaired_reason};
 
+pub mod hand_back;
 mod not_delivered;
 pub mod plan_message;
 pub mod send_now;
@@ -54,10 +57,10 @@ pub mod test_items;
 /// The columns every read of an item selects, in the order `record_of` reads them.
 pub const COLUMNS: &str = "id, session_id, state, not_delivered_reason, payload, \
     target_run_id, child_handle, position, client_idempotency_key, created_at, updated_at, \
-    send_now_id, not_delivered_words, not_compacted";
+    send_now_id, not_delivered_words, not_compacted, handed_back_reason, handed_back_length";
 
 /// The columns `COLUMNS` names; a read's own column follows them.
-pub const COLUMN_COUNT: usize = 14;
+pub const COLUMN_COUNT: usize = 16;
 
 /// An item's order within its queue: by place, and an edit's superseded item after its
 /// replacement.
@@ -87,7 +90,8 @@ static LEAVE_QUEUED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE queue_items
     SET state = @to, not_delivered_reason = @reason, not_delivered_words = @words,
-      not_compacted = @not_compacted, updated_at = @now
+      not_compacted = @not_compacted, handed_back_reason = @handed_back_reason,
+      handed_back_length = @handed_back_length, updated_at = @now
   WHERE id = @id AND state = '{}'",
         <&'static str>::from(QueueItemState::Queued)
     )
@@ -399,6 +403,11 @@ pub enum RecordedQueueItemState {
         /// Why it was never delivered.
         reason: QueueItemNotDeliveredReason,
     },
+    /// Refused by the provider and handed back to the person.
+    HandedBack {
+        /// Why the provider refused it.
+        reason: QueueItemHandBackReason,
+    },
 }
 
 /// One queued message as its row holds it.
@@ -453,7 +462,7 @@ pub struct NewQueueItem {
 }
 
 /// Where a waiting message goes once it leaves `queued` other than by an edit: taken, by the run
-/// named, removed, or never delivered, with the reason.
+/// named, removed, never delivered, with the reason, or handed back, with why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueueItemOutcome {
     /// Taken by the run.
@@ -467,6 +476,11 @@ pub enum QueueItemOutcome {
     NotDelivered {
         /// Why.
         reason: QueueItemNotDeliveredReason,
+    },
+    /// Refused by the provider and handed back to the person.
+    HandedBack {
+        /// Why.
+        reason: QueueItemHandBackReason,
     },
 }
 
@@ -531,6 +545,9 @@ pub fn leave_queued_statement(
         QueueItemExit::Outcome(QueueItemOutcome::NotDelivered { reason }) => {
             (QueueItemState::NotDelivered, Some(reason))
         }
+        QueueItemExit::Outcome(QueueItemOutcome::HandedBack { .. }) => {
+            (QueueItemState::HandedBack, None)
+        }
         QueueItemExit::Superseded => (QueueItemState::Superseded, None),
     };
     WriteStatement {
@@ -543,6 +560,7 @@ pub fn leave_queued_statement(
             ]
             .into_iter()
             .chain(reason_bindings(reason))
+            .chain(hand_back_bindings(exit.hand_back_reason()))
             .collect(),
         ),
         expected_row_count: Some(1),
@@ -779,6 +797,7 @@ impl<'reader> QueueItemReader<'reader> {
 pub fn record_of(row: &Row<'_>) -> rusqlite::Result<QueueItemRecord> {
     let state: QueueItemState = text_column(row, 2, closed_word)?;
     let reason = read_reason(row)?;
+    let hand_back = read_hand_back_reason(row, state)?;
     let state = match (state, reason) {
         (QueueItemState::Queued, None) => RecordedQueueItemState::Queued,
         (QueueItemState::Admitted, None) => RecordedQueueItemState::Admitted,
@@ -787,11 +806,15 @@ pub fn record_of(row: &Row<'_>) -> rusqlite::Result<QueueItemRecord> {
         (QueueItemState::NotDelivered, Some(reason)) => {
             RecordedQueueItemState::NotDelivered { reason }
         }
+        (QueueItemState::HandedBack, None) => RecordedQueueItemState::HandedBack {
+            reason: hand_back.expect("a handed-back row's reason pairs, as its read checked"),
+        },
         (
             QueueItemState::Queued
             | QueueItemState::Admitted
             | QueueItemState::Superseded
-            | QueueItemState::Canceled,
+            | QueueItemState::Canceled
+            | QueueItemState::HandedBack,
             Some(_),
         )
         | (QueueItemState::NotDelivered, None) => {

@@ -74,6 +74,9 @@ interface AgentQueueItemCreateResponse {
   state: QueueItemState;
   // present exactly on a notDelivered item, as a retried send of one whose delivery failed answers
   notDeliveredReason?: QueueItemNotDeliveredReason;
+  // present exactly on a handedBack item, as a send again under the key of one the provider
+  // refused answers
+  handedBackReason?: QueueItemHandBackReason;
   createdAt: string;
 }
 // Orchestration seam (D-013-9): Plan-013's orchestration-run-service composes with the daemon
@@ -112,6 +115,17 @@ type QueueItemNotDeliveredReason =
   | { kind: "failed" }
   | { kind: "refusedByHook"; words: string }
   | { kind: "notCompacted"; compaction: CompactionNotApplied };
+
+// Why the provider refused a person's message, which went back to them as a failed send, its
+// words and attachments back in the composer, tagged on `kind`: the turn it opened or rode in did
+// not fit the context window even after compaction and was cut back out of the conversation
+// (`contextWindowExceeded`, every message of that turn handed back), or the message alone passed
+// the provider's own limit on one message at its turn's start or as a steer (`messageTooLarge`,
+// with the provider's limit and the message's length from its own refusal). A handed-back item
+// left the queue: nothing sends it again.
+type QueueItemHandBackReason =
+  | { kind: "contextWindowExceeded" }
+  | { kind: "messageTooLarge"; length: { limit: number; observed: number } };
 
 // How a held compaction that did not compact ended: the `refused` and `failed` arms of
 // `session.context.compact`'s answer, with the provider's words (`detail`) where it gave any.
@@ -196,7 +210,8 @@ interface PlanMessage {
 type SessionReviewTarget = "workingTree" | "staged" | "branch";
 
 // Each kind's members with the ones every item carries, tagged on `state`; only a `notDelivered`
-// item carries the daemon's reason.
+// item carries the daemon's reason, and only a `handedBack` item why the provider refused it.
+// `agent.queueItem.handedBack` records the move to `handedBack`.
 type QueueItemByState<Members> = Members & {
   id: QueueItemId;
   // Its place in its queue's order, lowest first; an edit takes the place of the message it
@@ -208,6 +223,7 @@ type QueueItemByState<Members> = Members & {
 } & (
     | { state: "queued" | "admitted" | "superseded" | "canceled" }
     | { state: "notDelivered"; notDeliveredReason: QueueItemNotDeliveredReason }
+    | { state: "handedBack"; handedBackReason: QueueItemHandBackReason }
   );
 
 // `agent.queueItem.cancel`: `Remove`. Removes a waiting message or compaction, after which nothing
@@ -485,10 +501,23 @@ interface RunStateChangeEvent {
       }
     | {
         // A turn too long for the context window even after compaction, cut back out of the
-        // conversation; the person's message goes back to the composer as a failed send.
+        // provider's conversation with its own verb before the failure is reported; each of the
+        // person's messages that turn took (its opening, the messages its start carried, its
+        // steers) goes back to the composer as a failed send (`agent.queueItem.handedBack`). The
+        // run's `agent.run.rolledBack` to before the turn follows in the same write as those
+        // moves where the cut landed. Where it did not, the daemon cuts that turn once more,
+        // through the undo's own cut, before the session's next lead turn is sent, while no lead
+        // turn has completed since, writing the rollback with that cut; a cut refused again is
+        // logged and the next turn is sent as asked.
         cause: "contextWindowExceeded";
         origin: "provider";
-        returnedMessageId: string;
+        // The queue item of the message the provider names the refused turn by, which the failed
+        // send lines up under: the turn's opening, or, where several messages went to the
+        // provider as one, the last of them; absent where it names none.
+        returnedMessageId?: string;
+        // Present exactly when the provider's conversation still holds the refused turn, the cut
+        // not having landed, with the provider's own reason where it gave one, else the daemon's.
+        conversationFailure?: { reason: string };
       }
     | {
         // A turn sent on the flex speed that the provider failed for want of flex capacity, which

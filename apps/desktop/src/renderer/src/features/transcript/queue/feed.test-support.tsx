@@ -36,7 +36,7 @@ export const QUEUE_ITEM_B = "2b3c4d5e-6f70-4182-9394-a5b6c7d8e9f0";
  */
 export function queueRow(
   id: string,
-  state: QueueItemSummary["state"],
+  state: Exclude<QueueItemSummary["state"], "handedBack">,
   updatedAt: string,
   position = 0,
 ): QueueItemSummary {

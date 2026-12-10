@@ -1,21 +1,23 @@
 //! Why a Codex turn that failed failed, as the run's failure cause names it: a turn too long for
-//! the model's window, whose message goes back to the composer; a spent plan allowance only when
-//! Codex failed the turn on its usage limit and the account's readings show it spent; spent
-//! retries when the arm is an upstream rate limit, which Codex gives up on only after its own
-//! retries, or when Codex retried the turn before giving up; and no flex capacity for a turn sent
-//! on the flex speed. A spent allowance is filed under the account the conversation ran on and its
-//! credential generation as the turn's end is read, in frame order.
+//! the model's window, cut out of the conversation before its failure is sent, whose messages go
+//! back to the composer; a spent plan allowance only when Codex failed the turn on its usage limit
+//! and the account's readings show it spent; spent retries when the arm is an upstream rate limit,
+//! which Codex gives up on only after its own retries, or when Codex retried the turn before
+//! giving up; and no flex capacity for a turn sent on the flex speed. A spent allowance is filed
+//! under the account the conversation ran on and its credential generation as the turn's end is
+//! read, in frame order.
 
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::CredentialGeneration;
-use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::provider::driver::usage_limit::ProviderUsageLimitCause;
 use sidekicks_contracts::run::failure_cause::{ProviderFailureOrigin, RunFailureCause};
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::session::restore::SessionRestoreFailure;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_std::port_registration::PortRegistration;
 
+use crate::session::rewind::revert_codex_conversation;
 use crate::session::state::CodexSessionRecord;
 use crate::usage_limit_signal::classify_codex_usage_limit_signal;
 
@@ -31,10 +33,45 @@ pub(crate) const CODEX_RATE_LIMIT_EXCEEDED_ERROR: &str = "rateLimitExceeded";
 /// The arm Codex fails a turn with when the flex service tier has no capacity; it does not retry.
 const CODEX_FLEX_UNAVAILABLE_ERROR: &str = "flexUnavailable";
 
-/// The cause of the turn `turn_id`'s failure on Codex's error arm `error_kind`; `None` when no
-/// cause is known. A spent allowance names `record`'s account, never the one its service carries,
-/// with that account's credential generation read through `provider_accounts`; when it cannot be
-/// read the failure is logged and the turn ends on the ordinary failure path.
+/// Why the conversation still holds a too-long turn where the failed cut gave no words.
+const TOO_LONG_TURN_NOT_CUT: &str = "The Codex conversation still holds the turn.";
+
+/// Cuts the turn `turn_id`, which Codex failed as too long for the model's window, out of the
+/// session's conversation on the session's task, and answers its failure's cause: the queue item
+/// of the person's message that opened it, absent where none did, and, where the cut did not land,
+/// why the conversation still holds it, in Codex's own words where Codex refused the cut.
+pub(crate) async fn cut_too_long_codex_turn(
+    record: &mut CodexSessionRecord,
+    turn_id: &str,
+) -> RunFailureCause {
+    let returned_message_id = record
+        .delivery
+        .turn_opening_by_turn_id
+        .get(turn_id)
+        .and_then(|opening| FreeFormText::new(opening.opening.to_string()).ok());
+    let reason = match revert_codex_conversation(record, turn_id).await {
+        Ok(()) => None,
+        Err(error) => Some(match error.provider_refusal_words() {
+            Some(words) if !words.is_empty() => words.to_owned(),
+            Some(_) | None => error.to_string(),
+        }),
+    };
+    RunFailureCause::ContextWindowExceeded {
+        origin: ProviderFailureOrigin::Value,
+        returned_message_id,
+        conversation_failure: reason.map(|reason| SessionRestoreFailure {
+            reason: NonEmptyText::new(reason)
+                .or_else(|| NonEmptyText::new(TOO_LONG_TURN_NOT_CUT.to_owned()))
+                .expect("the fallback words are not empty"),
+        }),
+    }
+}
+
+/// The cause of the turn `turn_id`'s failure on Codex's error arm `error_kind`, a turn too long
+/// for the model's window aside, whose cause its cut answers; `None` when no cause is known. A
+/// spent allowance names `record`'s account, never the one its service carries, with that
+/// account's credential generation read through `provider_accounts`; when it cannot be read the
+/// failure is logged and the turn ends on the ordinary failure path.
 pub(crate) async fn read_codex_turn_failure_cause(
     record: &CodexSessionRecord,
     turn_id: &str,
@@ -43,16 +80,6 @@ pub(crate) async fn read_codex_turn_failure_cause(
 ) -> Option<RunFailureCause> {
     let origin = ProviderFailureOrigin::Value;
     match error_kind {
-        // The person's message that opened the turn goes back to the composer; with none known
-        // the failure carries no cause rather than one that returns nothing.
-        Some(CODEX_CONTEXT_WINDOW_EXCEEDED_ERROR) => {
-            return read_turn_message_id(record, turn_id).map(|returned_message_id| {
-                RunFailureCause::ContextWindowExceeded {
-                    origin,
-                    returned_message_id,
-                }
-            });
-        }
         Some(CODEX_FLEX_UNAVAILABLE_ERROR) => {
             return Some(RunFailureCause::FlexCapacityUnavailable { origin });
         }
@@ -109,18 +136,6 @@ async fn read_conversation_credential_generation(
         .require_port()?
         .read_credential_generation(record.provider_account_id.clone())
         .await
-}
-
-// The id of the person's message that opened a turn, or `None` when the turn had none.
-fn read_turn_message_id(
-    record: &CodexSessionRecord,
-    turn_id: &str,
-) -> Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>> {
-    record
-        .turn_id_by_client_message_id
-        .iter()
-        .find(|(_, message_turn_id)| *message_turn_id == turn_id)
-        .and_then(|(client_message_id, _)| FreeFormText::new(client_message_id.clone()).ok())
 }
 
 #[cfg(test)]

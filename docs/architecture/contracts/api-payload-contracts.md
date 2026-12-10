@@ -206,7 +206,13 @@ type RunFailureCategory =
   // a setup gate threw before the provider started the run (Spec-005 §Run Lifecycle)
   | "setupFailure";
 
-type QueueItemState = "queued" | "admitted" | "superseded" | "canceled" | "notDelivered";
+type QueueItemState =
+  | "queued"
+  | "admitted"
+  | "superseded"
+  | "canceled"
+  | "notDelivered"
+  | "handedBack";
 // Spec-003 §Interfaces And Contracts and Spec-004 §Required Behavior; the driver's own
 // ApplyInterventionParams (Plan-003 T1.7) carries the interrupt beside the driver's own `steer`,
 // the queue's delivery of a waiting message, which no intervention records, and the daemon carries

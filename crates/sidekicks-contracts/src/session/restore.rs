@@ -342,11 +342,13 @@ pub struct SessionRestoreRequest {
 
 impl KeyedRequest for SessionRestoreRequest {}
 
-/// Why one asked-for part did not go back, in the daemon's words.
+/// Why one part did not go back, an undo's asked-for part or the conversation a turn too long
+/// for the context window was to be cut out of: the provider's own words where it gave them,
+/// else the daemon's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRestoreFailure {
-    /// The daemon's reason.
+    /// The reason.
     pub reason: NonEmptyText,
 }
 

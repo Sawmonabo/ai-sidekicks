@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::run::queue::SessionMessageTooLargeDetails;
+use sidekicks_contracts::run::queue::refusals::SessionMessageTooLargeDetails;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 

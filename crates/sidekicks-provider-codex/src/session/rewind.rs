@@ -1,17 +1,15 @@
 //! Cutting a Codex conversation back in place with `thread/revert`: to before one of the person's
-//! messages, its running turns stopped first, and to before a turn too long for the model's window,
-//! so the next message does not carry it again. Codex cuts only the conversation; the files the
-//! cut turns wrote are the daemon's to restore.
+//! messages, its running turns stopped first, and, on the session's task, to before a turn too long
+//! for the model's window, so the next message does not carry it again. Codex cuts only the
+//! conversation; the files the cut turns wrote are the daemon's to restore.
 
 use std::sync::Arc;
 
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetPresence,
 };
-use tokio_util::task::TaskTracker;
 
 use crate::app_server_protocol::{THREAD_REVERT_METHOD, ThreadRevertParams};
 use crate::run::control::interrupt_codex_run;
@@ -27,7 +25,6 @@ use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessio
 use crate::session::slots::CodexSessionSlots;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::CodexAppServerConnection;
-use crate::transport::diagnostics::CodexTransportDiagnostic;
 
 /// The fallback a rewind takes for a message the conversation does not hold.
 const REWIND_TARGET_UNKNOWN: &str = "rewind-target-not-a-recorded-boundary";
@@ -58,7 +55,6 @@ pub(crate) struct CodexConversationRewind {
     slots: Arc<CodexSessionSlots>,
     config_forks: Arc<CodexConfigForks>,
     run_start: Arc<CodexRunStart>,
-    tasks: TaskTracker,
 }
 
 /// What a cut sent inside the session's claim came to.
@@ -76,19 +72,16 @@ enum CodexCut {
 
 impl CodexConversationRewind {
     /// A rewind claiming each session's slot through `slots`, after the config forks in flight,
-    /// holding the session's turn starts through `run_start`, and cutting an oversized turn as a
-    /// task of `tasks`.
+    /// and holding the session's turn starts through `run_start`.
     pub(crate) fn new(
         slots: Arc<CodexSessionSlots>,
         config_forks: Arc<CodexConfigForks>,
         run_start: Arc<CodexRunStart>,
-        tasks: TaskTracker,
     ) -> Self {
         Self {
             slots,
             config_forks,
             run_start,
-            tasks,
         }
     }
 
@@ -203,32 +196,6 @@ impl CodexConversationRewind {
         })
     }
 
-    /// Hands a turn too long for the model's window back by cutting it out of the conversation
-    /// `thread_id`, as a task of its own inside the session's slot; a session that moved to
-    /// another conversation meanwhile keeps it. A failure is reported; the run already failed.
-    pub(crate) fn cut_oversized_turn(&self, session_id: SessionId, thread_id: &str, turn_id: &str) {
-        let slots = Arc::clone(&self.slots);
-        let thread_id = thread_id.to_owned();
-        let turn_id = turn_id.to_owned();
-        self.tasks.spawn(async move {
-            let cut = async {
-                let claim = slots.claim_establishing(session_id).await?;
-                let Some(inbound) = claim.live() else {
-                    return Ok(());
-                };
-                revert_before(&inbound, &thread_id, &turn_id).await?;
-                Ok::<(), CodexError>(())
-            };
-            if let Err(error) = cut.await {
-                CodexTransportDiagnostic::OversizedTurnCutFailed {
-                    session_id,
-                    error: Box::new(error),
-                }
-                .report();
-            }
-        });
-    }
-
     // The conversation and the turn the cut goes before for one of the person's messages: the
     // session's own record, else the conversation's history, which also serves a conversation this
     // daemon did not start or has forked, else, where Codex lists no turn holding it, the turn the
@@ -331,9 +298,9 @@ pub(crate) fn adopt_codex_cut(
     record.cut_client_message_ids.insert(message_id);
 }
 
-/// Cuts the conversation back to before `turn_id` on the session's task and drops the turns and
-/// messages the cut removed; `false`, with nothing sent, once the session moved off `thread_id`.
-/// Fails as `thread/revert` fails, the record then left as it was.
+/// Cuts the conversation `thread_id` back to before `turn_id` on the session's task, as
+/// [`revert_codex_conversation`] does; `false`, with nothing sent, once the session moved off
+/// `thread_id`. Fails as `thread/revert` fails, the record then left as it was.
 pub(crate) async fn revert_codex_turns(
     record: &mut CodexSessionRecord,
     thread_id: &str,
@@ -342,13 +309,24 @@ pub(crate) async fn revert_codex_turns(
     if record.thread_id != thread_id {
         return Ok(false);
     }
+    revert_codex_conversation(record, turn_id).await?;
+    Ok(true)
+}
+
+/// Cuts the session's own conversation back to before `turn_id` on the session's task and drops
+/// the turns and messages the cut removed. Fails as `thread/revert` fails, the record then left as
+/// it was.
+pub(crate) async fn revert_codex_conversation(
+    record: &mut CodexSessionRecord,
+    turn_id: &str,
+) -> Result<(), CodexError> {
     record
         .service
         .connection()?
         .request(
             THREAD_REVERT_METHOD,
             &ThreadRevertParams {
-                thread_id: thread_id.to_owned(),
+                thread_id: record.thread_id.clone(),
                 before_turn_id: turn_id.to_owned(),
             },
         )
@@ -361,7 +339,7 @@ pub(crate) async fn revert_codex_turns(
         record.turn_boundaries.truncate(cut);
     }
     forget_cut_turns(record);
-    Ok(true)
+    Ok(())
 }
 
 // Sends the cut before `turn_id` of `thread_id` on the session's task.

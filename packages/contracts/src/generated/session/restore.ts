@@ -305,11 +305,13 @@ export interface SessionRestoreRequest {
   resend?: SessionRestoreResend;
 }
 /**
- * Why one asked-for part did not go back, in the daemon's words.
+ * Why one part did not go back, an undo's asked-for part or the conversation a turn too long
+ * for the context window was to be cut out of: the provider's own words where it gave them,
+ * else the daemon's.
  */
 export interface SessionRestoreFailure {
   /**
-   * The daemon's reason.
+   * The reason.
    */
   reason: string;
 }

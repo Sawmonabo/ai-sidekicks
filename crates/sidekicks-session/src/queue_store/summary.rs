@@ -124,6 +124,7 @@ fn summary_of(
                     created_at,
                     updated_at,
                     not_delivered_reason: None,
+                    handed_back_reason: None,
                 },
                 RecordedQueueItemState::Admitted => QueueMessageSummary::Admitted {
                     id,
@@ -135,6 +136,7 @@ fn summary_of(
                     created_at,
                     updated_at,
                     not_delivered_reason: None,
+                    handed_back_reason: None,
                 },
                 RecordedQueueItemState::Superseded => QueueMessageSummary::Superseded {
                     id,
@@ -146,6 +148,7 @@ fn summary_of(
                     created_at,
                     updated_at,
                     not_delivered_reason: None,
+                    handed_back_reason: None,
                 },
                 RecordedQueueItemState::Canceled => QueueMessageSummary::Canceled {
                     id,
@@ -157,6 +160,7 @@ fn summary_of(
                     created_at,
                     updated_at,
                     not_delivered_reason: None,
+                    handed_back_reason: None,
                 },
                 RecordedQueueItemState::NotDelivered { reason } => {
                     QueueMessageSummary::NotDelivered {
@@ -169,8 +173,21 @@ fn summary_of(
                         created_at,
                         updated_at,
                         not_delivered_reason: reason,
+                        handed_back_reason: None,
                     }
                 }
+                RecordedQueueItemState::HandedBack { reason } => QueueMessageSummary::HandedBack {
+                    id,
+                    position,
+                    content,
+                    attachments,
+                    child_handle,
+                    is_sent_now,
+                    created_at,
+                    updated_at,
+                    not_delivered_reason: None,
+                    handed_back_reason: reason,
+                },
             })
         }
         // A review waits only on the lead's queue, which no child handle names.
@@ -183,6 +200,7 @@ fn summary_of(
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
+                handed_back_reason: None,
             },
             RecordedQueueItemState::Admitted => QueueReviewSummary::Admitted {
                 id,
@@ -192,6 +210,7 @@ fn summary_of(
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
+                handed_back_reason: None,
             },
             RecordedQueueItemState::Superseded => QueueReviewSummary::Superseded {
                 id,
@@ -201,6 +220,7 @@ fn summary_of(
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
+                handed_back_reason: None,
             },
             RecordedQueueItemState::Canceled => QueueReviewSummary::Canceled {
                 id,
@@ -210,6 +230,7 @@ fn summary_of(
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
+                handed_back_reason: None,
             },
             RecordedQueueItemState::NotDelivered { reason } => QueueReviewSummary::NotDelivered {
                 id,
@@ -219,6 +240,17 @@ fn summary_of(
                 created_at,
                 updated_at,
                 not_delivered_reason: reason,
+                handed_back_reason: None,
+            },
+            RecordedQueueItemState::HandedBack { reason } => QueueReviewSummary::HandedBack {
+                id,
+                position,
+                target,
+                is_sent_now,
+                created_at,
+                updated_at,
+                not_delivered_reason: None,
+                handed_back_reason: reason,
             },
         }),
         // A compaction waits only on the lead's queue, and carries nothing but its place.
@@ -230,6 +262,7 @@ fn summary_of(
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
+                handed_back_reason: None,
             },
             RecordedQueueItemState::Admitted => QueueCompactionSummary::Admitted {
                 id,
@@ -238,6 +271,7 @@ fn summary_of(
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
+                handed_back_reason: None,
             },
             RecordedQueueItemState::Superseded => QueueCompactionSummary::Superseded {
                 id,
@@ -246,6 +280,7 @@ fn summary_of(
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
+                handed_back_reason: None,
             },
             RecordedQueueItemState::Canceled => QueueCompactionSummary::Canceled {
                 id,
@@ -254,6 +289,7 @@ fn summary_of(
                 created_at,
                 updated_at,
                 not_delivered_reason: None,
+                handed_back_reason: None,
             },
             RecordedQueueItemState::NotDelivered { reason } => {
                 QueueCompactionSummary::NotDelivered {
@@ -263,8 +299,18 @@ fn summary_of(
                     created_at,
                     updated_at,
                     not_delivered_reason: reason,
+                    handed_back_reason: None,
                 }
             }
+            RecordedQueueItemState::HandedBack { reason } => QueueCompactionSummary::HandedBack {
+                id,
+                position,
+                is_sent_now,
+                created_at,
+                updated_at,
+                not_delivered_reason: None,
+                handed_back_reason: reason,
+            },
         }),
         // A plan message is the daemon's, drawn by its plan and never as the person's words; it
         // waits only on the lead's queue.
@@ -278,6 +324,7 @@ fn summary_of(
                     created_at,
                     updated_at,
                     not_delivered_reason: None,
+                    handed_back_reason: None,
                 },
                 RecordedQueueItemState::Admitted => QueuePlanMessageSummary::Admitted {
                     id,
@@ -287,6 +334,7 @@ fn summary_of(
                     created_at,
                     updated_at,
                     not_delivered_reason: None,
+                    handed_back_reason: None,
                 },
                 RecordedQueueItemState::Superseded => QueuePlanMessageSummary::Superseded {
                     id,
@@ -296,6 +344,7 @@ fn summary_of(
                     created_at,
                     updated_at,
                     not_delivered_reason: None,
+                    handed_back_reason: None,
                 },
                 RecordedQueueItemState::Canceled => QueuePlanMessageSummary::Canceled {
                     id,
@@ -305,6 +354,7 @@ fn summary_of(
                     created_at,
                     updated_at,
                     not_delivered_reason: None,
+                    handed_back_reason: None,
                 },
                 RecordedQueueItemState::NotDelivered { reason } => {
                     QueuePlanMessageSummary::NotDelivered {
@@ -315,6 +365,19 @@ fn summary_of(
                         created_at,
                         updated_at,
                         not_delivered_reason: reason,
+                        handed_back_reason: None,
+                    }
+                }
+                RecordedQueueItemState::HandedBack { reason } => {
+                    QueuePlanMessageSummary::HandedBack {
+                        id,
+                        position,
+                        plan_message,
+                        is_sent_now,
+                        created_at,
+                        updated_at,
+                        not_delivered_reason: None,
+                        handed_back_reason: reason,
                     }
                 }
             })

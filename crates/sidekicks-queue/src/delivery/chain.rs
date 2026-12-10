@@ -25,6 +25,7 @@ use sidekicks_session::queue_store::{
 use tokio::sync::{oneshot, watch};
 use tracing::Instrument as _;
 
+use crate::delivery::run_end::failed_delivery_outcome;
 use crate::delivery::state::{DeliveryState, HandRoute};
 use crate::delivery::withdraw::{LateWithdraw, WithdrawJob};
 use crate::delivery::{DeliveryError, QueueDelivery, steer_of};
@@ -299,9 +300,10 @@ impl QueueDelivery {
         }
     }
 
-    // A hand that failed: a steer whose turn ended waits for the next turn quietly; any other
-    // failure reads not delivered while the run has not ended. The hand is forgotten once the
-    // write lands, so no hand in between sends the message again.
+    // A hand that failed: a steer whose turn ended waits for the next turn quietly; one the
+    // provider refused as too long goes back to the person, and any other failure reads not
+    // delivered, while the run has not ended. The hand is forgotten once the write lands, so no
+    // hand in between sends the message again.
     async fn settle_failed_hand(
         &self,
         session_id: SessionId,
@@ -320,7 +322,8 @@ impl QueueDelivery {
             error = &error as &(dyn Error + 'static),
             "a queued message could not be handed to its run"
         );
-        let recorded = self.record_failed_while_live(item, run_id).await;
+        let outcome = failed_delivery_outcome(item, &error);
+        let recorded = self.record_failed_while_live(item, run_id, outcome).await;
         self.forget_hand(item.id);
         recorded
     }
@@ -329,9 +332,10 @@ impl QueueDelivery {
         &self,
         item: &QueueItemRecord,
         run_id: RunId,
+        outcome: QueueItemOutcome,
     ) -> Result<(), DeliveryError> {
         match self.read_run(run_id).await? {
-            Some(run) if !run.state.is_terminal() => self.record_failed(item).await,
+            Some(run) if !run.state.is_terminal() => self.record_failed(item, outcome).await,
             Some(_) | None => Ok(()),
         }
     }
@@ -527,7 +531,8 @@ impl QueueDelivery {
                 RecordedQueueItemState::Queued
                 | RecordedQueueItemState::Admitted
                 | RecordedQueueItemState::Canceled
-                | RecordedQueueItemState::NotDelivered { .. },
+                | RecordedQueueItemState::NotDelivered { .. }
+                | RecordedQueueItemState::HandedBack { .. },
                 _,
             ) => {}
         }

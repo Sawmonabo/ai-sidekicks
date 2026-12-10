@@ -75,6 +75,7 @@ use tracing::Instrument as _;
 
 use self::compactions::QueuedCompactions;
 use self::opening::DriverOpening;
+use self::refused_turn_cut::RefusedTurnCuts;
 use crate::delivery::QueueDelivery;
 use crate::delivery::run_end::FAILED_DELIVERY_REASON;
 use crate::error::QueueError;
@@ -90,6 +91,7 @@ pub(crate) mod compactions;
 mod continues;
 mod opening;
 mod queued_run_end;
+pub(crate) mod refused_turn_cut;
 mod skill_picks;
 
 pub(crate) use self::opening::RunOpenings;
@@ -145,6 +147,8 @@ pub(crate) struct QueueAdmissionDeps {
     pub(crate) delivery: QueueDelivery,
     /// Runs the compactions first among a run's waiting items before its opening is read.
     pub(crate) compactions: Arc<dyn QueuedCompactions>,
+    /// Cuts a turn too long for the context window the provider still holds before a lead turn.
+    pub(crate) refused_turn_cuts: Arc<dyn RefusedTurnCuts>,
     /// How long a run waits at the gate, and then for its session's process to settle.
     pub(crate) delivery_timeout: Duration,
 }
@@ -442,6 +446,10 @@ impl QueueAdmission {
                     .await;
             }
         }
+        self.deps
+            .refused_turn_cuts
+            .cut_refused_turn(session_id, None)
+            .await;
         let execution_posture = self
             .deps
             .provider_sessions
@@ -523,8 +531,7 @@ impl QueueAdmission {
                     .as_ref()
                     .is_some_and(is_waiting)
             {
-                self.record_not_delivered(&opening, FAILED_DELIVERY_REASON)
-                    .await?;
+                self.record_failed_opening(&opening, &start_error).await?;
             }
             return Err(start_error.into());
         }

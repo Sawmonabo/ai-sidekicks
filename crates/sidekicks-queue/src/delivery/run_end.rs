@@ -1,16 +1,30 @@
 //! The waiting messages' part of a run's end write: how each message the person's stop of the
 //! service or an interrupt's return to the draft takes back ends, how every waiting message of a
-//! run ends not delivered, and the returned messages put back into the session's draft whole.
+//! run ends not delivered, the returned messages put back into the session's draft whole, and how
+//! a message the provider refused goes back to the person as a failed send.
 
+use std::error::Error;
+
+use serde_json::Value;
+use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::hand_back::{
+    AgentQueueItemHandedBackPayload, AgentQueueItemHandedBackState, QueueItemHandBackReason,
+};
+use sidekicks_contracts::run::queue::refusals::SessionMessageTooLargeDetails;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_session::draft_store::returned_messages_statement;
+use sidekicks_session::queue_store::hand_back::hand_back_admitted_statement;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::state_change::RunWriteCompanions;
-use sidekicks_store::events::session::appender::SessionEventDraftError;
+use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
 use crate::delivery::is_lead_message;
+use crate::error::QueueError;
 use crate::recorder::outcome_draft_of;
 
 /// The reason a waiting message whose delivery failed reads not delivered.
@@ -21,6 +35,61 @@ pub(crate) const FAILED_DELIVERY_REASON: QueueItemNotDeliveredReason =
 pub(crate) const FAILED_DELIVERY: QueueItemOutcome = QueueItemOutcome::NotDelivered {
     reason: FAILED_DELIVERY_REASON,
 };
+
+/// How `item`, waiting, ends once its turn's start or its steer failed with `error`: a person's
+/// message the provider refused as longer than it takes in one message (`session.message.tooLarge`)
+/// is handed back with the provider's own limit and its length; anything else is not delivered.
+pub(crate) fn failed_delivery_outcome(
+    item: &QueueItemRecord,
+    error: &(dyn Error + 'static),
+) -> QueueItemOutcome {
+    if item.body.as_message().is_none() {
+        return FAILED_DELIVERY;
+    }
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        if let Some(length) = too_large_length(current) {
+            return QueueItemOutcome::HandedBack {
+                reason: QueueItemHandBackReason::MessageTooLarge { length },
+            };
+        }
+        cause = current.source();
+    }
+    FAILED_DELIVERY
+}
+
+/// The moves of `items`, messages their run took that the provider refused, to handed back for
+/// `reason`, each with its event, for one write. Fails when an item's event cannot be drafted.
+pub(crate) fn hand_back_companions(
+    items: &[QueueItemRecord],
+    reason: &QueueItemHandBackReason,
+    now: &WireInstant,
+) -> Result<RunWriteCompanions, SessionEventDraftError> {
+    let mut companions = RunWriteCompanions::default();
+    for item in items {
+        let event = handed_back_event(item, reason.clone());
+        companions
+            .preceding_events
+            .push(SessionEventDraft::of_session(item.session_id, &event)?);
+        companions
+            .statements
+            .push(hand_back_admitted_statement(&item.id, reason, now));
+    }
+    Ok(companions)
+}
+
+/// The `agent.queueItem.handedBack` event of `item`, which the provider refused for `reason`.
+pub(crate) fn handed_back_event(
+    item: &QueueItemRecord,
+    reason: QueueItemHandBackReason,
+) -> SessionEvent {
+    SessionEvent::AgentQueueItemHandedBack(AgentQueueItemHandedBackPayload {
+        session_id: item.session_id,
+        queue_item_id: item.id,
+        state: AgentQueueItemHandedBackState::Value,
+        handed_back_reason: reason,
+    })
+}
 
 /// The ends of `items`, the messages waiting for a run an interrupt returns to the draft, in
 /// queue order, for one write: a lead message is canceled and goes back into the draft whole, a
@@ -122,5 +191,37 @@ fn returned_message_outcome(item: &QueueItemRecord) -> QueueItemOutcome {
         | QueueItemBody::Review { .. }
         | QueueItemBody::Compaction {}
         | QueueItemBody::PlanMessage { .. } => FAILED_DELIVERY,
+    }
+}
+
+// The provider's limit and the message's length a `session.message.tooLarge` refusal carries,
+// where `cause` is that refusal: as a driver raised it, as the queue carries a driver's failure, or
+// on its own; `None` for any other. Each wrapper passes its source on past the refusal, so it is
+// read here.
+fn too_large_length(cause: &(dyn Error + 'static)) -> Option<SessionMessageTooLargeDetails> {
+    let refusal = match cause.downcast_ref::<QueueError>() {
+        Some(QueueError::Driver(DriverError::Refused(refusal))) => &**refusal,
+        Some(QueueError::Refused(refusal)) => refusal,
+        Some(_) => return None,
+        None => match cause.downcast_ref::<DriverError>() {
+            Some(DriverError::Refused(refusal)) => &**refusal,
+            Some(_) => return None,
+            None => cause.downcast_ref::<DomainError>()?,
+        },
+    };
+    if refusal.code != RefusalCode::SessionMessageTooLarge {
+        return None;
+    }
+    let detail = Value::Object(refusal.detail.as_deref().cloned().unwrap_or_default());
+    match serde_json::from_value(detail) {
+        Ok(length) => Some(length),
+        Err(error) => {
+            tracing::error!(
+                error = &error as &(dyn Error + 'static),
+                "a too-large refusal carried no limit and length, so its message reads not \
+                 delivered"
+            );
+            None
+        }
     }
 }

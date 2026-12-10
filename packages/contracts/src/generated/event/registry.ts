@@ -54,6 +54,7 @@ export type SessionEventType =
   | "agent.queueItem.superseded"
   | "agent.queueItem.canceled"
   | "agent.queueItem.notDelivered"
+  | "agent.queueItem.handedBack"
   | "agent.intervention.requested"
   | "agent.intervention.accepted"
   | "agent.intervention.applied"

@@ -1,6 +1,7 @@
 //! What one live process's task does with each arrival, in order: a frame of a process the slot
 //! still binds opens a turn Claude Code started by itself, feeds the goal, helper and stream
-//! readings, and leaves the running model and a too-long turn's cut behind it; a turn end settles
+//! readings, and leaves the running model and the cut of a turn too long for the window behind it,
+//! which hands that turn's run its failure once answered; a turn end settles
 //! the turn; a request goes through the daemon's hooks or on to the requests, an edit's copy or a
 //! command's window and its answer spawned off the task, a command's window closed off it at its
 //! post-tool hook, and a shell call the background-work hook denies left with no note or window;
@@ -109,7 +110,7 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) self_started: ClaudeSelfStartedTurns,
     /// Each turn's settlement.
     pub(crate) settlement: ClaudeTurnSettlement,
-    /// The cut of a turn too long to fit.
+    /// The cut of a turn too long to fit, which ends that turn's run once answered.
     pub(crate) cuts: Arc<ClaudeConversationCuts>,
     /// The bound on reading shell lines, which the background-work hook reads through.
     pub(crate) shell_lines: Arc<ShellLineReadingBound>,
@@ -280,8 +281,10 @@ impl ClaudeSessionTask {
         if let Some(running_model) = after.running_model {
             lock(&live.settings).running_model = running_model;
         }
-        if after.too_long_run.is_some() {
-            services.cuts.cut_too_long_turn(Arc::clone(live));
+        if let Some(run_id) = after.too_long_run {
+            services
+                .cuts
+                .hand_back_too_long_turn(Arc::clone(live), run_id);
         }
         if let Some(run) = after.context_read {
             services.context_readings.request_read(live, run);
@@ -706,7 +709,8 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
                 ClaudeSessionArrival::Terminal if self.is_settlement_withheld => {
                     self.is_settlement_withheld = false;
                 }
-                // A turn's end on a process the slot no longer binds settles nothing of the session.
+                // A turn's end on a process the slot no longer binds settles nothing of the
+                // session.
                 ClaudeSessionArrival::Terminal if !self.is_bound() => {}
                 ClaudeSessionArrival::Terminal => {
                     self.stream.forget_lead_helper_calls();
@@ -721,19 +725,26 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
                 ClaudeSessionArrival::Request(event) => self.take_request(event).await,
                 ClaudeSessionArrival::Exit(end) => self.end(&end).await,
                 ClaudeSessionArrival::Deliver(delivery) => {
-                    // A run's end the daemon settled, or one a withdrawn steer left, may let its
-                    // hold go with no turn's settlement after it, which a move parked waits for;
-                    // a process the slot no longer binds still answers a dispatch's caller, but
-                    // starts no move.
+                    // A run's end the daemon settled or a cut's answer delivered, or one a
+                    // withdrawn steer left, may let its hold go with no turn's settlement after
+                    // it, which a move parked waits for; a process the slot no longer binds still
+                    // answers a dispatch's caller, but starts no move and sends no cut.
                     let can_release_hold = matches!(
                         delivery,
                         ClaudeOwnDelivery::DaemonEnd { .. }
                             | ClaudeOwnDelivery::CarriedRelease { .. }
+                            | ClaudeOwnDelivery::TooLongEnd { .. }
                     );
-                    self.services
+                    let too_long_run = self
+                        .services
                         .delivery
-                        .take_own_delivery(&self.stream, delivery)
+                        .take_own_delivery(&self.stream, delivery, self.is_bound())
                         .await;
+                    if let Some(run_id) = too_long_run {
+                        self.services
+                            .cuts
+                            .hand_back_too_long_turn(Arc::clone(&self.live), run_id);
+                    }
                     if can_release_hold && self.is_bound() {
                         self.services
                             .restarts

@@ -16,10 +16,11 @@ use std::sync::{Arc, Weak};
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::run::control::AgentRunResumeRequest;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
 use sidekicks_contracts::run::queue::{
-    AgentQueueItemChangeRefusedReason, AgentQueueItemCreateRequest, AgentQueueItemCreateResponse,
-    AgentQueueItemListRequest, AgentQueueItemListResponse, AgentQueueItemReorderRequest,
-    MessageContent, PlanMessage, QueueItemId, QueueItemState,
+    AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, AgentQueueItemListRequest,
+    AgentQueueItemListResponse, AgentQueueItemReorderRequest, MessageContent, PlanMessage,
+    QueueItemId, QueueItemState,
 };
 use sidekicks_contracts::session::controls::methods::SessionCodeReviewStartRequest;
 use sidekicks_contracts::session::id::SessionId;
@@ -59,6 +60,7 @@ use tokio_util::task::TaskTracker;
 use self::answer_continue::HaltedRunRecord;
 use self::compaction::{CompactionsAtRest, HoldSessionAwake};
 use crate::admission::compactions::QueuedCompactions;
+use crate::admission::refused_turn_cut::RefusedTurnCuts;
 use crate::admission::{QUEUE_DELIVERY_TIMEOUT, QueueAdmission, QueueAdmissionDeps, RunOpenings};
 use crate::changes::QueueChangeSignals;
 use crate::delivery::{
@@ -71,6 +73,7 @@ use crate::provider_session::ProviderSessions;
 use crate::provider_session::held_run_continue::ContinueGivenBack;
 use crate::recorder::{QueueRecorder, QueueRecorderDeps};
 use crate::refusals::change_refused;
+use crate::run_lifecycle::hand_back::refused_runs::{read_refused_runs, read_refused_session_ids};
 use crate::run_lifecycle::{QueueRunLifecycle, QueueRunLifecycleDeps, RunLifecycleListener};
 use crate::run_token_limit::RunTokenLimitReader;
 use crate::send::{QueueSendItem, QueueSendMessage, QueueSends, QueueSendsDeps};
@@ -251,10 +254,11 @@ impl RunQueue {
                     memory_gate: Arc::clone(&memory_gate),
                     processes,
                     session_lock: Arc::clone(&session_lock),
-                    read_damaged_from_sequence,
+                    read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
                     openings,
                     delivery: delivery.clone(),
                     compactions: Arc::new(this.clone()) as Arc<dyn QueuedCompactions>,
+                    refused_turn_cuts: Arc::new(this.clone()) as Arc<dyn RefusedTurnCuts>,
                     delivery_timeout: QUEUE_DELIVERY_TIMEOUT,
                 }));
                 parts = Some((delivery.clone(), Arc::clone(&admission)));
@@ -267,6 +271,8 @@ impl RunQueue {
                     memory_gate,
                     pauses: Arc::clone(&pauses),
                     session_lock: Arc::clone(&session_lock),
+                    engine: Arc::clone(&engine),
+                    read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
                 })
             });
             let (delivery, admission) =
@@ -608,16 +614,29 @@ impl RunQueue {
     /// before the restart is settled again, a run the messages wait for that ended before the
     /// restart is ended as at its end, and a queued run is started. An undo's edited message the
     /// stop left kept goes back into its session's draft first, since the undo it served ended
-    /// with the process. Answers each session whose settle, return or read failed, with why,
-    /// every session tried; fails as the read of the sessions fails.
+    /// with the process, and the messages of a turn too long for the context window that a failed
+    /// run's end did not hand back since its session's last completed lead turn are handed back
+    /// before the messages are read. Answers each session whose settle, return, hand-back or read
+    /// failed, with why, every session tried; fails as the read of the sessions fails.
     pub async fn recover(&self) -> Result<Vec<(SessionId, QueueError)>, QueueError> {
-        let (staged, unreleased, waiting) = self
+        let read_damaged = Arc::clone(&self.read_damaged_from_sequence);
+        let (staged, unreleased, waiting, refused) = self
             .pool
             .read(ReadLength::Short, move |reader| {
+                let refused: Vec<_> = read_refused_session_ids(reader, &*read_damaged)?
+                    .into_iter()
+                    .map(|session_id| {
+                        (
+                            session_id,
+                            read_refused_runs(reader, &*read_damaged, session_id),
+                        )
+                    })
+                    .collect();
                 Ok::<_, QueueError>((
                     read_staged_resends(reader)?,
                     read_sessions_with_unreleased_interrupts(reader)?,
                     QueueItemReader::new(reader).list_sessions_with_unstarted_waiting()?,
+                    refused,
                 ))
             })
             .await?;
@@ -632,6 +651,21 @@ impl RunQueue {
             let (_hold, settled) = self.session_lock.hold_settled(session_id).await;
             if let Err(error) = settled {
                 failures.push((session_id, error));
+            }
+        }
+        for (session_id, refused_runs) in refused {
+            let refused_runs = match refused_runs {
+                Ok(refused_runs) => refused_runs,
+                Err(error) => {
+                    failures.push((session_id, error.into()));
+                    continue;
+                }
+            };
+            for refused_run in refused_runs {
+                let hold = self.session_lock.hold_session(session_id).await;
+                if let Err(error) = self.lifecycle.hand_back(&hold, refused_run.run_id).await {
+                    failures.push((session_id, error));
+                }
             }
         }
         let reconciles: Vec<_> = waiting
@@ -770,7 +804,7 @@ impl RunQueue {
     }
 }
 
-// The answer to a send: the item as saved, with the reason of one never delivered.
+// The answer to a send: the item as saved, with the reason of one never delivered or handed back.
 fn created_response_of(item: QueueItemRecord) -> AgentQueueItemCreateResponse {
     let queue_item_id = item.id;
     let created_at = item.created_at;
@@ -779,29 +813,40 @@ fn created_response_of(item: QueueItemRecord) -> AgentQueueItemCreateResponse {
             queue_item_id,
             created_at,
             not_delivered_reason: None,
+            handed_back_reason: None,
         },
         RecordedQueueItemState::Admitted => AgentQueueItemCreateResponse::Admitted {
             queue_item_id,
             created_at,
             not_delivered_reason: None,
+            handed_back_reason: None,
         },
         RecordedQueueItemState::Superseded => AgentQueueItemCreateResponse::Superseded {
             queue_item_id,
             created_at,
             not_delivered_reason: None,
+            handed_back_reason: None,
         },
         RecordedQueueItemState::Canceled => AgentQueueItemCreateResponse::Canceled {
             queue_item_id,
             created_at,
             not_delivered_reason: None,
+            handed_back_reason: None,
         },
         RecordedQueueItemState::NotDelivered { reason } => {
             AgentQueueItemCreateResponse::NotDelivered {
                 queue_item_id,
                 created_at,
                 not_delivered_reason: reason,
+                handed_back_reason: None,
             }
         }
+        RecordedQueueItemState::HandedBack { reason } => AgentQueueItemCreateResponse::HandedBack {
+            queue_item_id,
+            created_at,
+            not_delivered_reason: None,
+            handed_back_reason: reason,
+        },
     }
 }
 

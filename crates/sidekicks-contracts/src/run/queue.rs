@@ -7,13 +7,17 @@ use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, IntoStaticStr, VariantArray};
 
+use self::hand_back::{AgentQueueItemHandedBackPayload, QueueItemHandBackReason};
+use self::refusals::{
+    AgentQueueItemChangeRefusedDetails, AgentQueueItemChangeRefusedReason,
+    SessionMessageTooLargeDetails,
+};
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
 use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::internal::branded::branded_uuid_id;
-use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::streaming::stream_frame;
 use crate::method::KeyedRequest;
 use crate::plan::PlanId;
@@ -26,7 +30,7 @@ use crate::session::controls::methods::SessionReviewTarget;
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
-use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::typescript::{Definition, TypeScriptModule};
 use crate::voice::MessageOrigin;
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
@@ -35,12 +39,16 @@ use crate::wire::list::{ListKey, UniqueList};
 use crate::wire::text::{FreeFormText, NON_BLANK_NUL_FREE_PATTERN, NulFreeText, is_blank};
 use crate::wire::{Never, literal};
 
+pub mod hand_back;
+pub mod refusals;
+
 branded_uuid_id! {
     /// Identifies one queued message.
     QueueItemId
 }
 
-/// Where a queued message stands: waiting, sent to the run, replaced, canceled, or never sent.
+/// Where a queued message stands: waiting, sent to the run, replaced, canceled, never sent, or
+/// handed back to the person as a failed send.
 #[derive(
     Clone,
     Copy,
@@ -67,6 +75,8 @@ pub enum QueueItemState {
     Canceled,
     /// Taken but never delivered.
     NotDelivered,
+    /// Refused by the provider and handed back to the person as a failed send.
+    HandedBack,
 }
 
 /// Why a taken message was never delivered, tagged on `kind`: it waited past the daemon's own
@@ -406,6 +416,8 @@ macro_rules! queue_item_event_payload {
     )+};
 }
 
+pub(crate) use queue_item_event_payload;
+
 queue_item_event_payload! {
     /// The `agent.queueItem.created` payload: a message entered the queue. The words stay on
     /// `user.message.sent`.
@@ -431,8 +443,9 @@ queue_item_event_payload! {
     }
 }
 
-/// Declares a queue item's view as a union on `state`: every arm repeats the given members, and
-/// only the `notDelivered` arm carries, and always carries, the daemon's reason.
+/// Declares a queue item's view as a union on `state`: every arm repeats the given members, only
+/// the `notDelivered` arm carries, and always carries, the daemon's reason, and only the
+/// `handedBack` arm why the provider refused the message.
 macro_rules! queue_item_by_state {
     ($(#[$meta:meta])+ $name:ident { $($members:tt)* }) => {
         #[derive(
@@ -458,6 +471,14 @@ macro_rules! queue_item_by_state {
                 )]
                 #[schemars(with = "Never")]
                 not_delivered_reason: Option<Never>,
+                /// Only a handed-back item carries why.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                handed_back_reason: Option<Never>,
             },
             /// Taken by the run.
             Admitted {
@@ -470,6 +491,14 @@ macro_rules! queue_item_by_state {
                 )]
                 #[schemars(with = "Never")]
                 not_delivered_reason: Option<Never>,
+                /// Only a handed-back item carries why.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                handed_back_reason: Option<Never>,
             },
             /// Replaced by an edit or a retry.
             Superseded {
@@ -482,6 +511,14 @@ macro_rules! queue_item_by_state {
                 )]
                 #[schemars(with = "Never")]
                 not_delivered_reason: Option<Never>,
+                /// Only a handed-back item carries why.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                handed_back_reason: Option<Never>,
             },
             /// Removed.
             Canceled {
@@ -494,12 +531,42 @@ macro_rules! queue_item_by_state {
                 )]
                 #[schemars(with = "Never")]
                 not_delivered_reason: Option<Never>,
+                /// Only a handed-back item carries why.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                handed_back_reason: Option<Never>,
             },
             /// Taken and never delivered.
             NotDelivered {
                 $($members)*
                 /// Why it was never delivered.
                 not_delivered_reason: QueueItemNotDeliveredReason,
+                /// Only a handed-back item carries why.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                handed_back_reason: Option<Never>,
+            },
+            /// Refused by the provider and handed back to the person as a failed send.
+            HandedBack {
+                $($members)*
+                /// Only a not-delivered item carries a reason.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                not_delivered_reason: Option<Never>,
+                /// Why the provider refused it.
+                handed_back_reason: QueueItemHandBackReason,
             },
         }
     };
@@ -507,7 +574,8 @@ macro_rules! queue_item_by_state {
 
 queue_item_by_state! {
     /// The queued item, as a send, a child's steer or a review's start answers, and, when a send
-    /// again under the same key answers one whose delivery failed, the daemon's reason.
+    /// again under the same key answers one whose delivery failed, the daemon's reason, or one the
+    /// provider refused, why.
     AgentQueueItemCreateResponse {
         /// The item.
         queue_item_id: QueueItemId,
@@ -749,68 +817,6 @@ pub struct AgentQueueItemReorderRequest {
     pub queue_item_ids: UniqueList<QueueItemId, 1, { usize::MAX }>,
 }
 
-ts_constants! {
-    /// The refusal of a send while the daemon cannot store the queue: nothing is queued, and the
-    /// send can be made again once the store is back.
-    AGENT_QUEUE_ITEM_PERSISTENCE_UNAVAILABLE_CODE =
-        RefusalCode::AgentQueueItemPersistenceUnavailable;
-    /// The refusal of a send whose session's lead run started, ended or was continued between
-    /// each read and the write that sends into it, every time the daemon tried: nothing is queued.
-    AGENT_QUEUE_ITEM_RUN_CHANGED_CODE = RefusalCode::AgentQueueItemRunChanged;
-    /// The refusal of a change naming a queue item the queue does not hold: an id it never stored,
-    /// an item of another session, or one of another queue than the change names.
-    AGENT_QUEUE_ITEM_NOT_FOUND_CODE = RefusalCode::AgentQueueItemNotFound;
-    /// The refusal of a change to a waiting message the agent has already taken or the provider
-    /// did not give back, a retry in other words than its own, an edit of a queued review, of a
-    /// queued compaction or of a plan message, the cancel of a hand-off's seed, a review's, a
-    /// compaction's or a plan message's retry carrying a message's extras, or a reorder whose list
-    /// is not exactly the waiting items.
-    AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE = RefusalCode::AgentQueueItemChangeRefused;
-}
-
-/// Why a change to a waiting message was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentQueueItemChangeRefusedReason {
-    /// The agent has already taken the message.
-    AlreadyTaken,
-    /// The provider did not give the message back, which now reads not delivered.
-    NotDelivered,
-    /// The reorder's list is not exactly the waiting items.
-    OrderMismatch,
-    /// The edit names a queued review, which carries no words to edit.
-    ReviewItem,
-    /// The edit names a queued compaction, which carries no words to edit.
-    CompactionItem,
-    /// The edit names a plan message, which carries no words to edit.
-    PlanMessage,
-    /// The cancel names the first message of a hand-off's fresh session, which only ending the
-    /// hand-off cancels.
-    HandOffSeed,
-    /// A retry of a review, a compaction or a plan message carried files, skills, an answered
-    /// question or a speed, which none of them can take.
-    RetryExtras,
-}
-
-/// The details an `agent.queueItem.changeRefused` refusal carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AgentQueueItemChangeRefusedDetails {
-    /// Why the change was refused.
-    pub reason: AgentQueueItemChangeRefusedReason,
-}
-
-/// The details a `session.message.tooLarge` refusal carries: the provider's limit and the
-/// message's length, both in characters as that provider counts them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionMessageTooLargeDetails {
-    /// The most characters the provider takes in one message.
-    pub limit: SafeInt<1>,
-    /// The characters the refused message held.
-    pub observed: SafeInt<1>,
-}
-
 /// The TypeScript module of the message queue.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "run/queue",
@@ -821,6 +827,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<QueueItemId>(),
         Definition::read::<QueueItemState>(),
         Definition::read::<QueueItemNotDeliveredReason>(),
+        Definition::read::<QueueItemHandBackReason>(),
         Definition::read::<QueuedSkillPick>(),
         Definition::read::<AgentQueueItemCreateRequest>(),
         Definition::read::<PlanMessageKind>(),
@@ -831,6 +838,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentQueueItemSupersededPayload>(),
         Definition::read::<AgentQueueItemCanceledPayload>(),
         Definition::read::<AgentQueueItemNotDeliveredPayload>(),
+        Definition::read::<AgentQueueItemHandedBackPayload>(),
         Definition::read::<AgentQueueItemCreateResponse>(),
         Definition::read::<AgentQueueItemListRequest>(),
         Definition::read::<QueueItemSummary>().checked(),
@@ -845,7 +853,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentQueueItemChangeRefusedDetails>(),
         Definition::read::<SessionMessageTooLargeDetails>(),
     ],
-    constants: TS_CONSTANTS,
+    constants: refusals::TS_CONSTANTS,
     method_tables: &[],
 };
 

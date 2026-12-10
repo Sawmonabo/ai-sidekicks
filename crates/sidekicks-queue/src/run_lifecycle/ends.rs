@@ -74,6 +74,10 @@ impl QueueRunLifecycle {
         let delivery = &self.deps.delivery;
         delivery.settle(session_id).await;
         delivery.end_run(session_id, run_id);
+        // A turn too long for the context window goes back to the person before the rest moves.
+        if run.state == RunState::Failed {
+            self.settle_hand_back(hold, run_id).await;
+        }
         if is_resting {
             self.rest(session_id, run_id);
             return self.continue_interrupted_run(hold, run_id, false).await;

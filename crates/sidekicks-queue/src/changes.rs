@@ -44,6 +44,7 @@ static QUEUE_ITEM_EVENT_TYPES_SQL: LazyLock<String> = LazyLock::new(|| {
             SessionEventType::AgentQueueItemSuperseded,
             SessionEventType::AgentQueueItemCanceled,
             SessionEventType::AgentQueueItemNotDelivered,
+            SessionEventType::AgentQueueItemHandedBack,
         ]
         .map(SessionEventType::as_str),
     )

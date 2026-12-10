@@ -368,13 +368,6 @@ pub(crate) enum CodexTransportDiagnostic {
         /// The turn it named, or `None` when it named none.
         turn_id: Option<String>,
     },
-    /// A turn too long for the model's window that could not be cut out of the conversation.
-    OversizedTurnCutFailed {
-        /// The session.
-        session_id: SessionId,
-        /// The cut's failure.
-        error: DiagnosticCause,
-    },
     /// The run of a turn Codex started by itself could not open; the turn's frames go unheld.
     ProviderTurnRunFailed {
         /// The session.
@@ -643,11 +636,6 @@ impl CodexTransportDiagnostic {
                 method = method.as_str(),
                 turn_id = turn_id.as_deref(),
                 "a Codex turn frame named no run, so nothing was written"
-            ),
-            Self::OversizedTurnCutFailed { session_id, error } => tracing::warn!(
-                session_id = %session_id,
-                error = &**error as &(dyn Error + 'static),
-                "a Codex turn too long for the model's window could not be cut out"
             ),
             Self::ProviderTurnRunFailed { session_id, error } => tracing::warn!(
                 session_id = %session_id,

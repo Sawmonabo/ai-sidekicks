@@ -5,7 +5,8 @@
 //! that hold a turn with no end, across every session or in one; the provider subagents beneath
 //! one run that are live or hold a turn with no end; and the provider a run runs on, from its
 //! runtime binding or the binding of the parent whose provider process it runs in; and whether
-//! a newer lead run of its session, a turn its provider started, took a lead run's turn.
+//! a newer lead run of its session, a turn its provider started, took a lead run's turn; and why a
+//! run failed, as its failure's cause names it.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -19,6 +20,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::control::RunFailureCategory;
+use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
@@ -36,7 +38,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::session_scope::SessionScopedSql;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_text_column, safe_int_column, text_column,
+    StoredJsonFault, closed_word, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::read::readable_event_sql;
 
@@ -44,6 +46,29 @@ use crate::queue_store::QueueItemReader;
 use crate::run::engine::turns::guards::{open_turns_sql, turn_holds_no_end_sql};
 use crate::run::restart::read_is_run_stopping;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
+
+/// The cause on the newest readable `agent.run.failed` of the run in `runs` while it reads
+/// `failed`, as a column of a statement binding `@session_id` and `@read_bound`, found on the
+/// index of one session's events by type.
+pub(crate) static RUN_FAILURE_CAUSE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "(SELECT json_extract(failed.payload, '$.failureCause') FROM session_events AS failed
+          WHERE runs.state = '{failed_state}' AND failed.session_id = @session_id
+            AND failed.run_id = runs.run_id AND failed.type = '{failed}' AND {readable}
+          ORDER BY failed.sequence DESC LIMIT 1)",
+        failed_state = <&'static str>::from(RunState::Failed),
+        failed = SessionEventType::AgentRunFailed.as_str(),
+        readable = readable_event_sql("failed"),
+    )
+});
+
+// One run's failure cause.
+static FAILURE_CAUSE_OF_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {} FROM runs WHERE runs.run_id = @run_id",
+        *RUN_FAILURE_CAUSE_SQL
+    )
+});
 
 /// A run as it stands now. `version` counts every progression of the run, state changes and
 /// applied interventions alike; a decision taken from it is guarded again inside the write it
@@ -615,6 +640,33 @@ pub fn safe_run_version(version: i64) -> SafeInt<0> {
         .ok()
         .and_then(SafeInt::new)
         .expect("a run's version counts up from zero within the safe integers")
+}
+
+/// The cause on `run_id`'s newest readable `agent.run.failed` in `session_id` while it reads
+/// `failed`, read on `reader` up to `read_bound`; `None` for a run that does not, or a failure with
+/// no cause. Fails when SQLite refuses the read or the stored cause does not read as one.
+pub fn read_run_failure_cause(
+    reader: &Connection,
+    session_id: &SessionId,
+    run_id: &RunId,
+    read_bound: i64,
+) -> rusqlite::Result<Option<RunFailureCause>> {
+    Ok(reader
+        .prepare_cached(&FAILURE_CAUSE_OF_RUN_SQL)?
+        .query_row(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@run_id": run_id.text().as_str(),
+                "@read_bound": read_bound,
+            },
+            |row| {
+                optional_text_column(row, 0, |text| {
+                    serde_json::from_str::<RunFailureCause>(&text).map_err(StoredJsonFault::from)
+                })
+            },
+        )
+        .optional()?
+        .flatten())
 }
 
 #[cfg(test)]

@@ -4,8 +4,9 @@
 //! refusal, spent retries, a failed call's words, the step messages counted), each run's start
 //! report, the rows held for their tool call's start, the blocks streaming, the events each message
 //! was written as, the steers written `now` and not yet named taken, the runs an interrupt stopped,
-//! the turn gate, the command and tool-server tasks running, and the running turn's tokens received
-//! and task list. A turn's end settles its run's readings: a paused run keeps them for its next
+//! the turn gate, the command and tool-server tasks running, the run whose turn did not fit the
+//! window with its failure kept for that turn's cut, and the running turn's tokens received and
+//! task list. A turn's end settles its run's readings: a paused run keeps them for its next
 //! turn, an interrupted one keeps them as the session's continuable run, and any other run's go
 //! with it.
 
@@ -29,6 +30,7 @@ use sidekicks_provider::run::delivery::{
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::terminal_emission_gate::TerminalEmissionGate;
 use sidekicks_store::transcript::whole_patch::stored_patch_files_body;
+use tokio::sync::watch;
 
 use crate::DESCRIPTOR;
 use crate::delivery::commands::ClaudeCommandTasks;
@@ -265,6 +267,9 @@ pub(crate) struct ClaudeStreamSession {
     pub(crate) daemon_ended: HashMap<RunId, ClaudeDaemonEndedRun>,
     /// The end of each run that completed with a steer waiting and went on into the next turn.
     pub(crate) carried_ends: HashMap<RunId, ClaudeTurnEndDelivery>,
+    /// The newest run whose turn did not fit the window even after compaction, with its failure
+    /// until the cut of that turn has it delivered.
+    pub(crate) too_long_run: Option<ClaudeTooLongRun>,
     /// The session's terminal gate.
     pub(crate) gate: TerminalEmissionGate,
     /// The shell and Monitor tasks running, and the lines of the calls that start them.
@@ -298,6 +303,31 @@ pub(crate) struct ClaudeTurnEndDelivery {
     pub(crate) end: ClaudeTurnEnd,
     /// The turn's number; `None` when the run had ended as the turn opened.
     pub(crate) turn_number: Option<SafeInt<1>>,
+}
+
+/// A run whose turn did not fit the window even after compaction: its failure is kept until the
+/// cut of that turn is answered, the run keeping the session's turn and its turn open meanwhile, so
+/// a steer Claude Code starts its own turn with lands in that one; every other turn end of the run
+/// is dropped, before the failure is delivered and after.
+#[derive(Debug)]
+pub(crate) struct ClaudeTooLongRun {
+    /// The run.
+    pub(crate) run_id: RunId,
+    /// Its failure, until the cut's answer has it delivered.
+    pub(crate) failure: Option<ClaudeTurnEndDelivery>,
+    /// Turns `true` once the run's one end is delivered, which a stop of the run waits for.
+    pub(crate) ended: watch::Sender<bool>,
+}
+
+impl ClaudeTooLongRun {
+    /// `run_id`, with `failure` kept for the cut of its turn.
+    pub(crate) fn new(run_id: RunId, failure: ClaudeTurnEndDelivery) -> Self {
+        Self {
+            run_id,
+            failure: Some(failure),
+            ended: watch::Sender::new(false),
+        }
+    }
 }
 
 /// How a turn's end left its run, which decides what of its readings stay.
@@ -339,6 +369,7 @@ impl ClaudeStreamSession {
             reader_carried_run: None,
             daemon_ended: HashMap::new(),
             carried_ends: HashMap::new(),
+            too_long_run: None,
             gate: TerminalEmissionGate::new(),
             command_tasks: ClaudeCommandTasks::default(),
             tool_server_tasks: ClaudeToolServerTasks::default(),

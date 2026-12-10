@@ -33,6 +33,7 @@ use sidekicks_provider::runtime_binding::store::{
 };
 use sidekicks_session::checkpoints::resends::stage_resend_statement;
 use sidekicks_session::checkpoints::restore_cuts::record_cut_statement;
+use sidekicks_session::checkpoints::store::Checkpoint;
 use sidekicks_session::checkpoints::store::kept::{CheckpointReadError, read_checkpoint};
 use sidekicks_session::run::binding_cursors::RunBindingCursorError;
 use sidekicks_session::run::engine::undo::{
@@ -45,7 +46,8 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLe
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 
-use self::reach::{CutMessage, ReachRead, UndoReach, read_cut_messages};
+use self::reach::cut_messages::read_cut_messages;
+use self::reach::{CutMessage, ReachRead, UndoReach};
 use super::RunQueue;
 use crate::delivery::LeadHoldId;
 use crate::error::QueueError;
@@ -53,6 +55,7 @@ use crate::provider_session::errors::ProviderSessionError;
 
 pub mod order;
 pub(crate) mod reach;
+pub(crate) mod refused_turn;
 mod release;
 
 /// One undo's hold on a session's lead, from [`RunQueue::hold_for_undo`]: the cut borrows it and
@@ -320,10 +323,31 @@ impl RunQueue {
         hold: &UndoHold,
         reach: &ReachRead,
         companions: RollbackCompanions,
+        provider_cut: ProviderCut,
+        edited: Option<&SessionRestoreResend>,
+    ) -> Result<ConversationCut, ConversationCutError> {
+        self.cut_and_record(
+            hold.session_id,
+            Some(&hold.undo_key),
+            reach,
+            companions,
+            provider_cut,
+            edited,
+        )
+        .await
+    }
+
+    // The cut `cut_conversation` makes of `session_id`'s conversation, recorded under `undo_key`
+    // with `edited`'s resend where an undo makes it, and with neither for a cut no undo asked.
+    async fn cut_and_record(
+        &self,
+        session_id: SessionId,
+        undo_key: Option<&ClientUuid>,
+        reach: &ReachRead,
+        companions: RollbackCompanions,
         mut provider_cut: ProviderCut,
         edited: Option<&SessionRestoreResend>,
     ) -> Result<ConversationCut, ConversationCutError> {
-        let session_id = hold.session_id;
         let binding_id = self
             .provider_sessions
             .binding_cursors()
@@ -382,18 +406,18 @@ impl RunQueue {
         let mut companion_write = companions.write;
         // A retry under the undo's key reads the cut as applied and never cuts again, and a
         // restart puts back the resend as the cut composed it.
-        companion_write.statements.push(record_cut_statement(
-            session_id,
-            &hold.undo_key,
-            &reach.reach.checkpoint.checkpoint_id,
-            resend.as_ref(),
-        ));
-        if let Some(resend) = &resend {
-            companion_write.statements.push(stage_resend_statement(
+        if let Some(undo_key) = undo_key {
+            companion_write.statements.push(record_cut_statement(
                 session_id,
-                &hold.undo_key,
-                resend,
+                undo_key,
+                &reach.reach.checkpoint.checkpoint_id,
+                resend.as_ref(),
             ));
+            if let Some(resend) = &resend {
+                companion_write
+                    .statements
+                    .push(stage_resend_statement(session_id, undo_key, resend));
+            }
         }
         // A fork is taken up in the rollback's own write: the conversation the session left for it
         // and the fork's binding row, so a refused write leaves no rollback and no row behind.
@@ -560,20 +584,7 @@ impl RunQueue {
                         return Err(ConversationCutError::Rollback(error));
                     }
                 }
-                // The kept positions of the reach's run are those before the reach's own.
-                let point = checkpoint
-                    .turn
-                    .position
-                    .0
-                    .get()
-                    .checked_sub(1)
-                    .and_then(SafeInt::new)
-                    .map(SourcePosition)
-                    .expect("a message the person sent sits past its run's start");
-                let cut = RunCut {
-                    run_id: checkpoint.run_id,
-                    target_position: point,
-                };
+                let cut = cut_before(&checkpoint);
                 // A later run is cut before its first position, so every message it took goes.
                 let later_cuts: Vec<RunCut> = later_run_ids
                     .iter()
@@ -624,6 +635,25 @@ impl RunQueue {
                 })
             })
             .await
+    }
+}
+
+/// The cut of `checkpoint`'s run back to before its message, which an undo to that message and a
+/// turn handed back after its provider refused it both write: the run keeps the positions before
+/// the message's own.
+pub(crate) fn cut_before(checkpoint: &Checkpoint) -> RunCut {
+    let point = checkpoint
+        .turn
+        .position
+        .0
+        .get()
+        .checked_sub(1)
+        .and_then(SafeInt::new)
+        .map(SourcePosition)
+        .expect("a message the person sent sits past its run's start");
+    RunCut {
+        run_id: checkpoint.run_id,
+        target_position: point,
     }
 }
 

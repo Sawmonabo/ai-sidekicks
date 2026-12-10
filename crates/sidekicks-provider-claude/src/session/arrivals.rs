@@ -12,6 +12,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::restore::SessionRestoreFailure;
 use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome};
@@ -91,11 +92,25 @@ pub(crate) enum ClaudeOwnDelivery {
         run_id: RunId,
         /// How the daemon's end settled.
         settlement: ClaudeDaemonEndSettlement,
+        /// Answered once the settlement ran.
+        settled: oneshot::Sender<()>,
     },
     /// A steer a run carried its turn over for was withdrawn or never written.
     CarriedRelease {
         /// The run.
         run_id: RunId,
+    },
+    /// Claude Code answered the cut of a run's turn too long for the window, so the run ends with
+    /// the failure kept for it.
+    TooLongEnd {
+        /// The run.
+        run_id: RunId,
+        /// Why the conversation still holds the turn; `None` once the cut landed.
+        conversation_failure: Option<SessionRestoreFailure>,
+        /// The messages the landed cut removed, by uuid.
+        removed: Vec<String>,
+        /// Answered once the run's end is delivered.
+        ended: oneshot::Sender<()>,
     },
 }
 

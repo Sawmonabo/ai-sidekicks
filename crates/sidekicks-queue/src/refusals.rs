@@ -4,10 +4,10 @@
 
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::run::queue::{
-    AgentQueueItemChangeRefusedDetails, AgentQueueItemChangeRefusedReason, QueueItemId,
-    QueuedSkillPick,
+use sidekicks_contracts::run::queue::refusals::{
+    AgentQueueItemChangeRefusedDetails, AgentQueueItemChangeRefusedReason,
 };
+use sidekicks_contracts::run::queue::{QueueItemId, QueuedSkillPick};
 use sidekicks_contracts::skill::{SkillPathRefusedDetails, SkillPathRefusedReason};
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::domain_error::DomainError;
@@ -39,6 +39,13 @@ pub(crate) fn left_queue_refusal(item: &QueueItemRecord) -> DomainError {
         RecordedQueueItemState::NotDelivered { .. } => {
             unreturned_refusal(item.id, UnreturnedReason::NotDelivered)
         }
+        RecordedQueueItemState::HandedBack { .. } => change_refused(
+            AgentQueueItemChangeRefusedReason::HandedBack,
+            &format!(
+                "Queue item {} was refused by the provider and handed back",
+                item.id
+            ),
+        ),
         RecordedQueueItemState::Queued
         | RecordedQueueItemState::Superseded
         | RecordedQueueItemState::Canceled => change_refused(

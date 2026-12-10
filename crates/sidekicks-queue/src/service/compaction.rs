@@ -111,10 +111,11 @@ enum CompactionReach {
     NoConversation,
 }
 
-/// One compaction's hold on a session's lead. Released once its compaction's end is written; a
-/// hold dropped unreleased, its caller gone, is let go on a task of the queue's own.
+/// One compaction's hold on a session's lead, or a refused turn's cut's, which holds it as a
+/// compaction does. Released once its call's end is written; a hold dropped unreleased, its caller
+/// gone, is let go on a task of the queue's own.
 #[must_use = "a session held for a compaction is handed nothing until the hold is released"]
-struct CompactionHold {
+pub(super) struct CompactionHold {
     session_id: SessionId,
     hold_id: LeadHoldId,
     // The queue the drop lets the hold go through; empty once a release took the hold.
@@ -376,9 +377,9 @@ impl RunQueue {
             .await?)
     }
 
-    // Holds the lead of the session `hold` holds for a compaction, its provider calls marked under
-    // way until the call guard is dropped. Called under `hold`, with no other lead hold standing.
-    async fn hold_lead_for_compaction(
+    /// Holds the lead of the session `hold` holds for a compaction, its provider calls marked under
+    /// way until the call guard is dropped. Called under `hold`, with no other lead hold standing.
+    pub(super) async fn hold_lead_for_compaction(
         &self,
         hold: &KeyHold<'_, SessionId>,
     ) -> (CompactionHold, CompactionCall) {
@@ -475,8 +476,9 @@ impl Drop for FirstCall<'_> {
 }
 
 impl CompactionHold {
-    // Lets the hold go under `queue_hold` as every lead hold goes, so its drop lets nothing go.
-    async fn release(
+    /// Lets the hold go under `queue_hold` as every lead hold goes, so its drop lets nothing go.
+    /// Fails as the lead's opening after the hold fails.
+    pub(super) async fn release(
         mut self,
         queue: &RunQueue,
         queue_hold: KeyHold<'_, SessionId>,

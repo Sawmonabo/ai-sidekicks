@@ -32,7 +32,7 @@ use sidekicks_session::queue_store::{QueueItemRecord, RecordedQueueItemState};
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_std::keyed_lock::KeyHold;
 
-use crate::delivery::run_end::not_delivered_ends;
+use crate::delivery::run_end::{FAILED_DELIVERY, not_delivered_ends};
 use crate::delivery::state::{HandRoute, HandedMessage, is_kept_by_process};
 use crate::delivery::{DeliveryError, QueueDelivery, reordered_of};
 use crate::provider_session::held_run_continue::{KeptMessages, KeptWords};
@@ -296,7 +296,7 @@ impl QueueDelivery {
     async fn fail_waiting(&self, item_id: QueueItemId) -> Result<(), DeliveryError> {
         match self.read_item(item_id).await? {
             Some(item) if item.state == RecordedQueueItemState::Queued => {
-                let failed = self.record_failed(&item).await;
+                let failed = self.record_failed(&item, FAILED_DELIVERY).await;
                 self.forget_hand(item_id);
                 failed
             }

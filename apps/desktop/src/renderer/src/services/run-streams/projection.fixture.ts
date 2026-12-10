@@ -97,8 +97,8 @@ const RUN_STATE_CHANGE_CARRIED_OPTIONAL_MEMBERS: Readonly<
 /**
  * The `QueueItemSummary` members, beyond the row's own columns, carried through from the queue row
  * where it names them: the message's files, the child whose queue holds it, whether it is sent now,
- * what kind of item it is and where it goes, its plan message, and why its delivery failed. Keyed
- * by the derived member union like the table above.
+ * what kind of item it is and where it goes, its plan message, why its delivery failed, and why it
+ * was handed back. Keyed by the derived member union like the table above.
  */
 const QUEUE_ROW_CARRIED_OPTIONAL_MEMBERS: Readonly<
   Record<
@@ -116,6 +116,7 @@ const QUEUE_ROW_CARRIED_OPTIONAL_MEMBERS: Readonly<
   target: true,
   planMessage: true,
   notDeliveredReason: true,
+  handedBackReason: true,
 };
 
 /**

@@ -5,6 +5,7 @@
 
 import type { CredentialGeneration, ProviderAccountId } from "../provider/account/record.js";
 import type { ProviderUsageLimitResetBoundary } from "../provider/driver/usage-limit.js";
+import type { SessionRestoreFailure } from "../session/restore.js";
 
 /**
  * Who ended a refused turn: the provider, whose cause the driver normalized, or the app's own
@@ -89,9 +90,16 @@ export type RunFailureCause =
        */
       origin: "provider";
       /**
-       * The message that goes back to the composer.
+       * The queue item of the message the provider names the refused turn by, which the failed
+       * send lines up under: the turn's opening, or, where several messages went to the
+       * provider as one, the last of them; absent where it names none.
        */
-      returnedMessageId: string;
+      returnedMessageId?: string;
+      /**
+       * Present exactly when the provider's conversation still holds the refused turn, the
+       * cut not having landed, with the provider's own reason where it gave one.
+       */
+      conversationFailure?: SessionRestoreFailure;
     }
   | {
       cause: "flexCapacityUnavailable";

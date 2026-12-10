@@ -519,6 +519,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::AgentQueueItemSuperseded(_)
         | SessionEvent::AgentQueueItemCanceled(_)
         | SessionEvent::AgentQueueItemNotDelivered(_)
+        | SessionEvent::AgentQueueItemHandedBack(_)
         | SessionEvent::McpServerSignInCompleted(_)
         | SessionEvent::CloudTaskUpdated(_)
         | SessionEvent::SessionRestoreCompleted(_)

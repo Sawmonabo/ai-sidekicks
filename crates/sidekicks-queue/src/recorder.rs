@@ -55,6 +55,7 @@ use sidekicks_store::events::session::appender::{
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 
 use crate::changes::{QueueChangeSignals, QueueKey};
+use crate::delivery::run_end::handed_back_event;
 
 /// Index of a send's session guard (the session takes messages), after its insert at 0.
 pub(crate) const SEND_SESSION_GUARD_STATEMENT_INDEX: usize = 1;
@@ -377,11 +378,11 @@ impl QueueRecorder {
         Ok(())
     }
 
-    /// Writes `ends`, waiting items' moves out of `queued` and their events, alone in one write.
-    /// The last event is the write's own. Nothing is raised here, so the caller raises once it has
-    /// settled the items.
-    /// Fails as [`QueueRecordError`] says, refused when an item has left `queued` and nothing is
-    /// written.
+    /// Writes `ends`, queue items' moves (a waiting item's out of `queued`, a taken message's to
+    /// `handedBack`) and their events, alone in one write. The last event is the write's own.
+    /// Nothing is raised here, so the caller raises once it has settled the items.
+    /// Fails as [`QueueRecordError`] says, refused when an item has left the state its move starts
+    /// from and nothing is written.
     pub(crate) async fn record_ends(
         &self,
         ends: RunWriteCompanions,
@@ -582,6 +583,7 @@ pub(crate) fn outcome_draft_of(
                 not_delivered_reason: reason.clone(),
             })
         }
+        QueueItemOutcome::HandedBack { reason } => handed_back_event(item, reason.clone()),
     };
     Ok((
         SessionEventDraft::of_session(item.session_id, &event)?,

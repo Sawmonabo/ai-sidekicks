@@ -44,6 +44,7 @@ use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, ClaudeUnansweredCause,
 };
 use crate::session::state::{ClaudeSessionRoutingBand, ClaudeToolCallThread, LiveClaudeSession};
+use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
     ClaudeBackgroundTasksReply, ClaudeControlRequest, ClaudeInterruptReceipt,
@@ -274,6 +275,15 @@ impl ClaudeInterventions {
         let live = self.writer.start.live_session_for_run(run_id)?;
         let session_id = live.session_id;
         let stream = self.writer.start.streams.get(session_id);
+        // A run whose turn did not fit the window ends failed as the cut of that turn answers, a
+        // cut that stops any turn Claude Code runs meanwhile, so nothing is sent and the stop
+        // answers once that end is written, which the run engine's own end then finds.
+        if let Some(stream) = &stream
+            && stream.is_end_held_for_cut(run_id)
+        {
+            stream.when_too_long_run_ended(run_id).await;
+            return Ok(applied());
+        }
         // Held before a refusal's cancel goes, so the turn end Claude Code sends once it reads the
         // cancel is never delivered as the run's end.
         if let Some(stream) = &stream {
@@ -318,7 +328,19 @@ impl ClaudeInterventions {
         };
         if let Some(stream) = &stream {
             if is_answered {
-                stream.interrupt_daemon_end(run_id);
+                stream.interrupt_daemon_end(run_id).await;
+                // The turn Claude Code answered with still open ends first by its own `result`,
+                // so that end, a turn too long for the window cut and failed included, is the
+                // run's one end, which the run engine's end of the interrupt then finds.
+                if matches!(outcome, Ok(ClaudeInterruptOutcome::Answered(_)))
+                    && !stream.is_end_held_for_cut(run_id)
+                {
+                    stream
+                        .when_open_turn_ended(run_id, CLAUDE_REQUEST_DEADLINE)
+                        .await;
+                }
+                // A turn too long for the window is cut instead, its failure the run's one end.
+                stream.when_too_long_run_ended(run_id).await;
             } else {
                 stream.release_daemon_end(run_id);
             }

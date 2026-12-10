@@ -466,6 +466,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::AgentQueueItemSuperseded
         | SessionEventType::AgentQueueItemCanceled
         | SessionEventType::AgentQueueItemNotDelivered
+        | SessionEventType::AgentQueueItemHandedBack
         | SessionEventType::AgentInterventionRequested
         | SessionEventType::AgentInterventionAccepted
         | SessionEventType::AgentInterventionApplied

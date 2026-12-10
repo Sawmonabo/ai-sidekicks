@@ -26,6 +26,7 @@ use crate::delivery::DeliveryError;
 use crate::memory_gate::MemoryAdmissionError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::recorder::QueueRecordError;
+use crate::service::undo::ConversationCutError;
 
 /// Why a run queue call, or the work it runs on its own, failed.
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +89,9 @@ pub enum QueueError {
     /// A send's session has lost its working folder, or the check could not read whether it has.
     #[error(transparent)]
     LostFolder(#[from] LostFolderError),
+    /// The person's messages of a turn too long for the context window could not be read.
+    #[error("the messages of a turn too long for the context window could not be read")]
+    RefusedTurn(#[source] Box<ConversationCutError>),
 }
 
 impl From<RunRefusal> for QueueError {
@@ -120,7 +124,8 @@ impl From<QueueError> for HandlerError {
             | QueueError::Gate(_)
             | QueueError::DrainEnded
             | QueueError::Port(_)
-            | QueueError::Summaries(_)) => Self::Internal(Box::new(fault)),
+            | QueueError::Summaries(_)
+            | QueueError::RefusedTurn(_)) => Self::Internal(Box::new(fault)),
         }
     }
 }

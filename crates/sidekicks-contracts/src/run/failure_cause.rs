@@ -9,6 +9,7 @@ use crate::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::provider::driver::usage_limit::ProviderUsageLimitResetBoundary;
+use crate::session::restore::SessionRestoreFailure;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::literal;
 use crate::wire::text::FreeFormText;
@@ -119,12 +120,30 @@ pub enum RunFailureCause {
         message: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
     },
     /// A turn too long for the context window even after compaction, cut back out of the
-    /// conversation: the person's message goes back to the composer as a failed send.
+    /// provider's conversation with the provider's own verb before the failure is reported: the
+    /// person's messages of that turn go back to the composer as a failed send.
     ContextWindowExceeded {
         /// Always `provider`.
         origin: ProviderFailureOrigin,
-        /// The message that goes back to the composer.
-        returned_message_id: FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>,
+        /// The queue item of the message the provider names the refused turn by, which the failed
+        /// send lines up under: the turn's opening, or, where several messages went to the
+        /// provider as one, the last of them; absent where it names none.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>")]
+        returned_message_id: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
+        /// Present exactly when the provider's conversation still holds the refused turn, the
+        /// cut not having landed, with the provider's own reason where it gave one.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SessionRestoreFailure")]
+        conversation_failure: Option<SessionRestoreFailure>,
     },
     /// A turn sent on the flex speed that the provider failed for want of flex capacity, which it
     /// does not retry: the same turn can go again on flex, or once on the standard speed.

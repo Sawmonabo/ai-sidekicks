@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::sync::LazyLock;
 
-use rusqlite::{Connection, OptionalExtension, Row, named_params};
+use rusqlite::{Connection, named_params};
 use serde_json::json;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
@@ -33,15 +33,13 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::{SafeInt, count_bound};
 use sidekicks_contracts::wire::{False, True};
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_store::database::stored_column::{
-    StoredJsonFault, closed_word, optional_text_column, text_column,
-};
+use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::events::session::read::{
     SELECTED_COLUMNS, SessionEventReads, readable_event_sql, resolve_event_cursor,
 };
 use sidekicks_store::transcript::rejoin::{row_condition_sql, stored_patch_part_sql};
 
-use crate::run::read::RunStateReader;
+use crate::run::read::{RUN_FAILURE_CAUSE_SQL, RunStateReader};
 use crate::run::refusals::RunRefusal;
 use crate::service::ProviderDriverLookup;
 use crate::transcript::block_cut::BlockParse;
@@ -78,20 +76,6 @@ static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The cause on the newest readable `agent.run.failed` of the child in `runs` while it reads
-// `failed`, as a column, found on the index of one session's runs' events by type.
-static CHILD_FAILURE_CAUSE_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "(SELECT json_extract(failed.payload, '$.failureCause') FROM session_events AS failed
-          WHERE runs.state = '{failed_state}' AND failed.session_id = @session_id
-            AND failed.run_id = runs.run_id AND failed.type = '{failed}' AND {readable}
-          ORDER BY failed.sequence DESC LIMIT 1)",
-        failed_state = <&'static str>::from(RunState::Failed),
-        failed = SessionEventType::AgentRunFailed.as_str(),
-        readable = readable_event_sql("failed"),
-    )
-});
-
 // Each child's state, why it failed, and its events through the head: all of them, and those the
 // log can read; a completion's stored parts are no events, so neither count takes them.
 static CHILD_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -105,7 +89,7 @@ static CHILD_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
                 AND event.sequence <= @head AND {readable} AND NOT {event_part})
        FROM runs
       WHERE runs.run_id IN (SELECT value FROM json_each(@run_ids))",
-        failure_cause = *CHILD_FAILURE_CAUSE_SQL,
+        failure_cause = *RUN_FAILURE_CAUSE_SQL,
         held_part = stored_patch_part_sql("held"),
         readable = readable_event_sql("event"),
         event_part = stored_patch_part_sql("event"),
@@ -115,14 +99,6 @@ static CHILD_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
 // Each child's state alone, read when its events or causes could not be counted.
 const CHILD_STATES_SQL: &str =
     "SELECT run_id, state FROM runs WHERE run_id IN (SELECT value FROM json_each(@run_ids))";
-
-// One child's failure cause.
-static CHILD_FAILURE_CAUSE_OF_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {} FROM runs WHERE runs.run_id = @run_id",
-        *CHILD_FAILURE_CAUSE_SQL
-    )
-});
 
 /// A child's state and its events through a head, as one count read them.
 pub(crate) struct ChildCount {
@@ -310,36 +286,6 @@ fn count_child_events(
             Ok((run_id, count))
         })
         .collect()
-}
-
-/// The cause on `run_id`'s newest readable `agent.run.failed` in `session_id` while it reads
-/// `failed`, read on `reader` up to `read_bound`; `None` for a run that does not, or a failure with
-/// no cause. Fails when SQLite refuses the read or the stored cause does not read as one.
-pub(crate) fn read_child_failure_cause(
-    reader: &Connection,
-    session_id: &SessionId,
-    run_id: &RunId,
-    read_bound: i64,
-) -> rusqlite::Result<Option<RunFailureCause>> {
-    Ok(reader
-        .prepare_cached(&CHILD_FAILURE_CAUSE_OF_RUN_SQL)?
-        .query_row(
-            named_params! {
-                "@session_id": session_id.text().as_str(),
-                "@run_id": run_id.text().as_str(),
-                "@read_bound": read_bound,
-            },
-            |row| failure_cause_column(row, 0),
-        )
-        .optional()?
-        .flatten())
-}
-
-// The stored failure cause in the column at `index`.
-fn failure_cause_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<RunFailureCause>> {
-    optional_text_column(row, index, |text| {
-        serde_json::from_str::<RunFailureCause>(&text).map_err(StoredJsonFault::from)
-    })
 }
 
 fn set_child_run_summary(row: &mut TranscriptReadRow, summary: ChildRunSummary) {

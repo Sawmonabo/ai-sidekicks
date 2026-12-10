@@ -4,8 +4,9 @@
 //! of a closed set of codes, [`ClaudeRewindRefusal`], some of which Claude Code marks as worth
 //! sending again. The person's undo cuts back to one of their messages, and the run whose turn the
 //! cut took ends interrupted, its turn ended, before its binding goes, so the next send continues
-//! it; a turn too long to fit even after compaction is cut back out, since every later turn would
-//! fail on it again.
+//! it; a turn too long to fit even after compaction is cut back out at the message its `result`
+//! names, since every later turn would fail on it again, and its run then fails once, saying
+//! whether the conversation still holds the turn.
 
 use std::sync::{Arc, Mutex};
 
@@ -14,15 +15,17 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::restore::SessionRestoreFailure;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{RewindConversationResult, RewindTargetPresence};
-use sidekicks_provider::lenient_json::read_lenient;
+use sidekicks_provider::lenient_json::{LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, InboundOutcome};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
+use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use strum::EnumString;
@@ -30,6 +33,7 @@ use strum::EnumString;
 use crate::delivery::dialogs::ClaudeProviderDialogs;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::delivery::stream::{ClaudeSessionStream, ClaudeSessionStreams};
+use crate::delivery::turn_end::claude_conversation_failure;
 use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
@@ -55,6 +59,8 @@ struct RewindReply {
     reason: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     prefill_text: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    removed_user_message_uuids: Option<LenientList<String>>,
     // Spelled in snake_case on the wire, unlike the reply's other members.
     #[serde(
         default,
@@ -101,9 +107,23 @@ enum ClaudeRewindRefusal {
 
 // What one `rewind_conversation` answered.
 enum ClaudeCutAnswer {
-    // The cut landed, with the text of the message it removed where Claude Code returned it.
-    Applied { cut_message_text: Option<String> },
+    // The cut landed, with the text of the message it went back to where Claude Code returned it
+    // and the uuids of every message it removed.
+    Applied {
+        cut_message_text: Option<String>,
+        removed_message_ids: Vec<String>,
+    },
     Refused(ClaudeCutRefusal),
+}
+
+// Whose turn end a cut holds while Claude Code has not answered it.
+#[derive(Clone, Copy)]
+enum ClaudeCutHold {
+    // The undo's: the lead holding the session's turn, unless the choice's settle already ended
+    // `settled_run`; its turn end is held for the cut and released when the cut does not land.
+    Lead { settled_run: Option<RunId> },
+    // The turn too long for the window of `run_id`, whose every turn end the stream already keeps.
+    TooLongTurn { run_id: RunId },
 }
 
 // A refused cut: the reason's word as sent, its code when the word is one of the set, and whether
@@ -126,6 +146,9 @@ pub(crate) struct ClaudeConversationCuts {
     pub(crate) streams: Arc<ClaudeSessionStreams>,
     /// Each live session's context reads, read again once a turn too long to fit is cut out.
     pub(crate) context_readings: Arc<ClaudeContextReadings>,
+    /// The approvals, once registered, which an applied cut lets go every served binding's held
+    /// `Allow once` presses through.
+    pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
 }
 
 impl ClaudeConversationCuts {
@@ -134,65 +157,30 @@ impl ClaudeConversationCuts {
     /// the cut took ends interrupted, its open turn ended, before its binding goes, since no turn
     /// end can reach it after; a turn end Claude Code sends while the cut is unanswered is held,
     /// dropped once the cut lands and delivered as sent when it does not. A refusal Claude Code
-    /// marks sendable again, but a missing target, is sent once more after the session's turn
-    /// settles, unless a command such as the session's own `/compact` holds or waits for that turn,
-    /// since Claude Code refuses a cut while such a command waits queued and a second cut may stop
-    /// that command; any other refusal, a second one, or a turn still held at the request deadline
-    /// is `Degraded` with Claude Code's reason. A target Claude Code finds missing that it merged
-    /// with other messages into one command is cut once more before that command, whose answer is
-    /// final; a target still missing then is `TargetNotHeld`, Claude Code having changed nothing.
-    /// Fails as the settle, a request or the conversation file's read fails. An
-    /// applied cut lets go the held `Allow once` presses of every binding the process served,
-    /// through `reviewer_denials` once the approvals are registered.
+    /// marks sendable is sent once more, and a target merged into a command is cut before that
+    /// command; a final refusal is `Degraded` with Claude Code's reason, or `TargetNotHeld` for a
+    /// missing target, Claude Code having changed nothing. Fails as the settle, a request or the
+    /// conversation file's read fails. An applied cut lets go the held `Allow once` presses of
+    /// every binding the process served, once the approvals are registered.
     pub(crate) async fn rewind(
         &self,
         live: &LiveClaudeSession,
         target_message_id: &str,
-        reviewer_denials: &PortRegistration<Arc<dyn ReviewerDenialPort>>,
     ) -> Result<RewindConversationResult, DriverError> {
-        let session_id = live.session_id;
         let settled_run = self.settle_lead_choice(live).await?;
-        let stream = self.streams.get(session_id);
+        let stream = self.streams.get(live.session_id);
         let stream = stream.as_deref();
-        // Taken before the first send, so a turn released while it goes still wakes the wait.
-        let mark = self.routes.turn_mark(session_id);
-        let (mut answer, mut held_lead) = self
-            .cut_holding_lead(live, target_message_id, stream, settled_run)
+        let hold = ClaudeCutHold::Lead { settled_run };
+        let (answer, held_lead) = self
+            .cut_in_place(live, target_message_id, stream, hold)
             .await?;
-        // A refusal Claude Code marks sendable goes once more after the turn settles; one whose
-        // turn is still held at the deadline is final, and so is one while a command holds or
-        // waits for the turn, before the wait or as the turn passes to it. The refusal released
-        // the held turn end first, so the turn the wait watches can change.
-        if let ClaudeCutAnswer::Refused(refusal) = &answer
-            && refusal.may_be_sent_again()
-            && !self.routes.is_turn_held_for_command(session_id)
-            && (!self.routes.is_turn_held(session_id)
-                || self
-                    .routes
-                    .when_turn_changed_after(session_id, mark, CLAUDE_REQUEST_DEADLINE)
-                    .await)
-            && !self.routes.is_turn_held_for_command(session_id)
-        {
-            (answer, held_lead) = self
-                .cut_holding_lead(live, target_message_id, stream, settled_run)
-                .await?;
-        }
-        // Claude Code finds no entry for a message it merged into a command with others, and its
-        // cut finds only the whole command, which every member's undo reaches.
-        if let ClaudeCutAnswer::Refused(refusal) = &answer
-            && refusal.is_target_missing()
-            && let Some(command_uuid) = find_command_holding(live, target_message_id).await?
-        {
-            (answer, held_lead) = self
-                .cut_holding_lead(live, &command_uuid, stream, settled_run)
-                .await?;
-        }
         let cut_message_text = match answer {
-            ClaudeCutAnswer::Applied { cut_message_text } => cut_message_text,
+            ClaudeCutAnswer::Applied {
+                cut_message_text, ..
+            } => cut_message_text,
             ClaudeCutAnswer::Refused(refusal) => return Ok(refusal.into_result()),
         };
-        self.settle_landed_cut(live, stream, held_lead, reviewer_denials)
-            .await;
+        self.settle_landed_cut(live, stream, held_lead).await;
         Ok(RewindConversationResult::Applied {
             fork: None,
             cut_message_text,
@@ -203,20 +191,73 @@ impl ClaudeConversationCuts {
     /// made, as a landed [`Self::rewind`] leaves it, asking Claude Code for nothing: a choice the
     /// running turn is held on is settled as an interrupt's is, the run holding the turn ends
     /// interrupted, its open turn ended, and every run's binding goes, the held `Allow once`
-    /// presses of every binding the process served let go through `reviewer_denials`. Fails as
-    /// the settle fails.
-    pub(crate) async fn adopt(
-        &self,
-        live: &LiveClaudeSession,
-        reviewer_denials: &PortRegistration<Arc<dyn ReviewerDenialPort>>,
-    ) -> Result<(), DriverError> {
+    /// presses of every binding the process served let go once the approvals are registered.
+    /// Fails as the settle fails.
+    pub(crate) async fn adopt(&self, live: &LiveClaudeSession) -> Result<(), DriverError> {
         let settled_run = self.settle_lead_choice(live).await?;
         let stream = self.streams.get(live.session_id);
         let stream = stream.as_deref();
         let held_lead = self.hold_lead_turn_end(live.session_id, stream, settled_run);
-        self.settle_landed_cut(live, stream, held_lead, reviewer_denials)
-            .await;
+        self.settle_landed_cut(live, stream, held_lead).await;
         Ok(())
+    }
+
+    /// Cuts the turn of `run_id` that did not fit the window even after compaction back out of the
+    /// live conversation, off the session's task, at the message its `result` names, stopping a
+    /// turn Claude Code started since; then the session's task ends the run with the failure the
+    /// stream kept for it, which says why the conversation still holds the turn where the cut did
+    /// not land: Claude Code's reason for a refusal, none where its record shows the message
+    /// already cut away, and the request's own failure where it failed. A landed cut lets go the
+    /// presses of every binding the process served and reads the session's context again.
+    pub(crate) fn hand_back_too_long_turn(
+        self: &Arc<Self>,
+        live: Arc<LiveClaudeSession>,
+        run_id: RunId,
+    ) {
+        let cuts = Arc::clone(self);
+        tokio::spawn(async move {
+            let Some(stream) = cuts.streams.get(live.session_id) else {
+                return;
+            };
+            let Some(target) = stream.too_long_message(run_id) else {
+                return;
+            };
+            let answer = cuts
+                .cut_in_place(
+                    &live,
+                    &target,
+                    Some(&*stream),
+                    ClaudeCutHold::TooLongTurn { run_id },
+                )
+                .await;
+            let (conversation_failure, removed) = match answer {
+                Ok((
+                    ClaudeCutAnswer::Applied {
+                        removed_message_ids,
+                        ..
+                    },
+                    _,
+                )) => (None, removed_message_ids),
+                Ok((ClaudeCutAnswer::Refused(refusal), _)) => {
+                    (read_refused_cut(&live, &target, refusal).await, Vec::new())
+                }
+                Err(error) => (
+                    Some(claude_conversation_failure(describe_error(&error))),
+                    Vec::new(),
+                ),
+            };
+            let is_landed = conversation_failure.is_none();
+            // Every run the process served is retired, so none still needs its presses.
+            if is_landed {
+                live.release_served_presses(&cuts.reviewer_denials);
+            }
+            stream
+                .end_too_long_run(run_id, conversation_failure, removed)
+                .await;
+            if is_landed {
+                cuts.context_readings.request_read(&live, None);
+            }
+        });
     }
 
     // Settles a choice the lead's running turn is held on as an interrupt's is, and answers the
@@ -264,10 +305,12 @@ impl ClaudeConversationCuts {
         live: &LiveClaudeSession,
         stream: Option<&ClaudeSessionStream>,
         held_lead: Option<ClaudeBoundRun>,
-        reviewer_denials: &PortRegistration<Arc<dyn ReviewerDenialPort>>,
     ) {
         let session_id = live.session_id;
         if let (Some(stream), Some(lead)) = (stream, &held_lead) {
+            // This end is the run's one end, so a failure kept for its turn too long for the
+            // window is never delivered too.
+            stream.drop_too_long_failure(lead.run_id);
             let turn_end = stream
                 .take_open_turn_number(lead.run_id)
                 .map(|turn_number| ProviderTurnEnd {
@@ -292,25 +335,115 @@ impl ClaudeConversationCuts {
         self.routes.retire_run_turn(session_id);
         self.lock_prompts().forget_session(session_id);
         // Every run the process served is retired, so none still needs its presses.
-        live.release_served_presses(reviewer_denials);
+        live.release_served_presses(&self.reviewer_denials);
+    }
+
+    // Sends the cut back to before `target_message_id`, holding the turn end `hold` names while it
+    // is unanswered. A refusal Claude Code marks sendable again, but a missing target, is sent once
+    // more after the session's turn settles, at once where the run of the turn too long for the
+    // window still holds it with no turn started since, unless a command such as the session's own
+    // `/compact` holds or waits for that turn, since Claude Code refuses a cut while such a command
+    // waits queued and a second cut may stop that command; any other refusal, a second one, or a
+    // turn still held at the request deadline is final. A target Claude Code finds missing that it
+    // merged with other messages into one command is cut once more before that command, whose
+    // answer is final. Answers the last answer with the lead whose turn end it holds; fails as a
+    // request or the conversation file's read fails.
+    async fn cut_in_place(
+        &self,
+        live: &LiveClaudeSession,
+        target_message_id: &str,
+        stream: Option<&ClaudeSessionStream>,
+        hold: ClaudeCutHold,
+    ) -> Result<(ClaudeCutAnswer, Option<ClaudeBoundRun>), DriverError> {
+        let session_id = live.session_id;
+        // Taken before the first send, so a turn released while it goes still wakes the wait.
+        let mark = self.routes.turn_mark(session_id);
+        let (mut answer, mut held_lead) = self
+            .cut_holding_lead(live, target_message_id, stream, hold)
+            .await?;
+        // One whose turn is still held at the deadline is final, and so is one while a command
+        // holds or waits for the turn, before the wait or as the turn passes to it. The undo's
+        // refusal released the held turn end first, so the turn the wait watches can change. A
+        // turn too long for the window keeps its run's hold, which nothing changes until Claude
+        // Code starts a turn, so with none started since the refusal goes again at once: the
+        // causes Claude Code marks sendable that can come here (a failed save, a state changed
+        // under the cut, an expired request, a turn still running) are its own passing state,
+        // which no wait of ours would see end, and a second refusal leaves the cut to the queue's
+        // retry before the session's next turn.
+        if let ClaudeCutAnswer::Refused(refusal) = &answer
+            && refusal.may_be_sent_again()
+            && !self.routes.is_turn_held_for_command(session_id)
+            && (!self.routes.is_turn_held(session_id)
+                || self.is_turn_unchanged_under_too_long_run(session_id, hold, mark)
+                || self
+                    .routes
+                    .when_turn_changed_after(session_id, mark, CLAUDE_REQUEST_DEADLINE)
+                    .await)
+            && !self.routes.is_turn_held_for_command(session_id)
+        {
+            (answer, held_lead) = self
+                .cut_holding_lead(live, target_message_id, stream, hold)
+                .await?;
+        }
+        // Claude Code finds no entry for a message it merged into a command with others, and its
+        // cut finds only the whole command, which every member's undo reaches.
+        if let ClaudeCutAnswer::Refused(refusal) = &answer
+            && refusal.is_target_missing()
+            && let Some(command_uuid) = find_command_holding(live, target_message_id).await?
+        {
+            (answer, held_lead) = self
+                .cut_holding_lead(live, &command_uuid, stream, hold)
+                .await?;
+        }
+        Ok((answer, held_lead))
+    }
+
+    // Whether the run whose turn too long for the window `hold` names still holds the session's
+    // turn, with no turn started since `mark`.
+    fn is_turn_unchanged_under_too_long_run(
+        &self,
+        session_id: SessionId,
+        hold: ClaudeCutHold,
+        mark: u64,
+    ) -> bool {
+        let ClaudeCutHold::TooLongTurn { run_id } = hold else {
+            return false;
+        };
+        self.routes.turn_mark(session_id) == mark
+            && self
+                .routes
+                .lead_run_on(session_id)
+                .is_some_and(|lead| lead.run_id == run_id)
     }
 
     // Sends the cut back to before `target_message_id`, naming the newest message written as it
-    // goes. A turn end the run holding the turn sends meanwhile is held for the daemon's end,
-    // unless the settle already ended that run, and released when the cut is refused or fails;
-    // answers the run held, whose hold an applied cut settles.
+    // goes. Under the undo's hold, a turn end the run holding the turn sends meanwhile is held for
+    // the daemon's end, unless the settle already ended that run, and released when the cut is
+    // refused or fails; answers the run held, whose hold an applied cut settles.
     async fn cut_holding_lead(
         &self,
         live: &LiveClaudeSession,
         target_message_id: &str,
         stream: Option<&ClaudeSessionStream>,
-        settled_run: Option<RunId>,
+        hold: ClaudeCutHold,
     ) -> Result<(ClaudeCutAnswer, Option<ClaudeBoundRun>), ClaudeSessionError> {
-        let held_lead = self.hold_lead_turn_end(live.session_id, stream, settled_run);
+        let held_lead = match hold {
+            ClaudeCutHold::Lead { settled_run } => {
+                self.hold_lead_turn_end(live.session_id, stream, settled_run)
+            }
+            ClaudeCutHold::TooLongTurn { .. } => None,
+        };
+        // The written list is empty only where Claude Code dropped the message too long for the
+        // window before it reported it taken, with nothing written after; that message, written
+        // itself, is then the newest Claude Code saw.
         let newest = self
             .lock_prompts()
             .newest_for(live.session_id)
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .or_else(|| {
+                matches!(hold, ClaudeCutHold::TooLongTurn { .. })
+                    .then(|| target_message_id.to_owned())
+            });
         let answer = cut_claude_conversation(live, target_message_id, newest).await;
         if let (Some(stream), Some(lead)) = (stream, &held_lead)
             && !matches!(answer, Ok(ClaudeCutAnswer::Applied { .. }))
@@ -318,42 +451,6 @@ impl ClaudeConversationCuts {
             stream.release_daemon_end(lead.run_id);
         }
         Ok((answer?, held_lead))
-    }
-
-    /// Cuts the newest message of a turn too long to fit back out of the conversation, off the
-    /// session's task, and reads the session's context again once the cut landed; a failed cut is
-    /// recorded, since no caller hears it.
-    pub(crate) fn cut_too_long_turn(self: &Arc<Self>, live: Arc<LiveClaudeSession>) {
-        let Some(newest) = self
-            .lock_prompts()
-            .newest_for(live.session_id)
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        let cuts = Arc::clone(self);
-        tokio::spawn(async move {
-            match cut_claude_conversation(&live, &newest, Some(newest.clone())).await {
-                Ok(ClaudeCutAnswer::Applied { .. }) => {
-                    cuts.lock_prompts().forget_session(live.session_id);
-                    cuts.context_readings.request_read(&live, None);
-                }
-                Ok(ClaudeCutAnswer::Refused(refusal)) => {
-                    tracing::warn!(
-                        session_id = %live.session_id,
-                        reason = refusal.reason,
-                        "Claude Code refused to cut a turn too long to fit"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        session_id = %live.session_id,
-                        error = &error as &(dyn std::error::Error + 'static),
-                        "the cut of a Claude Code turn too long to fit failed"
-                    );
-                }
-            }
-        });
     }
 
     /// Ends the run whose turn a cut or a fork took as failed, on its own binding, through the
@@ -494,7 +591,31 @@ async fn cut_claude_conversation(
     }
     Ok(ClaudeCutAnswer::Applied {
         cut_message_text: reply.prefill_text.filter(|text| !text.is_empty()),
+        removed_message_ids: reply
+            .removed_user_message_uuids
+            .map_or_else(Vec::new, |uuids| uuids.0),
     })
+}
+
+// Why the conversation still holds a turn too long for the window whose cut Claude Code refused:
+// none where Claude Code's record shows a missing target already cut away, else Claude Code's
+// reason, or the record's read failure.
+async fn read_refused_cut(
+    live: &LiveClaudeSession,
+    target_message_id: &str,
+    refusal: ClaudeCutRefusal,
+) -> Option<SessionRestoreFailure> {
+    let reason = refusal.reason.clone().unwrap_or_default();
+    if !refusal.is_target_missing() {
+        return Some(claude_conversation_failure(reason));
+    }
+    match read_claude_rewind_target(live, target_message_id).await {
+        Ok(RewindTargetPresence::CutAway) => None,
+        Ok(RewindTargetPresence::Held | RewindTargetPresence::UnconfirmedCut) => {
+            Some(claude_conversation_failure(reason))
+        }
+        Err(error) => Some(claude_conversation_failure(describe_error(&error))),
+    }
 }
 
 // The uuid of the command Claude Code merged `message_id` into with others, read from the live

@@ -38,11 +38,11 @@ export const AGENT_QUEUE_ITEM_RUN_CHANGED_CODE = "agent.queueItem.runChanged" as
 export const AGENT_QUEUE_ITEM_NOT_FOUND_CODE = "agent.queueItem.notFound" as const;
 
 /**
- * The refusal of a change to a waiting message the agent has already taken or the provider
- * did not give back, a retry in other words than its own, an edit of a queued review, of a
- * queued compaction or of a plan message, the cancel of a hand-off's seed, a review's, a
- * compaction's or a plan message's retry carrying a message's extras, or a reorder whose list
- * is not exactly the waiting items.
+ * The refusal of a change to a waiting message the agent has already taken, the provider
+ * did not give back or the provider refused and handed back, a retry in other words than
+ * its own, an edit of a queued review, of a queued compaction or of a plan message, the
+ * cancel of a hand-off's seed, a review's, a compaction's or a plan message's retry carrying
+ * a message's extras, or a reorder whose list is not exactly the waiting items.
  */
 export const AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE = "agent.queueItem.changeRefused" as const;
 
@@ -51,9 +51,16 @@ export const AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE = "agent.queueItem.changeRefus
  */
 export type QueueItemId = string & { readonly __brand: "QueueItemId" };
 /**
- * Where a queued message stands: waiting, sent to the run, replaced, canceled, or never sent.
+ * Where a queued message stands: waiting, sent to the run, replaced, canceled, never sent, or
+ * handed back to the person as a failed send.
  */
-export type QueueItemState = "queued" | "admitted" | "superseded" | "canceled" | "notDelivered";
+export type QueueItemState =
+  | "queued"
+  | "admitted"
+  | "superseded"
+  | "canceled"
+  | "notDelivered"
+  | "handedBack";
 /**
  * Why a taken message was never delivered, tagged on `kind`: it waited past the daemon's own
  * delivery timeout, its delivery failed outright, the person's own `UserPromptSubmit` hook
@@ -82,13 +89,31 @@ export type QueueItemNotDeliveredReason =
       compaction: CompactionNotApplied;
     };
 /**
+ * Why the provider refused a message, which goes back to the person as a failed send with its
+ * words and its files, tagged on `kind`: its turn could not fit the context window even after
+ * compaction, so the turn was cut back out of the conversation, or the message alone is longer
+ * than the provider takes in one message, with the provider's own limit.
+ */
+export type QueueItemHandBackReason =
+  | {
+      kind: "contextWindowExceeded";
+    }
+  | {
+      kind: "messageTooLarge";
+      /**
+       * The provider's limit and the message's length, from the provider's refusal.
+       */
+      length: SessionMessageTooLargeDetails;
+    };
+/**
  * What a plan message is for: building the plan in its own session, or seeding the fresh session
  * a plan was handed to as its first turn.
  */
 export type PlanMessageKind = "build" | "seed";
 /**
  * The queued item, as a send, a child's steer or a review's start answers, and, when a send
- * again under the same key answers one whose delivery failed, the daemon's reason.
+ * again under the same key answers one whose delivery failed, the daemon's reason, or one the
+ * provider refused, why.
  */
 export type AgentQueueItemCreateResponse =
   | {
@@ -105,6 +130,10 @@ export type AgentQueueItemCreateResponse =
        * Only a not-delivered item carries a reason.
        */
       notDeliveredReason?: never;
+      /**
+       * Only a handed-back item carries why.
+       */
+      handedBackReason?: never;
     }
   | {
       state: "admitted";
@@ -120,6 +149,10 @@ export type AgentQueueItemCreateResponse =
        * Only a not-delivered item carries a reason.
        */
       notDeliveredReason?: never;
+      /**
+       * Only a handed-back item carries why.
+       */
+      handedBackReason?: never;
     }
   | {
       state: "superseded";
@@ -135,6 +168,10 @@ export type AgentQueueItemCreateResponse =
        * Only a not-delivered item carries a reason.
        */
       notDeliveredReason?: never;
+      /**
+       * Only a handed-back item carries why.
+       */
+      handedBackReason?: never;
     }
   | {
       state: "canceled";
@@ -150,6 +187,10 @@ export type AgentQueueItemCreateResponse =
        * Only a not-delivered item carries a reason.
        */
       notDeliveredReason?: never;
+      /**
+       * Only a handed-back item carries why.
+       */
+      handedBackReason?: never;
     }
   | {
       state: "notDelivered";
@@ -165,6 +206,29 @@ export type AgentQueueItemCreateResponse =
        * Why it was never delivered.
        */
       notDeliveredReason: QueueItemNotDeliveredReason;
+      /**
+       * Only a handed-back item carries why.
+       */
+      handedBackReason?: never;
+    }
+  | {
+      state: "handedBack";
+      /**
+       * The item.
+       */
+      queueItemId: QueueItemId;
+      /**
+       * When it was queued.
+       */
+      createdAt: WireInstant;
+      /**
+       * Only a not-delivered item carries a reason.
+       */
+      notDeliveredReason?: never;
+      /**
+       * Why the provider refused it.
+       */
+      handedBackReason: QueueItemHandBackReason;
     };
 /**
  * One queue item as a pending row draws it, tagged on `kind`: a message the person sent, the
@@ -212,6 +276,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "admitted";
@@ -252,6 +320,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "superseded";
@@ -292,6 +364,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "canceled";
@@ -332,6 +408,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "notDelivered";
@@ -372,6 +452,54 @@ export type QueueItemSummary =
            * Why it was never delivered.
            */
           notDeliveredReason: QueueItemNotDeliveredReason;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
+        }
+      | {
+          state: "handedBack";
+          /**
+           * The item.
+           */
+          id: QueueItemId;
+          /**
+           * Its place in its queue's order, lowest first.
+           */
+          position: number;
+          /**
+           * The words; blank on a message of files alone.
+           */
+          content: string;
+          /**
+           * Each of the message's files in staging order as the daemon holds it, or marked where its
+           * stored copy no longer reads.
+           */
+          attachments?: MessageAttachmentSummary[];
+          /**
+           * The child whose queue holds it; absent on the lead's.
+           */
+          childHandle?: ChildHandle;
+          /**
+           * Whether `Send now` marked it and no later order moved it off first place.
+           */
+          isSentNow: boolean;
+          /**
+           * When it was queued.
+           */
+          createdAt: WireInstant;
+          /**
+           * When it last changed.
+           */
+          updatedAt: WireInstant;
+          /**
+           * Only a not-delivered item carries a reason.
+           */
+          notDeliveredReason?: never;
+          /**
+           * Why the provider refused it.
+           */
+          handedBackReason: QueueItemHandBackReason;
         }
     ) & {
       kind: "message";
@@ -407,6 +535,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "admitted";
@@ -438,6 +570,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "superseded";
@@ -469,6 +605,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "canceled";
@@ -500,6 +640,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "notDelivered";
@@ -531,6 +675,45 @@ export type QueueItemSummary =
            * Why it was never delivered.
            */
           notDeliveredReason: QueueItemNotDeliveredReason;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
+        }
+      | {
+          state: "handedBack";
+          /**
+           * The item.
+           */
+          id: QueueItemId;
+          /**
+           * Its place in its queue's order, lowest first.
+           */
+          position: number;
+          /**
+           * What the review covers.
+           */
+          target: SessionReviewTarget;
+          /**
+           * Whether `Send now` marked it and no later order moved it off first place.
+           */
+          isSentNow: boolean;
+          /**
+           * When it was queued.
+           */
+          createdAt: WireInstant;
+          /**
+           * When it last changed.
+           */
+          updatedAt: WireInstant;
+          /**
+           * Only a not-delivered item carries a reason.
+           */
+          notDeliveredReason?: never;
+          /**
+           * Why the provider refused it.
+           */
+          handedBackReason: QueueItemHandBackReason;
         }
     ) & {
       kind: "review";
@@ -562,6 +745,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "admitted";
@@ -589,6 +776,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "superseded";
@@ -616,6 +807,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "canceled";
@@ -643,6 +838,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "notDelivered";
@@ -670,6 +869,41 @@ export type QueueItemSummary =
            * Why it was never delivered.
            */
           notDeliveredReason: QueueItemNotDeliveredReason;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
+        }
+      | {
+          state: "handedBack";
+          /**
+           * The item.
+           */
+          id: QueueItemId;
+          /**
+           * Its place in its queue's order, lowest first.
+           */
+          position: number;
+          /**
+           * Whether `Send now` marked it and no later order moved it off first place.
+           */
+          isSentNow: boolean;
+          /**
+           * When it was queued.
+           */
+          createdAt: WireInstant;
+          /**
+           * When it last changed.
+           */
+          updatedAt: WireInstant;
+          /**
+           * Only a not-delivered item carries a reason.
+           */
+          notDeliveredReason?: never;
+          /**
+           * Why the provider refused it.
+           */
+          handedBackReason: QueueItemHandBackReason;
         }
     ) & {
       kind: "compaction";
@@ -705,6 +939,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "admitted";
@@ -736,6 +974,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "superseded";
@@ -767,6 +1009,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "canceled";
@@ -798,6 +1044,10 @@ export type QueueItemSummary =
            * Only a not-delivered item carries a reason.
            */
           notDeliveredReason?: never;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
         }
       | {
           state: "notDelivered";
@@ -829,6 +1079,45 @@ export type QueueItemSummary =
            * Why it was never delivered.
            */
           notDeliveredReason: QueueItemNotDeliveredReason;
+          /**
+           * Only a handed-back item carries why.
+           */
+          handedBackReason?: never;
+        }
+      | {
+          state: "handedBack";
+          /**
+           * The item.
+           */
+          id: QueueItemId;
+          /**
+           * Its place in its queue's order, lowest first.
+           */
+          position: number;
+          /**
+           * The plan it carries out.
+           */
+          planMessage: PlanMessage;
+          /**
+           * Whether `Send now` marked it and no later order moved it off first place.
+           */
+          isSentNow: boolean;
+          /**
+           * When it was queued.
+           */
+          createdAt: WireInstant;
+          /**
+           * When it last changed.
+           */
+          updatedAt: WireInstant;
+          /**
+           * Only a not-delivered item carries a reason.
+           */
+          notDeliveredReason?: never;
+          /**
+           * Why the provider refused it.
+           */
+          handedBackReason: QueueItemHandBackReason;
         }
     ) & {
       kind: "planMessage";
@@ -839,6 +1128,7 @@ export type QueueItemSummary =
 export type AgentQueueItemChangeRefusedReason =
   | "alreadyTaken"
   | "notDelivered"
+  | "handedBack"
   | "orderMismatch"
   | "reviewItem"
   | "compactionItem"
@@ -1087,6 +1377,28 @@ export interface AgentQueueItemNotDeliveredPayload {
   notDeliveredReason: QueueItemNotDeliveredReason;
 }
 /**
+ * The `agent.queueItem.handedBack` payload: the provider refused the message, which goes back
+ * to the person as a failed send, and why.
+ */
+export interface AgentQueueItemHandedBackPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The item.
+   */
+  queueItemId: QueueItemId;
+  /**
+   * The state the item entered.
+   */
+  state: "handedBack";
+  /**
+   * Why it was handed back.
+   */
+  handedBackReason: QueueItemHandBackReason;
+}
+/**
  * Reads a queue, the lead's or, with `childHandle`, a child's, in the daemon's order
  * (`agent.queueItem.list`): the items in `state` when it is given, else every item waiting or not
  * delivered.
@@ -1219,8 +1531,9 @@ export interface AgentQueueItemChangeRefusedDetails {
   reason: AgentQueueItemChangeRefusedReason;
 }
 /**
- * The details a `session.message.tooLarge` refusal carries: the provider's limit and the
- * message's length, both in characters as that provider counts them.
+ * The details a `session.message.tooLarge` refusal carries, and the length a message handed back
+ * as too large for the provider holds: the provider's limit and the message's length, both in
+ * characters as that provider counts them, read from the provider's own refusal.
  */
 export interface SessionMessageTooLargeDetails {
   /**
@@ -1237,12 +1550,15 @@ export {
   validateAgentQueueItemAdmittedPayload,
   validateAgentQueueItemCanceledPayload,
   validateAgentQueueItemCreatedPayload,
+  validateAgentQueueItemHandedBackPayload,
   validateAgentQueueItemNotDeliveredPayload,
   validateAgentQueueItemSupersededPayload,
   validatePlanMessage,
   validatePlanMessageKind,
+  validateQueueItemHandBackReason,
   validateQueueItemId,
   validateQueueItemNotDeliveredReason,
   validateQueueItemSummary,
+  validateSessionMessageTooLargeDetails,
   validateUserMessageSentPayload,
 } from "../checks/run/queue.js";

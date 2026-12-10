@@ -18,7 +18,8 @@ use crate::error::QueueError;
 /// item that reads not delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CancelOutcome {
-    /// It reads canceled: canceled now, or by an earlier cancel.
+    /// No run holds it: canceled now or by an earlier cancel, or refused by the provider and handed
+    /// back to the person.
     Canceled,
     /// A run took it, or is starting with it: it stays.
     Taken,
@@ -54,7 +55,9 @@ impl RunQueue {
             RecordedQueueItemState::Queued => self.withdraw_queued(&hold, item).await?,
             RecordedQueueItemState::NotDelivered { .. } => self.cancel_undelivered(&item).await?,
             RecordedQueueItemState::Admitted => CancelOutcome::Taken,
-            RecordedQueueItemState::Canceled => CancelOutcome::Canceled,
+            RecordedQueueItemState::Canceled | RecordedQueueItemState::HandedBack { .. } => {
+                CancelOutcome::Canceled
+            }
             RecordedQueueItemState::Superseded => {
                 unreachable!("the read passes over an item a retry superseded")
             }

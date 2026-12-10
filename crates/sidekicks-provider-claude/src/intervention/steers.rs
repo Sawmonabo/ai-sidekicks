@@ -1,8 +1,10 @@
 //! A steer's write: in the order handed over, after the choice its run is held on is settled, into
 //! the run's running turn or, when settling the choice ended the run, as the session's next turn,
-//! or into a turn Claude Code started by itself that the next turn meets. A person's `Send now` is
-//! written with Claude Code's `now` mark, and held while Claude Code holds an ask open, since `now`
-//! would cancel the open card; a helper's steer waits for its hooks.
+//! or into a turn Claude Code started by itself that the next turn meets; none is written into a
+//! run whose failure waits for the cut of its turn too long for the window, so the steer waits for
+//! the next turn, never behind the cut. A person's `Send now` is written with Claude Code's `now`
+//! mark, and held while Claude Code holds an ask open, since `now` would cancel the open card; a
+//! helper's steer waits for its hooks.
 
 use std::sync::Arc;
 
@@ -205,12 +207,16 @@ impl ClaudeSteerWriter {
             });
         }
         // The run's turn may have ended while the steer waited for its place and its files; an
-        // idle process would start a turn of its own with it.
+        // idle process would start a turn of its own with it, and a run whose turn did not fit the
+        // window is being cut out of the conversation.
         let is_routed = start
             .routes
             .lead_run_on(session_id)
             .is_some_and(|lead| lead.run_id == steer.run_id)
-            && start.is_live(live);
+            && start.is_live(live)
+            && !stream
+                .as_ref()
+                .is_some_and(|stream| stream.is_end_held_for_cut(steer.run_id));
         if !is_routed {
             return Err(SteerTurnEndedError {
                 run_id: steer.run_id,

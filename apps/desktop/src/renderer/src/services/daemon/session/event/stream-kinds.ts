@@ -62,6 +62,7 @@ const RUN_QUEUE_STREAM_STATE_BY_KIND: Readonly<Record<RunQueueStreamKind, QueueI
     "agent.queueItem.superseded": "superseded",
     "agent.queueItem.canceled": "canceled",
     "agent.queueItem.notDelivered": "notDelivered",
+    "agent.queueItem.handedBack": "handedBack",
   } satisfies Record<RunQueueStreamKind, QueueItemState>);
 
 /**

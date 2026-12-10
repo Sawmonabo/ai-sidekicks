@@ -62,12 +62,13 @@ ts_constants! {
 /// person's message (accepted before any run exists), a question a workflow step asks, a
 /// question's opening and cancellation, and a workflow wait's question settled. The rest of the
 /// category is run-scoped, so a newly added type defaults to run-scoped.
-const INTERACTIVE_REQUEST_TYPES_WITHOUT_REQUIRED_RUN: [SessionEventType; 10] = [
+const INTERACTIVE_REQUEST_TYPES_WITHOUT_REQUIRED_RUN: [SessionEventType; 11] = [
     SessionEventType::AgentQueueItemCreated,
     SessionEventType::AgentQueueItemAdmitted,
     SessionEventType::AgentQueueItemSuperseded,
     SessionEventType::AgentQueueItemCanceled,
     SessionEventType::AgentQueueItemNotDelivered,
+    SessionEventType::AgentQueueItemHandedBack,
     SessionEventType::UserMessageSent,
     SessionEventType::QuestionAsked,
     SessionEventType::QuestionOpened,
