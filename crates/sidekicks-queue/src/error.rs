@@ -165,13 +165,13 @@ pub fn wake_failure_answer(failure: &(dyn Error + 'static)) -> Option<HandlerErr
         .map(not_awake_answer)
 }
 
-/// What a failed wake or hold of the session's process answers: the idle sleep's refusal as
-/// itself, a driver's failure as the driver's own, a process its resume did not bring up as that
-/// resume's failure answers everywhere, one the provider left asleep or the daemon's stop left
-/// down as a bare `provider.unavailable`, and a failed read or write of the idle sleep's own as a
-/// fault in the daemon. A fault, and a refusal whose own answer keeps a failure, keep the shared
-/// one.
-pub fn not_awake_answer(failure: &Arc<IdleSleepError>) -> HandlerError {
+// What a failed wake or hold of the session's process answers: the idle sleep's refusal as
+// itself, a driver's failure as the driver's own, a process its resume did not bring up as that
+// resume's failure answers everywhere, one the provider left asleep or the daemon's stop left
+// down as a bare `provider.unavailable`, and a failed read or write of the idle sleep's own as a
+// fault in the daemon. A fault, and a refusal whose own answer keeps a failure, keep the shared
+// one.
+fn not_awake_answer(failure: &Arc<IdleSleepError>) -> HandlerError {
     let underneath = || -> Box<dyn Error + Send + Sync> { Box::new(Arc::clone(failure)) };
     match &**failure {
         IdleSleepError::Refused(refusal) => {
