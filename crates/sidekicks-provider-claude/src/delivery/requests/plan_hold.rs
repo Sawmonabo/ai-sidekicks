@@ -60,8 +60,9 @@ impl ClaudeInboundRequests {
     // Holds the plan the request carries, Claude Code's `plan` text and the plan file it wrote
     // beside it, under a plan id minted before the take, so a verdict finds it once admitted. One
     // with no plan text, no plan record registered, no admission on its run or a take that fails is
-    // refused, unless Claude Code let it go meanwhile; once the take returns, the held requests of the plans its record
-    // set aside are answered to wait, since the newer one stands in their place.
+    // refused, unless Claude Code let it go meanwhile; once the take returns, the held requests of
+    // the plans its record set aside are answered to wait, since the newer one stands in their
+    // place.
     pub(super) async fn hold_plan(
         &self,
         session: &ClaudeRequestSession<'_>,
