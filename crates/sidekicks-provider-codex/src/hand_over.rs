@@ -30,7 +30,7 @@ impl CodexDriver {
     /// conversation gives the fixed template, the copy's cost metered and priced on the session's
     /// binding.
     /// Refused `provider.unavailable` in Codex's words where the copy's turn gave no answer; fails
-    /// as the copy cannot be forked or its turn started.
+    /// as the copy cannot be forked, the session's copy environment added or its turn started.
     pub(crate) async fn export_handover_brief(
         &self,
         params: ExportHandoverBriefParams,
@@ -76,6 +76,7 @@ async fn summarize_on_copy(
     start_turn(
         &copy.connection,
         &copy.thread_id,
+        &copy.environment.environment_id,
         &copy.working_directory,
         HANDOVER_SUMMARY_TEMPLATE,
     )

@@ -2,16 +2,18 @@
 //! account's service gets one relay for its life: the executor, `codex exec-server`, is the
 //! daemon's own child on standard input and output, and each environment of the service reaches it
 //! through a loopback WebSocket the relay serves, under a token of that environment's own minted
-//! at every start of the service. The relay serves many connections onto its one executor: it
-//! answers each one's `initialize` from its own, under a session of the connection's own whose
-//! processes a dropped connection's resume by the same environment takes back, and
-//! sends each one's requests, processes, open files and http requests on under ids of its own, so
-//! every connection's answers and the executor's messages naming its ids come back to it alone
-//! under its own ids; every connection's missing-path watch joins one on the executor. A method the
-//! relay does not carry specially goes on for the executor to answer, and a client's notification
-//! other than `initialized` is dropped, so no connection's message closes the executor's one
-//! connection. Every other message passes unchanged but two: a command's start, rewritten to run
-//! under the command wrapper, and a terminate, held until the wrapper ended the command.
+//! at every start of the service: the service's own, and each session's two, its conversation's and
+//! its copies', added at its first ask after the start and retired at its close. The relay serves
+//! many connections onto its one executor: it answers each one's `initialize` from its own, under a
+//! session of the connection's own whose processes a dropped connection's resume by the same
+//! environment takes back, and sends each one's requests, processes, open files and http requests
+//! on under ids of its own, so every connection's answers and the executor's messages naming its
+//! ids come back to it alone under its own ids; every connection's missing-path watch joins one on
+//! the executor. A method the relay does not carry specially goes on for the executor to answer,
+//! and a client's notification other than `initialized` is dropped, so no connection's message
+//! closes the executor's one connection. Every other message passes unchanged but two: a command's
+//! start, rewritten to run under the command wrapper, and a terminate, held until the wrapper ended
+//! the command.
 //! A command whose service was restarted while it ran is ended by the relay at its process's end,
 //! since the new service never reports the old one's items. A dropped connection's hold ends at
 //! its window, or once its environment opens afresh, ending every process it kept but a command
@@ -54,6 +56,7 @@ use self::executor::{
 };
 use self::message::{MessageHead, RoutedMessage};
 use self::methods::{ClientMethod, INITIALIZED_METHOD};
+use self::session_environments::SessionEnvironment;
 use crate::app_server_protocol::EnvironmentAddParams;
 use crate::service::home::CodexHomeKind;
 use crate::service::registry::home_exec_switches;
@@ -65,10 +68,12 @@ mod executor;
 mod executor_end;
 mod message;
 mod methods;
+pub(crate) mod session_environments;
 mod start_rewrite;
 mod terminate_hold;
 
-/// The id of the environment every relayed conversation's turns name, the relay's executor.
+/// The id of the service's own environment on the relay, which each session's environment's id
+/// begins with.
 pub(crate) const CODEX_RELAY_ENVIRONMENT_ID: &str = "sidekicks-relay";
 
 /// The folder under a session's channel folder that its relayed commands' channel opens in.
@@ -152,6 +157,8 @@ pub(crate) struct CodexExecRelay {
     service_start: AtomicU64,
     commands: Mutex<HashMap<String, CommandRecord>>,
     channels: Mutex<HashMap<SessionId, Arc<OnceCell<Arc<SessionChannel>>>>>,
+    // The sessions' environments, each set once it was added since the service's start.
+    session_environments: Mutex<HashMap<SessionEnvironment, Arc<OnceCell<()>>>>,
     // The process starts Codex sent through the relay, which a test reads.
     #[cfg(test)]
     process_starts: AtomicU64,
@@ -195,6 +202,7 @@ impl CodexExecRelay {
             service_start: AtomicU64::new(0),
             commands: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
+            session_environments: Mutex::new(HashMap::new()),
             #[cfg(test)]
             process_starts: AtomicU64::new(0),
         })
@@ -205,7 +213,8 @@ impl CodexExecRelay {
     /// admits the service's own environment by a new one, which the answered `environment/add`
     /// hands the service. The commands of the service's former start that already ended are ended
     /// now, since no item of theirs will be reported. Fails with `CodexError::Transport` when the
-    /// executor cannot be started, the port bound or the token minted.
+    /// executor cannot be started, the port bound or the token minted. Each session's environment
+    /// is added again at its next ask, since a new service holds none.
     pub(crate) async fn start(
         &self,
         command: tokio::process::Command,
@@ -246,6 +255,7 @@ impl CodexExecRelay {
         } else if let Some(endpoint) = lock(&self.endpoint).as_ref() {
             endpoint.retire_every_token();
         }
+        lock(&self.session_environments).clear();
         self.environment(CODEX_RELAY_ENVIRONMENT_ID)
     }
 
@@ -309,10 +319,12 @@ impl CodexExecRelay {
         lock(&self.commands).remove(command_id.as_str());
     }
 
-    /// Closes `session_id`'s channel, removing the session's folder once nothing else is in it,
-    /// and forgets its commands, once the session has closed.
+    /// Retires `session_id`'s tokens, so a connection presenting one is refused at its handshake,
+    /// and closes the connections they admitted, closes its channel, removing the session's folder
+    /// once nothing else is in it, and forgets its commands, once the session has closed.
     /// Fails with the system's error when a folder cannot be removed.
     pub(crate) async fn forget_session(&self, session_id: SessionId) -> std::io::Result<()> {
+        self.retire_session_environments(session_id);
         lock(&self.commands).retain(|_call, record| record.command.session_id != session_id);
         let channel = lock(&self.channels).remove(&session_id);
         let Some(channel) = channel.and_then(|cell| cell.get().cloned()) else {

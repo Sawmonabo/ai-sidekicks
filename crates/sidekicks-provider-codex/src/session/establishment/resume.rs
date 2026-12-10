@@ -13,6 +13,9 @@ use super::resumed_thread::{CodexResumedThread, prepare_adoption, read_resumed_t
 use super::{
     CodexInPlaceOutcome, CodexInPlaceResume, CodexSessionEstablishment, compose_failed_resume,
 };
+use crate::exec_relay::session_environments::{
+    SessionEnvironment, SessionEnvironmentKind, add_codex_session_environment,
+};
 use crate::notification_routing::CodexRoutedFrames;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::CodexSessionTask;
@@ -171,8 +174,10 @@ impl CodexSessionEstablishment {
         })
     }
 
-    // `thread/resume` with every setting the record holds, then the turn history read back page
-    // by page. A reply naming another conversation fails: Codex started a replacement.
+    // `thread/resume` with every setting the record holds, the session's environment added first
+    // where the service has not had it since its start, so a turn it still runs reaches the relay
+    // again, then the turn history read back page by page. A reply naming another conversation
+    // fails: Codex started a replacement.
     async fn resume_thread(
         &self,
         record: &CodexSessionRecord,
@@ -180,6 +185,15 @@ impl CodexSessionEstablishment {
         tool_servers: Option<&CodexDaemonToolServers>,
     ) -> Result<CodexResumedThread, CodexError> {
         let connection = service.connection()?;
+        add_codex_session_environment(
+            service,
+            &connection,
+            SessionEnvironment {
+                session_id: record.session_id,
+                kind: SessionEnvironmentKind::Conversation,
+            },
+        )
+        .await?;
         let _claim = service.begin_thread_claim();
         let was_held = service
             .threads_of(&record.session_id)

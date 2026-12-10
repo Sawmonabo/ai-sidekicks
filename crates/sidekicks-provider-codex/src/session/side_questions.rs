@@ -53,6 +53,9 @@ use crate::app_server_protocol::{
 };
 use crate::attachments::compose_codex_text_input;
 use crate::delivery::memory::read_codex_error_kind;
+use crate::exec_relay::session_environments::{
+    SessionEnvironment, SessionEnvironmentKind, add_codex_session_environment,
+};
 use crate::mcp::session_table::{
     CodexLoadedServers, CodexSessionTableInput, compose_codex_session_table,
 };
@@ -177,8 +180,9 @@ impl CodexSideQuestions {
     /// task, which reads the copy's frames. A copy whose session closed while it was forked is let
     /// go with no turn started, one stopped while its turn started has the turn stopped, and one
     /// asked for after the driver stopped every copy is never forked; each closes its answer
-    /// unanswered. Fails as the fork's reads, the fork or the turn's request fail, and with
-    /// `CodexError::Transport` when the copy does not run read-only; the copy is let go either way.
+    /// unanswered. Fails as the fork's reads, the fork, the add of the session's copy environment
+    /// or the turn's request fail, and with `CodexError::Transport` when the copy does not run
+    /// read-only; the copy is let go either way.
     pub(crate) async fn ask(
         &self,
         record: &CodexSessionRecord,
@@ -238,22 +242,27 @@ impl CodexSideQuestions {
             .switching
             .lease_copy_turn(&service)
             .await;
-        let started = match assert_active_permission_profile(
-            &reply,
-            &read_only_profile,
-            THREAD_FORK_METHOD,
-        ) {
-            Ok(()) => {
-                start_turn(
-                    &connection,
-                    &copy_thread_id,
-                    &record.thread_settings.working_directory,
-                    &params.question,
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
+        let started = async {
+            assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;
+            let environment_id = add_codex_session_environment(
+                &service,
+                &connection,
+                SessionEnvironment {
+                    session_id: params.session_id,
+                    kind: SessionEnvironmentKind::Copy,
+                },
+            )
+            .await?;
+            start_turn(
+                &connection,
+                &copy_thread_id,
+                &environment_id,
+                &record.thread_settings.working_directory,
+                &params.question,
+            )
+            .await
+        }
+        .await;
         let turn_id = match started {
             Ok(turn_id) => turn_id,
             Err(error) => {
@@ -418,11 +427,12 @@ impl CodexSideQuestions {
     }
 }
 
-/// Starts the copy's one turn on `question`, its commands on the daemon's relay in
-/// `working_directory` as the session's own, and answers the turn's id.
+/// Starts the copy's one turn on `question`, its commands on the relay's environment
+/// `environment_id` in `working_directory` as the session's own, and answers the turn's id.
 pub(crate) async fn start_turn(
     connection: &CodexAppServerConnection,
     copy_thread_id: &str,
+    environment_id: &str,
     working_directory: &Path,
     question: &str,
 ) -> Result<String, CodexError> {
@@ -442,7 +452,10 @@ pub(crate) async fn start_turn(
                 effort: None,
                 service_tier: None,
                 service_tier_for_turn: None,
-                environments: Some(compose_codex_relay_environments(working_directory)),
+                environments: Some(compose_codex_relay_environments(
+                    environment_id,
+                    working_directory,
+                )),
             },
         )
         .await?;

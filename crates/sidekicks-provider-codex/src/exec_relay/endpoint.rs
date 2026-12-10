@@ -82,6 +82,17 @@ impl RelayEndpoint {
         });
     }
 
+    /// Retires the token of the environment `environment_id`, which no later connection presents.
+    pub(super) fn retire(&self, environment_id: &str) {
+        lock(&self.environments).retain(|admitted| &*admitted.environment_id != environment_id);
+    }
+
+    /// Retires `token`, the text of one environment's token, leaving any newer token minted for
+    /// that environment admitted.
+    pub(super) fn retire_token(&self, token: &str) {
+        lock(&self.environments).retain(|admitted| admitted.token.text().as_str() != token);
+    }
+
     /// Retires every environment's token, which no later connection presents.
     pub(super) fn retire_every_token(&self) {
         lock(&self.environments).clear();

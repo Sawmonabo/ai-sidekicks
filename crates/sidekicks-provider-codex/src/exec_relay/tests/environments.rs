@@ -1,31 +1,35 @@
-//! Each environment admitted by its own token, and a dropped connection's processes held for its
-//! resume by that environment until its window passes or the environment opens afresh.
+//! Each environment admitted by its own token, each session's two included until it closes, and a
+//! dropped connection's processes held for its resume by that environment until its window passes
+//! or the environment opens afresh.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
 use tokio_util::sync::CancellationToken;
 
 use super::processes::{OWN_PROCESS, output, read, start_own_process};
 use super::{
-    CALL, ClientSocket, EXECUTOR_PROCESS, FakeExecutor, ListeningRelay, THREAD,
-    admitted_environment, admitted_socket, assert_executor_quiet, command_id, initialize,
+    CALL, ClientSocket, EXECUTOR_PROCESS, FakeExecutor, ListeningRelay, QUIET_WAIT,
+    SOCKET_READ_WAIT, THREAD, admitted_socket, assert_executor_quiet, command_id, initialize,
     initialized_executor, listening_relay, next_forwarded, next_line, next_text, relay_for,
     send_text,
 };
 use crate::exec_relay::executor::{CodexExecutor, DETACHED_CONNECTION_HOLD, RelayConnectionId};
+use crate::exec_relay::session_environments::{SessionEnvironment, SessionEnvironmentKind};
 use crate::exec_relay::{CODEX_RELAY_ENVIRONMENT_ID, CodexExecRelay};
-
-// The environment of a side question's copy, admitted beside the service's own.
-const COPY_ENVIRONMENT: &str = "sidekicks-copy";
+use crate::transport::connection::CodexAppServerConnection;
+use crate::transport::connection::scripted_service::{ScriptedService, scripted_connection};
 
 // How a dropped connection's hold ends.
 #[derive(Clone, Copy, Debug)]
@@ -37,57 +41,153 @@ enum HoldEnd {
 }
 
 // A connection with no token or a wrong one is refused, and each environment's token admits that
-// environment alone: a session the service's connection opened is not resumed through the copy's
-// token, and is through the service's. A start retires both tokens and admits the service's own
-// under a new one. Killed by admitting a connection under any environment (the copy's resume
-// succeeds), by a token left from before the start (a retired token is admitted) and by a start
-// that admits no token (the new one is refused).
+// environment alone: a session's conversation and its copies each get an environment of their
+// own, added once per start of the service and admitted beside the other's, another session's and
+// the service's own, each connecting and opening a session in turn; a session the service's
+// connection opened is not resumed through the copy's token, and is through the service's. A start
+// retires every token and admits the service's own under a new one. Killed by admitting a
+// connection under any environment (the copy's resume succeeds), by one shared environment for a
+// session (the copy's add names the conversation's id), by an add at every ask (a second
+// `environment/add` is sent), by a token left from before the start (a retired token is admitted)
+// and by a start that admits no token (the new one is refused).
 #[tokio::test]
 async fn each_environment_is_admitted_by_its_own_token() {
     let folder = tempfile::tempdir().expect("a test folder");
+    let session_id = new_session_id();
     // The executor's far side is kept to the end, so the executor runs.
     let ListeningRelay {
         relay,
         fake: _fake,
         url,
         presented,
-    } = listening_relay(new_session_id(), folder.path()).await;
-    let (_url, copy_presented) = admitted_environment(&relay, COPY_ENVIRONMENT);
+    } = listening_relay(session_id, folder.path()).await;
     for refused in [None, Some("Bearer not-a-token")] {
         assert!(!is_admitted(&url, refused).await, "{refused:?} is refused");
     }
+    let (connection, mut script, _frames) = scripted_connection();
+    let conversation = SessionEnvironment {
+        session_id,
+        kind: SessionEnvironmentKind::Conversation,
+    };
+    let mut added = Vec::new();
+    for environment in [
+        conversation,
+        SessionEnvironment {
+            session_id,
+            kind: SessionEnvironmentKind::Copy,
+        },
+        SessionEnvironment {
+            session_id: new_session_id(),
+            kind: SessionEnvironmentKind::Conversation,
+        },
+    ] {
+        added.push(add_answered(&relay, &connection, &mut script, environment).await);
+    }
+    let ids: HashSet<&str> = added
+        .iter()
+        .map(|(environment_id, _presented)| environment_id.as_str())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        added.len(),
+        "each environment has an id of its own"
+    );
+    for (_environment_id, session_presented) in &added {
+        let mut socket = admitted_socket(&url, session_presented).await;
+        initialize(&mut socket).await;
+    }
+    let asked_again = relay
+        .add_session_environment(&connection, conversation)
+        .await
+        .expect("an added environment is answered");
+    assert_eq!(asked_again, added[0].0);
+    assert!(
+        script.next_sent_within(QUIET_WAIT).await.is_none(),
+        "an environment added since the start is not added again"
+    );
 
+    let copy_presented = &added[1].1;
     let mut service = admitted_socket(&url, &presented).await;
-    let session_id = initialize(&mut service).await;
+    let executor_session_id = initialize(&mut service).await;
     service.close(None).await.expect("the client closes");
     poll_until(|| connection_count(&relay), |open| *open == 0).await;
-    let mut copy = admitted_socket(&url, &copy_presented).await;
+    let mut copy = admitted_socket(&url, copy_presented).await;
     assert_eq!(
-        resume(&mut copy, &session_id).await["error"]["code"],
+        resume(&mut copy, &executor_session_id).await["error"]["code"],
         -32600
     );
     let mut service = admitted_socket(&url, &presented).await;
     assert_eq!(
-        resume(&mut service, &session_id).await["result"]["sessionId"],
-        session_id
+        resume(&mut service, &executor_session_id).await["result"]["sessionId"],
+        executor_session_id
     );
 
-    let added = relay
+    let started = relay
         .start(tokio::process::Command::new(
             folder.path().join("unexpected-executor"),
         ))
         .await
         .expect("the relay readies its running executor's next start");
-    for retired in [&presented, &copy_presented] {
+    let retired = std::iter::once(&presented).chain(added.iter().map(|(_id, token)| token));
+    for retired in retired {
         assert!(
             !is_admitted(&url, Some(retired.as_str())).await,
             "a retired token is refused"
         );
     }
-    let token = added
+    let token = started
         .auth_bearer_token
         .expect("the start carries its token");
     let presented = format!("Bearer {token}");
+    assert!(is_admitted(&url, Some(presented.as_str())).await);
+}
+
+// A closed session's tokens, its conversation's and its copies', are refused at the handshake and
+// a connection one admitted is closed, while the service's own token is still admitted. Killed by
+// a close that retires no token (a stale token is admitted) and by one that closes no connection
+// (the held socket stays open).
+#[tokio::test]
+async fn a_closed_sessions_tokens_are_refused() {
+    let folder = tempfile::tempdir().expect("a test folder");
+    let session_id = new_session_id();
+    let ListeningRelay {
+        relay,
+        fake: _fake,
+        url,
+        presented,
+    } = listening_relay(session_id, folder.path()).await;
+    let (connection, mut script, _frames) = scripted_connection();
+    let mut session_presented = Vec::new();
+    for kind in [
+        SessionEnvironmentKind::Conversation,
+        SessionEnvironmentKind::Copy,
+    ] {
+        let environment = SessionEnvironment { session_id, kind };
+        let (_environment_id, presented) =
+            add_answered(&relay, &connection, &mut script, environment).await;
+        session_presented.push(presented);
+    }
+    let mut held = admitted_socket(&url, &session_presented[0]).await;
+    initialize(&mut held).await;
+
+    relay
+        .forget_session(session_id)
+        .await
+        .expect("the closed session is forgotten");
+
+    let ended = tokio::time::timeout(SOCKET_READ_WAIT, held.next())
+        .await
+        .expect("the closed session's connection ends in time");
+    assert!(
+        matches!(ended, None | Some(Ok(Message::Close(_)) | Err(_))),
+        "the closed session's connection is closed, not sent {ended:?}"
+    );
+    for stale in &session_presented {
+        assert!(
+            !is_admitted(&url, Some(stale.as_str())).await,
+            "a closed session's token is refused"
+        );
+    }
     assert!(is_admitted(&url, Some(presented.as_str())).await);
 }
 
@@ -188,6 +288,33 @@ async fn a_hold_ends_all_but_its_commands_at_its_window_or_a_fresh_start(#[case]
         relay.relayed_command(session_id, &command_id()).is_some(),
         "the command runs on"
     );
+}
+
+// Asks `relay` for `environment` on `connection`, answering the `environment/add` it sends on
+// `script` as Codex does; the environment's id, which the add names, and the authorization header
+// that presents the add's token.
+async fn add_answered(
+    relay: &CodexExecRelay,
+    connection: &CodexAppServerConnection,
+    script: &mut ScriptedService,
+    environment: SessionEnvironment,
+) -> (String, String) {
+    let answering = async {
+        let sent = script.next_sent().await;
+        assert_eq!(sent["method"], "environment/add");
+        script.answer(&sent, &json!({}));
+        sent["params"].clone()
+    };
+    let (environment_id, params) = tokio::join!(
+        relay.add_session_environment(connection, environment),
+        answering
+    );
+    let environment_id = environment_id.expect("the environment is added");
+    assert_eq!(params["environmentId"], environment_id.as_str());
+    let token = params["authBearerToken"]
+        .as_str()
+        .expect("the add carries the environment's token");
+    (environment_id, format!("Bearer {token}"))
 }
 
 // Whether a connection to `url` presenting `authorization` is admitted.

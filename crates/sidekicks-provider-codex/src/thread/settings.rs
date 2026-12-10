@@ -4,10 +4,10 @@
 //! connectors' defaults, its commands' environment, its helper limit, its helpers' role files and
 //! the session's memory switch. A resume and a fork send them all again, so a conversation never
 //! falls back to what Codex persisted; a resume that joins a conversation the service holds loaded
-//! sends none, since Codex applies none there. A start and every turn select the daemon's executor
-//! relay as the conversation's environment. Also the `turn/start` and `thread/settings/update`
-//! params, whose members carry absent, `null` and a value as three meanings, and the Build or Plan
-//! collaboration mode they carry.
+//! sends none, since Codex applies none there. A start and every turn select the session's own
+//! environment on the daemon's executor relay as the conversation's. Also the `turn/start` and
+//! `thread/settings/update` params, whose members carry absent, `null` and a value as three
+//! meanings, and the Build or Plan collaboration mode they carry.
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,6 @@ use crate::app_server_protocol::{
     ApprovalsReviewer, AskForApproval, CollaborationMode, ModeKind, ReasoningEffort, Settings,
     ThreadForkParams, ThreadResumeParams, ThreadStartParams, TurnEnvironmentParams, UserInput,
 };
-use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
 use crate::permission_level::{
     CodexApprovalPolicy, CodexApprovalsReviewer, CodexProfileFolders,
     compose_codex_connector_defaults, compose_codex_level_settings,
@@ -175,15 +174,18 @@ pub(crate) struct CodexThreadSettingsUpdateParams {
 
 /// The `thread/start` params for `settings` with `mcp_servers`, the call's tool-server table,
 /// without the output speed, which the caller sets per request, the conversation's commands
-/// running on the daemon's relay. The daemon's tools reach the conversation only through that
-/// table, never as `dynamicTools`, which Codex would offer the model a second time.
+/// running on the relay's environment `environment_id`. The daemon's tools reach the conversation
+/// only through that table, never as `dynamicTools`, which Codex would offer the model a second
+/// time.
 pub(crate) fn compose_codex_thread_start_params(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
+    environment_id: &str,
 ) -> ThreadStartParams {
     let members = compose_thread_members(settings, mcp_servers);
     ThreadStartParams {
         environments: Some(compose_codex_relay_environments(
+            environment_id,
             &settings.working_directory,
         )),
         cwd: Some(members.cwd),
@@ -288,15 +290,16 @@ pub(crate) fn compose_codex_thread_fork_params(
     }
 }
 
-/// The environments a `thread/start` or `turn/start` selects: the daemon's executor relay alone,
-/// in `working_directory`. A resume and a fork carry none, so a conversation's next turn selects
-/// it again.
+/// The environments a `thread/start` or `turn/start` selects: the relay's environment
+/// `environment_id` alone, in `working_directory`. A resume and a fork carry none, so a
+/// conversation's next turn selects it again.
 pub(crate) fn compose_codex_relay_environments(
+    environment_id: &str,
     working_directory: &Path,
 ) -> Vec<TurnEnvironmentParams> {
     vec![TurnEnvironmentParams {
         cwd: working_directory.to_string_lossy().into_owned().into(),
-        environment_id: CODEX_RELAY_ENVIRONMENT_ID.to_owned(),
+        environment_id: environment_id.to_owned(),
         runtime_workspace_roots: None,
     }]
 }

@@ -101,7 +101,8 @@ impl ConnectionQueue {
         Some((line, self.lines.clone()))
     }
 
-    /// Tells the connection's socket to close, since it fell behind its bound.
+    /// Tells the connection's socket to close: it fell behind its bound, or its environment's
+    /// token was retired.
     pub(super) fn close(&self) {
         self.closed.cancel();
     }

@@ -683,8 +683,9 @@ impl CodexDriver {
         self.read_rate_limits_once(parts, service);
     }
 
-    // Closes `session_id`'s relayed command channel and forgets its relayed commands on every
-    // service, once the session has closed; a channel whose folder cannot be removed is logged.
+    // Retires `session_id`'s relay tokens, closes its relayed command channel and forgets its
+    // relayed commands on every service, once the session has closed; a channel whose folder
+    // cannot be removed is logged.
     async fn forget_relayed_commands(&self, session_id: SessionId) {
         for relay in self
             .registry

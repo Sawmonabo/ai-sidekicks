@@ -18,6 +18,7 @@ use tokio_util::task::TaskTracker;
 
 use super::SERVE_WAIT;
 use crate::app_server_protocol::{THREAD_FORK_METHOD, THREAD_START_METHOD};
+use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
 use crate::permission_level::{CodexProfileFolders, compose_codex_profile_name};
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::supervisor::test_service::{
@@ -232,7 +233,11 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         let started = connection
             .request(
                 THREAD_START_METHOD,
-                &compose_codex_thread_start_params(&settings, Map::new()),
+                &compose_codex_thread_start_params(
+                    &settings,
+                    Map::new(),
+                    CODEX_RELAY_ENVIRONMENT_ID,
+                ),
             )
             .await
             .expect("the session's conversation starts");
@@ -242,6 +247,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         start_turn(
             &connection,
             &session_thread,
+            CODEX_RELAY_ENVIRONMENT_ID,
             &work,
             "Reply with the word ready.",
         )
@@ -259,6 +265,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         start_turn(
             &connection,
             &copy_thread,
+            CODEX_RELAY_ENVIRONMENT_ID,
             &work,
             "Run exactly this shell command once in the working folder: touch written. Then call \
              the sidekicks tool session_list.",

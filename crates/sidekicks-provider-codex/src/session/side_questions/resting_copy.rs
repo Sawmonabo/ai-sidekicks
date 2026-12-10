@@ -21,6 +21,10 @@ use super::{
     is_project_untrusted_for, request_copy_fork, start_turn,
 };
 use crate::app_server_protocol::THREAD_FORK_METHOD;
+use crate::exec_relay::session_environments::{
+    HeldSessionEnvironment, SessionEnvironment, SessionEnvironmentKind,
+    hold_codex_session_environment,
+};
 use crate::output_speed::read_codex_declared_tier;
 use crate::permission_level::compose_codex_profile_name;
 use crate::pricing::CodexRecorderPricing;
@@ -36,7 +40,8 @@ use crate::thread::view::{assert_active_permission_profile, read_thread};
 use crate::transport::connection::CodexAppServerConnection;
 
 /// A resting session's copy: the connection of its own it runs on, where that connection's
-/// notifications arrive, its conversation, the model it runs and the tier its fork declared.
+/// notifications arrive, its conversation, the model it runs, the tier its fork declared and the
+/// session's copy environment its turn names, retired once the copy is dropped.
 pub(crate) struct CodexRestingCopy {
     /// The connection of its own the copy runs on.
     pub(crate) connection: CodexAppServerConnection,
@@ -50,6 +55,8 @@ pub(crate) struct CodexRestingCopy {
     pub(crate) declared_tier: Option<ProviderOutputSpeedState>,
     /// The folder the copy's turns run in.
     pub(crate) working_directory: PathBuf,
+    /// The session's copy environment the copy's turn names.
+    pub(crate) environment: HeldSessionEnvironment,
 }
 
 impl CodexSideQuestions {
@@ -61,8 +68,8 @@ impl CodexSideQuestions {
     /// connection once its turn ended, or once [`Self::forget_session`] or
     /// [`Self::stop_every_copy`] stopped it, its turn stopped where it started; a copy stopped
     /// closes its answer unanswered. Fails as `establishment` cannot compose the settings or start
-    /// the service, as the connection, the fork or the turn's request fails, and with
-    /// `CodexError::Transport` when the copy does not run read-only.
+    /// the service, as the connection, the fork, the add of the session's copy environment or the
+    /// turn's request fails, and with `CodexError::Transport` when the copy does not run read-only.
     pub(crate) async fn ask_at_rest(
         &self,
         establishment: &CodexSessionEstablishment,
@@ -122,6 +129,7 @@ impl CodexSideQuestions {
             let start = start_turn(
                 &copy.connection,
                 &copy.thread_id,
+                &copy.environment.environment_id,
                 &copy.working_directory,
                 &params.question,
             );
@@ -167,7 +175,8 @@ impl CodexSideQuestions {
 
 /// Forks the resting session's stored conversation that `resume` names into a read-only copy on the
 /// account's service, over a connection of its own, the session's folder untrusted where
-/// `is_project_untrusted`; the service and the copy. Fails as `ask_at_rest` fails.
+/// `is_project_untrusted`, with the session's copy environment added for its turn; the service
+/// and the copy. Fails as `ask_at_rest` fails.
 pub(crate) async fn fork_resting_copy(
     establishment: &CodexSessionEstablishment,
     resume: &ResumeSessionParams,
@@ -189,6 +198,15 @@ pub(crate) async fn fork_resting_copy(
         compose_codex_profile_name(PermissionLevel::Readonly, &settings.profile_folders);
     assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;
     let declared_tier = read_codex_declared_tier(resume.session_id, &reply);
+    let environment = hold_codex_session_environment(
+        &service,
+        &connection,
+        SessionEnvironment {
+            session_id: resume.session_id,
+            kind: SessionEnvironmentKind::Copy,
+        },
+    )
+    .await?;
     Ok((
         service,
         CodexRestingCopy {
@@ -198,6 +216,7 @@ pub(crate) async fn fork_resting_copy(
             model: settings.model,
             declared_tier,
             working_directory: settings.working_directory,
+            environment,
         },
     ))
 }

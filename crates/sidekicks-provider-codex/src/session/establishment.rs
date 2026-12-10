@@ -35,6 +35,9 @@ use crate::auth_status::classify_codex_resume_recovery_condition;
 use crate::capabilities::{find_codex_model_row, read_codex_service_model_catalog};
 use crate::commands::CodexProviderCommandCache;
 use crate::delivery::frames::CodexFrameDelivery;
+use crate::exec_relay::session_environments::{
+    SessionEnvironment, SessionEnvironmentKind, hold_codex_session_environment,
+};
 use crate::hooks::tools::CodexHookTools;
 use crate::model_windows::read_codex_larger_window;
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
@@ -200,8 +203,8 @@ impl CodexSessionEstablishment {
     /// first. Fails as the settings' composition, the service's start, the larger window's check
     /// (`CodexError::LargerWindowUnavailable` for one the catalog does not offer at that figure
     /// now), the effort's check (`agent.providerAxisInvalid` for an effort the catalog's row for
-    /// the model does not list), the tool servers' reads, the request or the profile's read-back
-    /// fails, and when the service reported no version.
+    /// the model does not list), the session's environment's add, the tool servers' reads, the
+    /// request or the profile's read-back fails, and when the service reported no version.
     pub(crate) async fn create(
         &self,
         params: &CreateSessionParams,
@@ -273,6 +276,16 @@ impl CodexSessionEstablishment {
         )
         .await
         .map_err(CodexError::Driver)?;
+        // Held until the conversation is established, so a start that fails retires it.
+        let environment = hold_codex_session_environment(
+            &service,
+            &connection,
+            SessionEnvironment {
+                session_id: params.session_id,
+                kind: SessionEnvironmentKind::Conversation,
+            },
+        )
+        .await?;
         let claim = service.begin_thread_claim();
         let service_tier =
             compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
@@ -284,8 +297,12 @@ impl CodexSessionEstablishment {
         )?;
         let route = tool_servers.as_ref().map(CodexDaemonToolServers::route);
         let services = &*self.dependencies.services;
-        let (start_settings, start_connection, start_service) =
-            (&settings, &*connection, &*service);
+        let (start_settings, start_connection, start_service, start_environment) = (
+            &settings,
+            &*connection,
+            &*service,
+            environment.environment_id.as_str(),
+        );
         let reply = send_with_stale_name_resend(
             start_connection,
             &settings.working_directory,
@@ -301,7 +318,8 @@ impl CodexSessionEstablishment {
                         &loaded,
                     )
                     .await?;
-                    let mut start = compose_codex_thread_start_params(start_settings, table);
+                    let mut start =
+                        compose_codex_thread_start_params(start_settings, table, start_environment);
                     start.service_tier = service_tier;
                     start_connection.request(THREAD_START_METHOD, &start).await
                 }
@@ -329,6 +347,7 @@ impl CodexSessionEstablishment {
                 cause: None,
             });
         };
+        environment.keep();
         let (inbound, receiver) = codex_session_inbound(params.session_id);
         let record = CodexSessionRecord::new(CodexEstablishedConversation {
             session_id: params.session_id,

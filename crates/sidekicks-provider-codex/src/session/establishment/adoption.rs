@@ -46,6 +46,9 @@ use super::{
 };
 use crate::app_server_protocol::TurnItemsView;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun};
+use crate::exec_relay::session_environments::{
+    SessionEnvironment, SessionEnvironmentKind, add_codex_session_environment,
+};
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::turn_interrupt::interrupt_codex_running_turn;
 use crate::service::home::CodexConversationHome;
@@ -349,7 +352,9 @@ impl CodexSessionEstablishment {
     // client holds. A conversation loaded anew takes fresh entries in place of the adopted ones.
     // One Codex refuses while another service still writes the conversation is sent again once,
     // after the services the start drained let go of it within that bound; refused again, it
-    // fails naming the services that may still write it. Answers the reply.
+    // fails naming the services that may still write it. The session's environment is added first
+    // where the service has not had it since its start, so a turn the service still runs reaches
+    // the relay again; a failed add fails the adoption. Answers the reply.
     async fn request_adoption(
         &self,
         record: &mut CodexSessionRecord,
@@ -358,6 +363,15 @@ impl CodexSessionEstablishment {
         mut is_loaded: bool,
         is_moved: bool,
     ) -> Result<Box<RawValue>, CodexError> {
+        add_codex_session_environment(
+            service,
+            connection,
+            SessionEnvironment {
+                session_id: record.session_id,
+                kind: SessionEnvironmentKind::Conversation,
+            },
+        )
+        .await?;
         let deadline = Instant::now() + CODEX_UNLOAD_TIMEOUT;
         let mut writers_let_go = None;
         loop {

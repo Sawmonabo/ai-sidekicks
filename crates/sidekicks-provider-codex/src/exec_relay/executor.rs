@@ -308,6 +308,17 @@ impl CodexExecutor {
         Some(connection)
     }
 
+    /// Tells every connection the token of `environment_id` admitted to close, as one fallen
+    /// behind its bound closes, so its socket's end lets it go.
+    pub(super) fn close_environment(&self, environment_id: &str) {
+        for queue in lock(&self.clients)
+            .values()
+            .filter(|queue| &**queue.environment() == environment_id)
+        {
+            queue.close();
+        }
+    }
+
     /// Lets the connection `connection` go, closing its queue, denying every policy ask it had
     /// not answered and closing its open files on the executor; a file still opening is closed at
     /// its open's answer. A connection that opened a session keeps its processes under the hold
