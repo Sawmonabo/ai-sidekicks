@@ -35,6 +35,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::run_control::{
@@ -188,8 +189,9 @@ impl QueueDelivery {
 
     /// Takes `item`, just sent, into the live run `run_id`: kept for the next turn while the run
     /// waits on input with no credits choice held and its provider takes a next turn's message
-    /// only at the turn's end, or no hand sends `item` for after the turn, as one that sets what
-    /// only a turn it opens reads, else handed as [`QueueDelivery::hand_waiting`] does; left
+    /// only at the turn's end, no hand sends `item` for after the turn, as one that sets what only
+    /// a turn it opens reads, or an earlier message waits kept for that turn, so `item` never goes
+    /// ahead of it; else handed as [`QueueDelivery::hand_waiting`] does; left
     /// waiting while an undo or a compaction holds the session's lead. Called under `hold`; fails
     /// as that does.
     pub(crate) async fn accept_send(
@@ -219,7 +221,14 @@ impl QueueDelivery {
                 }
             };
             let mut state = self.lock_state();
-            if is_kept_for_next_turn && !state.credits_choice_runs.contains(&run_id) {
+            // Sent last, so any message already kept for the run's next turn is ahead of it.
+            let is_behind_kept = state
+                .next_turn_runs
+                .values()
+                .any(|kept_run_id| *kept_run_id == run_id);
+            if (is_kept_for_next_turn || is_behind_kept)
+                && !state.credits_choice_runs.contains(&run_id)
+            {
                 state.next_turn_runs.insert(item.id, run_id);
                 return Ok(());
             }
@@ -675,7 +684,8 @@ impl QueueDelivery {
     }
 
     // Joins the chain with the hands of `waiting` not yet handed: a message sent now first, marked
-    // priority, then the rest at their own rank.
+    // priority, then the rest at their own rank; a review sent now keeps its own rank, since a
+    // review goes only for after the turn.
     fn push_waiting_hands(
         &self,
         state: &mut DeliveryState,
@@ -689,7 +699,10 @@ impl QueueDelivery {
         let (mut sent_now, rest): (Vec<_>, Vec<_>) = state
             .unhanded_of(waiting, false)
             .into_iter()
-            .partition(|hand| hand.item.sent_now_id.is_some());
+            .partition(|hand| {
+                hand.item.sent_now_id.is_some()
+                    && matches!(hand.payload.item, RunOpeningItem::Message { .. })
+            });
         for hand in &mut sent_now {
             hand.payload.rank = SteerRank::Priority;
         }
