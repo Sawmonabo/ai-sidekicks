@@ -97,6 +97,9 @@ pub(crate) enum DaemonStopFailure {
     /// there leaves its receipts in flight for the next start's sweep.
     #[error("the tool servers' connections were still closing when the stop's drain bound ran out")]
     ToolServersClosing,
+    /// The daemon's own tool servers' listener stopped serving with a failure.
+    #[error("the daemon's tool servers' listener failed")]
+    ToolServerListener(#[source] io::Error),
     /// A background task, one the start began or a service's own, was still running when the drain
     /// bound ran out, and was ended; the next start does its work again.
     #[error("the {0} was still running when the stop's drain bound ran out")]
@@ -172,10 +175,11 @@ pub(crate) enum CrashMonitorEndFailure {
 /// terminals, the provider accounts' sign-ins, the start's sweep of new accounts' homes and the
 /// account observer, the scheduler, the working-folder watch, the projects list, the search index,
 /// the MCP binding edits' settle pass, the MCP server sign-ins, the store of each awake session's
-/// timed fires, the drivers, the person's Stop's drain of the live runs, the turn end captures
-/// under way, the git trees a failed call left and, last, the kept worktrees' reads. The drivers
-/// are told `reason`'s intent, once a stop the person asked for over the socket since has replaced
-/// a restart, which writes the intent there. Answers each step's failure, every step having run.
+/// timed fires, the drivers, the daemon's own tool servers' listener, the person's Stop's drain of
+/// the live runs, the turn end captures under way, the git trees a failed call left and, last, the
+/// kept worktrees' reads. The drivers are told `reason`'s intent, once a stop the person asked for
+/// over the socket since has replaced a restart, which writes the intent there. Answers each step's
+/// failure, every step having run.
 pub(crate) async fn stop_work(
     process: &mut DaemonProcess,
     reason: DaemonStopReason,
@@ -237,6 +241,14 @@ pub(crate) async fn stop_work(
         failures.push(DaemonStopFailure::StopIntent(error));
     }
     let reason = joined;
+    // Held only by a start that failed before the tool server took the key, so the read writes
+    // nothing once the release lets the data folder go.
+    if let Some(key_read) = process.tool_server_key_read.take() {
+        key_read.abort();
+        // Its end is the abort asked here, or a read done before it; a panic ends the daemon at
+        // the panic hook, so no other end comes back.
+        drop(key_read.await);
+    }
     // Past the bound, the dropped stop drops the background read's handle, which aborts it.
     if let Some(machine_identity) = process.machine_identity.take()
         && tokio::time::timeout(remaining(), machine_identity.stop())
@@ -535,6 +547,14 @@ pub(crate) async fn stop_work(
             failures.push(failure);
         }
         shut_down_drivers(&drivers, reason.driver_intent(), remaining()).await;
+    }
+    // After the drivers, so a provider process that is ending still reaches its tools.
+    if let Some(tool_server) = process.tool_server.take() {
+        process
+            .stop_record
+            .write_step(DaemonStopStep::AgentToolServers)
+            .await;
+        failures.extend(tool_server.stop(remaining()).await);
     }
     // After the drivers, so no provider runs on; before the captures stop, so a drained turn end
     // is captured as the start's pass captures its own. What the bound cuts off, the next start

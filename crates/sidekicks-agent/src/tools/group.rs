@@ -8,11 +8,12 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sidekicks_contracts::jsonrpc::issue::{IssuePathSegment, received_issues};
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::schema::{ListedSchemaError, ReceivedCheckError, listed_schema_for};
 use sidekicks_contracts::wire::attachment::check_received;
 
 use crate::tools::gate::CallbackToolGate;
-use crate::tools::session::{self, ToolDescription, ask, remind, send, start, wait};
+use crate::tools::session::{ToolDescription, ask, remind, send, start, wait};
 
 /// The session tools whose calls wait on another session, so a cancel stops them.
 const CANCELABLE_SESSION_TOOLS: &[&str] = &[
@@ -70,14 +71,31 @@ impl AgentTool {
             received_fault: received_fault::<T>,
         }
     }
+
+    /// The tool as a spawn offers it and a listing shows it: its name, its whole description and
+    /// its arguments' schema.
+    pub fn callback_tool(&self) -> SessionCallbackTool {
+        let schema = (self.listed_schema)()
+            .expect("each listed schema writes, as the daemon's listing test shows");
+        SessionCallbackTool {
+            name: self.description.name.to_owned(),
+            description: self.description.text(),
+            input_schema: schema
+                .as_object()
+                .cloned()
+                .expect("a session tool's arguments are an object, so its schema is one"),
+        }
+    }
 }
+
 impl AgentToolGroup {
-    /// The session tools, loaded up front. `own_wake_up_tool` is the provider's own tool for
-    /// waking itself later, as its descriptor names it; a provider with one is not offered
-    /// `session_remind`.
-    pub fn session(own_wake_up_tool: Option<&str>) -> Self {
-        let tools = session::TOOLS
-            .into_iter()
+    /// The session tools among `offered`, the ones the daemon answers, loaded up front.
+    /// `own_wake_up_tool` is the provider's own tool for waking itself later, as its descriptor
+    /// names it; a provider with one is not offered `session_remind`.
+    pub fn session(offered: &[AgentTool], own_wake_up_tool: Option<&str>) -> Self {
+        let tools = offered
+            .iter()
+            .copied()
             .filter(|tool| {
                 own_wake_up_tool.is_none() || tool.description.name != remind::DESCRIPTION.name
             })

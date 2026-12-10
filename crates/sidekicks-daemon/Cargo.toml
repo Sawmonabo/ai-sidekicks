@@ -124,6 +124,8 @@ zip.workspace = true
 # The server bun's install tests serve its archive from.
 axum = { workspace = true, features = ["http1", "tokio"] }
 rstest.workspace = true
+# The listener's port file the tool-server tests read the kept port from.
+sidekicks-agent = { workspace = true, features = ["test-support"] }
 # The artifact test store the tests open.
 sidekicks-artifact = { workspace = true, features = ["test-support"] }
 # The client the start's tests call the served socket through.

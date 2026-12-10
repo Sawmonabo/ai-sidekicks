@@ -1,0 +1,247 @@
+//! The daemon's own tool server at its start: the loopback listener, bound before any driver is
+//! built so no conversation's first call meets a closed port; the tool-server key, read on its own
+//! task while the drivers are built; and the host, the routes and the session directory the
+//! drivers reach through their ports. The listener serves on its own stop, which the daemon's stop
+//! cancels once the drivers are shut down, so a provider process that is ending still reaches its
+//! tools.
+//!
+//! A listener that does not bind or a key that cannot be read fails neither the start nor any
+//! session: each is logged with its causes, and the route is left unregistered, so a Codex session
+//! starts with no daemon tools while a Claude Code session reaches them in process.
+
+use std::error::Error;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sidekicks_agent::tools::entries::ToolServerEntries;
+use sidekicks_agent::tools::gate::gates_by_tool;
+use sidekicks_agent::tools::in_process::InProcessAgentToolServers;
+use sidekicks_agent::tools::listener::ToolServerListener;
+use sidekicks_agent::tools::route::AgentToolServerRoute;
+use sidekicks_agent::tools::secret_key::ToolServerSecretKey;
+use sidekicks_agent::tools::server::AgentToolServer;
+use sidekicks_approval::callback_tool_approvals::CallbackToolApprovals;
+use sidekicks_approval::permission_check::PermissionCheck;
+use sidekicks_provider::callback_tools::host::CallbackToolHost;
+use sidekicks_provider::driver::ports::DriverPorts;
+use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::port::session_directory_lookup::SessionDirectoryLookup;
+use sidekicks_session::related::ranking::SessionRelatedRanking;
+use sidekicks_session::search::index::live::LiveIndex;
+use sidekicks_session::service::SessionService;
+use sidekicks_std::port_registration::PortRegistrationError;
+use sidekicks_store::credential_store::items::SecretItems;
+use sidekicks_store::credential_store::service::KeychainService;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_workspace::git::worktree::branch_list::BranchListReader;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent_tools::activity::CallbackToolActivityLog;
+use crate::agent_tools::executor::{
+    OfferedSessionTools, SessionToolExecutor, offered_session_tools,
+};
+use crate::agent_tools::session::list::SessionLineReads;
+use crate::agent_tools::session::read::output::LineCursorKey;
+use crate::daemon::process::stop::{DaemonStopFailure, TaskStopFailure};
+use crate::orchestration::session_directory::SessionDirectory;
+
+/// What the listener's task is called in a stop failure.
+const LISTENER_TASK: &str = "tool servers' listener";
+
+/// What the tool server's start takes from the steps before it.
+pub(crate) struct ToolServerStart<'start> {
+    /// The ports the drivers read, on which the host, the routes and the directory register.
+    pub(crate) ports: &'start DriverPorts,
+    /// Every driver, whose descriptors say how each provider loads its tools.
+    pub(crate) providers: Arc<ProviderRegistry>,
+    /// The listener bound before the drivers were built; `None` where it did not bind.
+    pub(crate) listener: Option<ToolServerListener>,
+    /// The listener's own stop, which it was bound with.
+    pub(crate) listener_stop: CancellationToken,
+    /// The key every spawn's secret is derived from; `None` where it could not be read.
+    pub(crate) key: Option<ToolServerSecretKey>,
+    /// The session tools every spawn offers, fixed here by whether the key was read.
+    pub(crate) offered: OfferedSessionTools,
+    /// The session directory, the one the driver methods read.
+    pub(crate) directory: Arc<SessionDirectory>,
+    /// The daemon's read connections.
+    pub(crate) pool: Arc<DatabaseReadPool>,
+    /// Each listed session's line.
+    pub(crate) line_reads: SessionLineReads,
+    /// The session search index.
+    pub(crate) index: Arc<LiveIndex>,
+    /// Why one session is related to another.
+    pub(crate) related: Arc<SessionRelatedRanking>,
+    /// Each project's branches.
+    pub(crate) branches: Arc<BranchListReader>,
+    /// The sessions' transcripts.
+    pub(crate) sessions: Arc<SessionService>,
+    /// The gate every sensitive action passes, which adjudicates each call.
+    pub(crate) check: Arc<PermissionCheck>,
+}
+
+/// The listener serving the tool servers, until the stop ends it.
+pub(crate) struct ToolServerServing {
+    /// Ends serving, every call and every standing stream.
+    stop: CancellationToken,
+    /// Serves the listener.
+    task: JoinHandle<io::Result<()>>,
+}
+
+/// Binds the tool servers' listener on loopback at the port kept in `data_folder`, its serving
+/// ended by `stop`; `None` where it did not bind, which is logged.
+pub(crate) async fn bind_tool_server_listener(
+    data_folder: &Path,
+    stop: CancellationToken,
+) -> Option<ToolServerListener> {
+    ToolServerListener::bind(data_folder, stop)
+        .await
+        .inspect_err(|error| {
+            tracing::error!(
+                error = error as &(dyn Error + 'static),
+                "the tool servers' listener did not bind, so a Codex session starts with no \
+                 daemon tools"
+            );
+        })
+        .ok()
+}
+
+/// The tool-server key the credential store keeps, made there on the first start; `None` where
+/// the store could not read or keep it, which is logged.
+pub(crate) async fn read_tool_server_key(
+    secret_items: Arc<SecretItems>,
+) -> Option<ToolServerSecretKey> {
+    let keychain = secret_items.keychain(KeychainService::ToolServerKey);
+    ToolServerSecretKey::read_or_create(&keychain)
+        .await
+        .inspect_err(|error| {
+            tracing::error!(
+                error = error as &(dyn Error + 'static),
+                "the tool-server key could not be read, so a Codex session starts with no daemon \
+                 tools and no session is offered session_read"
+            );
+        })
+        .ok()
+}
+
+/// Builds the daemon's tool server over `start`, fixes the session tools every spawn offers and
+/// registers the host, the in-process servers, the session directory and, where the listener bound
+/// and the key was read, the route at the listener, then serves the listener. Answers the serving,
+/// `None` with no route. Fails when a port is registered already, which only a second call does.
+pub(crate) fn register_tool_server(
+    start: ToolServerStart<'_>,
+) -> Result<Option<ToolServerServing>, PortRegistrationError> {
+    let ToolServerStart {
+        ports,
+        providers,
+        listener,
+        listener_stop,
+        key,
+        offered,
+        directory,
+        pool,
+        line_reads,
+        index,
+        related,
+        branches,
+        sessions,
+        check,
+    } = start;
+    let session_tools = offered_session_tools(key.is_some());
+    assert!(
+        offered.set(session_tools).is_ok(),
+        "the tool server is registered once"
+    );
+    let entries = Arc::new(ToolServerEntries::default());
+    let executor = SessionToolExecutor {
+        directory: Arc::clone(&directory),
+        line_reads,
+        providers: Arc::clone(&providers),
+        pool,
+        index,
+        related,
+        branches,
+        sessions,
+        cursor_key: key.as_ref().map(LineCursorKey::of),
+    };
+    let approvals = CallbackToolApprovals::new(check, Arc::clone(&providers), gates_by_tool());
+    let host = Arc::new(CallbackToolHost::new(
+        Arc::new(executor),
+        Arc::new(CallbackToolActivityLog),
+        Some(Arc::new(approvals)),
+    ));
+    let server = {
+        let (entries, host) = (Arc::clone(&entries), Arc::clone(&host));
+        move || {
+            AgentToolServer::new(
+                Arc::clone(&entries),
+                Arc::clone(&providers),
+                Arc::clone(&host),
+                session_tools,
+            )
+        }
+    };
+    // The host first, since a route a driver finds without it fails that driver's spawn.
+    ports.callback_tool_host.register(host)?;
+    ports
+        .in_process_tool_servers
+        .register(Arc::new(InProcessAgentToolServers::new(
+            Arc::clone(&entries),
+            server(),
+        )))?;
+    ports
+        .session_directory_lookup
+        .register(directory as Arc<dyn SessionDirectoryLookup>)?;
+    let (Some(mut listener), Some(key)) = (listener, key) else {
+        return Ok(None);
+    };
+    if let Some(moved_from) = listener.moved_from() {
+        tracing::warn!(
+            moved_from,
+            port = listener.port(),
+            "another program held the tool servers' kept port, so they moved; each conversation \
+             the last start left loaded is loaded again at the new port as its session resumes"
+        );
+    }
+    ports
+        .tool_server_route
+        .register(Arc::new(AgentToolServerRoute::new(
+            Arc::clone(&entries),
+            listener.port(),
+            listener.moved_from(),
+            Arc::new(key),
+            session_tools,
+        )))?;
+    listener.mount_tool_servers(server, entries);
+    Ok(Some(ToolServerServing {
+        stop: listener_stop,
+        task: tokio::spawn(listener.serve()),
+    }))
+}
+
+impl ToolServerServing {
+    /// Ends serving, every call and every standing stream, and waits within `bound` for the
+    /// listener to close, ending it past that. Answers how it failed, `None` for a clean end.
+    pub(crate) async fn stop(self, bound: Duration) -> Option<DaemonStopFailure> {
+        self.stop.cancel();
+        let mut task = self.task;
+        match tokio::time::timeout(bound, &mut task).await {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(error))) => Some(DaemonStopFailure::ToolServerListener(error)),
+            Ok(Err(error)) => Some(
+                TaskStopFailure {
+                    task: LISTENER_TASK,
+                    error,
+                }
+                .into(),
+            ),
+            Err(_elapsed) => {
+                task.abort();
+                Some(DaemonStopFailure::StartTaskRunning(LISTENER_TASK))
+            }
+        }
+    }
+}

@@ -74,6 +74,11 @@ pub trait ToolServerRoute: Send + Sync {
     /// by this spawn when it presents the secret the daemon's key derives for that address.
     fn adopt(&self, spawn: ToolServerSpawn, server_names: &[&'static str])
     -> OpenedToolServerRoute;
+
+    /// Whether the servers moved off the address an earlier start of the daemon gave its
+    /// conversations, so one the provider still runs from then calls an address no longer served
+    /// and is loaded again on this route rather than adopted.
+    fn has_moved(&self) -> bool;
 }
 
 impl OpenedToolServerRoute {

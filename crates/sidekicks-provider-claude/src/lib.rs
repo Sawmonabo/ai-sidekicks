@@ -866,7 +866,7 @@ impl ProviderDriver for ClaudeDriver {
     ) -> BoxFuture<'_, Result<Vec<StandaloneTerminalSession>, DriverError>> {
         async move {
             let folders = read_registry_folders(self).await?;
-            Ok(read_standalone_sessions(&folders).await)
+            Ok(read_standalone_sessions(&folders, &self.launcher).await)
         }
         .boxed()
     }

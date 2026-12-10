@@ -67,10 +67,6 @@ pub(crate) struct ApprovalStart {
 }
 
 /// The approval side, each part built once and shared by `Arc`.
-#[expect(
-    dead_code,
-    reason = "the callback tools and a workflow start check their actions through it"
-)]
 pub(crate) struct Approvals {
     /// Raises, answers and cancels approval cards.
     pub(crate) service: Arc<ApprovalService>,
@@ -87,6 +83,10 @@ pub(crate) struct Approvals {
     /// The reviewer's blocks, the reviewer-denials port.
     pub(crate) denials: Arc<ReviewerDenials>,
     /// This machine's registrations and the owner they leave it.
+    #[expect(
+        dead_code,
+        reason = "the machine's registration under an account is written through it"
+    )]
     pub(crate) machines: Arc<MachineRegistry>,
 }
 

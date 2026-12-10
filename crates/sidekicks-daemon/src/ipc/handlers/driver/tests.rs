@@ -28,12 +28,14 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
 use super::{
     DRIVER_METHODS_STATEMENT_CAPACITY, DriverMethodSources, list_models, list_modes,
     list_provider_commands,
 };
 use crate::daemon::schema::schema_parts;
+use crate::orchestration::session_directory::SessionDirectory;
 
 /// The instant the tests' events carry.
 const AT: &str = "2026-10-19T12:00:00.000Z";
@@ -218,13 +220,21 @@ fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
             Arc::new(driver) as Arc<dyn ProviderDriver>
         })
         .collect();
+    let pool = Arc::new(DatabaseReadPool::new(
+        database.path(),
+        DRIVER_METHODS_STATEMENT_CAPACITY + LIVE_RUN_BINDINGS_STATEMENT_CAPACITY,
+    ));
+    let providers = Arc::new(registry_of_first_providers(drivers));
+    let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> = Arc::new(|_: &SessionId| None);
     let sources = DriverMethodSources {
-        pool: Arc::new(DatabaseReadPool::new(
-            database.path(),
-            DRIVER_METHODS_STATEMENT_CAPACITY + LIVE_RUN_BINDINGS_STATEMENT_CAPACITY,
-        )),
-        providers: Arc::new(registry_of_first_providers(drivers)),
-        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
+        directory: Arc::new(SessionDirectory {
+            pool: Arc::clone(&pool),
+            providers: Arc::clone(&providers),
+            read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
+        }),
+        pool,
+        providers,
+        read_damaged_from_sequence,
         price_list: Arc::new(PortRegistration::new("price list")),
     };
     Fixture {

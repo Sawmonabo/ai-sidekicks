@@ -753,7 +753,6 @@ fn resuming_provider_sessions(
                 Arc::clone(providers),
                 &provider_sessions,
             ),
-            providers: Arc::clone(providers),
             interventions: test_intervention_service(
                 Arc::clone(&store.reads),
                 engine,

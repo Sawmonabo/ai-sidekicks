@@ -50,8 +50,8 @@ use crate::session::slots::CODEX_LET_GO_TIMEOUT;
 struct CodexToolCallMeta {
     #[serde(rename = "threadId")]
     thread_id: Option<String>,
-    #[serde(rename = "itemId")]
-    item_id: Option<String>,
+    #[serde(rename = "callId")]
+    call_id: Option<String>,
 }
 
 impl CodexDriver {
@@ -347,8 +347,10 @@ impl CodexDriver {
 
     /// The run behind a call of the daemon's tools: `_meta.threadId` names the conversation that
     /// made it, the session's own giving its running run and a helper's giving that helper's child
-    /// run; `_meta.itemId`, where Codex knows it, is the call's own id. A `_meta` naming no
-    /// conversation, or naming it with something other than text, gives no run.
+    /// run; `_meta.callId` is the call's own id, the one its `mcpToolCall` item carries, while
+    /// `_meta.itemId` names the model item that started it, shared by every call of one code-mode
+    /// cell. A `_meta` naming no conversation, or naming it with something other than text, gives
+    /// no run.
     pub(crate) fn calling_run(
         &self,
         session_id: SessionId,
@@ -362,8 +364,8 @@ impl CodexDriver {
             .or_else(|| self.run_routes.helper_run_on(session_id, &thread_id))?;
         Some(AgentToolCaller {
             run_id,
-            tool_call_id: filter_non_empty(meta.item_id)
-                .and_then(|item_id| ToolCallId::new(item_id).ok()),
+            tool_call_id: filter_non_empty(meta.call_id)
+                .and_then(|call_id| ToolCallId::new(call_id).ok()),
         })
     }
 

@@ -13,6 +13,7 @@ use sidekicks_session::attention::service::AttentionServiceError;
 use sidekicks_session::idle_sleep::IdleSleepError;
 use sidekicks_shell::orphan::guard::OrphanGuardError;
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::port_registration::PortRegistrationError;
 use sidekicks_std::scheduler::ScheduleError;
 use sidekicks_store::machine::local::LocalMachineError;
 use sidekicks_workspace::repo::mount::reattach::moved_captures::CaptureCarryError;
@@ -143,6 +144,9 @@ pub(crate) enum DaemonStartError {
     /// The services the method tables take could not be built.
     #[error(transparent)]
     MethodInputs(#[from] MethodInputsError),
+    /// A port of the daemon's own tool server was registered already.
+    #[error("the daemon's tool server could not register its ports")]
+    ToolServer(#[source] PortRegistrationError),
     /// The machine's settings could not be read for the web address's sender, so it did not start.
     #[error("the web address's sender could not read the machine's settings")]
     WebAddressSettings(#[source] MachineSettingsFileError),

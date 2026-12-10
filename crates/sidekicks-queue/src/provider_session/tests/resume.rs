@@ -74,6 +74,7 @@ async fn a_resumes_runs_reach_the_ingress_before_its_binding_is_recorded(
         [ResumedRuns {
             session_id: opening.session_id,
             runs: vec![gone(opening.earlier_run_id), gone(opening.run_id)],
+            opened_for: Some(opening.run_id),
         }],
         "the ingress takes every run the resume named, once"
     );

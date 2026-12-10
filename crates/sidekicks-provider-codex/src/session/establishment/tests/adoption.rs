@@ -1,7 +1,11 @@
 //! The adoption by handle the continuation tests drive: a lead run standing with its cut turn
 //! open, the service's scripted answers to each resume, page, listing and turn start, and what the
-//! adoption sent and answered.
+//! adoption sent and answered; and a loaded conversation's adoption once the daemon's tool servers
+//! moved.
 
+use std::sync::Arc;
+
+use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::run::events::TurnEndCause;
 use sidekicks_contracts::run::id::RunId;
@@ -10,19 +14,25 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::callback_tools::host::test_host::completing_callback_tool_host;
 use sidekicks_provider::driver::session_control::held_run_continue::HeldRunContinue;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, LiveRunResume, OpenTurnResume, ProviderTurnAnswer,
 };
 use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_provider::port::run_host::test_host::EngineCall;
+use sidekicks_provider::port::tool_server_route::ToolServerRoute;
 use sidekicks_provider::run::turn_end::TurnOutcome;
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, compose_test_resume_params, spawn_config_on, spawned_build,
     test_provider_account_id,
 };
 
+use super::EveryEntryRoute;
 use crate::DESCRIPTOR;
+use crate::service::supervisor::test_service::{
+    listed_daemon_hook_rows, start_scripted_codex_service,
+};
 use crate::session::establishment::CodexEstablishedSession;
 use crate::session::test_fixture::TestCodexSession;
 use crate::transport::connection::scripted_service::ScriptedService;
@@ -45,13 +55,14 @@ pub(super) const OTHER_ROOT_TURN: &str = "turn-other-root";
 /// The cut turn's number within its run.
 pub(super) const CUT_TURN_NUMBER: u64 = 2;
 
-// What a resume by handle did: its result, the session it established, and each `thread/resume`
-// and `turn/start` it sent.
+// What a resume by handle did: its result, the session it established, and each `thread/resume`,
+// `turn/start` and `thread/unsubscribe` it sent.
 pub(super) struct Adoption {
     pub(super) result: DriverResumeResult,
     pub(super) established: Option<CodexEstablishedSession>,
     pub(super) resumes: Vec<Value>,
     pub(super) turn_starts: Vec<Value>,
+    pub(super) unsubscribes: Vec<Value>,
 }
 
 impl Adoption {
@@ -67,10 +78,13 @@ impl Adoption {
     }
 }
 
-// How the service answers an adoption: whether it holds the conversation loaded, the status each
-// resume reads it at, the turns of each resume's page in order (none past the list, or where an
-// entry is `None`), the turns it lists, each `turn/start`'s answer (a refusal where it holds an
-// error), left unanswered where it is `None`, and how it answers for each helper.
+// How the service answers an adoption: whether it holds the conversation loaded, until an
+// unsubscribe unloads it where it is not active, as Codex unloads no conversation it runs, the
+// status each resume reads it at, the turns of each resume's page in order (none past the list, or
+// where an entry is `None`), the turns it lists, each `turn/start`'s answer (a refusal where it
+// holds an error), left unanswered where it is `None`, and how it answers for each helper; and
+// whether the daemon's tool servers are reached on a route that moved off an earlier start's
+// address, its hook rows listed trusted.
 pub(super) struct AdoptionScript {
     pub(super) is_loaded: bool,
     pub(super) status: &'static str,
@@ -78,6 +92,7 @@ pub(super) struct AdoptionScript {
     pub(super) listed_turns: Value,
     pub(super) turn_start_answer: Option<Value>,
     pub(super) helpers: Vec<HelperScript>,
+    pub(super) is_route_moved: bool,
 }
 
 // How the service answers for one helper's conversation: whether it holds it loaded, its resume's
@@ -101,6 +116,7 @@ impl AdoptionScript {
             listed_turns,
             turn_start_answer: Some(turn_start_answer),
             helpers: Vec::new(),
+            is_route_moved: false,
         }
     }
 
@@ -114,8 +130,56 @@ impl AdoptionScript {
             listed_turns,
             turn_start_answer: None,
             helpers: Vec::new(),
+            is_route_moved: false,
         }
     }
+}
+
+// A conversation Codex holds loaded from an earlier start, once the daemon's tool servers moved
+// off the address that start gave it, is never adopted there, so no secret the old address saw
+// opens anything: running or idle, it is joined as it stands, on entries opened fresh, and owes the
+// fork that moves it onto them, with nothing let go or waited on. Killed by adopting it at the old
+// address, which the moved route refuses, by letting it go, which fails the running one Codex does
+// not unload and reloads the idle one, and by either left owing nothing.
+#[rstest]
+#[case::running("active")]
+#[case::idle("idle")]
+#[tokio::test(start_paused = true)]
+async fn a_loaded_conversation_moves_onto_the_moved_tool_servers(#[case] status: &'static str) {
+    let mut session = TestCodexSession::start_on(start_scripted_codex_service()).await;
+
+    let adoption = adopt(
+        &mut session,
+        Vec::new(),
+        AdoptionScript {
+            is_loaded: true,
+            status,
+            resume_pages: Vec::new(),
+            listed_turns: json!([]),
+            turn_start_answer: None,
+            helpers: Vec::new(),
+            is_route_moved: true,
+        },
+    )
+    .await;
+
+    let established = adoption
+        .established
+        .as_ref()
+        .unwrap_or_else(|| panic!("the conversation is adopted: {:?}", adoption.result));
+    assert!(established.record.is_config_fork_owed);
+    let [resume] = adoption.resumes.as_slice() else {
+        panic!("the conversation is joined once: {:?}", adoption.resumes);
+    };
+    assert!(
+        resume["params"]["config"].is_null(),
+        "the loaded conversation is joined with no setting: {resume}"
+    );
+    assert!(
+        adoption.unsubscribes.is_empty(),
+        "nothing is let go: {:?}",
+        adoption.unsubscribes
+    );
 }
 
 // A lead run standing at `run_state` with the cut turn open.
@@ -155,6 +219,17 @@ pub(super) async fn adopt_continuing(
 ) -> Adoption {
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = session.establishment(folder.path());
+    if answers.is_route_moved {
+        let route: Arc<dyn ToolServerRoute> = Arc::new(EveryEntryRoute { has_moved: true });
+        let dependencies = &establishment.dependencies;
+        assert!(dependencies.tool_server_route.register(route).is_ok());
+        assert!(
+            dependencies
+                .callback_tool_host
+                .register(completing_callback_tool_host())
+                .is_ok()
+        );
+    }
     session.scripted.report_version("codex-cli 0.163.0");
     let mut input = binding_input(
         spawn_config_on(test_provider_account_id()),
@@ -176,17 +251,27 @@ pub(super) async fn adopt_continuing(
         listed_turns,
         turn_start_answer,
         helpers,
+        is_route_moved: _,
     } = answers;
-    let loaded: Vec<&str> = is_loaded
-        .then_some(ADOPTED_THREAD)
-        .into_iter()
-        .chain(
-            helpers
-                .iter()
-                .filter(|helper| helper.is_loaded)
-                .map(|helper| helper.thread_id),
-        )
-        .collect();
+    let loaded = |unsubscribes: &[Value]| -> Vec<&str> {
+        let is_unloaded = |thread_id: &str| {
+            (thread_id != ADOPTED_THREAD || status != "active")
+                && unsubscribes
+                    .iter()
+                    .any(|unsubscribe| unsubscribe["params"]["threadId"] == thread_id)
+        };
+        is_loaded
+            .then_some(ADOPTED_THREAD)
+            .into_iter()
+            .chain(
+                helpers
+                    .iter()
+                    .filter(|helper| helper.is_loaded)
+                    .map(|helper| helper.thread_id),
+            )
+            .filter(|thread_id| !is_unloaded(thread_id))
+            .collect()
+    };
     let helper_of = |sent: &Value| {
         helpers
             .iter()
@@ -195,6 +280,7 @@ pub(super) async fn adopt_continuing(
     let script = &mut session.scripted.script;
     let mut resumes = Vec::new();
     let mut turn_starts = Vec::new();
+    let mut unsubscribes = Vec::new();
     let resuming = establishment.resume_by_handle(&params);
     tokio::pin!(resuming);
     let resumed = loop {
@@ -202,7 +288,16 @@ pub(super) async fn adopt_continuing(
             resumed = &mut resuming => break resumed,
             sent = script.next_sent() => match (sent["method"].as_str(), helper_of(&sent)) {
                 (Some("thread/loaded/list"), _) => {
+                    let loaded = loaded(&unsubscribes);
                     script.answer(&sent, &json!({"data": loaded, "nextCursor": null}));
+                }
+                (Some("thread/unsubscribe"), _) => {
+                    unsubscribes.push(sent.clone());
+                    script.answer(&sent, &json!({"status": "unsubscribed"}));
+                }
+                (Some("hooks/list"), _) => {
+                    let hooks: Vec<Value> = listed_daemon_hook_rows().collect();
+                    script.answer(&sent, &json!({"data": [{"hooks": hooks}]}));
                 }
                 (Some("config/read"), _) => {
                     script.answer(&sent, &json!({"config": {}, "origins": {}}));
@@ -269,6 +364,7 @@ pub(super) async fn adopt_continuing(
         established: resumed.established,
         resumes,
         turn_starts,
+        unsubscribes,
     }
 }
 

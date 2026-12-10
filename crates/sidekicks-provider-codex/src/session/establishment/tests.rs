@@ -28,8 +28,11 @@ mod joined_service;
 mod runs_left_standing;
 mod unanswered_start;
 
-/// A route that opens every entry it is asked for at a fixed address under a fixed secret.
-struct EveryEntryRoute;
+/// A route that opens every entry it is asked for at a fixed address under a fixed secret, moved
+/// off an earlier start's address where `has_moved`, and then adopting no conversation.
+struct EveryEntryRoute {
+    has_moved: bool,
+}
 
 // Killed by dropping the profile's read-back, and by dropping the let-go of the conversation a
 // refused read-back leaves.
@@ -78,7 +81,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
     let mut session = TestCodexSession::start().await;
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = session.establishment(folder.path());
-    let route: Arc<dyn ToolServerRoute> = Arc::new(EveryEntryRoute);
+    let route: Arc<dyn ToolServerRoute> = Arc::new(EveryEntryRoute { has_moved: false });
     assert!(
         establishment
             .dependencies
@@ -198,7 +201,12 @@ impl ToolServerRoute for EveryEntryRoute {
         _spawn: ToolServerSpawn,
         server_names: &[&'static str],
     ) -> OpenedToolServerRoute {
+        assert!(!self.has_moved, "a moved route adopts no conversation");
         Self::entries(server_names)
+    }
+
+    fn has_moved(&self) -> bool {
+        self.has_moved
     }
 }
 

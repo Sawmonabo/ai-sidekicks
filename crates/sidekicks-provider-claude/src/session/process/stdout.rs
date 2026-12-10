@@ -32,7 +32,7 @@ use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
     ClaudeProcessListener, ClaudeStreamFrame, ClaudeTurnHolds, release_ended_turn,
 };
-use crate::session::transport::inbound::ClaudeControlFrameReader;
+use crate::session::transport::inbound::{ClaudeControlFrameReader, ClaudeInboundRequestEvent};
 
 /// The ceiling on one output line, in bytes; Claude Code publishes no limit. It stops a process
 /// from growing one line until the daemon runs out of memory.
@@ -44,6 +44,9 @@ pub(crate) struct ClaudeOutputReader {
     requests: ClaudeControlRequests,
     // Reads the process's control frames.
     control_frames: ClaudeControlFrameReader,
+    // The ids of the process's own control requests not withdrawn, whose answers the daemon
+    // writes and the process replays on its output, as it replays every input line it reads.
+    asked_ids: HashSet<String>,
     // Takes each frame and request in order.
     listener: Arc<dyn ClaudeProcessListener>,
     // The session turn a lead `result` releases, for a session's process.
@@ -82,6 +85,7 @@ impl ClaudeOutputReader {
                 account.clone(),
                 provider_session_id.clone(),
             ),
+            asked_ids: HashSet::new(),
             listener,
             turn_holds,
             startup_hooks,
@@ -171,11 +175,17 @@ impl ClaudeOutputReader {
             "control_response" => self.settle_answer(&text),
             "control_request" => {
                 if let Some(event) = self.control_frames.read_request(&text) {
+                    if let ClaudeInboundRequestEvent::Request(request) = &event {
+                        self.asked_ids.insert(request.request_id.clone());
+                    }
                     self.listener.take_request(event);
                 }
             }
             "control_cancel_request" => {
                 if let Some(event) = self.control_frames.read_cancel(&text) {
+                    if let ClaudeInboundRequestEvent::Cancel { request_id } = &event {
+                        self.asked_ids.remove(request_id);
+                    }
                     self.listener.take_request(event);
                 }
             }
@@ -204,6 +214,10 @@ impl ClaudeOutputReader {
         let Some(answer) = self.control_frames.read_response(text) else {
             return;
         };
+        // The replay of the daemon's own answer to one of the process's requests settles nothing.
+        if self.asked_ids.remove(&answer.request_id) {
+            return;
+        }
         match self.requests.settle(&answer.request_id, answer.outcome) {
             ClaudeControlSettlement::Settled | ClaudeControlSettlement::Late => {}
             ClaudeControlSettlement::NeverIssued => self.control_frames.report_unissued_answer(),

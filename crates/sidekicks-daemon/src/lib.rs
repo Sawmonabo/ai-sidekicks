@@ -7,10 +7,6 @@
 //! workflow, provider, each provider's driver, shell, session, approval, queue, artifact and
 //! recovery, and is the one crate that takes a provider's driver as a normal dependency.
 
-#[expect(
-    dead_code,
-    reason = "the agent tool server's executor, which calls each tool's handler"
-)]
 pub(crate) mod agent_tools;
 pub(crate) mod bootstrap;
 pub(crate) mod control_plane_credential;

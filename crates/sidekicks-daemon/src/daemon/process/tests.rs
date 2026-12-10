@@ -33,6 +33,7 @@ use sidekicks_platforms::{
     process_identity, replace_file_atomically,
 };
 use sidekicks_provider::account::credential_home::HomesSignOut;
+use sidekicks_provider::driver::ProviderRegistration;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -78,6 +79,7 @@ mod provider_accounts;
 mod restart;
 mod status_record;
 mod stop_intent;
+mod tool_servers;
 
 // The variable the stand-in crash monitor reads its socket's path from.
 const MONITOR_SOCKET_VARIABLE: &str = "SIDEKICKS_TEST_CRASH_MONITOR_SOCKET";
@@ -97,13 +99,14 @@ const MONITOR_WAIT: Duration = Duration::from_secs(60);
 const SPAWN_WAIT: Duration = Duration::from_secs(5);
 
 // A temporary home the daemon starts on, its run folder at `run_folder_path`, beside the data
-// folder as a runtime folder sits, the script that runs the stand-in monitor, and the environment
-// its providers start in.
+// folder as a runtime folder sits, the script that runs the stand-in monitor, the environment its
+// providers start in and the table of providers it builds.
 struct TestHome {
     home: TempDir,
     run_folder: DaemonRunFolder,
     daemon_program: PathBuf,
     provider_environment: Arc<[(String, String)]>,
+    provider_registrations: &'static [ProviderRegistration],
 }
 
 // The crash monitor the daemon starts in these tests: this test binary, run through a script as
@@ -154,6 +157,7 @@ impl TestHome {
             },
             daemon_program,
             provider_environment: Arc::from([]),
+            provider_registrations: PROVIDER_REGISTRATIONS,
         }
     }
 
@@ -167,6 +171,14 @@ impl TestHome {
     fn with_provider_environment(self, environment: Vec<(String, String)>) -> Self {
         Self {
             provider_environment: environment.into(),
+            ..self
+        }
+    }
+
+    // This home with its daemon building `registrations` in place of the table of providers.
+    fn with_provider_registrations(self, registrations: &'static [ProviderRegistration]) -> Self {
+        Self {
+            provider_registrations: registrations,
             ..self
         }
     }
@@ -205,7 +217,7 @@ impl TestHome {
             runs_while_logged_out: false,
             is_isolated: false,
             service_log_files: open_service_log(&data_folder, io::sink()).files(),
-            provider_registrations: PROVIDER_REGISTRATIONS,
+            provider_registrations: self.provider_registrations,
         }))
         .await
     }

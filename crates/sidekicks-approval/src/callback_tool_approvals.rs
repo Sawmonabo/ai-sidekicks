@@ -65,7 +65,7 @@ pub(crate) enum CallbackToolApprovalError {
 
 /// The callback-tool host's approval seam, over the permission check and the gate each of the
 /// app's own tools was declared with.
-pub(crate) struct CallbackToolApprovals {
+pub struct CallbackToolApprovals {
     /// Decides the level's gate and a workflow start.
     check: Arc<PermissionCheck>,
     /// Whose descriptor says whether a provider asks before the app's tools itself.
@@ -77,11 +77,7 @@ pub(crate) struct CallbackToolApprovals {
 impl CallbackToolApprovals {
     /// The seam over `check`, reading each provider's facts from `providers`, gating each tool as
     /// `gates_by_tool` declares it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the agent tool server's gate map")
-    )]
-    pub(crate) fn new(
+    pub fn new(
         check: Arc<PermissionCheck>,
         providers: Arc<ProviderRegistry>,
         gates_by_tool: HashMap<String, CallbackToolGate>,

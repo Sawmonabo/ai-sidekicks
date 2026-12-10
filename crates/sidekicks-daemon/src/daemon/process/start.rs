@@ -40,7 +40,9 @@ use sidekicks_workspace::git::process::environment::find_git_executable;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
+use crate::agent_tools::session::list::SessionLineReads;
 use crate::bootstrap::{SecureDefaults, SecureDefaultsConfig};
 use crate::daemon::artifact_methods::{ArtifactMethodsDeps, register_artifact_methods};
 use crate::daemon::backup::git_folders::BackupGitFolders;
@@ -78,6 +80,9 @@ use crate::daemon::process::session_services::{follow_binding_cursors, start_ses
 use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::start::options::{DaemonStartOptions, ProviderBaseEnvironment};
 use crate::daemon::process::supervision::ServingSocketHooks;
+use crate::daemon::process::tool_server::{
+    ToolServerStart, bind_tool_server_listener, read_tool_server_key, register_tool_server,
+};
 use crate::daemon::process::workspace_services::settle_interrupted_creations;
 use crate::daemon::run_folder::{bind_socket, mint_session_token, prepare_run_folder};
 use crate::daemon::service_status::remove_service_status;
@@ -88,6 +93,7 @@ use crate::ipc::local_gateway::{GatewayServices, LocalGateway};
 use crate::observability::diagnostic_buckets::expiry::{
     DiagnosticExpiryDeps, live_diagnostic_files,
 };
+use crate::orchestration::session_directory::SessionDirectory;
 
 pub(crate) mod error;
 pub(crate) mod options;
@@ -338,7 +344,13 @@ impl DaemonProcess {
             call_timeout: KEYCHAIN_CALL_TIMEOUT,
         })
         .map_err(DaemonStartError::SecretItems)?;
-        // Its first read runs on its own task, so the start never waits on the keychain.
+        // On its own task, so nothing before the tool server's registration waits on the keychain,
+        // and spawned before the machine identity's first read, so its calls take the keychain's
+        // first turns.
+        self.tool_server_key_read = Some(tokio::spawn(read_tool_server_key(Arc::clone(
+            &secret_items,
+        ))));
+        // Its first read runs on its own task, which the start never waits on.
         let machine_identity = Arc::clone(self.machine_identity.insert(MachineIdentity::new(
             &machine,
             &secret_items,
@@ -358,6 +370,11 @@ impl DaemonProcess {
             },
         )
         .await?;
+        // Before any driver is built, so no conversation's first call meets a closed port; on a
+        // stop of its own, which the stop cancels once the drivers are shut down.
+        let tool_server_stop = CancellationToken::new();
+        let tool_server_listener =
+            bind_tool_server_listener(&data_folder, tool_server_stop.clone()).await;
         let providers = build_providers(
             provider_registrations,
             ProviderStart {
@@ -368,7 +385,7 @@ impl DaemonProcess {
                 session_token_path: run_folder.token_path.clone(),
                 reads: Arc::clone(&reads),
                 writer: Arc::clone(&writer),
-                read_damaged_from_sequence,
+                read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
                 attachments: Arc::clone(&artifacts.attachments) as _,
                 git: git.clone(),
                 base_environment: Arc::clone(&base_environment),
@@ -430,6 +447,12 @@ impl DaemonProcess {
         apply_stored_rows(&providers.registry, &settings, &self.work_stop).await;
         self.check_stop("applying the providers' stored settings")?;
         let drivers = Arc::clone(&providers.registry);
+        // The one directory the driver methods, the session tools and the drivers' hooks read.
+        let session_directory = Arc::new(SessionDirectory {
+            pool: Arc::clone(&reads),
+            providers: Arc::clone(&providers.registry),
+            read_damaged_from_sequence,
+        });
         let in_flight: Arc<OnceLock<Arc<InFlightMutations>>> = Arc::default();
         let inputs = register_method_inputs(
             &mut builder,
@@ -448,6 +471,7 @@ impl DaemonProcess {
                 machine_device_id: machine_device_id.clone(),
                 scheduler: Arc::clone(&scheduler),
                 search_index: Arc::clone(&search_index),
+                session_directory: Arc::clone(&session_directory),
                 clock: Arc::clone(&wall_clock),
                 spawner: self.spawner.clone(),
                 git,
@@ -512,7 +536,51 @@ impl DaemonProcess {
         self.mcp_client = Some(inputs.mcp_client);
         let mut provider_accounts = inputs.provider_accounts;
         self.restart_settle = Some(inputs.restart_settle);
+        // The recovery pass's resumes are the first spawns and need the route, so the start waits
+        // here for the key; a stop asked meanwhile ends the wait and the start, and the release
+        // aborts the read.
+        let tool_server_key = {
+            let key_read = self
+                .tool_server_key_read
+                .as_mut()
+                .expect("the tool-server key's read is spawned before the drivers' build");
+            tokio::select! {
+                read = key_read => Some(read),
+                () = self.work_stop.cancelled() => None,
+            }
+        };
+        let Some(tool_server_key) = tool_server_key else {
+            return Err(DaemonStartStoppedError {
+                step: "waiting for the tool-server key",
+            }
+            .into());
+        };
+        self.tool_server_key_read = None;
         let session = self.session.insert(inputs.session);
+        // Before the socket and the recovery pass, whose resumes are the first spawns.
+        self.tool_server = register_tool_server(ToolServerStart {
+            ports: &providers.ports,
+            providers: Arc::clone(&providers.registry),
+            listener: tool_server_listener,
+            listener_stop: tool_server_stop,
+            key: tool_server_key.expect("the tool-server key's read does not panic"),
+            offered: inputs.offered_session_tools,
+            directory: session_directory,
+            pool: Arc::clone(&reads),
+            line_reads: SessionLineReads::new(Arc::clone(&reads), &StoredPlanHolds),
+            index: Arc::clone(&search_index),
+            related: Arc::clone(&session.related_ranking),
+            branches: Arc::clone(
+                &self
+                    .repo
+                    .as_ref()
+                    .expect("the repository services are built before the tool server")
+                    .branches,
+            ),
+            sessions: Arc::clone(&session.sessions),
+            check: Arc::clone(&session.approvals.check),
+        })
+        .map_err(DaemonStartError::ToolServer)?;
         let queue = Arc::clone(&session.queue);
         let caller_check = CallerCheck::new(
             Arc::clone(&caller_process_reader),

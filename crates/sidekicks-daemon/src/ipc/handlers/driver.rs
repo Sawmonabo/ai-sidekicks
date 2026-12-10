@@ -67,6 +67,8 @@ pub(crate) struct DriverMethodSources {
     pub(crate) pool: Arc<DatabaseReadPool>,
     /// The registered drivers.
     pub(crate) providers: Arc<ProviderRegistry>,
+    /// The session directory, which lists the sessions a provider's shared service holds.
+    pub(crate) directory: Arc<SessionDirectory>,
     /// Where each session's log reads stop while its history is damaged.
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     /// The held price list, on which every model a provider lists is marked in use.
@@ -117,11 +119,7 @@ pub(crate) fn register_driver_methods(
         let sources = Arc::clone(&command_sources);
         async move { list_provider_commands(&sources, request).await }.boxed()
     })?;
-    let directory = Arc::new(SessionDirectory {
-        pool: Arc::clone(&sources.pool),
-        providers: Arc::clone(&sources.providers),
-        read_damaged_from_sequence: Arc::clone(&sources.read_damaged_from_sequence),
-    });
+    let directory = Arc::clone(&sources.directory);
     let terminal_providers = Arc::clone(&sources.providers);
     registry.register::<ProviderTerminalSessionList, _>(
         move |_: EmptyPayload, _context: HandlerContext| {

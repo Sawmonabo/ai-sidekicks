@@ -50,5 +50,9 @@ sidekicks-store = { workspace = true, features = ["test-support"] }
 # The data folder the listener's tests keep its port in.
 tempfile.workspace = true
 
+[features]
+# The name of the listener's port file, which the daemon's tests read the kept port from.
+test-support = []
+
 [lints]
 workspace = true

@@ -147,7 +147,6 @@ pub(super) fn build_recovery_services(
             reads: Arc::clone(reads),
             run_engine: Arc::clone(&session.engine),
             delivery: session.queue.delivery(),
-            providers: Arc::clone(registry),
             interventions: Arc::clone(&session.interventions),
         })) as Arc<dyn ResumedRunsIngress>)?;
     let stored = build_stored_data_methods(StoredDataMethodsStart {

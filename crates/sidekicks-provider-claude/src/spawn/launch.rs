@@ -1,11 +1,13 @@
 //! Every Claude Code process the driver starts goes through one launcher, which keeps each one it
-//! started so the daemon's stop reaches them all and none starts once that stop began: a session's
-//! process brought up with its hooks and settings, the processes that keep nothing (the sign-in
-//! probe, the model catalog, the build's version, a session's figures, a resting session's commands
-//! and agents), the one-turn process and the process that renames a stopped conversation.
+//! started so the daemon's stop reaches them all, none starts once that stop began and none lists
+//! among the sessions a person runs on their own: a session's process brought up with its hooks
+//! and settings, the processes that keep nothing (the sign-in probe, the model catalog, the build's
+//! version, a session's figures, a resting session's commands and agents), the one-turn process
+//! and the process that renames a stopped conversation.
 //! A process on a token account is handed that account's token there, on a pipe only it reads, and
 //! every process its telemetry switches, in the settings file it reads by path.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -236,6 +238,17 @@ impl ClaudeProcessLauncher {
                 .map(|process| process.stop(half_of_what_is_left(deadline), Some(deadline))),
         )
         .await;
+    }
+
+    /// The operating system's ids of the processes started and not yet exited.
+    pub(crate) fn live_process_ids(&self) -> HashSet<u32> {
+        self.lock()
+            .processes
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|process| !process.is_closed())
+            .map(|process| process.identity().process_id)
+            .collect()
     }
 
     /// The empty folder a process that keeps nothing runs in, made at first use. Fails with

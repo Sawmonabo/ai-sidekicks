@@ -89,6 +89,8 @@ pub(crate) struct CodexSessionContextReadings {
     session_id: SessionId,
     // Whether the first request's report may set the fixed start: only on a new conversation.
     notes_first_request: bool,
+    // On a resumed conversation, what its binding kept, until the first binding is noted.
+    resumed_with: Option<CodexKeptContext>,
     // The binding and the context last kept on it or being written to it, so each change is
     // written once.
     kept_on: Arc<Mutex<Option<KeptMark>>>,
@@ -189,13 +191,14 @@ fn compose_recovery_data(
 impl CodexSessionContextReadings {
     /// No reading published yet for `session_id`, whose reading starts as `context_start` says.
     pub(crate) fn new(session_id: SessionId, context_start: CodexContextStart) -> Self {
-        let (kept, notes_first_request) = match context_start {
-            CodexContextStart::FirstRequest => (CodexKeptContext::default(), true),
-            CodexContextStart::Kept(kept) => (kept, false),
+        let (kept, resumed_with) = match context_start {
+            CodexContextStart::FirstRequest => (CodexKeptContext::default(), None),
+            CodexContextStart::Kept(kept) => (kept.clone(), Some(kept)),
         };
         Self {
             session_id,
-            notes_first_request,
+            notes_first_request: resumed_with.is_none(),
+            resumed_with,
             kept_on: Arc::default(),
             binding_writes: Arc::default(),
             published_for: kept.reading_settings.clone(),
@@ -417,8 +420,10 @@ impl CodexSessionContextReadings {
 
     // Notes the binding `record` runs under and its conversation's home, where every mark reads
     // them, so a mark made off the session's task names the binding the session is on now;
-    // answers whether either changed.
-    fn note_binding(&self, record: &CodexSessionRecord) -> bool {
+    // answers whether either changed. A resumed conversation's first binding is written as a copy
+    // of the binding it resumed from, recovery data included, so what that kept is marked as kept
+    // there and never written before the copy exists.
+    fn note_binding(&mut self, record: &CodexSessionRecord) -> bool {
         let home = CodexConversationHome::of_service(record.service.home());
         let mut published = lock(&self.published);
         let noted = published
@@ -432,6 +437,11 @@ impl CodexSessionContextReadings {
                 .map(|binding_id| (binding_id, home))
         {
             return false;
+        }
+        if noted.is_none()
+            && let (Some(binding_id), Some(kept)) = (&record.binding_id, self.resumed_with.take())
+        {
+            *lock(&self.kept_on) = Some((binding_id.clone(), kept));
         }
         published.binding = record
             .binding_id
@@ -447,7 +457,7 @@ impl CodexSessionContextReadings {
 
     // Keeps what is known of the session's context reading on the binding `record` runs under
     // once per change, as `keep_marked_context` writes it.
-    fn keep_context(&self, parts: &CodexDriverParts, record: &CodexSessionRecord) {
+    fn keep_context(&mut self, parts: &CodexDriverParts, record: &CodexSessionRecord) {
         self.note_binding(record);
         self.keep_marked_context(parts);
     }

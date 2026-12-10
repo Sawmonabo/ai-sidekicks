@@ -3,20 +3,22 @@
 //! setting sent, since Codex applies none to a loaded conversation, so its running turns, waiting
 //! asks and helpers go on, and its calls to the daemon's tool servers, at the address it kept, are
 //! answered by the adopting spawn; one no client holds is loaded again with every setting the
-//! session holds. The resume asks for the conversation's newest turn beside its paged history,
-//! with its items where the conversation is loaded, so a wait on its helpers that its running turn
-//! holds is opened again. The session's record is rebuilt from the live runs the resume names: a
-//! lead run whose turn the end of the daemon's own service cut continued in a new turn, a lead
-//! whose cut turn Codex continued itself on a service the daemon only joined held to the turn that
-//! newest one shows, every other open turn Codex lists bound to its run, and what Codex holds of
-//! each run's turns answered. A lead held on the person waits with its cut turn unbound, and a
-//! pausing lead's cut turn is gone, so the daemon ends it as the pause owes; both keep their
-//! deliveries' binding for the person's continue. Each live helper is answered from its newest
-//! turn, parents first: a loaded one is reopened on the daemon's connection, which Codex sends its
-//! frames on only after that, its running turn's open wait opened as the lead's is, and an
-//! unloaded one is listed, which loads nothing. A helper Codex runs, or whose newest turn is over,
-//! is bound to its child run again, the end of that turn owed as the session opens; a helper held
-//! on the person whose newest turn is over has it marked held, so its end is the daemon's.
+//! session holds. Once the tool servers moved off the address it kept, a loaded one is joined on
+//! fresh entries and owes the config fork that moves it, and the helpers it holds loaded, onto the
+//! moved servers at its next idle point. The resume asks for the conversation's newest turn beside
+//! its paged history, with its items where the conversation is loaded, so a wait on its helpers
+//! that its running turn holds is opened again. The session's record is rebuilt from the live runs
+//! the resume names: a lead run whose turn the end of the daemon's own service cut continued in a
+//! new turn, a lead whose cut turn Codex continued itself on a service the daemon only joined held
+//! to the turn that newest one shows, every other open turn Codex lists bound to its run, and what
+//! Codex holds of each run's turns answered. A lead held on the person waits with its cut turn
+//! unbound, and a pausing lead's cut turn is gone, so the daemon ends it as the pause owes; both
+//! keep their deliveries' binding for the person's continue. Each live helper is answered from its
+//! newest turn, parents first: a loaded one is reopened on the daemon's connection, which Codex
+//! sends its frames on only after that, its running turn's open wait opened as the lead's is, and
+//! an unloaded one is listed, which loads nothing. A helper Codex runs, or whose newest turn is
+//! over, is bound to its child run again, the end of that turn owed as the session opens; a helper
+//! held on the person whose newest turn is over has it marked held, so its end is the daemon's.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -148,10 +150,16 @@ impl CodexSessionEstablishment {
         let session_id = params.session_id;
         let thread_id = params.resume_handle.clone();
         let is_loaded = loaded.contains(&thread_id);
+        let is_moved = self
+            .dependencies
+            .tool_server_route
+            .port()
+            .is_some_and(|route| route.has_moved());
         let callback_tools = params.callback_tools.clone().unwrap_or_default();
         // A loaded conversation takes no new table, so it keeps calling at the address and with
-        // the secret an earlier start of the daemon gave it, which the adopted entries answer.
-        let daemon_tool_servers = if is_loaded {
+        // the secret an earlier start of the daemon gave it, which the adopted entries answer. Once
+        // the servers moved, none is adopted, so a secret sent to the old address opens nothing.
+        let daemon_tool_servers = if is_loaded && !is_moved {
             CodexDaemonToolServers::adopt(
                 &self.dependencies.tool_server_route,
                 &self.dependencies.callback_tool_host,
@@ -208,7 +216,7 @@ impl CodexSessionEstablishment {
             service.register_thread(registering.clone(), session_id);
         }
         let reply = match self
-            .request_adoption(&mut record, &service, &connection, is_loaded)
+            .request_adoption(&mut record, &service, &connection, is_loaded, is_moved)
             .await
         {
             Ok(reply) => reply,
@@ -217,6 +225,20 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
         };
+        // A helper copied its lead's servers when it was spawned, so a loaded one still calls the
+        // address they moved off until the fork lets it go.
+        if is_moved && helpers.iter().any(|helper| helper.is_loaded) {
+            record.is_config_fork_owed = true;
+        }
+        if record.is_config_fork_owed {
+            tracing::warn!(
+                session_id = %session_id,
+                thread_id = %thread_id,
+                "the daemon's tool servers moved while codex held this conversation or its helpers \
+                 loaded, so their calls to them and their hook rows reach nothing until the \
+                 conversation moves onto them at its next idle point"
+            );
+        }
         let adopted = async {
             let resumed = read_resumed_thread(&record, &connection, &reply, false).await?;
             read_helper_newest_turns(&connection, session_id, &mut helpers).await;
@@ -320,16 +342,20 @@ impl CodexSessionEstablishment {
     // holds. One Codex refuses while it closes the conversation is sent again, loading it anew,
     // once the close is confirmed within the unload's bound; a loaded one whose hook rows would not
     // run is let go and, once Codex unloads it within that bound, loaded anew with the settings,
-    // else fails with the check's error. A conversation loaded anew takes fresh entries in place of
-    // the adopted ones. One Codex refuses while another service still writes the conversation is
-    // sent again once, after the services the start drained let go of it within that bound;
-    // refused again, it fails naming the services that may still write it. Answers the reply.
+    // else fails with the check's error. Where `is_moved`, a loaded one still calls the address
+    // the servers moved off, so it is joined and marked owing the config fork onto the record's
+    // servers, which runs at its next idle point, since Codex unloads none it runs or another
+    // client holds. A conversation loaded anew takes fresh entries in place of the adopted ones.
+    // One Codex refuses while another service still writes the conversation is sent again once,
+    // after the services the start drained let go of it within that bound; refused again, it
+    // fails naming the services that may still write it. Answers the reply.
     async fn request_adoption(
         &self,
         record: &mut CodexSessionRecord,
         service: &Arc<CodexService>,
         connection: &CodexAppServerConnection,
         mut is_loaded: bool,
+        is_moved: bool,
     ) -> Result<Box<RawValue>, CodexError> {
         let deadline = Instant::now() + CODEX_UNLOAD_TIMEOUT;
         let mut writers_let_go = None;
@@ -351,6 +377,10 @@ impl CodexSessionEstablishment {
                 .await
             };
             let (error, is_let_go) = match reply {
+                Ok(reply) if is_loaded && is_moved => {
+                    record.is_config_fork_owed = true;
+                    return Ok(reply);
+                }
                 Ok(reply)
                     if is_loaded
                         && sends_codex_daemon_hook_rows(
@@ -389,7 +419,8 @@ impl CodexSessionEstablishment {
                 // The let-go dropped the registration the adoption made before its resume.
                 service.register_thread(record.thread_id.clone(), record.session_id);
             }
-            if is_loaded {
+            // A moved conversation's entries were opened fresh, never adopted.
+            if is_loaded && !is_moved {
                 self.reopen_tool_servers(record, service)?;
             }
             is_loaded = false;

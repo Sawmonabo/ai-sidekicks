@@ -167,6 +167,7 @@ pub(in crate::tools) fn fixture() -> Fixture {
                 Arc::clone(&server_entries),
                 Arc::clone(&providers),
                 Arc::clone(&host),
+                &TOOLS,
             )
         }),
         spawns,

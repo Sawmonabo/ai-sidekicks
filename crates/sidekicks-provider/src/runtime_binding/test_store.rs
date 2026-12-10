@@ -65,7 +65,6 @@ pub fn test_provider_account_id() -> ProviderAccountId {
 pub fn spawn_config_on(provider_account_id: ProviderAccountId) -> RuntimeBindingSpawnConfig {
     RuntimeBindingSpawnConfig {
         execution_posture: None,
-        callback_tools: None,
         tool_servers: None,
         output_schema: None,
         provider_account_id,
@@ -143,6 +142,7 @@ pub fn compose_test_resume_params(
         ),
         Vec::new(),
         ProviderRowValues::default(),
+        None,
         None,
         Vec::new(),
         live_runs,

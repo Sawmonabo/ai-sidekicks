@@ -357,6 +357,7 @@ async fn port_over_a_leg(
         mcp_attribution: Arc::clone(&mcp_attribution),
         mcp_tool_servers: Arc::new(McpSessionToolServers::new(mcp_attribution, mcp_store)),
         find_descriptor: Arc::new(stand_in_descriptor_of),
+        callback_tools: Arc::new(|_| Vec::new()),
     });
     PortOverLeg {
         port,

@@ -94,6 +94,8 @@ pub enum DaemonStopStep {
     McpSignIns,
     /// The providers' services ending, each told why the service stops.
     Providers,
+    /// The listener of the service's own tool servers closing, after the providers that call it.
+    AgentToolServers,
     /// The person's Stop ending the runs still live.
     LiveRunsDrain,
     /// The turn-end captures under way, each waited out whole.
@@ -129,6 +131,7 @@ impl DaemonStopStep {
             Self::McpSettle => "finishing the MCP server changes",
             Self::McpSignIns => "ending the MCP server sign-ins under way",
             Self::Providers => "stopping the sidekicks",
+            Self::AgentToolServers => "closing the app's own tools",
             Self::LiveRunsDrain => "ending the turns still running",
             Self::TurnCaptures => "saving the file changes of the last turns",
             Self::GitTrees => "cleaning up after git",

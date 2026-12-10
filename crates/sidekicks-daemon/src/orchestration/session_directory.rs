@@ -8,10 +8,12 @@
 //! renamed, a terminal that left or a computer renamed since the daemon started is seen, and a
 //! restart has nothing to rebuild.
 
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use futures::future::{join_all, try_join_all};
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, join_all, try_join_all};
 use sidekicks_agent::tools::session::SessionReference;
 use sidekicks_agent::tools::session::errors::{SharedNameHolder, shared_name};
 use sidekicks_contracts::provider::id::ProviderId;
@@ -26,6 +28,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_messages::{no_session_named, target_unread_reason};
+use sidekicks_provider::port::session_directory_lookup::{DirectoryMatch, SessionDirectoryLookup};
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_store::database::connection::read_pool::{
@@ -38,18 +41,10 @@ use sidekicks_workspace::project::records::session_project_sql;
 use sidekicks_workspace::project::service::project_name_of;
 
 /// The word `session_update` and `session_group` read as the calling session.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the session tools' handlers resolve a reference")
-)]
 const THIS_SESSION: &str = "this";
 
 /// Where the shared-name refusal places a session that belongs to no project: a chat, or a session
 /// typed in a terminal whose provider names no folder.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the session tools' handlers resolve a reference")
-)]
 const NO_PROJECT: &str = "no project";
 
 // Every session this daemon hosts that is not being purged, in the table's order, with its
@@ -391,16 +386,37 @@ impl SessionDirectory {
     }
 }
 
+impl SessionDirectoryLookup for SessionDirectory {
+    /// Every session in the directory whose id or name is `target`, in the directory's order, an
+    /// unnamed one named by its id. Fails as [`SessionDirectory::read_entries`] does.
+    fn sessions_named(
+        &self,
+        target: String,
+    ) -> BoxFuture<'_, Result<Vec<DirectoryMatch>, Box<dyn Error + Send + Sync>>> {
+        async move {
+            let listing = self.read_entries().await?;
+            Ok(listing
+                .entries
+                .into_iter()
+                .filter(|entry| {
+                    entry.id == target || entry.name.as_deref() == Some(target.as_str())
+                })
+                .map(|entry| DirectoryMatch {
+                    name: entry.name.unwrap_or_else(|| entry.id.clone()),
+                    id: entry.id,
+                })
+                .collect())
+        }
+        .boxed()
+    }
+}
+
 /// The session `reference` names for a tool `caller` calls, by the first rule that matches: the
 /// caller itself where the tool refuses it, an id, `"this"` where it names the caller, a name one
 /// session has; a name several share is refused with each holder, and anything else, an address
 /// among it, is a name no session has, or one a provider in `unread` may hold, refused as unread.
 /// An id is matched before any name, and a name is never guessed among several. The error is the
 /// refusal's text for the model.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the session tools' handlers resolve a reference")
-)]
 pub(crate) fn resolve_session_reference<'directory>(
     entries: &'directory [SessionDirectoryEntry],
     unread: &[UnreadTerminalSessions],

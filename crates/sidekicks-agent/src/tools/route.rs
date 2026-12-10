@@ -10,14 +10,14 @@ use sidekicks_provider::port::tool_server_route::{
 };
 
 use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
+use crate::tools::group::AgentTool;
 use crate::tools::secret_key::ToolServerSecretKey;
 use crate::tools::server::ToolServerPath;
-use crate::tools::session;
 
 /// The header a spawn's secret travels in.
 const AUTHORIZATION_HEADER: &str = "Authorization";
 
-/// The bytes the schema bound adds over the largest session tool's compact schema, since a
+/// The bytes the schema bound adds over the largest offered session tool's compact schema, since a
 /// provider counts the schema in its own form, which may run longer.
 const SCHEMA_BOUND_MARGIN_BYTES: usize = 1_024;
 
@@ -28,21 +28,30 @@ pub struct AgentToolServerRoute {
     entries: Arc<ToolServerEntries>,
     /// The listener's port on `127.0.0.1`.
     port: u16,
+    /// The port an earlier start kept, which another program held, so the listener moved off it.
+    moved_from: Option<u16>,
     /// The key every entry's secret is derived from.
     key: Arc<ToolServerSecretKey>,
-    /// The bytes of the largest input schema the session tools list, plus the margin.
+    /// The bytes of the largest input schema the offered session tools list, plus the margin.
     schema_bound_bytes: usize,
 }
 
 impl AgentToolServerRoute {
-    /// The route on the listener at `port`, admitting against `entries`, its secrets derived from
-    /// `key`.
-    pub fn new(entries: Arc<ToolServerEntries>, port: u16, key: Arc<ToolServerSecretKey>) -> Self {
-        let largest_schema_bytes = session::TOOLS
+    /// The route on the listener at `port`, moved off the port `moved_from` an earlier start kept
+    /// where it is `Some`, admitting against `entries`, its secrets derived from `key`, its schema
+    /// bound taken over `session_tools`, the session tools the daemon answers.
+    pub fn new(
+        entries: Arc<ToolServerEntries>,
+        port: u16,
+        moved_from: Option<u16>,
+        key: Arc<ToolServerSecretKey>,
+        session_tools: &[AgentTool],
+    ) -> Self {
+        let largest_schema_bytes = session_tools
             .iter()
             .map(|tool| {
                 (tool.listed_schema)()
-                    .expect("each session tool's listed schema writes, as its tests prove")
+                    .expect("each listed schema writes, as the daemon's listing test shows")
                     .to_string()
                     .len()
             })
@@ -51,6 +60,7 @@ impl AgentToolServerRoute {
         Self {
             entries,
             port,
+            moved_from,
             key,
             schema_bound_bytes: largest_schema_bytes + SCHEMA_BOUND_MARGIN_BYTES,
         }
@@ -106,6 +116,10 @@ impl ToolServerRoute for AgentToolServerRoute {
         // The adoption goes first, so it never answers through an entry already let go.
         OpenedToolServerRoute::new(entries, Box::new((adoption, guard)))
     }
+
+    fn has_moved(&self) -> bool {
+        self.moved_from.is_some()
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +143,7 @@ mod tests {
     use crate::tools::listener::tests::{SECOND_SESSION, Served, initialize, ping, serve_stub};
     use crate::tools::secret_key::ToolServerSecretKey;
     use crate::tools::server::ToolServerPath;
+    use crate::tools::session;
 
     const REVISION: &str = "2025-11-25";
 
@@ -168,7 +183,13 @@ mod tests {
         let key = ToolServerSecretKey::read_or_create(keychain)
             .await
             .expect("the test keychain keeps the key");
-        AgentToolServerRoute::new(Arc::clone(&served.entries), 4_100, Arc::new(key))
+        AgentToolServerRoute::new(
+            Arc::clone(&served.entries),
+            4_100,
+            None,
+            Arc::new(key),
+            &session::TOOLS,
+        )
     }
 
     // Adoption serves the earlier start's conversation only under the secret this daemon issued

@@ -249,6 +249,13 @@ fn answer_unmounted(uri: &Uri) -> Response {
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
+/// The file in `data_folder` that keeps the listener's port, which another crate's tests read the
+/// kept port from.
+#[cfg(any(test, feature = "test-support"))]
+pub fn port_file_path(data_folder: &Path) -> PathBuf {
+    data_folder.join(PORT_FILE_NAME)
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::net::Ipv4Addr;

@@ -26,6 +26,7 @@ use rmcp::model::{
 use rmcp::service::{MaybeSendFuture, RequestContext, SubscriptionContext};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -85,6 +86,8 @@ pub struct AgentToolServer {
     providers: Arc<ProviderRegistry>,
     /// Records a call whose arguments the received check refused.
     host: Arc<CallbackToolHost>,
+    /// The session tools the daemon answers, in listing order: the only ones listed or called.
+    session_tools: &'static [AgentTool],
 }
 
 // A request's route: where it came and the spawn entry its secret admits there.
@@ -133,17 +136,20 @@ impl fmt::Display for ToolServerPath {
 }
 
 impl AgentToolServer {
-    /// A server over `entries`, reading each spawn's provider from `providers` and recording
-    /// refused arguments through `host`.
+    /// A server over `entries` offering `session_tools`, the session tools the daemon answers,
+    /// reading each spawn's provider from `providers` and recording refused arguments through
+    /// `host`.
     pub fn new(
         entries: Arc<ToolServerEntries>,
         providers: Arc<ProviderRegistry>,
         host: Arc<CallbackToolHost>,
+        session_tools: &'static [AgentTool],
     ) -> Self {
         Self {
             entries,
             providers,
             host,
+            session_tools,
         }
     }
 
@@ -165,6 +171,30 @@ impl AgentToolServer {
             entry,
             descriptor,
         })
+    }
+
+    // The groups the route's spawn lists on the tool server its path names: every group for a
+    // provider that marks what it loads up front, and only the up-front groups on the daemon's
+    // own entry, the deferred ones on any other, for a provider that defers whole entries.
+    fn listed_groups(&self, route: &AdmittedRoute) -> Vec<AgentToolGroup> {
+        let groups = [AgentToolGroup::session(
+            self.session_tools,
+            route.descriptor.own_wake_up_tool,
+        )];
+        match route.descriptor.agent_tool_loading {
+            AgentToolLoading::MarkedOnListing { .. } => groups.into(),
+            AgentToolLoading::EntryPerLoading => {
+                let loading = if route.path.server_name == DAEMON_TOOL_SERVER_NAME {
+                    ToolGroupLoading::UpFront
+                } else {
+                    ToolGroupLoading::Deferred
+                };
+                groups
+                    .into_iter()
+                    .filter(|group| group.loading == loading)
+                    .collect()
+            }
+        }
     }
 
     // The client of a spawn's server the request whose `extensions` hold its HTTP parts presents.
@@ -245,9 +275,9 @@ impl AgentToolServer {
             AgentToolLoading::EntryPerLoading => None,
         };
         let mut tools = Vec::new();
-        for group in listed_groups(route.descriptor, &route.path.server_name) {
+        for group in self.listed_groups(&route) {
             for tool in &group.tools {
-                let listed = list_tool(tool)?;
+                let listed = list_tool(tool);
                 tools.push(match mark {
                     Some(meta_key) if group.loading == ToolGroupLoading::UpFront => listed
                         .with_meta(MetaObject(JsonObject::from_iter([(
@@ -442,7 +472,7 @@ impl ServerHandler for AgentToolServer {
             let answer = Self::answer_hook_call(&route, request, &context);
             return Self::hold_call(&route, &context, true, answer).await;
         }
-        let groups = listed_groups(route.descriptor, &route.path.server_name);
+        let groups = self.listed_groups(&route);
         let Some((group, tool)) = groups.iter().find_map(|group| {
             let tool = group
                 .tools
@@ -511,43 +541,14 @@ fn no_such_tool(name: &str) -> McpError {
     McpError::invalid_params(format!("the session offers no tool named {name}"), None)
 }
 
-// The groups the session's spawn lists on the tool server `server_name`: every group for a
-// provider that marks what it loads up front, and only the up-front groups on the daemon's own
-// entry, the deferred ones on any other, for a provider that defers whole entries.
-fn listed_groups(descriptor: &ProviderDescriptor, server_name: &str) -> Vec<AgentToolGroup> {
-    let groups = [AgentToolGroup::session(descriptor.own_wake_up_tool)];
-    match descriptor.agent_tool_loading {
-        AgentToolLoading::MarkedOnListing { .. } => groups.into(),
-        AgentToolLoading::EntryPerLoading => {
-            let loading = if server_name == DAEMON_TOOL_SERVER_NAME {
-                ToolGroupLoading::UpFront
-            } else {
-                ToolGroupLoading::Deferred
-            };
-            groups
-                .into_iter()
-                .filter(|group| group.loading == loading)
-                .collect()
-        }
-    }
-}
-
 // `tool` as a listing shows it, from its declared description and its arguments' schema.
-fn list_tool(tool: &AgentTool) -> Result<Tool, McpError> {
-    let schema = (tool.listed_schema)().map_err(|error| {
-        McpError::internal_error(format!("a tool's schema does not write: {error}"), None)
-    })?;
-    let Value::Object(schema) = schema else {
-        return Err(McpError::internal_error(
-            "a tool's schema is not an object",
-            None,
-        ));
-    };
-    Ok(Tool::new(
-        tool.description.name,
-        tool.description.text(),
-        Arc::new(schema),
-    ))
+fn list_tool(tool: &AgentTool) -> Tool {
+    let SessionCallbackTool {
+        name,
+        description,
+        input_schema,
+    } = tool.callback_tool();
+    Tool::new(name, description, Arc::new(input_schema))
 }
 
 // The host's answer as the provider reads it: a completed call's output as text, and a denied or

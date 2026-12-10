@@ -39,6 +39,7 @@ async fn a_continuation_start_left_unanswered_is_held_where_a_second_resume_show
             listed_turns: json!([cut_turn_listed()]),
             turn_start_answer: None,
             helpers: Vec::new(),
+            is_route_moved: false,
         },
     )
     .await;

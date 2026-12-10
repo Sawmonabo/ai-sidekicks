@@ -25,6 +25,7 @@ use sidekicks_std::file::real_location::resolve_real_location;
 use crate::DESCRIPTOR;
 use crate::inbox::address::is_inbox_socket_name;
 use crate::spawn::environment::claude_config_folder;
+use crate::spawn::launch::ClaudeProcessLauncher;
 
 /// The registry's folder inside a Claude Code config folder.
 const REGISTRY_FOLDER: &str = "sessions";
@@ -127,16 +128,20 @@ pub(crate) async fn read_live_sessions(config_folders: &[PathBuf]) -> Vec<Claude
 }
 
 /// The sessions the registries under `config_folders` name that a person runs on their own, in
-/// [`read_live_sessions`]' order. A session the daemon hosts listens on a socket the daemon named,
-/// so one whose socket carries such a name is left out, as is one whose file names no id, which
-/// nothing could address.
+/// [`read_live_sessions`]' order. Every process `launcher` started and is still running is left
+/// out, a session's own and each short process beside it, as is one listening on a socket the
+/// daemon named, so a session's process an earlier start of the daemon left stays out too, and
+/// one whose file names no id, which nothing could address.
 pub(crate) async fn read_standalone_sessions(
     config_folders: &[PathBuf],
+    launcher: &ClaudeProcessLauncher,
 ) -> Vec<StandaloneTerminalSession> {
-    read_live_sessions(config_folders)
-        .await
+    let sessions = read_live_sessions(config_folders).await;
+    // Read after the files, so a process started before its file was written is among them.
+    let started = launcher.live_process_ids();
+    sessions
         .into_iter()
-        .filter(|session| !is_hosted(session))
+        .filter(|session| !started.contains(&session.process_id) && !is_hosted(session))
         .filter_map(|session| {
             Some(StandaloneTerminalSession {
                 id: session.session_id?,

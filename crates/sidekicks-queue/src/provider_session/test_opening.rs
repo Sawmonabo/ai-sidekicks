@@ -31,6 +31,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
 };
+use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::{CreateSessionParams, SessionAccountPin};
 use sidekicks_provider::driver::test_registry::first_provider;
@@ -259,6 +260,7 @@ impl Default for RecordedResumedRuns {
 impl ResumedRunsIngress for RecordedResumedRuns {
     fn take_resumed_runs(
         &self,
+        _driver: Arc<dyn ProviderDriver>,
         resumed: ResumedRuns,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         if self.is_refused.load(Ordering::SeqCst) {

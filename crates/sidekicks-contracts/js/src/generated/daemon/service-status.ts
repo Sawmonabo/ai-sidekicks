@@ -30,6 +30,7 @@ export const DAEMON_STOP_STEP_PHRASES = {
   mcpSettle: "finishing the MCP server changes",
   mcpSignIns: "ending the MCP server sign-ins under way",
   providers: "stopping the sidekicks",
+  agentToolServers: "closing the app's own tools",
   liveRunsDrain: "ending the turns still running",
   turnCaptures: "saving the file changes of the last turns",
   gitTrees: "cleaning up after git",
@@ -80,6 +81,7 @@ export type DaemonStopStep =
   | "mcpSettle"
   | "mcpSignIns"
   | "providers"
+  | "agentToolServers"
   | "liveRunsDrain"
   | "turnCaptures"
   | "gitTrees"

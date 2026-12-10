@@ -265,10 +265,12 @@ mod tests {
     use sidekicks_store::database::writer::test_file::{
         TestDatabase, insert_lead, test_session_id,
     };
+    use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
     use super::follow_provider_commands;
     use crate::daemon::schema::schema_parts;
     use crate::ipc::handlers::driver::{DRIVER_METHODS_STATEMENT_CAPACITY, DriverMethodSources};
+    use crate::orchestration::session_directory::SessionDirectory;
 
     // A `/` list follow on a provider that does not offer its command list is refused before the
     // driver is asked to follow anything. Killed by the capability gate moved after the subscribe.
@@ -291,13 +293,22 @@ mod tests {
                 },
             )
             .expect("the first provider is registered");
+        let pool = Arc::new(DatabaseReadPool::new(
+            database.path(),
+            DRIVER_METHODS_STATEMENT_CAPACITY,
+        ));
+        let providers = Arc::new(providers);
+        let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> =
+            Arc::new(|_: &SessionId| None);
         let sources = DriverMethodSources {
-            pool: Arc::new(DatabaseReadPool::new(
-                database.path(),
-                DRIVER_METHODS_STATEMENT_CAPACITY,
-            )),
-            providers: Arc::new(providers),
-            read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
+            directory: Arc::new(SessionDirectory {
+                pool: Arc::clone(&pool),
+                providers: Arc::clone(&providers),
+                read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
+            }),
+            pool,
+            providers,
+            read_damaged_from_sequence,
             price_list: Arc::new(PortRegistration::new("price list")),
         };
 

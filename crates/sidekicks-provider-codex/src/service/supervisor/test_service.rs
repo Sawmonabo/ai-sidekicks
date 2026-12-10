@@ -105,7 +105,7 @@ mod answers;
 mod stand_in;
 
 #[cfg(test)]
-pub(crate) use self::answers::STAND_IN_CODEX;
+pub(crate) use self::answers::{STAND_IN_CODEX, listed_daemon_hook_rows};
 pub(crate) use self::answers::{StandInReplies, answer_as_codex_service};
 #[cfg(test)]
 pub(crate) use self::stand_in::{

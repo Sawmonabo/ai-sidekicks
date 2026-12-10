@@ -1,12 +1,14 @@
 //! The session directory's answers to the providers as the daemon's start builds them: the project
 //! records its reads share, the port that resolves each provider process's spawn context and
-//! records each relaunch, and the queue's composer of a session's opening with each binding's
-//! function legs.
+//! records each relaunch, and the queue's composer of a session's opening, the session tools its
+//! spawn offers among it, as its provider's listing filters them, with each binding's function
+//! legs.
 
 use std::error::Error;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_agent::tools::group::{AgentTool, AgentToolGroup};
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
@@ -28,6 +30,8 @@ use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use sidekicks_workspace::project::records::ProjectRecords;
+
+use crate::agent_tools::executor::OfferedSessionTools;
 
 /// What the session directory's port is built from.
 pub(crate) struct ProviderPortStart<'start> {
@@ -64,6 +68,9 @@ pub(crate) struct ProviderPort {
     pub(crate) compose_opening: ProviderSessionOpeningComposer,
     /// Reads a session's git folder, for the queue's level moves and run gates.
     pub(crate) read_git_folder: ProviderSessionGitFolderReader,
+    /// The session tools every spawn offers, which the tool server's registration fixes before
+    /// the first spawn.
+    pub(crate) offered_session_tools: OfferedSessionTools,
 }
 
 /// Builds the project records and the session directory's port over `start`, and registers the
@@ -85,6 +92,7 @@ pub(crate) fn build_provider_port(
         mcp_tool_servers,
         find_descriptor,
     } = start;
+    let offered_session_tools = OfferedSessionTools::default();
     let project_records = Arc::new(ProjectRecords::new(
         Arc::clone(&reads),
         Arc::new(ProjectSessionActivityReader::new(plan_holds)),
@@ -102,6 +110,20 @@ pub(crate) fn build_provider_port(
             mcp_attribution,
             mcp_tool_servers,
             find_descriptor,
+            callback_tools: {
+                let offered = Arc::clone(&offered_session_tools);
+                Arc::new(move |own_wake_up_tool| {
+                    let offered = offered
+                        .get()
+                        .expect("the tool server is registered before the first spawn");
+                    // The filter the listing applies, so a spawn offers what its server lists.
+                    AgentToolGroup::session(offered, own_wake_up_tool)
+                        .tools
+                        .iter()
+                        .map(AgentTool::callback_tool)
+                        .collect()
+                })
+            },
         },
     ));
     ports
@@ -114,6 +136,7 @@ pub(crate) fn build_provider_port(
         project_records,
         compose_opening: compose_opening(Arc::clone(&port)),
         read_git_folder: read_git_folder(port),
+        offered_session_tools,
     })
 }
 

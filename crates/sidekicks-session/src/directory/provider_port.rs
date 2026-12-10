@@ -20,6 +20,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceState;
 use sidekicks_contracts::session::controls::methods::SessionMode;
@@ -244,9 +245,17 @@ pub struct SessionDirectoryProviderPortDeps {
     /// The set of tool servers each opening sends.
     pub mcp_tool_servers: Arc<McpSessionToolServers>,
     /// Finds the descriptor of a lead's provider, which says whether its driver takes a set of
-    /// tool servers.
+    /// tool servers and names its own tool for waking itself later.
     pub find_descriptor: ProviderDescriptorLookup,
+    /// The daemon's own tools a spawn offers, given its provider's own tool for waking itself
+    /// later, which its descriptor names.
+    pub callback_tools: SpawnCallbackTools,
 }
+
+/// The daemon's own tools a spawn offers, given the tool its provider's descriptor names for
+/// waking itself later.
+pub type SpawnCallbackTools =
+    Arc<dyn Fn(Option<&'static str>) -> Vec<SessionCallbackTool> + Send + Sync>;
 
 /// The session directory's reads and records that the provider side calls: the spawn context of
 /// each process, a session's opening, and each relaunch's binding.
@@ -301,8 +310,9 @@ impl SessionDirectoryProviderPort {
             .project_records
             .read_project_root_of_session(session_id)
             .await?;
-        let takes_tool_servers = (self.deps.find_descriptor)(binding.provider_name.as_str())
-            .is_some_and(|descriptor| descriptor.takes_session_tool_servers);
+        let descriptor = (self.deps.find_descriptor)(binding.provider_name.as_str());
+        let takes_tool_servers =
+            descriptor.is_some_and(|descriptor| descriptor.takes_session_tool_servers);
         let tool_servers = match tool_servers {
             OpeningToolServers::Stored(stored) => stored,
             OpeningToolServers::Composed if takes_tool_servers => Some(
@@ -333,8 +343,9 @@ impl SessionDirectoryProviderPort {
                 helpers_at_once,
                 Vec::new(),
             )),
-            // The session's callback tools are bound by their own owner.
-            callback_tools: None,
+            callback_tools: Some((self.deps.callback_tools)(
+                descriptor.and_then(|descriptor| descriptor.own_wake_up_tool),
+            )),
             tool_servers,
             output_schema: None,
             provider_account_id,

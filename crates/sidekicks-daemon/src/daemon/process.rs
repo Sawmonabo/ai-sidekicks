@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
+use sidekicks_agent::tools::secret_key::ToolServerSecretKey;
 use sidekicks_contracts::daemon::lifecycle::DAEMON_STOP_DRAIN_BOUND_MS;
 use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_mcp::client::McpClient;
@@ -48,6 +49,7 @@ use crate::daemon::process::start::options::DaemonStartOptions;
 use crate::daemon::process::stop::data_folder::close_data_folder_contents;
 use crate::daemon::process::stop::{DaemonCommand, DaemonStopReason, stop_work};
 use crate::daemon::process::supervision::ProcessStateTracker;
+use crate::daemon::process::tool_server::ToolServerServing;
 use crate::daemon::process::workspace_services::WorkspaceWork;
 use crate::daemon::service_status::{StopRecord, record_start_failure};
 use crate::ipc::local_gateway::LocalGateway;
@@ -71,6 +73,7 @@ pub(crate) mod start;
 pub(crate) mod stop;
 mod stored_data;
 pub(crate) mod supervision;
+mod tool_server;
 pub(crate) mod workspace_services;
 mod worktree_sources;
 
@@ -136,6 +139,12 @@ pub(crate) struct DaemonProcess {
     pub(crate) providers: Option<Providers>,
     /// The providers' first capability reads, ended by the stop before the drivers.
     pub(crate) providers_registration: Option<ProvidersRegistration>,
+    /// The daemon's own tool servers' listener while it serves, ended by the stop after the
+    /// drivers.
+    pub(crate) tool_server: Option<ToolServerServing>,
+    /// The tool-server key's read until the tool server takes the key, aborted by a failed
+    /// start's release.
+    pub(crate) tool_server_key_read: Option<JoinHandle<Option<ToolServerSecretKey>>>,
     /// The MCP attribution table's fills, ended by the stop before the drivers.
     pub(crate) mcp_attribution_fills: Option<McpAttributionFills>,
     /// The tool servers' client, stopped before the queue and the drivers.
@@ -242,6 +251,8 @@ impl DaemonProcess {
             in_flight: None,
             providers: None,
             providers_registration: None,
+            tool_server: None,
+            tool_server_key_read: None,
             mcp_attribution_fills: None,
             mcp_client: None,
             mcp_mutations: None,

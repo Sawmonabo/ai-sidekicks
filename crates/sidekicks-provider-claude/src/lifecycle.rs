@@ -91,6 +91,8 @@ mod side_question;
 pub(crate) struct ClaudeDriver {
     /// Every process the driver starts.
     pub(crate) starts: Arc<dyn ClaudeProcessStarts>,
+    /// The launcher every process the driver starts goes through, which knows the ones running.
+    pub(crate) launcher: Arc<ClaudeProcessLauncher>,
     figures: Arc<ClaudeHeldFigures>,
     /// Each account's read of its connectors and organization servers.
     pub(crate) account_servers: Arc<ClaudeAccountServerReads>,
@@ -286,9 +288,10 @@ impl ClaudeDriver {
             ))),
             account_legs: Arc::new(ClaudeAccountLegs::new(
                 services,
-                launcher,
+                Arc::clone(&launcher),
                 usage_probe_models,
             )),
+            launcher,
             capability_read: tokio::sync::Mutex::default(),
             exports: Arc::new(ClaudeExports::new(
                 Arc::clone(&services.scheduler),

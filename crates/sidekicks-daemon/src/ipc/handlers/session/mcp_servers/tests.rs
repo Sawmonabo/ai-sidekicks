@@ -39,6 +39,7 @@ use sidekicks_store::database::writer::test_file::{
     TestDatabase, insert_lead, test_run_id, test_session_id,
 };
 use sidekicks_store::events::session::followers::SessionEventFollowers;
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
 use super::{
     McpServerMethods, SessionMcpSwitches, follow_session_servers, list_resources,
@@ -47,6 +48,7 @@ use super::{
 use crate::daemon::release_version::this_build_release_version;
 use crate::daemon::schema::schema_parts;
 use crate::ipc::handlers::driver::{DRIVER_METHODS_STATEMENT_CAPACITY, DriverMethodSources};
+use crate::orchestration::session_directory::SessionDirectory;
 
 // A session on the first provider over the driver `driver` builds on the session's binding
 // store, whose stored leg holds its `tracker` server on and whose one live leg reads it as
@@ -293,14 +295,22 @@ async fn session_reading(
         None,
         None,
     ));
+    let pool = Arc::new(DatabaseReadPool::new(
+        database.path(),
+        DRIVER_METHODS_STATEMENT_CAPACITY,
+    ));
+    let providers = Arc::new(registry_of_first_provider(Arc::new(driver(bindings))));
+    let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> = Arc::new(|_: &SessionId| None);
     let methods = Arc::new(McpServerMethods {
         sources: Arc::new(DriverMethodSources {
-            pool: Arc::new(DatabaseReadPool::new(
-                database.path(),
-                DRIVER_METHODS_STATEMENT_CAPACITY,
-            )),
-            providers: Arc::new(registry_of_first_provider(Arc::new(driver(bindings)))),
-            read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
+            directory: Arc::new(SessionDirectory {
+                pool: Arc::clone(&pool),
+                providers: Arc::clone(&providers),
+                read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
+            }),
+            pool,
+            providers,
+            read_damaged_from_sequence,
             price_list: Arc::new(PortRegistration::new("price list")),
         }),
         statuses,

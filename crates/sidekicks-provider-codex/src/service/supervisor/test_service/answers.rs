@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::{TEST_DISPATCHES_HOOK_MODE, TEST_SESSION_SHELL_KIND};
 use crate::service::command_line::{TerminalServiceHooks, read_terminal_service_hooks};
 use crate::session::errors::{CODEX_ACTIVE_WRITER_MESSAGE, CODEX_INVALID_REQUEST_CODE};
+use crate::thread::settings::hook_rows::{codex_daemon_hook_rows, codex_hook_row_keys};
 
 /// A Codex stand-in: as the executor it answers the relay's `initialize` and waits on its input;
 /// as the service it waits, the test's listener answering in its place.
@@ -61,20 +62,21 @@ pub(crate) struct StandInReplies {
     pub(crate) is_writer_let_go: bool,
 }
 
-/// Answers one connection's requests on `stream` as far as a start needs, telling `on_request`
-/// each request as it comes: the version, the hooks the daemon starts a terminal service with, as
-/// trusted, and no loaded conversation; a config write is refused, so a start that writes trust
-/// fails. A machine probe is answered too: its ephemeral start opens [`PROBE_THREAD_ID`], each
-/// server its config switches on or sends reports ready, and each listed server is connected with
-/// [`PROBE_TOOL_NAME`]. A config read is answered with `replies`' where one is given, else with an
-/// empty config, and where a resumed turn is given, a resume is answered on the conversation it
-/// names, under the profile it asks for, unless another running stand-in still writes it where
-/// writers are kept, and that conversation's turns are listed as that one turn; where `replies`
-/// let a writer go, a conversation it writes is listed loaded, and an unsubscribe from it ends its
-/// writing a short delay later, its `thread/closed` sent then. Once the
-/// connection is handed an API key, its account read names an API-key sign-in; before, it answers
-/// nothing. A device-code sign-in's start answers its code on Codex's own host, and a cancel
-/// answers `canceled`, then sends the login's failed completion, as Codex does.
+/// Answers one connection's requests on `stream` as far as a start needs, telling `on_request` each
+/// request as it comes: the version, the hooks the daemon starts a terminal service with, as
+/// trusted, with the daemon's hook rows, as trusted, for a conversation, which Codex lists from the
+/// conversation's config, and no loaded conversation; a config write is refused, so a start that
+/// writes trust fails. A machine probe is answered too: its ephemeral start opens
+/// [`PROBE_THREAD_ID`], each server its config switches on or sends reports ready, and each listed
+/// server is connected with [`PROBE_TOOL_NAME`]. A config read is answered with `replies`' where
+/// one is given, else with an empty config, and where a resumed turn is given, a resume is answered
+/// on the conversation it names, under the profile it asks for, unless another running stand-in
+/// still writes it where writers are kept, and that conversation's turns are listed as that one
+/// turn; where `replies` let a writer go, a conversation it writes is listed loaded, and an
+/// unsubscribe from it ends its writing a short delay later, its `thread/closed` sent then. Once
+/// the connection is handed an API key, its account read names an API-key sign-in; before, it
+/// answers nothing. A device-code sign-in's start answers its code on Codex's own host, and a
+/// cancel answers `canceled`, then sends the login's failed completion, as Codex does.
 pub(crate) async fn answer_as_codex_service(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     replies: StandInReplies,
@@ -164,7 +166,13 @@ pub(crate) async fn answer_as_codex_service(
                 "error": {"code": -32603, "message": "the test service writes no config"}}),
             Some("initialize") => json!({"id": id,
                 "result": {"userAgent": "ai-sidekicks-daemon/0.130.0 (test)"}}),
-            Some("hooks/list") => json!({"id": id, "result": {"data": [{"hooks": hooks}]}}),
+            Some("hooks/list") => {
+                let mut listed = hooks.clone();
+                if request["params"]["threadId"].is_string() {
+                    listed.extend(listed_daemon_hook_rows());
+                }
+                json!({"id": id, "result": {"data": [{"hooks": listed}]}})
+            }
             Some("thread/loaded/list") if replies.is_writer_let_go => {
                 json!({"id": id, "result": {"data": own_written(&replies)}})
             }
@@ -312,6 +320,14 @@ fn started_probe_servers(params: &Value) -> Vec<Value> {
             }})
         })
         .collect()
+}
+
+/// The daemon's hook rows as Codex lists them, trusted, for a conversation whose config carries
+/// them.
+pub(crate) fn listed_daemon_hook_rows() -> impl Iterator<Item = Value> {
+    codex_hook_row_keys(&codex_daemon_hook_rows())
+        .into_iter()
+        .map(|key| json!({"source": "sessionFlags", "key": key, "trustStatus": "trusted"}))
 }
 
 fn listed_hook(event_name: &str, command: &str) -> Value {

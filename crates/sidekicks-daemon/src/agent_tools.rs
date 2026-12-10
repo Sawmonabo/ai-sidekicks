@@ -1,6 +1,9 @@
 //! The daemon's handlers for the agent tools it serves on its own tool server, each answering one
-//! call with its result text for the calling model.
+//! call with its result text for the calling model, the executor that runs each allowed call
+//! through its handler, and the record of each settled call.
 
+pub(crate) mod activity;
+pub(crate) mod executor;
 pub(crate) mod session;
 
 use std::error::Error;

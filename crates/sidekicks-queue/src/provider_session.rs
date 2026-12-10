@@ -276,7 +276,7 @@ impl ProviderSessions {
                 self.record_opened(session_id, opened);
             }
             Some(leg) => {
-                self.resume_leg(session_id, leg).await?;
+                self.resume_leg(session_id, leg, Some(run_id)).await?;
                 // The resumed leg sits on the run it was first opened for; this run gets its own.
                 // A failed binding fails this run alone: the resumed process stays opened and
                 // recorded, so the next admission binds to it and resumes none.
@@ -764,7 +764,6 @@ fn posture_of(
 fn spawn_config_of(params: &CreateSessionParams) -> RuntimeBindingSpawnConfig {
     RuntimeBindingSpawnConfig {
         execution_posture: params.execution_posture.clone(),
-        callback_tools: params.callback_tools.clone(),
         tool_servers: params.tool_servers.clone(),
         output_schema: params.output_schema.clone(),
         provider_account_id: params.provider_account_id.clone(),

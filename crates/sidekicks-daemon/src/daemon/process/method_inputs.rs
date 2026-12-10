@@ -79,6 +79,7 @@ use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
+use crate::agent_tools::executor::OfferedSessionTools;
 use crate::daemon::artifact_methods::ArtifactMethods;
 use crate::daemon::backup::methods::BackupMethodsDeps;
 use crate::daemon::backup::run::Backups;
@@ -139,6 +140,7 @@ use crate::observability::diagnostic_buckets::recorders::{
     provider_messages_folder, raw_message_recorder, tool_trace_recorder,
 };
 use crate::orchestration::goal_service::SessionGoals;
+use crate::orchestration::session_directory::SessionDirectory;
 
 mod data;
 pub(crate) mod error;
@@ -165,6 +167,8 @@ pub(crate) struct MethodInputsStart<'start> {
     pub(crate) scheduler: Arc<Scheduler>,
     /// The session search index.
     pub(crate) search_index: Arc<LiveIndex>,
+    /// The session directory, the one the session tools and the drivers' hooks read.
+    pub(crate) session_directory: Arc<SessionDirectory>,
     /// The daemon's wall clock.
     pub(crate) clock: Arc<dyn WallClock>,
     /// The thread every child starts on.
@@ -266,6 +270,8 @@ pub(crate) struct MethodInputs {
     pub(crate) provider_accounts: ProviderAccountObservation,
     /// The daemon's one client of the sessions' tool servers, which the stop stops.
     pub(crate) mcp_client: Arc<McpClient>,
+    /// The session tools every spawn offers, which the tool server's registration fixes.
+    pub(crate) offered_session_tools: OfferedSessionTools,
 }
 
 /// Builds every service the method tables take from `start` and registers the tables on
@@ -285,6 +291,7 @@ pub(crate) async fn register_method_inputs(
         machine_device_id,
         scheduler,
         search_index,
+        session_directory,
         clock,
         spawner,
         git,
@@ -660,6 +667,7 @@ pub(crate) async fn register_method_inputs(
     let driver_methods = Arc::new(DriverMethodSources {
         pool: Arc::clone(&reads),
         providers: Arc::clone(&registry),
+        directory: session_directory,
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
         price_list: Arc::clone(&providers.ports.price_list),
     });
@@ -850,6 +858,7 @@ pub(crate) async fn register_method_inputs(
         mcp_owed_sign_outs: mcp_sign_ins.owed_sign_outs,
         provider_accounts: accounts.observation,
         mcp_client,
+        offered_session_tools: port.offered_session_tools,
     })
 }
 
