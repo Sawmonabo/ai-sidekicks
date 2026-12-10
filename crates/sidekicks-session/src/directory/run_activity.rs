@@ -60,6 +60,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::AgentRunRolledBack
         | SessionEventType::AgentRunParentCorrected
         | SessionEventType::AgentRunProviderInitialized
+        | SessionEventType::AgentRunEffortReported
         | SessionEventType::AgentTurnStarted
         | SessionEventType::AgentTurnSteered
         | SessionEventType::AgentTurnCompleted

@@ -215,6 +215,7 @@ impl ClaudeDeliveryStream {
                     parent_run_id: carrier.run_id,
                     binding_id: carrier.binding_id.clone(),
                     is_refused: refusal.is_some(),
+                    is_effort_reported: false,
                 },
             );
             // Its new own run clears a stop that is not final; refused again, it is stopped

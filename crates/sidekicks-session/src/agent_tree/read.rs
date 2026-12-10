@@ -104,6 +104,23 @@ static SELECT_NEWEST_MODELS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+// Each listed run's newest readable effort its provider reported, with its place in the log; the
+// bare columns read from the row `MAX` picks.
+static SELECT_REPORTED_EFFORTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT reported.run_id, MAX(reported.sequence),
+       json_extract(reported.payload, '$.effort')
+  FROM session_events AS reported
+  WHERE reported.session_id = @session_id
+    AND reported.type = '{effort_reported}'
+    AND reported.run_id IN (SELECT value FROM json_each(@run_ids))
+    AND {readable}
+  GROUP BY reported.run_id",
+        effort_reported = SessionEventType::AgentRunEffortReported.as_str(),
+        readable = readable_event_sql("reported"),
+    )
+});
+
 // Each listed run's token count, as the run's tally seed counts it.
 static SELECT_TOKEN_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -140,11 +157,11 @@ static SELECT_HELD_STOP_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// The statements the tree read and [`resolve_child`] prepare on a read connection: the session's
-/// runs, its nodes, its helper starts, the newest models, the token counts, the refused creates,
-/// one node, one own run and whether a helper stop names it, the heads' log reads, then the run
-/// agent reader's.
+/// runs, its nodes, its helper starts, the newest models, the reported efforts, the token counts,
+/// the refused creates, one node, one own run and whether a helper stop names it, the heads' log
+/// reads, then the run agent reader's.
 pub const AGENT_TREE_READ_STATEMENT_CAPACITY: usize =
-    9 + HEAD_LOG_STATEMENT_CAPACITY + RUN_AGENT_STATEMENT_CAPACITY;
+    10 + HEAD_LOG_STATEMENT_CAPACITY + RUN_AGENT_STATEMENT_CAPACITY;
 
 /// The SQL test that a stop of a helper already interrupted, an `agent.subagent.stopped` of the
 /// session `session_sql`, names the run `own_run_sql` as the helper's own; each argument is a
@@ -248,9 +265,11 @@ pub fn resolve_child(
 /// a parent run. What the log reports is read from its events before `read_bound` outside its
 /// skipped ranges; each head's binding and name are its agent's row as it stands now, which no
 /// bound limits, except that a provider helper's model and effort are its own where its start named
-/// them, else those of the nearest helper above it whose start did, and its name and ask are its
-/// node's; each head's spend is its member's own in `agent_spend`, 0 where the list names none; its
-/// tool calls, end, activity, failure and result are its own run's, a node's newest own run's.
+/// them, else those of the nearest helper above it whose start did, the model it ran on coming
+/// before both and each helper's reported effort, none included, before its named one, and its
+/// name is its node's role, its nickname kept apart, and its ask its node's; each head's spend is
+/// its member's own in `agent_spend`, 0 where the list names none; its tool calls, end, activity,
+/// failure and result are its own run's, a node's newest own run's.
 /// Fails as a run's agent read does, with [`AgentTreeReadError::RunMissing`] when a run the tree
 /// names has no row, and as SQLite, a stored column or a stored body does.
 pub fn read_agent_tree(
@@ -262,11 +281,24 @@ pub fn read_agent_tree(
     let tree = SessionTree::read(reader, session_id, read_bound)?;
     let drafts = tree.link_drafts()?;
 
-    let model_runs: Vec<RunId> = drafts
+    let own_runs: Vec<RunId> = drafts
         .iter()
-        .flat_map(|draft| draft.model_runs.iter().copied())
+        .flat_map(|draft| draft.own_runs.iter().copied())
         .collect();
-    let newest_models = read_newest_models(reader, session_id, read_bound, &model_runs)?;
+    let read_newest =
+        |sql: &str| read_newest_readings(reader, sql, session_id, read_bound, &own_runs);
+    let newest_models = read_newest(SELECT_NEWEST_MODELS_SQL.as_str())?;
+    let reported_efforts = read_newest(SELECT_REPORTED_EFFORTS_SQL.as_str())?;
+    // Each node's newest reported effort by its place, a report of none included.
+    let node_reported_efforts: HashMap<usize, Option<ProviderToken>> = drafts
+        .iter()
+        .filter_map(|draft| match draft.subject {
+            LinkSubject::Node { place, .. } => {
+                Some((place, newest_of(&draft.own_runs, &reported_efforts)?))
+            }
+            LinkSubject::Run { .. } => None,
+        })
+        .collect();
     let head_runs: Vec<RunId> = drafts.iter().map(|draft| draft.head_run).collect();
     let token_counts = read_token_counts(reader, session_id, &head_runs)?;
     let ended_runs: Vec<RunId> = drafts
@@ -299,23 +331,25 @@ pub fn read_agent_tree(
             .read_agent_binding(session_id, &draft.head_run)?;
         // A provider helper runs under its parent's agent, so the model and effort its own start
         // named, else the ones the nearest helper above it started on, which it inherited, come
-        // before that agent's binding; the model it ran on comes first.
+        // before that agent's binding; the model it ran on comes first, and each helper's
+        // reported effort, a report of none included, before the effort its start named.
         let place = match &draft.subject {
             LinkSubject::Node { place, .. } => Some(*place),
             LinkSubject::Run { .. } => None,
         };
-        let model_id = draft
-            .model_runs
-            .iter()
-            .filter_map(|run_id| newest_models.get(run_id))
-            .max_by_key(|(sequence, _)| *sequence)
-            .map(|(_, model)| model.clone())
+        let model_id = newest_of(&draft.own_runs, &newest_models)
+            .flatten()
             .or_else(|| tree.lineage(place).find_map(|node| node.model_id.clone()))
             .unwrap_or(run_agent.binding.model_id);
         let effort = tree
-            .lineage(place)
-            .find_map(|node| node.effort.clone())
-            .or(run_agent.binding.effort);
+            .lineage_places(place)
+            .find_map(|ancestor| {
+                node_reported_efforts
+                    .get(&ancestor)
+                    .cloned()
+                    .or_else(|| tree.nodes[ancestor].effort.clone().map(Some))
+            })
+            .unwrap_or(run_agent.binding.effort);
         // A run is named by its agent and asked by the send that started it; a helper by the role
         // its provider started it in, its nickname kept apart, and asked as its start named.
         let (agent_name, nickname, ask) = match &draft.subject {
@@ -636,7 +670,7 @@ impl SessionTree {
             })?;
             drafts.push(LinkDraft {
                 head_run: run_id,
-                model_runs: vec![run_id],
+                own_runs: vec![run_id],
                 started_at,
                 order_key: run_id.text().as_str().to_owned(),
                 subject: LinkSubject::Run {
@@ -650,10 +684,10 @@ impl SessionTree {
         for (&run_id, &place) in &self.node_of_run {
             started_runs[place].push(run_id);
         }
-        for (place, (node, model_runs)) in self.nodes.iter().zip(started_runs).enumerate() {
+        for (place, (node, own_runs)) in self.nodes.iter().zip(started_runs).enumerate() {
             drafts.push(LinkDraft {
                 head_run: node.own_run_id,
-                model_runs,
+                own_runs,
                 started_at: node.started_at.clone(),
                 order_key: node.child_handle.as_str().to_owned(),
                 subject: LinkSubject::Node {
@@ -672,8 +706,8 @@ struct LinkDraft {
     // The run whose agent, binding and tokens the head reads: the run itself, or a node's newest
     // own run.
     head_run: RunId,
-    // The runs whose newest usage model the head reads.
-    model_runs: Vec<RunId>,
+    // The runs whose newest usage model and newest reported effort the head reads.
+    own_runs: Vec<RunId>,
     started_at: WireInstant,
     // The run id's or the handle's text, which orders links that started together.
     order_key: String,
@@ -702,16 +736,18 @@ impl LinkSubject {
     }
 }
 
-// Each of `run_ids` with its newest readable usage row naming a model: the row's place in the log
-// and the model, which fails the read when longer than a binding's model holds.
-fn read_newest_models(
+// Each of `run_ids` with the newest readable row `sql` picks for it, the newest model or the
+// newest reported effort: the row's place in the log and the value it names, `None` where it
+// names none, which fails the read when longer than a binding's value holds.
+fn read_newest_readings(
     reader: &Connection,
+    sql: &str,
     session_id: &SessionId,
     read_bound: i64,
     run_ids: &[RunId],
-) -> rusqlite::Result<HashMap<RunId, (i64, ProviderToken)>> {
+) -> rusqlite::Result<HashMap<RunId, (i64, Option<ProviderToken>)>> {
     reader
-        .prepare_cached(&SELECT_NEWEST_MODELS_SQL)?
+        .prepare_cached(sql)?
         .query_map(
             named_params! {
                 "@session_id": session_id.text().as_str(),
@@ -721,11 +757,26 @@ fn read_newest_models(
             |row| {
                 Ok((
                     text_column(row, 0, |text| RunId::new(&text))?,
-                    (row.get(1)?, text_column(row, 2, ProviderToken::new)?),
+                    (
+                        row.get(1)?,
+                        optional_text_column(row, 2, ProviderToken::new)?,
+                    ),
                 ))
             },
         )?
         .collect()
+}
+
+// The value of the newest reading among `runs` that `newest` holds, a reading of none included;
+// `None` where it holds no reading of them.
+fn newest_of(
+    runs: &[RunId],
+    newest: &HashMap<RunId, (i64, Option<ProviderToken>)>,
+) -> Option<Option<ProviderToken>> {
+    runs.iter()
+        .filter_map(|run_id| newest.get(run_id))
+        .max_by_key(|(sequence, _)| *sequence)
+        .map(|(_, value)| value.clone())
 }
 
 // Each of `run_ids` that has usage rows with its token count.

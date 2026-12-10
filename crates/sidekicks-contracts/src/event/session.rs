@@ -57,13 +57,13 @@ use crate::run::events::{
     AgentChildrenStoppedPayload, AgentInterventionAcceptedPayload, AgentInterventionAppliedPayload,
     AgentInterventionDegradedPayload, AgentInterventionExpiredPayload,
     AgentInterventionFailedPayload, AgentInterventionRejectedPayload,
-    AgentInterventionRequestedPayload, AgentRunCompletedPayload, AgentRunFailedPayload,
-    AgentRunInterruptedPayload, AgentRunParentCorrectedPayload, AgentRunPausedPayload,
-    AgentRunPausingPayload, AgentRunProviderInitializedPayload, AgentRunRunningPayload,
-    AgentRunStartingPayload, AgentRunStoppedPayload, AgentRunWaitingForApprovalPayload,
-    AgentRunWaitingForInputPayload, AgentRunWorkerShuttingDownPayload, AgentTurnCompletedPayload,
-    AgentTurnFailedPayload, AgentTurnInterruptedPayload, AgentTurnStartedPayload,
-    AgentTurnSteeredPayload,
+    AgentInterventionRequestedPayload, AgentRunCompletedPayload, AgentRunEffortReportedPayload,
+    AgentRunFailedPayload, AgentRunInterruptedPayload, AgentRunParentCorrectedPayload,
+    AgentRunPausedPayload, AgentRunPausingPayload, AgentRunProviderInitializedPayload,
+    AgentRunRunningPayload, AgentRunStartingPayload, AgentRunStoppedPayload,
+    AgentRunWaitingForApprovalPayload, AgentRunWaitingForInputPayload,
+    AgentRunWorkerShuttingDownPayload, AgentTurnCompletedPayload, AgentTurnFailedPayload,
+    AgentTurnInterruptedPayload, AgentTurnStartedPayload, AgentTurnSteeredPayload,
 };
 use crate::run::provider_choice::{
     AgentRunRefusalChoiceRequestedPayload, AgentRunRefusalChoiceResolvedPayload,
@@ -303,6 +303,9 @@ session_events! {
     /// Emitted when the provider process reports its start for a run; it moves no state.
     AgentRunProviderInitialized(AgentRunProviderInitializedPayload)
         = "agent.run.providerInitialized" => versioned,
+    /// Emitted when the provider reports the effort a run works at; it moves no state.
+    AgentRunEffortReported(AgentRunEffortReportedPayload)
+        = "agent.run.effortReported" => versioned,
     /// Emitted when a turn opens within a run; it moves no state.
     AgentTurnStarted(AgentTurnStartedPayload) = "agent.turn.started" => turn,
     /// Emitted when a provider takes one of the person's waiting messages into a running turn,

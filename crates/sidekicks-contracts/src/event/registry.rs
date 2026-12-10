@@ -95,6 +95,7 @@ session_event_types! {
         AgentRunFailed = "agent.run.failed",
         AgentRunRolledBack = "agent.run.rolledBack",
         AgentRunProviderInitialized = "agent.run.providerInitialized",
+        AgentRunEffortReported = "agent.run.effortReported",
         AgentTurnStarted = "agent.turn.started",
         AgentTurnSteered = "agent.turn.steered",
         AgentTurnCompleted = "agent.turn.completed",

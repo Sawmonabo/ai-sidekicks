@@ -26,7 +26,7 @@ use sidekicks_provider::port::edit_checkpoint::EditCheckpoint;
 use sidekicks_provider::port::session_directory_lookup::SessionDirectoryLookup;
 use sidekicks_provider::pricing::receiver::bearers::TelemetryHolderId;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
-use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery};
+use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, RunMarker};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::thread_frame_router::SubagentLifecycleEventType;
 use sidekicks_std::mutex_lock::lock;
@@ -49,8 +49,8 @@ use crate::hooks::callbacks::helper_calls::{
     route_helper_start, route_helper_wake, route_message_target,
 };
 use crate::hooks::callbacks::{
-    ClaudeRequestRoute, ClaudeToolCapture, answer_background_work_check, answer_claude_request,
-    route_claude_request,
+    ClaudeHelperEffort, ClaudeRequestRoute, ClaudeToolCapture, answer_background_work_check,
+    answer_claude_request, route_claude_request,
 };
 use crate::hooks::command_capture::{ClaudeCommandOwner, ClaudeCommandWindows};
 use crate::hooks::edit_checkpoint::keep_copy_then_answer;
@@ -313,7 +313,7 @@ impl ClaudeSessionTask {
         let services = Arc::clone(&self.services);
         let session_id = self.live.session_id;
         let level = self.level();
-        let route = route_claude_request(
+        let (route, helper_effort) = route_claude_request(
             event,
             &session_id,
             level,
@@ -321,7 +321,48 @@ impl ClaudeSessionTask {
             &mut lock(&services.helpers),
             &mut lock(&services.helper_steers),
         );
+        // Answered first, so the report never holds the helper's call back.
         self.take_route(route).await;
+        if let Some(helper_effort) = helper_effort {
+            self.report_helper_effort(helper_effort).await;
+        }
+    }
+
+    // Records the effort a helper's own hook reports on its child run, once per run: the first of
+    // its hooks once its run is bound, marked on the run's route once the record is taken. A
+    // refused run only absorbs the helper's frames.
+    async fn report_helper_effort(&self, helper_effort: ClaudeHelperEffort) {
+        let start = &self.services.self_started.start;
+        let session_id = self.live.session_id;
+        let Some((child_run_id, route)) = start
+            .routes
+            .child_route_for(session_id, &helper_effort.agent_id)
+        else {
+            return;
+        };
+        if route.is_refused || route.is_effort_reported {
+            return;
+        }
+        let delivery = InboundDelivery::RunMarker {
+            binding: DeliveryBinding {
+                binding_id: route.binding_id,
+                operation: None,
+            },
+            marker: RunMarker::EffortReported {
+                run_id: child_run_id,
+                effort: helper_effort.effort,
+            },
+        };
+        let origin = claude_delivery_origin(
+            Some(self.stream.provider_account_id()),
+            Some("control_request/hook_callback"),
+        );
+        if dispatch_delivery(&*start.dispatch, origin, delivery)
+            .await
+            .is_some()
+        {
+            start.routes.mark_effort_reported(child_run_id);
+        }
     }
 
     // Answers, holds or hands on one request as its route says; a helper start's, a message

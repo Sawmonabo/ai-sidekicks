@@ -453,6 +453,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::AgentRunRolledBack
         | SessionEventType::AgentRunParentCorrected
         | SessionEventType::AgentRunProviderInitialized
+        | SessionEventType::AgentRunEffortReported
         | SessionEventType::AgentTurnStarted
         | SessionEventType::AgentTurnSteered
         | SessionEventType::AgentTurnCompleted

@@ -327,6 +327,13 @@ pub enum RunMarker {
         /// The model it runs, where it named one.
         model: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
     },
+    /// The provider reported the reasoning effort the run works at (`agent.run.effortReported`).
+    EffortReported {
+        /// The run.
+        run_id: RunId,
+        /// The effort, in the provider's own word; `None` where its model works at no effort level.
+        effort: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
+    },
     /// The provider said its worker is shutting down mid-run (`agent.run.workerShuttingDown`).
     WorkerShuttingDown {
         /// The run.
@@ -555,9 +562,9 @@ impl RunMarker {
     /// The run the marker is on.
     pub fn run_id(&self) -> RunId {
         match self {
-            Self::ProviderInitialized { run_id, .. } | Self::WorkerShuttingDown { run_id, .. } => {
-                *run_id
-            }
+            Self::ProviderInitialized { run_id, .. }
+            | Self::EffortReported { run_id, .. }
+            | Self::WorkerShuttingDown { run_id, .. } => *run_id,
         }
     }
 }

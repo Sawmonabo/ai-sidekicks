@@ -361,6 +361,20 @@ run_event_payloads! {
         pub model: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
     }
 
+    /// The `agent.run.effortReported` payload: the reasoning effort the provider reported the run
+    /// working at, in the provider's own word, after any change the provider made for its model.
+    pub struct AgentRunEffortReportedPayload {
+        /// The effort, as the provider spells it; absent where the run's model works at no effort
+        /// level.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>")]
+        pub effort: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
+    }
+
     /// The `agent.turn.started` payload: a turn opened within the run, at the run position its
     /// opening message takes and under the provider's own turn id where the provider named them.
     pub struct AgentTurnStartedPayload {
@@ -642,6 +656,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentRunStoppedPayload>(),
         Definition::read::<AgentRunFailedPayload>(),
         Definition::read::<AgentRunProviderInitializedPayload>(),
+        Definition::read::<AgentRunEffortReportedPayload>(),
         Definition::read::<AgentTurnStartedPayload>(),
         Definition::read::<CutGroupStart>(),
         Definition::read::<AgentTurnSteeredPayload>(),

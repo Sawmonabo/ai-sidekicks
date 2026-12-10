@@ -293,6 +293,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::AgentRunRolledBack
         | SessionEventType::AgentRunParentCorrected
         | SessionEventType::AgentRunProviderInitialized
+        | SessionEventType::AgentRunEffortReported
         | SessionEventType::AgentTurnStarted
         | SessionEventType::AgentTurnSteered
         | SessionEventType::AgentTurnCompleted

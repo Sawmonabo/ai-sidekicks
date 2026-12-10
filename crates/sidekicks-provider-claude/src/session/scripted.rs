@@ -414,6 +414,7 @@ impl ScriptedSession {
                 parent_run_id,
                 binding_id: binding_id("helper"),
                 is_refused: false,
+                is_effort_reported: false,
             },
         );
         run_id

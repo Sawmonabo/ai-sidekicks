@@ -496,6 +496,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::AgentSubagentBackgrounded(_)
         | SessionEvent::AgentSubagentForegrounded(_)
         | SessionEvent::AgentRunProviderInitialized(_)
+        | SessionEvent::AgentRunEffortReported(_)
         | SessionEvent::AgentTurnStarted(_)
         | SessionEvent::AgentTurnSteered(_)
         | SessionEvent::AgentTurnCompleted(_)

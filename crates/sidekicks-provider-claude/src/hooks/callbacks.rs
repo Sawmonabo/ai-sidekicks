@@ -216,6 +216,16 @@ pub(in crate::hooks) struct HookInput {
     tool_response: Option<HookToolResponse>,
     #[serde(default, deserialize_with = "read_lenient")]
     error: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    effort: Option<HookEffort>,
+}
+
+// The effort a hook reports its calling agent working at in the current turn, after Claude Code
+// fitted it to that agent's model.
+#[derive(Deserialize)]
+struct HookEffort {
+    #[serde(default, deserialize_with = "read_lenient")]
+    level: Option<String>,
 }
 
 // The members of a post-tool hook's tool response the daemon's hooks read: the background task a
@@ -298,7 +308,18 @@ impl ClaudeShellCall {
     }
 }
 
-lenient_object!(HookInput, HookToolInput, HookToolResponse);
+/// The effort a helper's own pre-tool hook reports it working at: the level Claude Code runs it at,
+/// which may differ from what its `Agent` call asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeHelperEffort {
+    /// The helper's agent id.
+    pub(crate) agent_id: String,
+    /// The effort, in Claude Code's word; `None` where the hook reports none, as on a model that
+    /// works at no effort level.
+    pub(crate) effort: Option<ProviderToken>,
+}
+
+lenient_object!(HookInput, HookToolInput, HookToolResponse, HookEffort);
 
 /// Routes one request event off a session's process, at the session's `level`: a withdrawal also
 /// withdraws a held pause or helper start; a call of the helper tool goes to the helper-start
@@ -312,7 +333,8 @@ lenient_object!(HookInput, HookToolInput, HookToolResponse);
 /// command's post-tool and failure callbacks close its window, or pass where they name no call; the
 /// background-work callback is checked; the question hook goes on only at Sandboxed and the denial
 /// hook only at Reviewed, both registered at every level since a live process can move, and pass
-/// with no decision off them; a turn end's job list, and anything else, goes on.
+/// with no decision off them; a turn end's job list, and anything else, goes on. Beside the route
+/// comes the effort a helper's own pre-tool hook reports it working at, `None` on other requests.
 pub(crate) fn route_claude_request(
     event: ClaudeInboundRequestEvent,
     session_id: &SessionId,
@@ -320,27 +342,35 @@ pub(crate) fn route_claude_request(
     pauses: &mut ClaudeRunPauses,
     helpers: &mut ClaudeHelperLimit,
     helper_steers: &mut ClaudeHelperSteers,
-) -> ClaudeRequestRoute {
+) -> (ClaudeRequestRoute, Option<ClaudeHelperEffort>) {
     let request = match event {
         ClaudeInboundRequestEvent::Cancel { request_id } => {
             pauses.withdraw_callback(session_id, &request_id);
             let held_call_id =
                 helpers.withdraw_start(session_id, ClaudeCountedProcess::Session, &request_id);
-            return ClaudeRequestRoute::Withdrawn {
+            let route = ClaudeRequestRoute::Withdrawn {
                 request_id,
                 held_call_id,
             };
+            return (route, None);
         }
         ClaudeInboundRequestEvent::Request(request) => request,
     };
     let ClaudeInboundRequestBody::HookCallback(callback) = &request.body else {
-        return ClaudeRequestRoute::Forward(ClaudeInboundRequestEvent::Request(request));
+        let route = ClaudeRequestRoute::Forward(ClaudeInboundRequestEvent::Request(request));
+        return (route, None);
     };
     let Some(hook) = callback.callback_id.as_deref().and_then(RegisteredHook::of) else {
-        return ClaudeRequestRoute::Forward(ClaudeInboundRequestEvent::Request(request));
+        let route = ClaudeRequestRoute::Forward(ClaudeInboundRequestEvent::Request(request));
+        return (route, None);
     };
     let input = read_hook_input(callback);
     let agent_id = hook_agent_id(input.as_ref());
+    let helper_effort = if matches!(hook, RegisteredHook::PauseBeforeTool) {
+        read_helper_effort(input.as_ref(), agent_id.as_deref())
+    } else {
+        None
+    };
     let is_helper_start = is_helper_tool_call(input.as_ref());
     let message_to = message_recipient(input.as_ref());
     let call_id = hooked_call_id(callback, input.as_ref());
@@ -355,7 +385,7 @@ pub(crate) fn route_claude_request(
             }
         }
     };
-    match hook {
+    let route = match hook {
         // The check comes before the pause, since a paused helper's call is held and later
         // released straight from the pause store.
         RegisteredHook::PauseBeforeTool if is_helper_start => {
@@ -370,23 +400,23 @@ pub(crate) fn route_claude_request(
                 agent_id,
             }
         }
-        RegisteredHook::PauseBeforeTool => {
+        RegisteredHook::PauseBeforeTool => match message_to {
             // Checked before the pause for the same reason as a helper start.
-            if let Some(to) = message_to {
-                return ClaudeRequestRoute::CheckMessageTarget {
-                    request_id: request.request_id,
-                    agent_id,
-                    to,
-                };
+            Some(to) => ClaudeRequestRoute::CheckMessageTarget {
+                request_id: request.request_id,
+                agent_id,
+                to,
+            },
+            None => {
+                let capture = read_hooked_capture(
+                    session_id,
+                    call_id.as_deref(),
+                    input.as_ref(),
+                    agent_id.as_deref(),
+                );
+                route_before_tool(pauses, session_id, request.request_id, agent_id, capture)
             }
-            let capture = read_hooked_capture(
-                session_id,
-                call_id.as_deref(),
-                input.as_ref(),
-                agent_id.as_deref(),
-            );
-            route_before_tool(pauses, session_id, request.request_id, agent_id, capture)
-        }
+        },
         RegisteredHook::PauseAfterBatch => pause_route(
             pauses.answer_after_batch(session_id, agent_id.as_deref()),
             request.request_id,
@@ -406,19 +436,20 @@ pub(crate) fn route_claude_request(
                 let own = ClaudeCountedProcess::Session;
                 let answer =
                     helpers.answer_start(session_id, own, &request.request_id, &tool_use_id);
-                return helper_limit_route(answer, request.request_id);
-            }
-            match message_to {
-                Some(to) => ClaudeRequestRoute::CheckHelperWake {
-                    request_id: request.request_id,
-                    agent_id,
-                    tool_use_id,
-                    to,
-                },
-                None => ClaudeRequestRoute::Answer {
-                    request_id: request.request_id,
-                    answer: ClaudeHookAnswer::Pass,
-                },
+                helper_limit_route(answer, request.request_id)
+            } else {
+                match message_to {
+                    Some(to) => ClaudeRequestRoute::CheckHelperWake {
+                        request_id: request.request_id,
+                        agent_id,
+                        tool_use_id,
+                        to,
+                    },
+                    None => ClaudeRequestRoute::Answer {
+                        request_id: request.request_id,
+                        answer: ClaudeHookAnswer::Pass,
+                    },
+                }
             }
         }
         RegisteredHook::HelperSteerAfterTool => ClaudeRequestRoute::Answer {
@@ -467,7 +498,8 @@ pub(crate) fn route_claude_request(
         RegisteredHook::ReadJobsAtStop => {
             ClaudeRequestRoute::Forward(ClaudeInboundRequestEvent::Request(request))
         }
-    }
+    };
+    (route, helper_effort)
 }
 
 /// The background-work hook's answer to a shell `call`, at every level, since a level that never
@@ -661,6 +693,27 @@ fn read_helper_call(
         caller_agent_id: caller_agent_id.map(str::to_owned),
         ask,
         model_id,
+        effort,
+    })
+}
+
+// The effort the helper `agent_id` reports in its own hook's input, the level Claude Code runs its
+// turn at and never what a helper call it makes asks for, its absence read as no effort level;
+// `None` on the lead's hook, which names no agent, and where the level is longer than the contract
+// holds.
+fn read_helper_effort(
+    input: Option<&HookInput>,
+    agent_id: Option<&str>,
+) -> Option<ClaudeHelperEffort> {
+    let agent_id = agent_id?;
+    let effort = input
+        .and_then(|input| input.effort.as_ref())
+        .and_then(|effort| effort.level.clone())
+        .map(ProviderToken::new)
+        .transpose()
+        .ok()?;
+    Some(ClaudeHelperEffort {
+        agent_id: agent_id.to_owned(),
         effort,
     })
 }

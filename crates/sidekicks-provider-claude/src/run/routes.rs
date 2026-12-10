@@ -26,17 +26,18 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::unix_time::read_unix_time_ms;
-use tokio::pin;
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
+
+mod children;
 
 /// How many changes of one session's turn holder the routes keep for the export's time join; past
 /// it the oldest goes, and a request that began before every kept change counts on no run.
 const TURN_HOLDINGS_KEPT: usize = 256;
 
 /// Where a helper's child run lives: its session, the agent id its frames and hook callbacks
-/// carry, the run it was started beneath, the binding the lead's process is attributed on, and
-/// whether the daemon refused the run.
+/// carry, the run it was started beneath, the binding the lead's process is attributed on, whether
+/// the daemon refused the run, and whether the helper's reported effort is recorded on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeChildRunRoute {
     /// The session.
@@ -50,6 +51,8 @@ pub(crate) struct ClaudeChildRunRoute {
     /// Whether the daemon refused the run, which ended at its setup and only absorbs the helper's
     /// frames, so no helper it launches is started beneath it.
     pub(crate) is_refused: bool,
+    /// Whether the effort the helper's own hook reported is recorded on the run, done once.
+    pub(crate) is_effort_reported: bool,
 }
 
 /// A run and the runtime binding its deliveries are attributed on.
@@ -733,74 +736,6 @@ impl ClaudeRunRoutes {
         {
             turn.remove();
         }
-    }
-
-    /// Binds a helper's child run to its session and the agent id Claude Code gave it.
-    pub(crate) fn bind_child_run(&self, run_id: RunId, route: ClaudeChildRunRoute) {
-        self.lock().children.insert(run_id, route);
-        self.child_bound.notify_waiters();
-    }
-
-    /// The child run of the helper Claude Code named `agent_id` on a session, waiting for its
-    /// binding when the helper's frames came ahead of it; dropping the future ends the wait.
-    pub(crate) async fn bound_child_run_for(&self, session_id: SessionId, agent_id: &str) -> RunId {
-        loop {
-            let bound = self.child_bound.notified();
-            pin!(bound);
-            // Registered before the read, so a binding between the two still wakes it.
-            bound.as_mut().enable();
-            if let Some(run_id) = self.child_run_for(session_id, agent_id) {
-                return run_id;
-            }
-            bound.await;
-        }
-    }
-
-    /// Drops a child run's route once its helper ended.
-    pub(crate) fn retire_child_run(&self, run_id: RunId) {
-        self.lock().children.remove(&run_id);
-    }
-
-    /// The child run of the helper Claude Code named `agent_id` on a session, if one is bound.
-    pub(crate) fn child_run_for(&self, session_id: SessionId, agent_id: &str) -> Option<RunId> {
-        self.lock()
-            .children
-            .iter()
-            .find(|(_, route)| {
-                route.session_id == session_id && route.agent_id.as_str() == agent_id
-            })
-            .map(|(run_id, _)| *run_id)
-    }
-
-    /// The child run of the helper Claude Code named `agent_id` on a session and its route, if one
-    /// is bound.
-    pub(crate) fn child_route_for(
-        &self,
-        session_id: SessionId,
-        agent_id: &str,
-    ) -> Option<(RunId, ClaudeChildRunRoute)> {
-        self.lock()
-            .children
-            .iter()
-            .find(|(_, route)| {
-                route.session_id == session_id && route.agent_id.as_str() == agent_id
-            })
-            .map(|(run_id, route)| (*run_id, route.clone()))
-    }
-
-    /// Whether a helper of the session still has its child run bound, so it has not ended.
-    pub(crate) fn has_child_run_on(&self, session_id: SessionId) -> bool {
-        self.lock()
-            .children
-            .values()
-            .any(|route| route.session_id == session_id)
-    }
-
-    /// Drops every child route on a session whose process is gone; its helpers went with it.
-    pub(crate) fn retire_child_routes(&self, session_id: SessionId) {
-        self.lock()
-            .children
-            .retain(|_, route| route.session_id != session_id);
     }
 
     /// Binds a run apart from its session's process to how it is stopped, until its turn ends.

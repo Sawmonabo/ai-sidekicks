@@ -18,7 +18,8 @@ use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::events::{
-    AgentRunProviderInitializedPayload, AgentRunWorkerShuttingDownPayload, TurnEndOrigin,
+    AgentRunEffortReportedPayload, AgentRunProviderInitializedPayload,
+    AgentRunWorkerShuttingDownPayload, TurnEndOrigin,
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
@@ -815,6 +816,14 @@ fn run_marker_event(marker: RunMarker, run: &RunRead) -> SessionEvent {
             provider,
             model,
         }),
+        RunMarker::EffortReported { run_id, effort } => {
+            SessionEvent::AgentRunEffortReported(AgentRunEffortReportedPayload {
+                session_id,
+                run_id,
+                run_version,
+                effort,
+            })
+        }
         RunMarker::WorkerShuttingDown { run_id, reason } => {
             SessionEvent::AgentRunWorkerShuttingDown(AgentRunWorkerShuttingDownPayload {
                 session_id,

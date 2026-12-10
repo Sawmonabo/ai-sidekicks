@@ -327,6 +327,61 @@ fn crossing_node_and_run_chains_end_without_repeating_a_member() {
     );
 }
 
+// Three helpers whose calls asked `high`: the first's own run reported `medium`, the second made no
+// tool call and reported nothing, the third's model works at no effort level and reported none.
+// Half of the agent tree's effort test: killed by the call's asked effort kept over the report, by
+// a report read from the wrong run (the second then reading `medium`), and by a report of none
+// read as no report (the third then reading `high`).
+#[test]
+fn a_helpers_reported_effort_comes_before_the_effort_its_call_asked() {
+    let mut session = SessionLog::new();
+    let lead = session.lead;
+    let lead_run = session.run(None, RunState::Running, lead, &at(0));
+    let asked_high = NodeStart {
+        effort: Some("high"),
+        ..NodeStart::default()
+    };
+    let reporting_run = session.own_run(lead_run, "reporting", RunState::Running, &at(1));
+    let reporting = session.node_on(reporting_run, "reporting", None, &at(1), &asked_high);
+    let silent_run = session.own_run(lead_run, "silent", RunState::Running, &at(2));
+    let silent = session.node_on(silent_run, "silent", None, &at(2), &asked_high);
+    session.event(
+        SessionEventType::AgentRunEffortReported,
+        &json!({
+            "sessionId": session.session_id,
+            "runId": reporting_run,
+            "runVersion": 1,
+            "effort": "medium",
+        }),
+        Some(reporting_run),
+        &at(3),
+    );
+    let levelless_run = session.own_run(lead_run, "levelless", RunState::Running, &at(4));
+    let levelless = session.node_on(levelless_run, "levelless", None, &at(4), &asked_high);
+    session.event(
+        SessionEventType::AgentRunEffortReported,
+        &json!({
+            "sessionId": session.session_id,
+            "runId": levelless_run,
+            "runVersion": 1,
+        }),
+        Some(levelless_run),
+        &at(5),
+    );
+
+    let tree = session.read();
+    let effort_of = |handle: &ChildHandle| head(helper_link(&tree, handle)).effort.clone();
+    assert_eq!(
+        effort_of(&reporting).as_ref().map(|effort| effort.as_str()),
+        Some("medium")
+    );
+    assert_eq!(
+        effort_of(&silent).as_ref().map(|effort| effort.as_str()),
+        Some("high")
+    );
+    assert_eq!(effort_of(&levelless), None);
+}
+
 // Killed by the session check dropped, by the node's first own run read instead of its newest, by
 // a missing own run read as no child, by a held stop left unfolded (the held node reading
 // `interrupted`), and by the fold taken where no helper stop names the own run (the unheld node
