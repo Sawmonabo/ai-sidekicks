@@ -13,7 +13,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
-use sidekicks_provider::driver::session_control::SubagentPolicy;
+use sidekicks_provider::driver::session_control::{RequestedEffort, SubagentPolicy};
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServers, SpawnInProcessToolServers, ToolServerSecretError,
 };
@@ -129,6 +129,9 @@ pub(crate) struct ClaudeSettingsReadback {
     pub(crate) resolved_advisor: ClaudeSessionAdvisor,
     /// Ultracode's state, where the build reports it.
     pub(crate) ultracode: Option<ClaudeUltracodeReading>,
+    /// The effort level Claude Code says it applies; `None` where it reports none, as on a model
+    /// with no effort.
+    pub(crate) applied_effort: Option<String>,
     /// The folders the person's own settings add beyond the session's working folder.
     pub(crate) added_folders: Vec<ClaudeAddedFolder>,
 }
@@ -193,6 +196,7 @@ pub(crate) async fn bring_up_claude_process(
         !matches!(request.conversation, ClaudeConversationStart::Fork { .. });
     let arguments = compose_claude_arguments(&ClaudeArgumentsRequest {
         model: &legs.model,
+        effort: legs.effort.as_ref(),
         permission_mode: claude_spawn_permission_mode(
             request.permission_mode,
             legs.execution_posture.as_ref(),
@@ -246,6 +250,7 @@ pub(crate) async fn bring_up_claude_process(
     }
     match configure(
         &process,
+        legs.effort.as_ref(),
         legs.subagent_policy.as_ref(),
         in_process_servers,
         &ClaudeAddedFolderPlaces::of(&legs.working_folders, &legs.spawn_environment),
@@ -295,12 +300,14 @@ pub(crate) fn compose_claude_session_start_permissions(
     )
 }
 
-// `initialize`, the settings readback, the session's rules and sandbox and the thinking display,
-// in order: the readback names the folders the person's settings add, resolved in `places`,
-// which the rules `compose_start_permissions` makes of them cover, and rules sent before any turn
-// are replaced whole by each later send, where a launch value would stack under it.
+// `initialize`, the model's default effort where the session asks for it, the settings readback,
+// the session's rules and sandbox and the thinking display, in order: the readback names the
+// folders the person's settings add, resolved in `places`, which the rules
+// `compose_start_permissions` makes of them cover, and rules sent before any turn are replaced
+// whole by each later send, where a launch value would stack under it.
 async fn configure(
     process: &ClaudeCodeProcess,
+    effort: Option<&RequestedEffort>,
     subagent_policy: Option<&SubagentPolicy>,
     in_process_servers: Vec<String>,
     places: &ClaudeAddedFolderPlaces<'_>,
@@ -314,6 +321,18 @@ async fn configure(
             in_process_servers,
         ))
         .await?;
+    // The model's own default is a flag setting, never `/effort auto`, which rewrites the person's
+    // settings file; sent before the read-back, so the level it reports is the one applied.
+    if matches!(effort, Some(RequestedEffort::ModelDefault)) {
+        process
+            .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
+                settings: ClaudeFlagSettings {
+                    effort_level: Some(None),
+                    ..ClaudeFlagSettings::default()
+                },
+            })
+            .await?;
+    }
     let settings = process
         .send_control_request(ClaudeControlRequest::GetSettings {})
         .await?;
@@ -347,6 +366,7 @@ fn read_settings_readback(
         resolved_advisor,
         attached_advisor: read_claude_attached_advisor(&reply),
         ultracode: read_claude_ultracode(&reply),
+        applied_effort: reply.applied_effort(),
         added_folders: read_claude_added_folders(&reply, places)?,
     })
 }
@@ -526,6 +546,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
         let legs = ClaudeSpawnBoundLegs {
             session_id,
             model: "opus".to_owned(),
+            effort: None,
             execution_posture: None,
             working_directory: folder.path().to_owned(),
             git_common_folder: None,
@@ -719,6 +740,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
         let legs = ClaudeSpawnBoundLegs {
             session_id: new_session_id(),
             model: "opus".to_owned(),
+            effort: None,
             execution_posture: Some(compose_execution_posture(level, git_folder.clone())),
             working_directory: fixture.work.clone(),
             git_common_folder: Some(fixture.work.join(".git")),

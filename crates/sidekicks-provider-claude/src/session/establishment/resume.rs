@@ -238,8 +238,8 @@ impl ClaudeSessionEstablishment {
             provider_account_id: params.provider_account_id,
             ultracode: requested_claude_ultracode(&params.options),
             row_values: params.row_values,
-            // The create's start checked the lead's effort.
-            effort: None,
+            effort: params.effort,
+            is_effort_checked: false,
             continued_turn,
             conversation_home: read_claude_conversation_home(&params.runtime_metadata),
             began_at,

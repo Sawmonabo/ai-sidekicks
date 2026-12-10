@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use serde_json::{Map, Value};
-use sidekicks_provider::driver::session_control::SubagentPolicy;
+use sidekicks_provider::driver::session_control::{RequestedEffort, SubagentPolicy};
 
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::spawn::system_prompt::claude_appended_system_prompt_arguments;
@@ -85,6 +85,9 @@ pub(crate) enum ClaudeToolServerSources<'a> {
 pub(crate) struct ClaudeArgumentsRequest<'a> {
     /// The session's model.
     pub(crate) model: &'a str,
+    /// The effort the session asked for; a level is passed as `--effort`, the model's default and
+    /// `None` as nothing.
+    pub(crate) effort: Option<&'a RequestedEffort>,
     /// The mode the process runs in, as `--permission-mode` names it.
     pub(crate) permission_mode: ClaudePermissionMode,
     /// The session's output schema.
@@ -132,6 +135,10 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     arguments.push(<&str>::from(request.permission_mode).to_owned());
     arguments.push("--model".to_owned());
     arguments.push(request.model.to_owned());
+    // Claude Code checks the level itself and clamps one the model does not take.
+    if let Some(RequestedEffort::Level(level)) = request.effort {
+        arguments.extend(["--effort".to_owned(), level.as_str().to_owned()]);
+    }
     arguments.extend(claude_appended_system_prompt_arguments().map(str::to_owned));
     arguments.extend(
         conversation_arguments(&request.conversation)
@@ -233,5 +240,64 @@ pub(crate) fn conversation_arguments(conversation: &ClaudeConversationStart) -> 
             "--resume-drops-turn",
             dropped_turn_prompt_uuid.as_str(),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use sidekicks_contracts::agent::definition::binding::ProviderToken;
+    use sidekicks_provider::driver::session_control::RequestedEffort;
+
+    use super::{
+        ClaudeArgumentsRequest, ClaudeConversationStart, ClaudeToolServerSources,
+        compose_claude_arguments,
+    };
+    use crate::session::transport::control::ClaudePermissionMode;
+
+    // Killed by the push dropped, and by one made for the model's default.
+    #[rstest]
+    #[case::a_level(Some("high"), Some("high"))]
+    #[case::the_models_default(Some("auto"), None)]
+    #[case::no_effort(None, None)]
+    fn a_level_is_passed_as_the_effort_flag(
+        #[case] stored: Option<&str>,
+        #[case] passed: Option<&str>,
+    ) {
+        let effort = stored.map(|word| {
+            RequestedEffort::from_token(
+                ProviderToken::new(word.to_owned()).expect("the word is a token"),
+            )
+        });
+
+        let arguments = compose_claude_arguments(&ClaudeArgumentsRequest {
+            model: "claude-opus-4-1",
+            effort: effort.as_ref(),
+            permission_mode: ClaudePermissionMode::Default,
+            output_schema: None,
+            subagent_policy: None,
+            step_bound: None,
+            tool_servers: ClaudeToolServerSources::Managed,
+            conversation: ClaudeConversationStart::New {
+                provider_session_id: "conversation".to_owned(),
+            },
+            messaging_socket: None,
+            loads_settings_files: true,
+            offers_tools: true,
+        });
+
+        let flag = arguments.iter().position(|argument| argument == "--effort");
+        assert_eq!(
+            flag.map(|index| arguments[index + 1].as_str()),
+            passed,
+            "{arguments:?}"
+        );
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|argument| *argument == "--effort")
+                .count(),
+            usize::from(passed.is_some())
+        );
     }
 }

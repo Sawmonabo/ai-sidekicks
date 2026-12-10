@@ -23,7 +23,9 @@ use sidekicks_provider::callback_tools::spawn_binding::{
 };
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
-use sidekicks_provider::driver::session_control::{SessionToolServer, SubagentPolicy};
+use sidekicks_provider::driver::session_control::{
+    RequestedEffort, SessionToolServer, SubagentPolicy,
+};
 use sidekicks_provider::run::posture::{
     CURATED_CREDENTIAL_POLICY_REF, CredentialPolicyResolveError, ExecutionPostureService,
 };
@@ -82,6 +84,8 @@ pub(crate) struct ClaudeSpawnLegsRequest {
     pub(crate) session_id: SessionId,
     /// The session's model.
     pub(crate) model: String,
+    /// The effort the session asked for; `None` asks for none.
+    pub(crate) effort: Option<RequestedEffort>,
     /// How the session may touch the machine.
     pub(crate) execution_posture: Option<ExecutionPosture>,
     /// The session's helper policy.
@@ -220,6 +224,7 @@ pub(crate) async fn build_claude_spawn_bound_legs(
     let legs = ClaudeSpawnBoundLegs {
         session_id: request.session_id,
         model: request.model,
+        effort: request.effort,
         execution_posture: request.execution_posture,
         working_directory: context.working_directory,
         git_common_folder: context.git_common_folder,

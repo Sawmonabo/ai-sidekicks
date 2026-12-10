@@ -496,11 +496,13 @@ mod tests {
         compose_claude_process_environment, compose_claude_scratch_folder,
     };
     use crate::account::credentials::{OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE};
+    use crate::descriptor::CLAUDE_EFFORT_LEVEL_VARIABLE;
 
     // Killed by either token variable left off the withheld names: a shell's own token would beat
     // the account's, and a shell's empty or stale descriptor would reach Claude Code, which only
     // the daemon's start sets. Also killed by a read on an account's store kept in the account's
-    // own configuration home.
+    // own configuration home, and by a shell's effort level left in, which would outrank the
+    // session's.
     #[test]
     fn a_read_on_an_account_s_store_takes_no_token_variable_from_the_shell() {
         let reserved_names = ReservedEnvironmentNames::of_providers(&[]);
@@ -515,6 +517,7 @@ mod tests {
                     OAUTH_TOKEN_VARIABLE.to_owned(),
                     "sk-ant-oat01-shell-token".to_owned(),
                 ),
+                (CLAUDE_EFFORT_LEVEL_VARIABLE.to_owned(), "max".to_owned()),
             ];
             let request = ClaudeProcessEnvironmentRequest {
                 session: SessionEnvironment {
@@ -537,6 +540,7 @@ mod tests {
             let value = |name| PathRules::Posix.environment_value(&environment, name);
             assert_eq!(value(CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE), None);
             assert_eq!(value(OAUTH_TOKEN_VARIABLE), None);
+            assert_eq!(value(CLAUDE_EFFORT_LEVEL_VARIABLE), None);
             assert_eq!(value("CLAUDE_CONFIG_DIR"), Some("/data/read"));
             assert_eq!(
                 value(SECURE_STORAGE_FOLDER_VARIABLE),

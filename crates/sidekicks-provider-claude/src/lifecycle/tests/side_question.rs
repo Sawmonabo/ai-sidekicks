@@ -228,6 +228,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
     let legs = ClaudeSpawnBoundLegs {
         session_id: new_session_id(),
         model: "haiku".to_owned(),
+        effort: None,
         execution_posture: None,
         working_directory: project.clone(),
         git_common_folder: None,

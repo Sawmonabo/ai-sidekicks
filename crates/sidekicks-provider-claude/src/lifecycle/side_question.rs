@@ -138,6 +138,7 @@ async fn compose_resting_side_question_copy(
         ClaudeSpawnLegsRequest {
             session_id: resume.session_id,
             model: resume.model.as_str().to_owned(),
+            effort: None,
             execution_posture: resume.execution_posture,
             subagent_policy: resume.subagent_policy,
             auto_compact_percent: resume.auto_compact_percent,

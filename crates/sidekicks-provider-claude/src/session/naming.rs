@@ -218,6 +218,7 @@ pub(crate) async fn compose_resting_legs(
         ClaudeSpawnLegsRequest {
             session_id,
             model: CLAUDE_RESTING_PROCESS_MODEL.to_owned(),
+            effort: None,
             execution_posture,
             subagent_policy: Some(SubagentPolicy::Disabled {}),
             auto_compact_percent: None,

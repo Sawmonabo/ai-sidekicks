@@ -12,7 +12,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
-use sidekicks_provider::driver::session_control::{SessionToolServer, SubagentPolicy};
+use sidekicks_provider::driver::session_control::{
+    RequestedEffort, SessionToolServer, SubagentPolicy,
+};
 use sidekicks_provider::run::posture::CredentialDenyPath;
 
 use crate::delivery::commands::ClaudeCommandChannel;
@@ -25,6 +27,9 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) session_id: SessionId,
     /// The session's model, passed as `--model`.
     pub(crate) model: String,
+    /// The effort the session asked for: a level is passed as `--effort`; the model's default and
+    /// `None` pass none.
+    pub(crate) effort: Option<RequestedEffort>,
     /// How the session may touch the machine; left out, a process would start unsandboxed.
     pub(crate) execution_posture: Option<ExecutionPosture>,
     /// The folder the process runs in; a resume by id from any other folder continues the same

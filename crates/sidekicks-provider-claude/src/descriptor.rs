@@ -40,6 +40,9 @@ use crate::written_names::CLAUDE_WRITTEN_NAME_FORMS;
 /// Code writes it into its registry entry, where other sessions send to it.
 const CLAUDE_HOST_SESSION_ID_VARIABLE: &str = "CLAUDE_CODE_HOST_SESSION_ID";
 
+/// The variable that sets Claude Code's effort level, which outranks every level a session sends.
+pub(crate) const CLAUDE_EFFORT_LEVEL_VARIABLE: &str = "CLAUDE_CODE_EFFORT_LEVEL";
+
 // Claude Code's release channel marker, whose answer is the release's version alone.
 const CHANNEL_MARKER: LatestVersionMarker = LatestVersionMarker {
     address: LatestVersionAddress::PerChannel("https://downloads.claude.ai/claude-code-releases/"),
@@ -242,6 +245,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         "CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT",
         // Joins the per-session memories the daemon keeps apart.
         "CLAUDE_CODE_REMOTE_MEMORY_DIR",
+        CLAUDE_EFFORT_LEVEL_VARIABLE,
         // Also withheld here, so an environment row that sets it reaches no Claude Code process.
         CLAUDE_HOST_SESSION_ID_VARIABLE,
         // A shell's own sign-in token, which would beat the account's.

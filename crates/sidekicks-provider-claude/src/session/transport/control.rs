@@ -642,6 +642,13 @@ pub(crate) struct ClaudeFlagSettings {
     /// Whether Ultracode is on for the session alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ultracode: Option<bool>,
+    /// The effort level: `null` returns the session to the model's own default, a value sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[expect(
+        clippy::option_option,
+        reason = "absent, `null` and a level are three meanings the wire keeps apart"
+    )]
+    pub(crate) effort_level: Option<Option<String>>,
 }
 
 impl Serialize for ClaudeSandboxSend {
@@ -793,6 +800,16 @@ impl ClaudeSettingsReply {
             .and_then(|reply| serde_json::from_str(reply.get()).ok())
             .unwrap_or_default()
     }
+
+    /// The effort level the reply says Claude Code applies; `None` where it names none or no
+    /// word, as on a model with no effort.
+    pub(crate) fn applied_effort(&self) -> Option<String> {
+        self.applied
+            .as_ref()
+            .and_then(|applied| applied.get("effort"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
 }
 
 #[expect(
@@ -801,4 +818,26 @@ impl ClaudeSettingsReply {
 )]
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::ClaudeFlagSettings;
+
+    // Killed by the model's default serialized as an absent key, which would leave the level the
+    // person's own settings set.
+    #[test]
+    fn the_models_default_is_sent_as_a_present_null() {
+        let settings = ClaudeFlagSettings {
+            effort_level: Some(None),
+            ..ClaudeFlagSettings::default()
+        };
+
+        assert_eq!(
+            serde_json::to_value(&settings).expect("flag settings serialize"),
+            json!({ "effortLevel": null })
+        );
+    }
 }

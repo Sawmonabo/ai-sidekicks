@@ -20,6 +20,7 @@ use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
+use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::port::in_process_tool_servers::SpawnInProcessToolServers;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
@@ -171,6 +172,14 @@ pub(crate) struct ClaudeLiveSettings {
     pub(crate) ultracode_requested: Option<bool>,
     /// Ultracode's state as Claude Code last reported it.
     pub(crate) ultracode: Option<ClaudeUltracodeReading>,
+    /// The effort the session asked for, which a relaunch starts with.
+    pub(crate) effort: Option<RequestedEffort>,
+    /// The effort level Claude Code last reported applying; `None` where it reported none.
+    #[expect(
+        dead_code,
+        reason = "the effort chooser shows the level Claude Code reports applying"
+    )]
+    pub(crate) applied_effort: Option<String>,
 }
 
 /// A session whose Claude Code process is running, with the legs it was started with.

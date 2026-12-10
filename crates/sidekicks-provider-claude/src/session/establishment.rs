@@ -202,6 +202,7 @@ impl ClaudeSessionEstablishment {
             ultracode: requested_claude_ultracode(&params.options),
             row_values: params.row_values,
             effort: params.effort,
+            is_effort_checked: true,
             continued_turn: None,
             conversation_home: None,
             began_at: Timestamp::now(),
@@ -307,6 +308,7 @@ impl ClaudeSessionEstablishment {
             ClaudeSpawnLegsRequest {
                 session_id,
                 model: request.model,
+                effort: request.effort.clone(),
                 execution_posture: request.execution_posture,
                 subagent_policy: request.subagent_policy,
                 auto_compact_percent: request.auto_compact_percent,
@@ -361,7 +363,7 @@ impl ClaudeSessionEstablishment {
             command_choices,
             spawn_binding,
             model_check: ClaudeModelCheck::Checked {
-                effort: request.effort,
+                effort: request.effort.filter(|_| request.is_effort_checked),
             },
             ultracode: request.ultracode,
             step_bound,
@@ -662,6 +664,8 @@ impl ClaudeSessionEstablishment {
                 applied_output_speed,
                 ultracode_requested: ultracode,
                 ultracode: ultracode_reading.or(started.settings_readback.ultracode),
+                effort: legs.effort.clone(),
+                applied_effort: started.settings_readback.applied_effort.clone(),
             }),
             permission_mode,
             process_identity: started.identity,

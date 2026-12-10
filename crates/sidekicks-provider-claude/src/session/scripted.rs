@@ -180,6 +180,7 @@ pub(crate) fn scripted_live_session(
         spawn_bound_legs: ClaudeSpawnBoundLegs {
             session_id,
             model: "opus".to_owned(),
+            effort: None,
             execution_posture: Some(execution_posture.clone()),
             working_directory: PathBuf::from("/work"),
             git_common_folder: None,
@@ -216,6 +217,8 @@ pub(crate) fn scripted_live_session(
             applied_output_speed: None,
             ultracode_requested: None,
             ultracode: None,
+            effort: None,
+            applied_effort: None,
         }),
         permission_mode: Arc::new(ClaudePermissionModeRecord::new(claude_permission_mode_for(
             Some(PermissionLevel::Ask),
