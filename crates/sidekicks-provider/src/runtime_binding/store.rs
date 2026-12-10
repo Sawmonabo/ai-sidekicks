@@ -36,9 +36,7 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, named_bindings, nullable_text_binding,
     text_binding,
 };
-use sidekicks_store::database::stored_column::{
-    StoredJsonFault, parse_stored_json_object, text_column,
-};
+use sidekicks_store::database::stored_column::{parse_stored_json_object, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::driver::contract::params_and_results::{
@@ -51,10 +49,12 @@ use crate::output_validation::{
 };
 
 pub mod reported_tool_servers;
+mod spawn_config;
 
 /// The statements the binding reads prepare on a read connection: one binding, many runs', the
-/// newest resumable one of many runs, every resumable one, and one provider's conversations.
-pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 5;
+/// newest resumable one of many runs and of many runs on one provider, every resumable one, and
+/// one provider's conversations.
+pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 6;
 
 // The stored spawn record's member naming the build that ran: written from the spawned build's
 // reading, kept apart from the legs a resume reads.
@@ -86,6 +86,13 @@ const SELECT_BINDINGS_OF_RUNS_SQL: &str = select_bindings!(
 // The run index serves each run; only the newest row is read.
 const SELECT_NEWEST_RESUMABLE_BINDING_OF_RUNS_SQL: &str = select_bindings!(
     "WHERE run_id IN (SELECT value FROM json_each(@run_ids)) AND resume_handle IS NOT NULL
+     ORDER BY created_at DESC, id DESC
+     LIMIT 1"
+);
+
+const SELECT_NEWEST_RESUMABLE_BINDING_ON_PROVIDER_SQL: &str = select_bindings!(
+    "WHERE run_id IN (SELECT value FROM json_each(@run_ids)) AND resume_handle IS NOT NULL
+       AND provider_name = @provider_name
      ORDER BY created_at DESC, id DESC
      LIMIT 1"
 );
@@ -328,20 +335,6 @@ pub struct StoredBindingUnreadable {
 #[error("a stored runtime binding id is not a valid binding id")]
 pub struct StoredBindingIdInvalid;
 
-/// Why the stored spawn record does not read.
-#[derive(Debug, thiserror::Error)]
-enum SpawnConfigFault {
-    /// It is not a JSON object.
-    #[error("the spawn record is not a JSON object")]
-    NotAnObject(#[source] StoredJsonFault),
-    /// It names no build path as text.
-    #[error("the spawn record names no build path")]
-    ExecutablePathMissing,
-    /// A leg does not read as its type, or a member is no leg.
-    #[error("a member of the spawn record is not a leg it holds")]
-    Legs(#[source] StoredJsonFault),
-}
-
 /// Why a binding write or read failed.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeBindingStoreError {
@@ -414,7 +407,8 @@ impl RuntimeBindingStore {
         );
         // Read back with the read path's parser first, so a record the store cannot read never
         // lands.
-        let (resolved_executable_path, spawn_config) = parse_spawn_config(&id, &spawn_config_text)?;
+        let (resolved_executable_path, spawn_config) =
+            spawn_config::parse_spawn_config(&id, &spawn_config_text)?;
         let runtime_metadata_text = Value::Object(input.runtime_metadata.clone()).to_string();
         let cli_version = input.spawned_version.cli_version;
 
@@ -651,6 +645,23 @@ pub fn read_newest_resumable_binding_of_runs(
         .optional()
 }
 
+/// The newest binding of `run_ids` on `provider` with a resume handle, ordered as the read of all
+/// providers orders them; `None` where none ran there. Fails as that read fails.
+pub fn read_newest_resumable_binding_on_provider(
+    reader: &Connection,
+    run_ids: &[RunId],
+    provider: &ProviderId,
+) -> rusqlite::Result<Option<RuntimeBinding>> {
+    let listed = [
+        json_list_binding("@run_ids", &run_ids),
+        text_binding("@provider_name", provider.as_str()),
+    ];
+    reader
+        .prepare_cached(SELECT_NEWEST_RESUMABLE_BINDING_ON_PROVIDER_SQL)?
+        .query_row(named_bindings(&listed).as_slice(), binding_from_row)
+        .optional()
+}
+
 /// Every binding with a resume handle, oldest first, for recovery. Fails as a whole on a row that
 /// does not read, since dropping it would read as nothing to recover.
 #[expect(dead_code, reason = "recovery rebuilds a resume from it")]
@@ -786,13 +797,14 @@ fn binding_from_row(row: &Row<'_>) -> rusqlite::Result<RuntimeBinding> {
         parsed_version: row.get(5)?,
     };
     let (resolved_executable_path, spawn_config) =
-        parse_spawn_config(&id, &row.get::<_, String>(SPAWN_CONFIG_COLUMN)?).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                SPAWN_CONFIG_COLUMN,
-                Type::Text,
-                Box::new(error),
-            )
-        })?;
+        spawn_config::parse_spawn_config(&id, &row.get::<_, String>(SPAWN_CONFIG_COLUMN)?)
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    SPAWN_CONFIG_COLUMN,
+                    Type::Text,
+                    Box::new(error),
+                )
+            })?;
     Ok(RuntimeBinding {
         run_id,
         provider_name,
@@ -863,29 +875,6 @@ fn stored_column_unreadable(
             cause,
         }),
     )
-}
-
-// The build's path and the legs of a stored spawn record; a record with no path, or with a member
-// no leg names, does not read.
-fn parse_spawn_config(
-    binding_id: &RuntimeBindingId,
-    text: &str,
-) -> Result<(String, RuntimeBindingSpawnConfig), StoredBindingUnreadable> {
-    let unreadable = |fault: SpawnConfigFault| StoredBindingUnreadable {
-        binding_id: binding_id.clone(),
-        column: "spawn_config",
-        cause: Some(Box::new(fault)),
-    };
-    let mut record = parse_stored_json_object(text)
-        .map_err(|fault| unreadable(SpawnConfigFault::NotAnObject(fault)))?;
-    let Some(Value::String(resolved_executable_path)) =
-        record.remove(RESOLVED_EXECUTABLE_PATH_MEMBER)
-    else {
-        return Err(unreadable(SpawnConfigFault::ExecutablePathMissing));
-    };
-    let spawn_config = serde_json::from_value(Value::Object(record))
-        .map_err(|error| unreadable(SpawnConfigFault::Legs(error.into())))?;
-    Ok((resolved_executable_path, spawn_config))
 }
 
 fn set_flag_binding(name: &'static str, is_set: bool) -> (Cow<'static, str>, SqlValue) {

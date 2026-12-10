@@ -118,7 +118,7 @@ impl UndoSteps for UndoService {
     ) -> BoxFuture<'_, Result<(), ProviderSessionError>> {
         self.queue
             .provider_sessions
-            .open(session_id, run_id)
+            .open(session_id, run_id, None)
             .boxed()
     }
 

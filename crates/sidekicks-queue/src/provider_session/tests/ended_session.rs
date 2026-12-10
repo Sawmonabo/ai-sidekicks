@@ -61,7 +61,7 @@ async fn an_open_or_a_wake_waiting_out_a_close_is_refused_and_starts_no_process(
     closing.notified().await;
     let open = tokio::spawn({
         let sessions = Arc::clone(&opening.sessions);
-        async move { sessions.open(session_id, run_id).await }
+        async move { sessions.open(session_id, run_id, None).await }
     });
     let wake = tokio::spawn({
         let sessions = Arc::clone(&opening.sessions);
@@ -148,7 +148,7 @@ async fn an_ended_session_is_refused_an_opening_a_restart_a_binding_and_a_level_
             ),
             SessionState::Provisioning | SessionState::Active | SessionState::Archived => false,
         };
-        let opened = opening.sessions.open(session_id, run_id).await;
+        let opened = opening.sessions.open(session_id, run_id, None).await;
         assert!(
             opened.as_ref().is_err_and(refused),
             "the open is refused for the {state:?} session: {opened:?}"

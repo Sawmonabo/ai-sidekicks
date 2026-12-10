@@ -334,7 +334,10 @@ impl QueueAdmission {
         if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
             return Err(turn_in_flight());
         }
-        self.deps.provider_sessions.open(session_id, run_id).await?;
+        self.deps
+            .provider_sessions
+            .open(session_id, run_id, None)
+            .await?;
         self.settle_session(session_id, driver).await?;
         let binding_id = self
             .deps
@@ -452,7 +455,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
                 }
                 self.deps
                     .provider_sessions
-                    .open(session_id, run_id)
+                    .open(session_id, run_id, None)
                     .await
                     .map_err(|error| binding_not_opened(session_id, error))?;
                 self.settle_session(session_id, driver.as_ref())

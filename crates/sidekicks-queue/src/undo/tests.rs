@@ -313,7 +313,7 @@ impl Scene {
         );
         let interventions =
             test_intervention_service(Arc::clone(&pool), &engine, Arc::clone(&providers));
-        let sweep = AgentTreeSweep::new(
+        let sweep = Arc::new(AgentTreeSweep::new(
             Arc::new(DatabaseReadPool::new(
                 self.database.path(),
                 AGENT_TREE_SWEEP_STATEMENT_CAPACITY,
@@ -324,7 +324,7 @@ impl Scene {
                 Arc::clone(&self.log.service),
                 SESSION_EVENT_VERSION.clone(),
             )),
-        );
+        ));
         let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> =
             Arc::new(|_: &SessionId| None::<i64>);
         Arc::new(UndoStops::new(UndoStopsDeps {

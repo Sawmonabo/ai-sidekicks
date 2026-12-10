@@ -24,11 +24,14 @@ use sidekicks_provider::driver::run_control::{
     WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::driver::test_registry::{
-    bind_run_to_first_provider, new_run_id, registry_of_first_provider,
+    bind_run_to_first_provider, first_provider, new_run_id, registry_of_first_provider,
 };
 use sidekicks_provider::port::run_pause::{ContinuedMessages, ContinuedRead};
 use sidekicks_provider::process_identity::{
     ProcessStandIn, ProviderProcessIds, TEST_PROVIDER_PROCESS,
+};
+use sidekicks_session::agents::schema::{
+    insert_test_agent_row, schema_parts as agents_schema_parts,
 };
 use sidekicks_session::questions::schema::schema_parts;
 use sidekicks_session::queue_store::test_items::{self, words};
@@ -36,7 +39,7 @@ use sidekicks_session::queue_store::{QueueItemBody, QueueItemReader, QueueItemRe
 use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
-use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
+use sidekicks_store::database::writer::test_file::{TestDatabase, insert_lead, test_session_id};
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -103,10 +106,18 @@ struct Fixture {
 }
 
 async fn fixture(driver: MockProviderDriver) -> Fixture {
-    let database = TestDatabase::new(schema_parts());
+    let database = TestDatabase::new(schema_parts().with_parts(agents_schema_parts()));
     let log = open_log(&database, None).await;
     let session_id = test_session_id();
     insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
+    // The lead and its row, which an opening reads the provider it opens on from.
+    let lead_id = insert_lead(&database, session_id, first_provider().as_str());
+    insert_test_agent_row(
+        &database.reader(),
+        &session_id,
+        &lead_id,
+        first_provider().as_str(),
+    );
     let run_id = new_run_id();
     insert_run(&database, session_id, run_id, "running");
     bind_run_to_first_provider(&database, run_id);

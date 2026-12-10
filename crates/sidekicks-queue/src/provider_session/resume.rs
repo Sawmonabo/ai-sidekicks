@@ -40,7 +40,7 @@ use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::idle_sleep::kept_schedules::read_session_schedules;
 use sidekicks_session::idle_sleep::openings::SessionProcessWaker;
 use sidekicks_session::run::read::RunStateReader;
-use sidekicks_session::run::stored_leg::read_session_leg;
+use sidekicks_session::run::stored_leg::{read_lead_leg, read_session_leg};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::provider_session::errors::ProviderSessionError;
@@ -639,7 +639,8 @@ impl ProviderSessions {
             let driver = self.deps.providers.lookup(&provider)?;
             return Ok(driver.wake_session(session_id).await?);
         }
-        let leg = read_session_leg(&self.deps.pool, session_id)
+        // The wake brings the session up for its next work, so on the lead's provider as it is now.
+        let leg = read_lead_leg(&self.deps.pool, session_id)
             .await?
             .ok_or(ProviderSessionError::NoConversation { session_id })?;
         let resumed = self.resume_leg(session_id, leg, None).await?;

@@ -59,7 +59,9 @@ async fn a_resumes_runs_reach_the_ingress_before_its_binding_is_recorded(
 
     timeout(
         WAIT,
-        opening.sessions.open(opening.session_id, opening.run_id),
+        opening
+            .sessions
+            .open(opening.session_id, opening.run_id, None),
     )
     .await
     .expect("the open takes its own lock once")
@@ -114,7 +116,9 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
 
     let failed = timeout(
         WAIT,
-        opening.sessions.open(opening.session_id, opening.run_id),
+        opening
+            .sessions
+            .open(opening.session_id, opening.run_id, None),
     )
     .await
     .expect("the open takes its own lock once");
@@ -128,10 +132,13 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
         next_run_id,
         "running",
     );
-    timeout(WAIT, opening.sessions.open(opening.session_id, next_run_id))
-        .await
-        .expect("the open takes its own lock once")
-        .expect("the next run opens on the resumed process");
+    timeout(
+        WAIT,
+        opening.sessions.open(opening.session_id, next_run_id, None),
+    )
+    .await
+    .expect("the open takes its own lock once")
+    .expect("the next run opens on the resumed process");
     let next_binding = timeout(
         WAIT,
         opening
@@ -187,7 +194,9 @@ async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
     assert_eq!(woken, SessionSleepState::Awake);
     timeout(
         WAIT,
-        opening.sessions.open(opening.session_id, opening.run_id),
+        opening
+            .sessions
+            .open(opening.session_id, opening.run_id, None),
     )
     .await
     .expect("the open takes its own lock once")

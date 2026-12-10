@@ -117,10 +117,10 @@ impl SessionGoals {
         Ok(SessionAcknowledgment { session_id })
     }
 
-    // Checks the session, the agent and that it is the lead, reads the lead's own leg, `None` for a
-    // session that never ran, then checks that the provider whose driver carries the goal keeps
-    // goals: the leg's, else the row's. Answers the lead's row and the leg. No lock is held past
-    // the reads, as a goal sent as a turn opens the binding under the session's own hold.
+    // Checks the session, the agent and that it is the lead, reads the lead's own leg on the
+    // provider it is bound to now, `None` for a session that never ran there, then checks that
+    // provider keeps goals. Answers the lead's row and the leg. No lock is held past the reads, as
+    // a goal sent as a turn opens the binding under the session's own hold.
     async fn reach_lead(
         &self,
         session_id: SessionId,
@@ -132,10 +132,8 @@ impl SessionGoals {
         if lead != agent_id {
             return Err(not_the_lead(&row).into());
         }
-        let leg = read_agent_leg(&self.pool, session_id, agent_id).await?;
-        let provider = leg
-            .as_ref()
-            .map_or(&row.binding.provider_name, |leg| &leg.provider_name);
+        let provider = &row.binding.provider_name;
+        let leg = read_agent_leg(&self.pool, session_id, agent_id, provider.clone()).await?;
         self.providers
             .check_capability(provider, DriverCapabilityFlag::SessionGoals)?;
         Ok((row, leg))

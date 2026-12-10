@@ -45,7 +45,7 @@ async fn a_mode_the_provider_moved_to_is_stored_once_without_a_driver_move(
     store_plan_mode(&opening);
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the conversation resumes");
     let level = read_session_permission_level(&opening.database.reader(), &opening.session_id)

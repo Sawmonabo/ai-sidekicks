@@ -98,6 +98,9 @@ fn restart_failure(error: ProviderSessionError, session_id: SessionId) -> Handle
         | ProviderSessionError::Cursor(_)
         | ProviderSessionError::UnrecordedNotClosed { .. }
         | ProviderSessionError::UnclosedFork { .. }
+        | ProviderSessionError::Sweep(_)
+        | ProviderSessionError::HelpersNotStopped { .. }
+        | ProviderSessionError::RunAgent { .. }
         | ProviderSessionError::ProviderMissingNotPosted { .. }
         | ProviderSessionError::ResumedRuns { .. }
         | ProviderSessionError::OrphanedAnswers { .. }

@@ -189,7 +189,7 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
                 )
                 .await;
             let opened_while_running = provider_sessions
-                .open(fixture.session_id, scene.run_id)
+                .open(fixture.session_id, scene.run_id, None)
                 .await;
             provider_sessions
                 .close_unclosed_fork(fixture.session_id)

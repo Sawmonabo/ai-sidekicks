@@ -320,7 +320,7 @@ mod tests {
     };
     use sidekicks_provider::driver::session_control::{ProviderTurnAnswer, ResumedRunAnswer};
     use sidekicks_provider::driver::test_registry::{
-        bind_run_to_first_provider, registry_of_first_provider,
+        bind_run_to_first_provider, first_provider, registry_of_first_provider,
     };
     use sidekicks_queue::delivery::QueueDelivery;
     use sidekicks_queue::delivery::test_fixture::{hand_waiting_messages, test_delivery};
@@ -328,6 +328,9 @@ mod tests {
     use sidekicks_queue::provider_session::resumed_runs::ResumedRuns;
     use sidekicks_queue::provider_session::test_opening::{
         OrphanedAnswersStandIn, test_provider_sessions,
+    };
+    use sidekicks_session::agents::schema::{
+        insert_test_agent_row, schema_parts as agents_schema_parts,
     };
     use sidekicks_session::interventions::service::INTERVENTION_SERVICE_STATEMENT_CAPACITY;
     use sidekicks_session::interventions::service::test_fixture::test_intervention_service;
@@ -340,7 +343,7 @@ mod tests {
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
     use sidekicks_store::database::writer::test_file::{
-        TestDatabase, test_run_id, test_session_id,
+        TestDatabase, insert_lead, test_run_id, test_session_id,
     };
     use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 
@@ -387,12 +390,20 @@ mod tests {
     }
 
     async fn fixture(driver: MockProviderDriver) -> Fixture {
-        let database = TestDatabase::new(schema_parts());
+        let database = TestDatabase::new(schema_parts().with_parts(agents_schema_parts()));
         let log = open_log(&database, None).await;
         let home = tempfile::tempdir().expect("the test makes a home folder");
         let engine = test_engine(&database, Arc::clone(&log.service), home.path());
         let session_id = test_session_id();
         insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
+        // The lead and its row, which an opening reads the provider it opens on from.
+        let lead_id = insert_lead(&database, session_id, first_provider().as_str());
+        insert_test_agent_row(
+            &database.reader(),
+            &session_id,
+            &lead_id,
+            first_provider().as_str(),
+        );
         let driver: Arc<dyn ProviderDriver> = Arc::new(driver);
         let providers = Arc::new(registry_of_first_provider(Arc::clone(&driver)));
         let delivery_reads = Arc::new(DatabaseReadPool::new(

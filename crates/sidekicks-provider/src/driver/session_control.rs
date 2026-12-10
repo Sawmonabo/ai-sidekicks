@@ -316,6 +316,10 @@ pub enum SessionCloseCause {
     UnrecordedOpening,
     /// The daemon stops, and closes every session as it goes.
     DaemonStop,
+    /// The session's lead moved to another provider, so the session now runs there and may come
+    /// back to this one: the provider's background work still running for it is stopped, and its
+    /// conversation is kept for a switch back.
+    ProviderMoved,
 }
 
 /// Asks a driver to close one session.

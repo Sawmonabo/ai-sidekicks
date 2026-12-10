@@ -65,7 +65,7 @@ async fn a_level_move_whose_root_is_gone_is_refused_before_the_driver_moves(
     if process.is_some() {
         opening
             .sessions
-            .open(opening.session_id, opening.run_id)
+            .open(opening.session_id, opening.run_id, None)
             .await
             .expect("the conversation resumes");
     }
@@ -113,7 +113,7 @@ async fn a_level_move_re_postures_a_live_run() {
     .await;
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the conversation resumes");
     store_level(&opening, PermissionLevel::Readonly);
@@ -167,7 +167,7 @@ async fn a_side_question_forks_the_newest_conversation_whatever_the_process() {
     let at_rest_binding = at_rest.as_ref().map(|source| source.binding_id.clone());
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the conversation resumes");
     let running = opening
@@ -237,7 +237,7 @@ async fn a_report_during_a_move_is_followed_after_it() {
     );
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the conversation resumes");
 
@@ -313,7 +313,7 @@ async fn a_run_gated_while_a_failed_move_settles_runs_at_the_stored_level() {
     .await;
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the conversation resumes");
     store_level(&opening, PermissionLevel::Readonly);
@@ -389,7 +389,7 @@ async fn a_down_process_takes_the_level_stored_meanwhile() {
     .await;
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the conversation resumes");
     store_level(&opening, PermissionLevel::Readonly);

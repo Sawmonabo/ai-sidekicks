@@ -541,6 +541,8 @@ pub(crate) fn build_session_services(
         Arc::clone(&engine),
         Arc::clone(&providers),
     ));
+    // The sweep stops through the interventions, which the queue over these sessions builds.
+    let helper_sweep = Arc::new(PortRegistration::new("helper sweep"));
     let provider_sessions = Arc::new(ProviderSessions::new(ProviderSessionsDeps {
         pool: Arc::clone(&reads),
         appender: Arc::clone(&appender),
@@ -554,6 +556,8 @@ pub(crate) fn build_session_services(
         resumed_runs: Arc::clone(&resumed_runs),
         orphaned_approvals: Arc::clone(&approvals.service) as Arc<_>,
         orphaned_questions: Arc::clone(&questions) as Arc<_>,
+        helper_sweep: Arc::clone(&helper_sweep),
+        read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
     }));
     execution_postures
         .set_stored_postures(Arc::downgrade(&provider_sessions) as Weak<_>)
@@ -606,6 +610,17 @@ pub(crate) fn build_session_services(
     engine
         .set_limit_interrupter(Arc::downgrade(&interventions) as Weak<_>)
         .expect("a new engine holds no interventions service yet");
+    // One sweep: the undo holds it, and the provider sessions reach it weakly, since the
+    // interventions it stops through hold the queue over them.
+    let sweep = Arc::new(AgentTreeSweep::new(
+        Arc::clone(&reads),
+        Arc::clone(&providers),
+        (*interventions).clone(),
+        Arc::clone(&appender),
+    ));
+    helper_sweep
+        .register(Arc::downgrade(&sweep))
+        .expect("a new helper sweep port holds no sweep yet");
     let undo = Arc::new(UndoService::new(
         Arc::clone(&queue),
         Arc::clone(&interventions),
@@ -615,12 +630,7 @@ pub(crate) fn build_session_services(
             providers: Arc::clone(&providers),
             read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
             running_commands: Arc::clone(&running_commands),
-            sweep: AgentTreeSweep::new(
-                Arc::clone(&reads),
-                Arc::clone(&providers),
-                (*interventions).clone(),
-                Arc::clone(&appender),
-            ),
+            sweep,
         }),
     ));
     let related_ranking = Arc::new(SessionRelatedRanking::new(

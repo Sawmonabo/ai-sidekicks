@@ -17,7 +17,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
-use sidekicks_provider::runtime_binding::store::read_newest_resumable_binding_of_runs;
+use sidekicks_provider::runtime_binding::store::read_newest_resumable_binding_on_provider;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -26,7 +26,7 @@ use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
 };
 
-use crate::run::ids::read_session_run_ids;
+use crate::run::ids::read_agent_run_ids;
 
 use crate::agents::projection::read_agent_row;
 
@@ -184,7 +184,8 @@ pub fn read_session_lead(
 }
 
 /// An active session whose lead follows a provider's current account: its lead as its log leaves
-/// it, and the binding of its newest conversation, `None` for a session that has not run.
+/// it, and the binding of the lead's own newest conversation on its provider, `None` for a session
+/// whose lead has not run there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProviderSessionLead {
     /// The session.
@@ -232,8 +233,8 @@ pub fn read_provider_session_leads(
     Ok(leads)
 }
 
-// `session_id`'s lead with its newest conversation where it runs on `provider` and follows its
-// current account; `None` where it does not, or its log names no lead.
+// `session_id`'s lead with its own newest conversation on `provider` where it runs there and
+// follows its current account; `None` where it does not, or its log names no lead.
 fn read_following_lead(
     reader: &Connection,
     session_id: SessionId,
@@ -247,8 +248,11 @@ fn read_following_lead(
     if lead.binding.provider_name != *provider || lead.binding.provider_account_id.is_some() {
         return Ok(None);
     }
-    let conversation =
-        read_newest_resumable_binding_of_runs(reader, &read_session_run_ids(reader, &session_id)?)?;
+    let conversation = read_newest_resumable_binding_on_provider(
+        reader,
+        &read_agent_run_ids(reader, &session_id, &lead.agent_id)?,
+        provider,
+    )?;
     Ok(Some(ProviderSessionLead {
         session_id,
         lead,

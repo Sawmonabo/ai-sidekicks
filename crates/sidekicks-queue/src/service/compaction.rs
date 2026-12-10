@@ -32,7 +32,7 @@ use sidekicks_provider::driver::contract::params_and_results::CompactContextPara
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::idle_sleep::{IdleSleepError, SessionIdleSleep};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemRecord};
-use sidekicks_session::run::stored_leg::read_session_leg;
+use sidekicks_session::run::stored_leg::read_lead_leg;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
@@ -331,7 +331,7 @@ impl RunQueue {
         .await?;
         self.providers
             .check_capability(&provider, DriverCapabilityFlag::ContextCompaction)?;
-        let has_conversation = read_session_leg(&self.pool, session_id)
+        let has_conversation = read_lead_leg(&self.pool, session_id)
             .await
             .map_err(ProviderSessionError::from)?
             .is_some();
@@ -356,7 +356,9 @@ impl RunQueue {
             Ok(CompactionReach::NoConversation) => return Ok(Ok(no_conversation())),
             Err(error) => return Ok(Err(error)),
         };
-        self.provider_sessions.open(session_id, run_id).await?;
+        self.provider_sessions
+            .open(session_id, run_id, None)
+            .await?;
         Ok(self.call_compaction(session_id, driver.as_ref()).await)
     }
 

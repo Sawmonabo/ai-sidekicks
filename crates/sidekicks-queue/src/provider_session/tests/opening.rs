@@ -8,14 +8,18 @@ use std::sync::atomic::Ordering;
 
 use futures::FutureExt as _;
 use rstest::rstest;
+use rusqlite::params;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
-use sidekicks_provider::driver::test_registry::new_run_id;
+use sidekicks_provider::driver::test_registry::{first_provider, new_run_id, second_provider};
+use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::runtime_binding::test_store::spawned_build;
+use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout;
 
-use super::{Opening, WAIT, take_row, unresolvable_provider};
+use super::{Opening, WAIT, queue_on_test_account, take_row, unresolvable_provider};
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::test_opening::read_provider_missing_notices;
 // Opening a session whose conversation an earlier daemon left resumes it, and a restart of its
@@ -39,7 +43,9 @@ async fn a_resume_or_a_restart_records_its_binding_under_its_own_hold(#[case] is
     } else {
         timeout(
             WAIT,
-            opening.sessions.open(opening.session_id, opening.run_id),
+            opening
+                .sessions
+                .open(opening.session_id, opening.run_id, None),
         )
         .await
         .expect("the open takes its own lock once")
@@ -121,7 +127,7 @@ async fn a_process_whose_binding_row_fails_is_closed(#[case] is_create: bool) {
 
     let opened = opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await;
 
     assert!(
@@ -129,6 +135,114 @@ async fn a_process_whose_binding_row_fails_is_closed(#[case] is_create: bool) {
         "{opened:?}"
     );
     assert_eq!(opening.closes.load(Ordering::SeqCst), 1);
+}
+
+// A session with a conversation on the first provider, then a newer one on the second, whose lead
+// is bound to the first again, resumes the first provider's own conversation and creates nothing.
+// Killed by the second provider's leg resumed (the newest overall) and by a third conversation
+// created (the fixture's driver expects no create).
+#[tokio::test]
+async fn a_switch_back_resumes_that_providers_own_conversation() {
+    let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |_, _| {}).await;
+    let second_run_id = new_run_id();
+    insert_run(
+        &opening.database,
+        opening.session_id,
+        second_run_id,
+        "completed",
+    );
+    // The lead's own run, so only the provider's condition keeps its conversation out.
+    queue_on_test_account(
+        &opening.database,
+        opening.session_id,
+        &opening.lead_id,
+        second_run_id,
+        2,
+    );
+    opening
+        .database
+        .reader()
+        .execute(
+            "INSERT INTO runtime_bindings (id, run_id, provider_name, contract_version,
+               cli_version_raw, cli_version_semver, resume_handle, spawn_config, runtime_metadata,
+               created_at, updated_at)
+             SELECT ?1, ?2, ?3, contract_version, cli_version_raw, cli_version_semver,
+                    resume_handle, spawn_config, runtime_metadata, ?4, ?4
+               FROM runtime_bindings WHERE id = ?5",
+            params![
+                mint_runtime_binding_id().as_str(),
+                second_run_id.text().as_str(),
+                second_provider().as_str(),
+                WireInstant::now().as_str(),
+                opening.predecessor_id.as_str(),
+            ],
+        )
+        .expect("the session ran on the second provider after the first");
+
+    opening
+        .sessions
+        .open(opening.session_id, opening.run_id, None)
+        .await
+        .expect("the switch back resumes");
+
+    let relaunched: (String, String) = opening
+        .database
+        .reader()
+        .query_row(
+            "SELECT run_id, provider_name FROM runtime_bindings WHERE id = ?1",
+            [opening.handed_id().as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the resumed binding reads");
+    assert_eq!(
+        relaunched,
+        (
+            opening.earlier_run_id.text().as_str().to_owned(),
+            first_provider().as_str().to_owned()
+        ),
+        "the first provider's own conversation is the one resumed"
+    );
+}
+
+// An opening that carries a target provider from its caller, as a hand-over brief's does before
+// the move commits, creates on that provider while the lead's stored binding still names the
+// first. Killed by the stored binding read instead (the first provider's conversation resumes).
+#[tokio::test]
+async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves() {
+    let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |driver, _| {
+        driver
+            .expect_create_session()
+            .times(1)
+            .returning(|_params| {
+                async {
+                    Ok(ProviderSessionHandle {
+                        provider_session_id: "provider-session".to_owned(),
+                        resume_handle: "conversation-2".to_owned(),
+                        spawned_version: spawned_build("2.0.0", "/opt/provider/bin"),
+                    })
+                }
+                .boxed()
+            });
+    })
+    .await;
+
+    opening
+        .sessions
+        .open(opening.session_id, opening.run_id, Some(second_provider()))
+        .await
+        .expect("the session opens on the handed provider");
+
+    let provider: String = opening
+        .database
+        .reader()
+        .query_row(
+            "SELECT provider_name FROM runtime_bindings WHERE run_id = ?1",
+            [opening.run_id.text().as_str()],
+            |row| row.get(0),
+        )
+        .expect("the run's binding reads");
+    assert_eq!(provider, second_provider().as_str());
+    assert_eq!(opening.resumed_runs.taken().len(), 0, "nothing is resumed");
 }
 
 // A create whose provider is not installed, on a session whose history refuses the
@@ -152,7 +266,7 @@ async fn a_refused_provider_missing_notice_keeps_the_starts_own_failure() {
 
     let opened = opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await;
 
     assert!(

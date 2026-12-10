@@ -340,6 +340,8 @@ pub fn test_provider_sessions(
         resumed_runs,
         orphaned_approvals,
         orphaned_questions: Arc::new(OrphanedAnswersStandIn::<QuestionId>::default()),
+        helper_sweep: Arc::new(PortRegistration::new("helper sweep")),
+        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
     }))
 }
 

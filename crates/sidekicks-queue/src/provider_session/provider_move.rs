@@ -1,0 +1,95 @@
+//! A session's process moved off the provider it runs on when its lead's binding names another:
+//! the read of the provider a run's agent is bound to now, and the close of the process left
+//! behind, its live helpers stopped first.
+
+use sidekicks_contracts::agent::tree::AgentTreeMember;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::run::children::ChildStopOutcome;
+use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor};
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::session_control::{CloseSessionParams, SessionCloseCause};
+use sidekicks_session::agent_tree::sweep::SweepRoot;
+use sidekicks_session::run::agent::{RunAgent, RunAgentReader};
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::read::session_read_bound;
+
+use crate::provider_session::ProviderSessions;
+use crate::provider_session::errors::ProviderSessionError;
+
+impl ProviderSessions {
+    /// Moves the session's open process off `from`, under the caller's hold of the session: stops
+    /// its live helpers first, so each records its end, then closes the process, its conversation
+    /// kept for a switch back, and forgets it as opened as a process gone is forgotten, keeping the
+    /// session's timed fires. Fails, the process kept, with
+    /// [`ProviderSessionError::HelpersNotStopped`] when a helper's stop fails, and as the helpers'
+    /// read or the close fails.
+    pub(super) async fn close_moved_process(
+        &self,
+        session_id: SessionId,
+        from: &ProviderId,
+    ) -> Result<(), ProviderSessionError> {
+        let read_bound = session_read_bound(
+            self.deps.read_damaged_from_sequence.as_ref(),
+            &session_id,
+            None,
+        );
+        let sweep = self
+            .deps
+            .helper_sweep
+            .require_port()?
+            .upgrade()
+            .expect("the daemon holds the sweep while it opens sessions");
+        let failed: Vec<AgentTreeMember> = sweep
+            .stop_descendants(
+                session_id,
+                SweepRoot::Session,
+                None,
+                read_bound,
+                InterventionActor::Daemon(DaemonInterventionActor::Value),
+            )
+            .await?
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                ChildStopOutcome::Failed { child, .. } => Some(child),
+                ChildStopOutcome::Stopped { .. } | ChildStopOutcome::AlreadyEnded { .. } => None,
+            })
+            .collect();
+        if !failed.is_empty() {
+            return Err(ProviderSessionError::HelpersNotStopped {
+                session_id,
+                helpers: failed,
+            });
+        }
+        self.deps
+            .providers
+            .lookup(from)?
+            .close_session(CloseSessionParams {
+                session_id,
+                cause: SessionCloseCause::ProviderMoved,
+            })
+            .await?;
+        self.lock_opened().remove(&session_id);
+        self.deps
+            .execution_postures
+            .forget_moved_posture(&session_id);
+        Ok(())
+    }
+
+    /// The agent `run_id` is for and the binding it runs on now. Fails with
+    /// [`ProviderSessionError::RunAgent`] when either does not read.
+    pub(super) async fn read_run_agent(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<RunAgent, ProviderSessionError> {
+        self.deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                RunAgentReader::new(reader)
+                    .read_agent_binding(&session_id, &run_id)
+                    .map_err(|cause| ProviderSessionError::RunAgent { session_id, cause })
+            })
+            .await
+    }
+}

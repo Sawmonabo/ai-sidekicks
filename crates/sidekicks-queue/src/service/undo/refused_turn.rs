@@ -135,7 +135,7 @@ impl RunQueue {
         // the refused run, whose binding the cut fences.
         if !self.provider_sessions.is_opened(session_id) {
             self.provider_sessions
-                .open(session_id, owed.run_id)
+                .open(session_id, owed.run_id, None)
                 .await
                 .map_err(QueueError::from)?;
         }

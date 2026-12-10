@@ -146,8 +146,8 @@ pub struct UndoStopsDeps {
     pub read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     /// The sessions' running commands and their wrappers.
     pub running_commands: Arc<RunningCommandSets>,
-    /// The sweep that stops the agents.
-    pub sweep: AgentTreeSweep,
+    /// The sweep that stops the agents, the one a provider move stops a session's helpers with.
+    pub sweep: Arc<AgentTreeSweep>,
 }
 
 /// The undo's step that reads and stops every command, wrapper and agent started after its point.
@@ -195,7 +195,7 @@ impl UndoStops {
             providers: deps.providers,
             read_damaged_from_sequence: deps.read_damaged_from_sequence,
             running_commands: deps.running_commands,
-            sweep: Arc::new(deps.sweep),
+            sweep: deps.sweep,
         }
     }
 

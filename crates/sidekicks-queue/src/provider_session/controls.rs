@@ -24,7 +24,7 @@ use sidekicks_session::directory::lookups::session_exists_statement;
 use sidekicks_session::permission_level::{
     permission_level_change_statement, read_session_permission_level,
 };
-use sidekicks_session::run::stored_leg::read_session_leg;
+use sidekicks_session::run::stored_leg::read_lead_leg;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::EventAppendError;
@@ -312,16 +312,16 @@ impl ProviderSessions {
         Ok(())
     }
 
-    /// What a side question's throwaway copy is forked from and recorded on: the session's newest
-    /// conversation, composed as a resume of it is, whether or not a process runs it, since the
-    /// driver forks the live process where one runs, and that conversation's binding, which the
-    /// copy's usage is recorded on. `None` for a session that never ran. Fails as the leg's read or
-    /// the opening's composition fails.
+    /// What a side question's throwaway copy is forked from and recorded on: the lead's own newest
+    /// conversation on its provider, composed as a resume of it is, whether or not a process runs
+    /// it, since the driver forks the live process where one runs, and that conversation's
+    /// binding, which the copy's usage is recorded on. `None` for a session whose lead never ran
+    /// there. Fails as the leg's read or the opening's composition fails.
     pub async fn side_question_source(
         &self,
         session_id: SessionId,
     ) -> Result<Option<SideQuestionSource>, ProviderSessionError> {
-        let Some(leg) = read_session_leg(&self.deps.pool, session_id).await? else {
+        let Some(leg) = read_lead_leg(&self.deps.pool, session_id).await? else {
             return Ok(None);
         };
         // The copy runs under no binding of the session's; the id only fills the material.

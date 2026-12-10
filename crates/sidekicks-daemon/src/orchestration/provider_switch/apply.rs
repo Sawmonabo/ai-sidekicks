@@ -78,7 +78,13 @@ impl ProviderSwitches {
                 .await;
         }
         let to = target_binding(&row.binding, target);
-        let leg = read_agent_leg(&self.pool, row.session_id, agent_id).await?;
+        let leg = read_agent_leg(
+            &self.pool,
+            row.session_id,
+            agent_id,
+            to.provider_name.clone(),
+        )
+        .await?;
         let landed_provider_account_id = match (&leg, &to.provider_account_id) {
             (Some(leg), _) => leg.spawn_config.provider_account_id.clone(),
             (None, Some(pinned)) => pinned.clone(),

@@ -68,7 +68,7 @@ async fn only_the_cut_turns_held_calls_are_named(#[case] is_closed_by_the_driver
     *lock(&database_path) = Some(opening.database.path());
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the conversation resumes");
     let writer = opening.database.reader();

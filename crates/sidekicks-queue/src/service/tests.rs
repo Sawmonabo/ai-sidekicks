@@ -47,6 +47,9 @@ use sidekicks_provider::runtime_binding::test_store::{
     resumable_binding_input, spawned_build, test_provider_account_id,
 };
 use sidekicks_session::agent_tree::schema::schema_parts as agent_tree_schema_parts;
+use sidekicks_session::agents::schema::{
+    insert_test_agent_row, schema_parts as agents_schema_parts,
+};
 use sidekicks_session::checkpoints::schema::schema_parts as checkpoint_schema_parts;
 use sidekicks_session::idle_sleep::IdleSleepError;
 use sidekicks_session::questions::schema::schema_parts;
@@ -321,13 +324,20 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
     let database = TestDatabase::new(
         schema_parts()
             .with_parts(checkpoint_schema_parts())
-            .with_parts(agent_tree_schema_parts()),
+            .with_parts(agent_tree_schema_parts())
+            .with_parts(agents_schema_parts()),
     );
     let log = open_log(&database, None).await;
     let home = tempfile::tempdir().expect("the test makes a home folder");
     let session_id = test_session_id();
     insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
-    insert_lead(&database, session_id, first_provider().as_str());
+    let lead_id = insert_lead(&database, session_id, first_provider().as_str());
+    insert_test_agent_row(
+        &database.reader(),
+        &session_id,
+        &lead_id,
+        first_provider().as_str(),
+    );
     let process = Arc::new(ProcessStandIn::default());
     let halted_runs = Arc::new(HaltedRunsStandIn::default());
     let orphaned_approvals = Arc::new(OrphanedAnswersStandIn::default());

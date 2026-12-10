@@ -52,7 +52,7 @@ use sidekicks_provider::driver::mcp_server::resources::{McpResourceSource, not_a
 use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::session_control::SessionToolServer;
-use sidekicks_session::run::stored_leg::{read_session_leg, read_session_reported_tool_servers};
+use sidekicks_session::run::stored_leg::{read_lead_leg, read_session_reported_tool_servers};
 use sidekicks_session::tool_server_switch_offs::{keep_session_switch, read_session_switch_offs};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
@@ -710,13 +710,14 @@ async fn read_tool_server_folder(
     }))
 }
 
-/// The tool servers `session_id`'s stored leg holds, each with its switch, with the leg's run;
-/// `None` for a session that never ran. Fails as the read fails.
+/// The tool servers the lead's own leg on its provider holds, each with its switch, with the
+/// leg's run, so the list is the session's next process's; `None` for a session whose lead never
+/// ran there. Fails as the read fails.
 async fn read_session_tool_servers(
     methods: &McpServerMethods,
     session_id: SessionId,
 ) -> Result<Option<(RunId, Vec<SessionToolServer>)>, HandlerError> {
-    let leg = read_session_leg(&methods.sources.pool, session_id)
+    let leg = read_lead_leg(&methods.sources.pool, session_id)
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
     Ok(leg.map(|leg| {

@@ -16,6 +16,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use rusqlite::params;
 use serde_json::json;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -29,16 +30,18 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
-use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
-use sidekicks_provider::driver::contract::MockProviderDriver;
+use sidekicks_provider::driver::capabilities::{
+    DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::error_causes::ExecutableUnresolvable;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, ProviderTurnAnswer, ResumeSessionParams, SessionToolServer,
     answer_every_run_gone,
 };
 use sidekicks_provider::driver::test_registry::{
-    first_provider, new_run_id, registry_of_first_provider,
+    first_provider, new_agent_id, new_run_id, registry_of_first_providers, second_provider,
 };
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
@@ -46,6 +49,7 @@ use sidekicks_provider::runtime_binding::store::{CreateRuntimeBindingInput, Runt
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, spawn_config_on, spawned_build, test_provider_account_id,
 };
+use sidekicks_session::agents::schema::insert_test_agent_row;
 use sidekicks_session::changes::{SESSION_CHANGES_STATEMENT_CAPACITY, SessionChanges};
 use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::directory::row::{DirectoryEvent, directory_statements_for};
@@ -55,6 +59,7 @@ use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_session::run::epochs::ExecutionEpochs;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
@@ -115,6 +120,7 @@ type ClosedAppendHook = Box<dyn Fn() + Send + Sync>;
 struct Opening {
     database: TestDatabase,
     session_id: SessionId,
+    lead_id: AgentId,
     earlier_run_id: RunId,
     run_id: RunId,
     predecessor_id: RuntimeBindingId,
@@ -156,7 +162,9 @@ impl Opening {
         expect: impl FnOnce(&mut MockProviderDriver, &OpeningWatch),
     ) -> Self {
         let database = TestDatabase::new(
-            schema_parts().with_parts(sidekicks_session::agent_tree::schema::schema_parts()),
+            schema_parts()
+                .with_parts(sidekicks_session::agent_tree::schema::schema_parts())
+                .with_parts(sidekicks_session::agents::schema::schema_parts()),
         );
         let writer = Arc::new(
             DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
@@ -174,7 +182,15 @@ impl Opening {
         );
         insert_run(&database, session_id, earlier_run_id, "running");
         insert_run(&database, session_id, run_id, "running");
-        queue_on_test_account(&database, session_id, run_id);
+        let lead_id = new_agent_id();
+        insert_test_agent_row(
+            &database.reader(),
+            &session_id,
+            &lead_id,
+            first_provider().as_str(),
+        );
+        queue_on_test_account(&database, session_id, &lead_id, earlier_run_id, 0);
+        queue_on_test_account(&database, session_id, &lead_id, run_id, 1);
         let pool = Arc::new(DatabaseReadPool::new(
             database.path(),
             READ_STATEMENT_CAPACITY,
@@ -319,8 +335,25 @@ impl Opening {
                 store: Arc::clone(&store),
             },
         );
-        let providers = Arc::new(registry_of_first_provider(Arc::new(driver)));
+        // The one driver answers both stand-in providers, so a test can move the lead between them.
+        let driver: Arc<dyn ProviderDriver> = Arc::new(driver);
+        let providers = Arc::new(registry_of_first_providers(vec![
+            Arc::clone(&driver),
+            driver,
+        ]));
         record_first_provider_capabilities(&providers, &[DriverCapabilityFlag::Resume]);
+        providers
+            .record_capabilities(
+                &second_provider(),
+                DriverCapabilities {
+                    flags: DriverCapabilityFlags::from_fn(|flag| {
+                        flag == DriverCapabilityFlag::Resume
+                    }),
+                    contract_version: FreeFormText::new("1.0.0".to_owned())
+                        .expect("a contract version"),
+                },
+            )
+            .expect("the second provider is registered");
         let changes = Arc::new(SessionChanges::new(
             Arc::new(DatabaseReadPool::new(
                 database.path(),
@@ -367,6 +400,8 @@ impl Opening {
             resumed_runs: resumed_runs.registered(),
             orphaned_approvals: Arc::clone(&orphaned_approvals) as Arc<_>,
             orphaned_questions: Arc::new(OrphanedAnswersStandIn::<QuestionId>::default()),
+            helper_sweep: Arc::new(PortRegistration::new("helper sweep")),
+            read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
         }));
         execution_postures
             .set_stored_postures(Arc::downgrade(&sessions) as Weak<_>)
@@ -374,6 +409,7 @@ impl Opening {
         Self {
             database,
             session_id,
+            lead_id,
             earlier_run_id,
             run_id,
             predecessor_id,
@@ -416,24 +452,33 @@ fn unresolvable_provider() -> DriverError {
     })
 }
 
-// Writes `run_id`'s `agent.run.queued` admitted against the test's account, as its admission
-// would, so a create reads the account it runs on.
-fn queue_on_test_account(database: &TestDatabase, session_id: SessionId, run_id: RunId) {
+// Writes `run_id`'s `agent.run.queued` at `sequence`, for `agent_id` and admitted against the
+// test's account, as its admission would, so an opening reads the agent it runs for and a create
+// the account it runs on.
+fn queue_on_test_account(
+    database: &TestDatabase,
+    session_id: SessionId,
+    agent_id: &AgentId,
+    run_id: RunId,
+    sequence: i64,
+) {
     let queued = SessionEventType::AgentRunQueued;
     database
         .reader()
         .execute(
             "INSERT INTO session_events (id, session_id, sequence, occurred_at, monotonic_ns,
                category, type, payload, run_id, run_version)
-             VALUES (?1, ?2, 0, ?3, 0, ?4, ?5, ?6, ?7, 1)",
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, 1)",
             params![
                 mint_uuid_v7().to_string(),
                 session_id.text().as_str(),
+                sequence,
                 WireInstant::now().as_str(),
                 queued.category().as_str(),
                 queued.as_str(),
                 json!({
                     "runId": run_id.text().as_str(),
+                    "agentId": agent_id.text().as_str(),
                     "admittedProviderAccountId": test_provider_account_id().as_str(),
                 })
                 .to_string(),

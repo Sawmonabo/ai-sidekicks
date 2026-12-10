@@ -5,6 +5,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use serde_json::json;
+use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
@@ -19,6 +20,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::run::posture::ExecutionPostureRejection;
 use sidekicks_provider::runtime_binding::resume::RuntimeBindingNotResumable;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
+use sidekicks_session::agent_tree::sweep::AgentTreeSweepError;
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::binding_cursors::RunBindingCursorError;
@@ -208,6 +210,27 @@ pub enum ProviderSessionError {
     /// The session's leg could not be read.
     #[error(transparent)]
     Store(#[from] RuntimeBindingStoreError),
+    /// The live helpers a provider move stops first could not be read, so the old process stays.
+    #[error(transparent)]
+    Sweep(#[from] AgentTreeSweepError),
+    /// A live helper's stop failed, so the process its end would go unrecorded under stays and no
+    /// process opens on the other provider.
+    #[error("helpers of session {session_id} did not stop, so its process did not move")]
+    HelpersNotStopped {
+        /// The session.
+        session_id: SessionId,
+        /// Each helper whose stop failed.
+        helpers: Vec<AgentTreeMember>,
+    },
+    /// The agent a run is for, or the binding it runs on now, could not be read.
+    #[error("the agent of a run of session {session_id} could not be read")]
+    RunAgent {
+        /// The session.
+        session_id: SessionId,
+        /// Why.
+        #[source]
+        cause: RunAgentReadError,
+    },
     /// The posture of the level the session was to move to did not resolve, or the folder it names
     /// is unavailable, so neither its process nor its record moved.
     #[error("the posture of the level session {session_id} was to move to was refused")]
@@ -334,6 +357,9 @@ impl ProviderSessionError {
             | Self::UnclosedFork { .. }
             | Self::ProviderMissingNotPosted { .. }
             | Self::Store(_)
+            | Self::Sweep(_)
+            | Self::HelpersNotStopped { .. }
+            | Self::RunAgent { .. }
             | Self::LevelNotStored {
                 cause: NoticeWriteError::Emit(_),
                 ..

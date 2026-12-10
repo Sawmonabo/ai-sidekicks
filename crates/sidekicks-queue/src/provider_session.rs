@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -49,19 +49,21 @@ use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RuntimeBindingSpawnConfig, mint_runtime_binding_id,
 };
 use sidekicks_session::agent_tree::reattach::HELPER_REATTACH_STATEMENT_CAPACITY;
+use sidekicks_session::agent_tree::sweep::AgentTreeSweep;
 use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::session_posture::SessionPostureSource;
-use sidekicks_session::run::stored_leg::read_session_leg;
+use sidekicks_session::run::stored_leg::{read_agent_leg, read_session_leg};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::events::session::appender::SessionEventAppender;
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{HandedContinue, OrphanedAnswerSource};
@@ -75,6 +77,7 @@ pub mod held_run_continue;
 pub mod held_tool_calls;
 mod kept_turns;
 mod provider_missing;
+mod provider_move;
 pub mod resume;
 pub mod resumed_runs;
 #[cfg(any(test, feature = "test-support"))]
@@ -168,6 +171,12 @@ pub struct ProviderSessionsDeps {
     /// The answers to questions kept while no process held their session, which a held lead's
     /// continue carries.
     pub orphaned_questions: Arc<dyn OrphanedAnswerSource<QuestionId>>,
+    /// The sweep that stops a session's live helpers before its process moves to another
+    /// provider, registered once the interventions it stops through are built; held weakly, as
+    /// those interventions hold the queue over these sessions.
+    pub helper_sweep: Arc<PortRegistration<Weak<AgentTreeSweep>>>,
+    /// Where each session's damaged history starts, which bounds the helpers a move reads.
+    pub read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
 }
 
 // A session this daemon opened, where its process stands as the driver answers, and that driver.
@@ -248,12 +257,17 @@ impl ProviderSessions {
         )
     }
 
-    /// Opens the session's provider session for `run_id`, its first admitted run, when this process
-    /// has not opened it: resumed from the session's newest conversation where it has one, else
-    /// created, with the binding `run_id` runs on, once an unrecorded fork of the session left
-    /// running is closed. Fails with [`ProviderSessionError::Closed`] or
-    /// [`ProviderSessionError::BeingDeleted`] for a closed session, with nothing spawned, with
-    /// [`ProviderSessionError::UnclosedFork`] while that fork's close fails, with
+    /// Opens the session's provider session for `run_id` on the provider the run's agent is bound
+    /// to now, or on `target_provider` where the caller hands one, as a hand-over brief's opening
+    /// does before the move commits. A process this daemon opened there answers at once; one open
+    /// on another provider is moved off first: the session's live helpers are stopped, then the
+    /// process is closed with its conversation kept for a switch back. Then the agent's own newest
+    /// conversation on that provider is resumed where it has one, else one is created, with the
+    /// binding `run_id` runs on, once an unrecorded fork of the session left running is closed.
+    /// Fails with [`ProviderSessionError::Closed`] or [`ProviderSessionError::BeingDeleted`] for a
+    /// closed session, with nothing spawned, with [`ProviderSessionError::UnclosedFork`] while that
+    /// fork's close fails, with [`ProviderSessionError::Sweep`] or the driver's failure, nothing
+    /// opened, when a move's helpers cannot be read or its close fails, with
     /// [`ProviderSessionError::ResumeRefused`] for a resume the provider refused, and as the
     /// composition, the driver or a binding's write fails, with no binding left for a create that
     /// failed. A start whose provider no driver answers, or is not installed where the session
@@ -263,18 +277,37 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         run_id: RunId,
+        target_provider: Option<ProviderId>,
     ) -> Result<(), ProviderSessionError> {
         let hold = self.deps.transition_lock.acquire(session_id).await;
         // Read under the lock, so a close that ran first has written `session.closed`, and before
         // the opened entry, which that event's listener drops only later.
         self.refuse_ended(session_id).await?;
         self.close_held_fork(session_id).await?;
-        if self.is_opened(session_id) {
-            return Ok(());
+        let run_agent = self.read_run_agent(session_id, run_id).await?;
+        let provider = target_provider.unwrap_or(run_agent.binding.provider_name);
+        let opened_provider = self
+            .lock_opened()
+            .get(&session_id)
+            .map(|opened| opened.provider.clone());
+        match opened_provider {
+            Some(opened_provider) if opened_provider == provider => return Ok(()),
+            Some(opened_provider) => {
+                self.close_moved_process(session_id, &opened_provider)
+                    .await?
+            }
+            None => {}
         }
-        match read_session_leg(&self.deps.pool, session_id).await? {
+        match read_agent_leg(
+            &self.deps.pool,
+            session_id,
+            run_agent.agent_id,
+            provider.clone(),
+        )
+        .await?
+        {
             None => {
-                let opened = self.create(session_id, run_id).await?;
+                let opened = self.create(session_id, run_id, provider).await?;
                 self.record_opened(session_id, opened);
             }
             Some(leg) => {
@@ -463,11 +496,12 @@ impl ProviderSessions {
     // A new session's first process. Its binding's cursor opens before the provider runs, since
     // the provider delivers under the binding at once, and its row is written once the create
     // answers, with the build that process reported and the conversation it opened; a failed
-    // create leaves neither. It runs on the account `run_id` was admitted against.
+    // create leaves neither. It runs on `provider`, on the account `run_id` was admitted against.
     async fn create(
         &self,
         session_id: SessionId,
         run_id: RunId,
+        provider: ProviderId,
     ) -> Result<OpenedSession, ProviderSessionError> {
         let provider_account_id = self.read_admitted_account(session_id, run_id).await?;
         let opening = self
@@ -478,8 +512,10 @@ impl ProviderSessions {
             )
             .await?;
         let execution_posture = posture_of(session_id, &opening)?;
+        // The opening names the provider the stored binding holds, which a hand-over's target
+        // runs ahead of.
         let ProviderSessionOpening {
-            provider,
+            provider: _,
             git_folder,
             mut create_params,
             function_legs_for,
@@ -729,6 +765,9 @@ impl StoredSessionPosture for ProviderSessions {
                 | ProviderSessionError::UnclosedFork { .. }
                 | ProviderSessionError::ProviderMissingNotPosted { .. }
                 | ProviderSessionError::Store(_)
+                | ProviderSessionError::Sweep(_)
+                | ProviderSessionError::HelpersNotStopped { .. }
+                | ProviderSessionError::RunAgent { .. }
                 | ProviderSessionError::GitFolder { .. }
                 | ProviderSessionError::LevelNotStored { .. }
                 | ProviderSessionError::LevelNotMovedBack { .. }

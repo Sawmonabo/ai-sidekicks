@@ -247,7 +247,7 @@ impl ClaudeDriver {
                 session_id,
                 None,
                 ClaudeHeldCallSettle::SessionClose,
-                params.cause == SessionCloseCause::Person,
+                stops_background_tasks(params.cause),
             )
             .await;
             return Ok(());
@@ -256,7 +256,7 @@ impl ClaudeDriver {
         while let Some(settled) = close.take_slot(parts) {
             settled.wait().await;
         }
-        if close.cause == SessionCloseCause::Person
+        if stops_background_tasks(close.cause)
             && let Some(slot) = &close.slot
         {
             stop_surviving_tasks(parts, slot.session(), Instant::now() + HELD_TASK_STOP_BOUND)
@@ -286,7 +286,7 @@ impl ClaudeDriver {
             slot,
         } = close;
         // A live process's surviving tasks were stopped on it before its channel closed.
-        let stops_surviving_tasks = cause == SessionCloseCause::Person && slot.is_none();
+        let stops_surviving_tasks = stops_background_tasks(cause) && slot.is_none();
         if let Some(slot) = slot {
             let is_closed = run_until(deadline, slot.close_channel()).await.is_ok();
             if !is_closed {
@@ -714,6 +714,16 @@ impl ClaudeSessionClose {
                 None
             }
         }
+    }
+}
+
+// Whether a close for `cause` stops Claude Code's background tasks still running for the session:
+// a person's close ends the session, and a move to another provider carries no tool call there as
+// work in flight; the conversation itself is kept either way.
+fn stops_background_tasks(cause: SessionCloseCause) -> bool {
+    match cause {
+        SessionCloseCause::Person | SessionCloseCause::ProviderMoved => true,
+        SessionCloseCause::UnrecordedOpening | SessionCloseCause::DaemonStop => false,
     }
 }
 

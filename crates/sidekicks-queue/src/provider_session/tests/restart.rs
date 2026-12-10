@@ -42,7 +42,7 @@ async fn a_gone_process_is_forgotten_only_with_no_restart_pending(
     .await;
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the conversation resumes");
 
@@ -53,7 +53,7 @@ async fn a_gone_process_is_forgotten_only_with_no_restart_pending(
         .expect("the driver answers");
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the session opens again");
 
@@ -69,7 +69,7 @@ async fn a_session_this_daemon_opened_keeps_its_held_calls_for_its_process() {
     let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |_, _| {}).await;
     opening
         .sessions
-        .open(opening.session_id, opening.run_id)
+        .open(opening.session_id, opening.run_id, None)
         .await
         .expect("the conversation resumes");
 
