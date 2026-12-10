@@ -53,13 +53,7 @@ impl AccountSettings {
     pub fn read(read: impl Fn(&'static str) -> Option<String>) -> Result<Self, SettingError> {
         let require = |name| read(name).ok_or(SettingError::Missing(name));
         let relying_party_id = require(RELYING_PARTY_ID)?;
-        // The id is a bare host: it reads back unchanged as an https URL's host, with no port.
-        let origin = Url::parse(&format!("https://{relying_party_id}"))
-            .ok()
-            .filter(|origin| {
-                origin.host_str() == Some(relying_party_id.as_str()) && origin.port().is_none()
-            })
-            .ok_or(SettingError::Malformed(RELYING_PARTY_ID))?;
+        let origin = parse_origin(&relying_party_id)?;
         let relying_party_origins: Vec<String> = require(RELYING_PARTY_ORIGINS)?
             .split(',')
             .map(|origin| origin.trim().to_owned())
@@ -85,4 +79,21 @@ impl AccountSettings {
             token_keys,
         })
     }
+}
+
+/// `https://<relying party id>`, the control plane's own origin, read through `read` as
+/// [`AccountSettings::read`] reads it; refuses an id that is missing or is not a bare host.
+pub(crate) fn read_origin(
+    read: impl Fn(&'static str) -> Option<String>,
+) -> Result<Url, SettingError> {
+    let relying_party_id = read(RELYING_PARTY_ID).ok_or(SettingError::Missing(RELYING_PARTY_ID))?;
+    parse_origin(&relying_party_id)
+}
+
+// The id is a bare host: it reads back unchanged as an https URL's host, with no port.
+fn parse_origin(relying_party_id: &str) -> Result<Url, SettingError> {
+    Url::parse(&format!("https://{relying_party_id}"))
+        .ok()
+        .filter(|origin| origin.host_str() == Some(relying_party_id) && origin.port().is_none())
+        .ok_or(SettingError::Malformed(RELYING_PARTY_ID))
 }

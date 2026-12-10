@@ -20,7 +20,7 @@ const APP_SITE_ASSOCIATION_PATH: &str = "/.well-known/apple-app-site-association
 
 /// Builds the route that serves the file for `apple_app_identifier`, the setting's value, or
 /// fails it with the logged 500 when the setting is absent.
-pub fn build_app_site_association_router(apple_app_identifier: Option<String>) -> Router {
+pub(crate) fn build_app_site_association_router(apple_app_identifier: Option<String>) -> Router {
     Router::new()
         .route(APP_SITE_ASSOCIATION_PATH, get(serve_app_site_association))
         .with_state(apple_app_identifier.map(Arc::<str>::from))

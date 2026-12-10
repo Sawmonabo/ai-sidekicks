@@ -19,6 +19,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use reqwest::Url;
+use sidekicks_contracts::mcp::client_document::{CALLBACK_ID_LENGTH, SHARED_CALLBACK_PATH};
 use sidekicks_provider::driver::contract::sign_in::RedirectAddress;
 use sidekicks_std::mutex_lock::lock;
 use subtle::ConstantTimeEq as _;
@@ -43,7 +44,6 @@ const LINGER: Duration = Duration::from_secs(5);
 /// The wait after a failed accept, so a full descriptor table does not spin the loop.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
-const SHARED_CALLBACK_PATH: &str = "/callback";
 const SIGNED_IN_PATH: &str = "/signed-in";
 const SIGN_IN_FAILED_PATH: &str = "/sign-in-failed";
 
@@ -203,9 +203,9 @@ impl CallbackPath<'_> {
     fn segment(self) -> Option<String> {
         match self {
             Self::Shared => None,
-            Self::PerServer(server_address) => {
-                let hash = blake3::hash(server_address.as_bytes());
-                Some(hash.to_hex()[..16].to_owned())
+            Self::PerServer(server_digest) => {
+                let hash = blake3::hash(server_digest.as_bytes());
+                Some(hash.to_hex()[..CALLBACK_ID_LENGTH].to_owned())
             }
         }
     }

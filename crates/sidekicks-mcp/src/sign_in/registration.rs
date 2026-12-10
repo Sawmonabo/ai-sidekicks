@@ -20,6 +20,9 @@ use std::error::Error;
 use reqwest::StatusCode;
 use rmcp::transport::auth::{AuthorizationManager, AuthorizationMetadata, OAuthClientConfig};
 use secrecy::{ExposeSecret as _, SecretString};
+use sidekicks_contracts::mcp::client_document::{
+    CLIENT_NAME, SHARED_CALLBACK_PATH, client_document_path, is_callback_id,
+};
 use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_provider::driver::contract::sign_in::RedirectAddress;
@@ -37,10 +40,6 @@ use crate::sign_in::oauth_http_client::{RegistrationOutcome, ServerOAuthHttpClie
 /// one; absent, this computer has no relay and the sign-in never offers the relay's client
 /// metadata document.
 pub static RELAY_ADDRESS: PortRegistration<RelayAddress> = PortRegistration::new("relay address");
-
-/// The name the daemon registers its own client under, which the server shows on its consent
-/// page.
-const CLIENT_NAME: &str = "Sidekicks";
 
 /// The PKCE method the daemon's client always challenges with (RFC 7636 §4.2).
 const PKCE_METHOD: &str = "S256";
@@ -107,7 +106,7 @@ pub(crate) enum SignInClient {
 }
 
 // A callback the relay's document lists: the shared `http://127.0.0.1:<port>/callback`, or
-// `/callback/<id>` with its own id.
+// `/callback/<id>` with a server's own id in the daemon's form.
 enum ListedCallback<'address> {
     Shared,
     Own(&'address str),
@@ -358,21 +357,22 @@ fn client_document_address(
     if !takes_documents || !takes_public_clients {
         return None;
     }
-    let callback = listed_callback(redirect_address)?;
+    let callback_id = match listed_callback(redirect_address)? {
+        ListedCallback::Shared => None,
+        ListedCallback::Own(callback_id) => Some(callback_id),
+    };
+    let document_path = client_document_path(callback_id);
     let mut document = relay.0.clone();
-    {
-        let mut segments = document.path_segments_mut().ok()?;
-        segments.pop_if_empty().extend(["oauth", "mcp"]);
-        if let ListedCallback::Own(callback_id) = callback {
-            segments.push(callback_id);
-        }
-        segments.push("client.json");
-    }
+    document.path_segments_mut().ok()?.pop_if_empty().extend(
+        document_path
+            .split('/')
+            .filter(|segment| !segment.is_empty()),
+    );
     Some(document.into())
 }
 
-// The callback a redirect the relay's document lists carries; nothing for any other address,
-// which the document does not list.
+// The callback a redirect the relay's document lists carries: the shared one, or a server's own
+// carrying the daemon's id form; nothing for any other address, which no document lists.
 fn listed_callback(redirect_address: &Url) -> Option<ListedCallback<'_>> {
     let is_listed_form = redirect_address.scheme() == "http"
         && redirect_address.host() == Some(Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
@@ -385,12 +385,12 @@ fn listed_callback(redirect_address: &Url) -> Option<ListedCallback<'_>> {
         return None;
     }
     let mut segments = redirect_address.path_segments()?;
-    if segments.next()? != "callback" {
+    if segments.next()? != SHARED_CALLBACK_PATH.trim_start_matches('/') {
         return None;
     }
     match (segments.next(), segments.next()) {
         (None, _) => Some(ListedCallback::Shared),
-        (Some(id), None) if !id.is_empty() => Some(ListedCallback::Own(id)),
+        (Some(id), None) if is_callback_id(id) => Some(ListedCallback::Own(id)),
         (Some(_), _) => None,
     }
 }

@@ -148,10 +148,14 @@ impl ControlPlaneRefusal {
     }
 }
 
-/// Builds the router the Compose relay serves: the account's routes and the app site association
-/// file, a path neither serves and a method a route does not serve refused.
-pub fn build_router(account: Router, app_site_association: Router) -> Router {
-    add_refusal_fallbacks(account.merge(app_site_association))
+/// Builds the router a host's edge serves: the account's routes and the `stateless` routes that
+/// read no store, a path none serves and a method a route does not serve refused.
+pub fn build_router(account: Router, stateless: Vec<Router>) -> Router {
+    add_refusal_fallbacks(
+        stateless
+            .into_iter()
+            .fold(account, |routes, router| routes.merge(router)),
+    )
 }
 
 /// Answers a path none of `routes` serves with `request.methodNotFound` (404) and a method a route
@@ -251,7 +255,9 @@ pub(crate) fn read_refusal_status(code: RefusalCode) -> StatusCode {
         .unwrap_or(StatusCode::UNPROCESSABLE_ENTITY)
 }
 
-async fn refuse_method_not_found() -> ControlPlaneRefusal {
+/// The refusal of a path no route serves, `request.methodNotFound` (404), which a route also
+/// answers for a path parameter it does not serve.
+pub(crate) async fn refuse_method_not_found() -> ControlPlaneRefusal {
     ControlPlaneRefusal::Plain(PlainRefusal {
         code: RefusalCode::RequestMethodNotFound,
         message: "No route of the control plane serves this path.".to_owned(),

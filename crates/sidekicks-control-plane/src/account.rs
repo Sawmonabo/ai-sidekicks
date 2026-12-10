@@ -1,6 +1,7 @@
 //! The account's routes and what they keep: the passkey relying party and the tokens it issues.
-//! Every route is one POST at `/<its wire name>`, served by the account's one writer: the account
-//! object on the Workers relay, the relay's process on the Compose relay.
+//! Every route over the store is one POST at `/<its wire name>`, served by the account's one
+//! writer: the account object on the Workers relay, the relay's process on the Compose relay. The
+//! routes that read no store are GETs each host's edge serves itself.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -15,7 +16,9 @@ use sidekicks_contracts::webauthn::ceremony::{
 };
 use sidekicks_contracts::webauthn::credential::WebAuthnCredentialRevoke;
 
-use crate::account::settings::{AccountSettings, SettingError};
+use crate::account::aasa::{APPLE_APP_IDENTIFIER, build_app_site_association_router};
+use crate::account::client_metadata::build_client_metadata_router;
+use crate::account::settings::{AccountSettings, SettingError, read_origin};
 use crate::account::token::issuer::TokenIssueError;
 use crate::account::webauthn::authenticator_list::AuthenticatorList;
 use crate::account::webauthn::challenge::ChallengeError;
@@ -28,6 +31,7 @@ use crate::rate_limit::limiter::{Clock, RateLimitEndpointGroup};
 use crate::server::router::{ControlPlaneRefusal, RequestId};
 
 pub mod aasa;
+pub(crate) mod client_metadata;
 pub mod settings;
 pub mod token;
 pub(crate) mod user_record;
@@ -143,6 +147,16 @@ where
             post(credential::revoke_passkey::<S, V, L>),
         );
     router.with_state(routes)
+}
+
+/// Builds the routes that read no store, which each host's edge serves without the account's
+/// writer, `read` answering a setting's text by its name: the app site association file and the
+/// client metadata documents. A route whose setting is missing or malformed answers the logged 500.
+pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) -> Vec<Router> {
+    vec![
+        build_app_site_association_router(read(APPLE_APP_IDENTIFIER)),
+        build_client_metadata_router(read_origin(&read)),
+    ]
 }
 
 /// The path of each account route, in the order [`build_account_router`] serves them: the

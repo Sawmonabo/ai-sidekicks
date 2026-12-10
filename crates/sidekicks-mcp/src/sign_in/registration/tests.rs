@@ -121,8 +121,11 @@ struct FakeServer {
     own("https://relay.example.com/oauth/mcp/client.json"), &[])]
 // The per-server callback's id left out of its document's address.
 #[case::no_endpoint_with_a_per_server_callback(
-    Row { redirect_address: "http://127.0.0.1:7341/callback/0f3a9c2b", ..without_endpoint() },
-    own("https://relay.example.com/oauth/mcp/0f3a9c2b/client.json"), &[])]
+    Row {
+        redirect_address: "http://127.0.0.1:7341/callback/0f3a9c2b7d41e605",
+        ..without_endpoint()
+    },
+    own("https://relay.example.com/oauth/mcp/0f3a9c2b7d41e605/client.json"), &[])]
 // The document offered to a server that takes no public client.
 // The document offered with no relay to serve it, or the sign-in refused outright.
 // rmcp's made-up endpoints taken as a sign-in route.

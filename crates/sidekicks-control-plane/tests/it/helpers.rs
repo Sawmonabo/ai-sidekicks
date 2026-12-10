@@ -19,14 +19,15 @@ use rusqlite::Connection;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_control_plane::account::aasa::build_app_site_association_router;
 use sidekicks_control_plane::account::settings::AccountSettings;
 use sidekicks_control_plane::account::token::issuer::generate_paserk_keys;
 use sidekicks_control_plane::account::webauthn::authenticator_list::{
     AuthenticatorList, AuthenticatorListError,
 };
 use sidekicks_control_plane::account::webauthn::verifier::{PasskeyVerifier, VerifierError};
-use sidekicks_control_plane::account::{AccountRoutes, build_account_router};
+use sidekicks_control_plane::account::{
+    AccountRoutes, build_account_router, build_stateless_routers,
+};
 use sidekicks_control_plane::account_store::{AccountStore, open_account_file};
 use sidekicks_control_plane::rate_limit::enforcement_pipeline::AccountFileAdmission;
 use sidekicks_control_plane::rate_limit::limiter::{Clock, read_wall_clock};
@@ -215,25 +216,28 @@ fn build_relay_router(
     clock: Clock,
     missing_setting: Option<&'static str>,
 ) -> Router {
-    let settings = AccountSettings::read(|name| match name {
-        _ if Some(name) == missing_setting => None,
-        "RELYING_PARTY_ID" => Some(RELYING_PARTY_ID.to_owned()),
-        "RELYING_PARTY_ORIGINS" => Some(ORIGIN.to_owned()),
-        "TOKEN_SIGNING_KEY" => Some(signing.clone()),
-        "TOKEN_ENCRYPTION_KEY" => Some(encryption.clone()),
-        _ => None,
-    });
+    let read = |name: &'static str| -> Option<String> {
+        match name {
+            _ if Some(name) == missing_setting => None,
+            "RELYING_PARTY_ID" => Some(RELYING_PARTY_ID.to_owned()),
+            "RELYING_PARTY_ORIGINS" => Some(ORIGIN.to_owned()),
+            "TOKEN_SIGNING_KEY" => Some(signing.clone()),
+            "TOKEN_ENCRYPTION_KEY" => Some(encryption.clone()),
+            "APPLE_APP_IDENTIFIER" => Some("TEAM.app.example".to_owned()),
+            _ => None,
+        }
+    };
     let routes = AccountRoutes::new(
         account.connection.clone(),
         verifier.clone(),
         authenticator_list.clone(),
-        settings,
+        AccountSettings::read(&read),
         clock,
     );
     let admission = AccountFileAdmission::new(account.connection.clone(), clock);
     build_router(
         build_account_router(routes, admission),
-        build_app_site_association_router(Some("TEAM.app.example".to_owned())),
+        build_stateless_routers(&read),
     )
 }
 

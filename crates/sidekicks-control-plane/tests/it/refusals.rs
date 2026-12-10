@@ -1,4 +1,4 @@
-//! Refusals at the account router and the fixed message for internal failures.
+//! Refusals at the control plane's router and the fixed message for internal failures.
 
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
@@ -46,6 +46,42 @@ const ISSUE_PATH: &str = "/webauthn.authenticationOptions.issue";
     format!(r#"{{"statementHash":"{}"}}"#, "a".repeat(3 << 20)),
     StatusCode::PAYLOAD_TOO_LARGE,
     "request.envelopeInvalid",
+    "invalidArgument"
+)]
+#[case::an_uppercase_callback_id(
+    Method::GET,
+    "/oauth/mcp/0123456789ABCDEF/client.json",
+    None,
+    String::new(),
+    StatusCode::NOT_FOUND,
+    "request.methodNotFound",
+    "unimplemented"
+)]
+#[case::a_short_callback_id(
+    Method::GET,
+    "/oauth/mcp/0123456789abcde/client.json",
+    None,
+    String::new(),
+    StatusCode::NOT_FOUND,
+    "request.methodNotFound",
+    "unimplemented"
+)]
+#[case::a_callback_id_that_is_not_hex(
+    Method::GET,
+    "/oauth/mcp/0123456789abcdeg/client.json",
+    None,
+    String::new(),
+    StatusCode::NOT_FOUND,
+    "request.methodNotFound",
+    "unimplemented"
+)]
+#[case::a_post_to_a_client_document(
+    Method::POST,
+    "/oauth/mcp/client.json",
+    Some("application/json"),
+    "{}".to_owned(),
+    StatusCode::METHOD_NOT_ALLOWED,
+    "request.methodNotAllowed",
     "invalidArgument"
 )]
 #[tokio::test]
