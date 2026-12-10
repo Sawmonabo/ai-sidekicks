@@ -24,14 +24,12 @@ use crate::config_read::{
     CodexConfigLayerSource, CodexConfigRead, read_codex_config, unreadable_config_reply,
 };
 use crate::lifecycle::naming::lockdown::read_config_server_names;
+use crate::permission_level::CodexPathAccess;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::thread::permission_profiles::read_codex_settings_posture;
-
-// The access word a filesystem entry denies with.
-const DENY_ACCESS: &str = "deny";
 
 // Where one deny is set: a layer's file, or an administrator's settings of `kind` in no file.
 #[derive(PartialEq, Eq)]
@@ -72,13 +70,12 @@ struct HomeReplies {
 
 /// The paths Codex's permission profiles deny, read through `config/read` and a throwaway
 /// conversation's start on each home's service, each account's home and then the person's own
-/// Codex folder, one home at a time: the denies the
-/// home's own settings set, read for no folder, are the home's rows, `Global` where a file sets
-/// them and `Managed` where an administrator's settings in no file do, and the denies a project's
-/// read brings in beyond those are that project's rows. A row repeating across homes is listed
-/// once. Fails with `ConfigRead` where a read fails, Codex's refusal of a profile among them,
-/// `UnnamedSource` where a deny's layer is of a kind the list cannot name, and `Unlistable` where
-/// a pattern or path does not fit the list.
+/// Codex folder, one home at a time: the denies the home's own settings set, read for no folder,
+/// are the home's rows, `Global` where a file sets them and `Managed` where an administrator's
+/// settings in no file do, and the denies a project's read brings in beyond those are that
+/// project's rows. A row repeating across homes is listed once. Fails with `ConfigRead` where a
+/// read fails, Codex's refusal of a profile among them, `UnnamedSource` where a deny's layer is
+/// of a kind the list cannot name, and `Unlistable` where a pattern or path does not fit the list.
 pub(crate) async fn read_codex_protected_paths(
     registry: &CodexServiceRegistry,
     sources: &CodexRuleListingSources<'_>,
@@ -169,7 +166,7 @@ fn read_denies(
     let mut denies = Vec::new();
     let profiles = reply.config.permissions.permissions.as_ref();
     for entry in resolve_filesystem_entries(active, profiles)? {
-        if entry.access != DENY_ACCESS {
+        if entry.access != CodexPathAccess::Deny.as_str() {
             continue;
         }
         let origin = reply
