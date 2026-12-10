@@ -21,10 +21,6 @@ afterEach(() => {
   cleanup();
 });
 
-/** The line a server the service took stands under `Add a server` with. */
-const SERVER_SENT_LINE =
-  "The server was sent to the background service. Every value typed here was cleared on submit.";
-
 /** Press the button named `name`. */
 function press(name: string): void {
   fireEvent.click(screen.getByRole("button", { name }));
@@ -79,10 +75,10 @@ describe("McpServersPage — Add a server", () => {
     });
     await settleScheduledRead(clock);
     expect(container.querySelectorAll(".meridian-mcp__entry")).toHaveLength(1);
-    expect(adding()?.textContent).toContain(SERVER_SENT_LINE);
+    // A server the service took draws no line under the buttons: its new row shows it.
+    expect(adding()?.querySelector(".meridian-mcp__outcome")?.textContent ?? "").toBe("");
     press("Add a server");
     expect(form()).not.toBeNull();
-    expect(adding()?.textContent).not.toContain(SERVER_SENT_LINE);
 
     // A send still on its way when its form closed, across a pushed change that empties the list.
     sendServer("drafts", "drafts-mcp");

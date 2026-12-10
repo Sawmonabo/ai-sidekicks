@@ -103,11 +103,12 @@ describe("AddServerForm", () => {
         serverName: "notes",
         config: { transport: "stdio", command: "notes-mcp", env: { NOTES_TOKEN: TYPED_VALUE } },
       });
-      expect(container.textContent).toContain(
-        answer === "taken"
-          ? "The server was sent to the background service."
-          : "MCP server config invalid",
-      );
+      if (answer === "taken") {
+        // A server the service took draws no line; its new row shows it.
+        expect(container.querySelector(".meridian-mcp__outcome")?.textContent ?? "").toBe("");
+      } else {
+        expect(container.textContent).toContain("MCP server config invalid");
+      }
       const fieldValues = [...container.querySelectorAll("input, textarea")].map(
         (field) => (field as HTMLInputElement | HTMLTextAreaElement).value,
       );

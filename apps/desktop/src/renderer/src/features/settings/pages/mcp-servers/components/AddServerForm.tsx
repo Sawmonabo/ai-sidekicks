@@ -16,7 +16,12 @@ import type { SessionDirectoryState } from "#renderer/store/session/directory/st
 import { takeWriteOnlyValue } from "#renderer/features/settings/write-only-field.js";
 import { HeldPairValues } from "../held-pair-values.js";
 import type { McpMutationOutcome } from "../mutation.js";
-import { MCP_SCOPE_WORDS, WRITABLE_MCP_SCOPES, type McpWritableScope } from "../scope-words.js";
+import {
+  MCP_SCOPE_WORDS,
+  NO_ATTACHED_PROJECT_WORDS,
+  WRITABLE_MCP_SCOPES,
+  type McpWritableScope,
+} from "../scope-words.js";
 import type { McpAddressTransport, McpServerRunKind, ServerDraft } from "../server-draft.js";
 import { SERVER_TRANSPORT_WORDS } from "../transport-words.js";
 import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
@@ -37,8 +42,9 @@ import {
  * its `Add` or in its own field, outside any React state, and the address in its own field. The
  * submit reads every one, a pair row typed whole as though it had been added, clears every field
  * in the same step, and only then sends, so whether the send lands or is refused the form holds
- * none. `Add the server` is not pressable until the form names where the server goes, nor while
- * this form's send or another opening's is on its way. Only what the provider's driver declares is
+ * none. `Add the server` is not pressable while this form's send or another opening's is on its
+ * way. At a project's scope with no project attached, a press sends nothing, keeps every typed
+ * value and puts focus on the line that says so. Only what the provider's driver declares is
  * offered; nothing here names a provider.
  */
 export function AddServerForm(props: {
@@ -75,6 +81,7 @@ export function AddServerForm(props: {
     headers: new HeldPairValues(),
   }));
   const addressInput = useRef<HTMLInputElement>(null);
+  const noAttachedProjectLine = useRef<HTMLParagraphElement>(null);
 
   const section =
     providerSections.find((candidate) => candidate.provider === providerId) ?? providerSections[0];
@@ -86,6 +93,9 @@ export function AddServerForm(props: {
   const attachedProjects = attachedProjectsOf(projects.state);
   const project =
     attachedProjects.find((candidate) => candidate.projectId === projectId) ?? attachedProjects[0];
+  // Served with none attached: `Add the server` stays pressable and its press says why on the line.
+  const isWithoutAttachedProject =
+    scope !== "user" && projects.state.status === "served" && attachedProjects.length === 0;
   const binding =
     section === undefined
       ? undefined
@@ -94,7 +104,7 @@ export function AddServerForm(props: {
   const transport =
     runKind === "command" ? "stdio" : runKind === "address" ? addressTransport : undefined;
   const isSendHeld =
-    binding === undefined ||
+    (binding === undefined && !isWithoutAttachedProject) ||
     transport === undefined ||
     outcome.kind === "sending" ||
     props.isAnotherSendInFlight;
@@ -102,7 +112,12 @@ export function AddServerForm(props: {
   const onSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     // `Add the server` is not pressable while the send is held, so the form is never sent then.
-    if (isSendHeld || binding === undefined || transport === undefined) {
+    if (isSendHeld || transport === undefined) {
+      return;
+    }
+    // No project to write to: nothing is taken from the form, and the line saying why takes focus.
+    if (binding === undefined) {
+      noAttachedProjectLine.current?.focus({ preventScroll: true });
       return;
     }
     // Every typed value is read and cleared here, before anything is sent, so no path out of this
@@ -200,11 +215,20 @@ export function AddServerForm(props: {
       </label>
       {scope === "user" ? null : (
         <div className="meridian-form__field">
-          <label className="meridian-form__label" htmlFor={fieldId("project")}>
-            Project
-          </label>
+          {isWithoutAttachedProject ? (
+            <span className="meridian-form__label">Project</span>
+          ) : (
+            <label className="meridian-form__label" htmlFor={fieldId("project")}>
+              Project
+            </label>
+          )}
           <ProjectListStatus projects={projects} clock={clock} />
-          {projects.state.status === "served" ? (
+          {isWithoutAttachedProject ? (
+            <p ref={noAttachedProjectLine} className="meridian-settings-page__aside" tabIndex={-1}>
+              {NO_ATTACHED_PROJECT_WORDS}
+            </p>
+          ) : null}
+          {projects.state.status === "served" && !isWithoutAttachedProject ? (
             <select
               id={fieldId("project")}
               className="meridian-form__input"
@@ -267,7 +291,8 @@ export function AddServerForm(props: {
               className="meridian-form__input meridian-form__input--wire"
               fieldClassName="meridian-form__text-area"
               rows={2}
-              maxRows={8}
+              // One line for each argument and one to type the next in, with no cap.
+              maxRows={argumentLines.split("\n").length + 1}
               placeholder="One per line, in order"
               spellCheck={false}
               value={argumentLines}

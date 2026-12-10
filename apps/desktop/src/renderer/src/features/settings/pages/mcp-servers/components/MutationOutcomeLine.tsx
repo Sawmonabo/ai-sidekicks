@@ -23,10 +23,10 @@ import { SessionName, sessionNameWords } from "./SessionName.js";
 /**
  * What the last change to one control did, in place: `Sending…`, or the control's own in-flight
  * words, while it is on its way, once past the short delay; then one line for each grade the
- * service answered, saying when the change takes effect, after the added server's own line where
- * one was sent, and one line for each running session it failed on, named as the session list
- * names it; or, for a sign-in, that its page opened in the browser. A reconnect's answer is the
- * row's own state word, so it draws nothing here. Handed `onTryAgain`, a refusal draws as the
+ * service answered, saying when the change takes effect, and one line for each running session it
+ * failed on, named as the session list names it; or, for a sign-in, that its page opened in the
+ * browser. An added server draws no grade line, since its new row in the list shows it. A
+ * reconnect's answer is the row's own state word, so it draws nothing here. Handed `onTryAgain`, a refusal draws as the
  * strip ending in `Try again`. A session the list does not name yet gets its line only once its
  * name arrives, so no placeholder is ever read out as a name.
  *
@@ -80,15 +80,7 @@ export function MutationOutcomeLine(props: {
   // Each line is said on its own, so a session the list names later adds only its own line.
   return (
     <div className="meridian-mcp__outcome">
-      {outcome.kind === "serverSent" ? (
-        <AnnouncedLine
-          element="p"
-          className="meridian-settings-page__state"
-          words={SERVER_SENT_WORDS}
-          politeness="polite"
-        />
-      ) : null}
-      {settlement.grades.map((grade) => (
+      {(outcome.kind === "serverSent" ? [] : settlement.grades).map((grade) => (
         <AnnouncedLine
           key={grade}
           element="p"
@@ -124,10 +116,6 @@ function FailedSessionLine(props: { readonly entry: SessionListEntry | undefined
     </p>
   );
 }
-
-/** What an added server the service took settles with, before when it takes effect. */
-const SERVER_SENT_WORDS =
-  "The server was sent to the background service. Every value typed here was cleared on submit.";
 
 /** What a sign-in whose page reached the browser settles with. */
 const SIGN_IN_PAGE_OPENED_WORDS = "The sign-in for that server opened in the default browser";

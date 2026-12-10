@@ -8,7 +8,10 @@
 // the app's own codes are kebab-case, and a refusal the app wrote reads as its sentence alone,
 // never as the name of what failed.
 
-import { CONNECTION_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/jsonrpc/message";
+import {
+  CONNECTION_UNAVAILABLE_CODE,
+  type ConnectionUnavailableReason,
+} from "@ai-sidekicks/contracts/jsonrpc/message";
 import { PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import {
@@ -63,11 +66,22 @@ export function refusalWords(code: string, reason?: string): string | undefined 
 /**
  * The cause a refused act's line reads, and the words the inline refusal draws: the code and
  * reason as words for a code the other side registered, whose message can name an id, and the
- * app's own sentence for one it wrote.
+ * app's own sentence for one it wrote. A call the connection refused reads `Not connected` where
+ * it never left, as no link stood, and `Connection lost` otherwise.
  */
 export function refusalCause(code: string, reason: string | undefined, message: string): string {
+  if (code === CONNECTION_UNAVAILABLE_CODE) {
+    return NEVER_CONNECTED_REASONS.has(reason ?? "") ? "Not connected" : codeWords(code);
+  }
   return refusalWords(code, reason) ?? message;
 }
+
+/** The reasons a call that never left gives: no link stood to send it on. */
+const NEVER_CONNECTED_REASONS: ReadonlySet<string> = new Set<ConnectionUnavailableReason>([
+  "notListening",
+  "accessDenied",
+  "notConnected",
+]);
 
 /**
  * A refusal card or banner read out as it is drawn: the words line, then the message, or the
