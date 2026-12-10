@@ -31,9 +31,7 @@ export function ProviderImportPanel(props: ProviderImportPanelProps): React.JSX.
         <div className="meridian-provider-import__words">
           <span className="meridian-provider-import__name">{actionLabel}</span>
           <p className="meridian-provider-import__lede">
-            {`Reads the conversations ${providerLabel} already keeps and adds them to the ` +
-              "sessions list. Sessions imported here are copies; import again to bring in what " +
-              "the tool added since."}
+            Imports copies · import again for newer sessions
           </p>
         </div>
         <button

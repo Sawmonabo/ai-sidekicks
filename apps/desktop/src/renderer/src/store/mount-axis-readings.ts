@@ -12,7 +12,7 @@ import { codeWords } from "#renderer/lib/code-words.js";
 
 /**
  * One axis as a mount's card or row renders it. `label` is the wire word read as words;
- * `sentence` is the console's prose for the next move.
+ * `sentence` is the console's line for the next move.
  */
 export interface MountAxisReading {
   readonly tone: ChipTone;
@@ -22,6 +22,11 @@ export interface MountAxisReading {
 
 /** What the console writes for one wire word: everything but the word. */
 type MountAxisPresentation = Omit<MountAxisReading, "label">;
+
+/** The lifecycle axis's presentation: its `sentence` is `undefined` where the chip says it all. */
+type MountLifecyclePresentation = Omit<MountAxisPresentation, "sentence"> & {
+  readonly sentence: string | undefined;
+};
 
 /** Every health verdict but a different repository, keyed off the contract's own union. */
 const HEALTH_READINGS: Readonly<
@@ -33,27 +38,23 @@ const HEALTH_READINGS: Readonly<
   },
   unreachable: {
     tone: "failure",
-    // No further question can be put to a root that cannot be probed. Not softened to
-    // "temporarily unavailable": precedence between failing verdicts is the daemon's.
-    sentence:
-      "The root could not be probed, so nothing further can be asked " +
-      "of it. Binds and runs on this mount refuse until it is " +
-      "reachable again.",
+    // Not softened to "temporarily unavailable": precedence between failing verdicts is the
+    // daemon's.
+    sentence: "Can't reach this folder · runs on it are refused",
   },
 };
 
 /** The lifecycle axis. Total over `RepoMountState`. */
-const LIFECYCLE_READINGS: Readonly<Record<RepoMountState, MountAxisPresentation>> = {
+const LIFECYCLE_READINGS: Readonly<Record<RepoMountState, MountLifecyclePresentation>> = {
   attached: {
     tone: "neutral",
     sentence: "This mount is live in the session",
   },
   detached: {
     tone: "neutral",
-    // Terminal: there is no `detached -> attached` transition.
-    sentence:
-      "Detached is where a mount ends. Attaching the same path again " +
-      "mints a new mount; this row stays as history.",
+    // Terminal: there is no `detached -> attached` transition; the `Detached` chip is the
+    // whole line.
+    sentence: undefined,
   },
   archived: {
     tone: "neutral",
@@ -77,6 +78,8 @@ export function mountHealthReading(
 }
 
 /** How a mount's lifecycle position reads. */
-export function mountLifecycleReading(state: RepoMountState): MountAxisReading {
+export function mountLifecycleReading(
+  state: RepoMountState,
+): MountLifecyclePresentation & { readonly label: string } {
   return { ...LIFECYCLE_READINGS[state], label: codeWords(state) };
 }

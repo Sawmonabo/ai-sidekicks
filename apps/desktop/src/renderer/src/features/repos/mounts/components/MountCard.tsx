@@ -97,7 +97,7 @@ export function MountCard(props: MountCardProps): React.JSX.Element {
           same line describes each prepare form's control rather than being drawn again there. */}
       {availability.available ? (
         <p className="meridian-mount-card__sentence">{health.sentence}</p>
-      ) : (
+      ) : availability.unavailableBecause === undefined ? null : (
         <AnnouncedLine
           element="p"
           className="meridian-mount-card__withheld"

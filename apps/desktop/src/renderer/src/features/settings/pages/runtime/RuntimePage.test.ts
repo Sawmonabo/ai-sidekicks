@@ -92,19 +92,16 @@ describe("RuntimePage — the two controls", () => {
     const { container, ledger } = renderRuntimePage({});
     fireEvent.click(getButton(container, "Stop"));
     expect(ledger.calls).toStrictEqual([]);
-    expect(container.textContent).toContain(
-      "Stop the background service? Work in flight stops, and nothing " +
-        "new starts until it is running again.",
-    );
+    expect(container.textContent).toContain("Stop the background service?");
+    expect(container.textContent).toContain("Running work stops");
   });
 
   it("asks before restarting, naming what stops, and calls nothing yet", () => {
     const { container, ledger } = renderRuntimePage({});
     fireEvent.click(getButton(container, "Restart"));
     expect(ledger.calls).toStrictEqual([]);
-    expect(container.textContent).toContain(
-      "Restart the background service? Work in flight stops.",
-    );
+    expect(container.textContent).toContain("Restart the background service?");
+    expect(container.textContent).toContain("Running work stops");
   });
 
   it("releases the dispatch once a call settles, so the same control works again", async () => {
@@ -169,7 +166,7 @@ describe("RuntimePage — the two controls", () => {
     expect(ledger.calls).toStrictEqual(["stop"]);
   });
 
-  it("refuses both confirmation actions until the dispatch settles, and says why", () => {
+  it("refuses both confirmation actions until the dispatch settles", () => {
     const { container } = renderRuntimePage({ holdsControls: true });
     fireEvent.click(getButton(container, "Restart"));
     fireEvent.click(getButton(container, "Restart"));
@@ -178,7 +175,6 @@ describe("RuntimePage — the two controls", () => {
     // Cancel goes with it: nothing behind the bridge is cancelable, so a live Cancel
     // here would read as retracting a call that has already gone out.
     expect(getButton(container, "Cancel").getAttribute("aria-disabled")).toBe("true");
-    expect(drawnText(container)).toContain("It cannot be taken back");
   });
 
   it("backs out on cancel without calling — the control", () => {

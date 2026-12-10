@@ -95,7 +95,7 @@ export function updateStateLine(
     case "verifying":
       return ["Checking the signature…"];
     case "ready":
-      return ["Ready to install — ", figurePart("wire", state.version), ". Restart to finish."];
+      return ["Ready to install · ", figurePart("wire", state.version)];
   }
 }
 

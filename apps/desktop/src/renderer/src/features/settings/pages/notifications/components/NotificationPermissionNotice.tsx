@@ -6,10 +6,8 @@ import { type ReactNode } from "react";
 import type { OsNotificationPermissionReading } from "../os/permission.js";
 
 /**
- * Says so when the machine denied desktop notifications, and draws nothing otherwise.
- *
- * Not an error: a person who declined made a choice, and the copy says the console still
- * reaches them.
+ * Says so when the machine denied desktop notifications, and draws nothing otherwise. Not an
+ * error: a person who declined made a choice, and the line names where to allow them.
  */
 export function NotificationPermissionNotice(props: {
   readonly reading: OsNotificationPermissionReading;
@@ -20,8 +18,7 @@ export function NotificationPermissionNotice(props: {
   }
   return (
     <p className="meridian-settings-page__aside">
-      This computer is not permitting desktop notifications, so none will be raised here. Everything
-      waiting on you still reaches the rail and the notification center.
+      Desktop notifications blocked · allow in system settings
     </p>
   );
 }

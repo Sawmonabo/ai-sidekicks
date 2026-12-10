@@ -115,14 +115,13 @@ export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.El
     );
   }
   if (settlement.outcome === "stopped") {
-    return <p className={PROGRESS_CLASS}>{IMPORT_STOPPED_SENTENCE}</p>;
+    return <p className={PROGRESS_CLASS}>{IMPORT_STOPPED_LINE}</p>;
   }
   return <SettledLine settlement={settlement} providerLabel={providerLabel} />;
 }
 
 /** What a stopped import's row says. */
-const IMPORT_STOPPED_SENTENCE =
-  "Import stopped. The sessions already read are in the sessions list.";
+const IMPORT_STOPPED_LINE = "Import stopped";
 
 function importingWords(providerLabel: string): string {
   return `Importing from ${providerLabel}…`;
@@ -151,7 +150,7 @@ function rowSentence(
     return undefined;
   }
   if (newest.settlement.outcome === "stopped") {
-    return [IMPORT_STOPPED_SENTENCE];
+    return [IMPORT_STOPPED_LINE];
   }
   return settledClauses(newest.settlement, providerLabel).flatMap((clause) => clause.parts);
 }

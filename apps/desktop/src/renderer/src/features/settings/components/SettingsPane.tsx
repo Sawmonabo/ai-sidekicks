@@ -79,12 +79,5 @@ function renderPaneBody(props: SettingsPaneProps): React.JSX.Element {
       />
     );
   }
-  return (
-    <Nothing
-      kind="empty"
-      placement="block"
-      title="Choose a page"
-      detail="Settings are grouped by what they govern. Search above to jump straight to one."
-    />
-  );
+  return <Nothing kind="empty" placement="block" title="Choose a page" />;
 }

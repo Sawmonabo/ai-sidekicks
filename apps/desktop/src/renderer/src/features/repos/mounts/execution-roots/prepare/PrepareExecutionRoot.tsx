@@ -62,12 +62,17 @@ export function PrepareExecutionRoot(props: PrepareExecutionRootProps): React.JS
   const isBranchNamed = branchName.trim().length > 0;
   const { onPrepared } = props;
   const isHeld = !props.availability.available;
+  const hasHeldReasonLine =
+    !props.availability.available && props.availability.unavailableBecause !== undefined;
   // The branch line is standing guidance, read with the controls it describes rather than
   // spoken: the form is collapsed, so a spoken line would be heard for text nobody sees. The held
   // reason is the mount card's own line, which `Prepare` cites.
   const branchLineId = useId();
   const prepareDescribedBy =
-    [isHeld ? props.heldReasonLineId : undefined, isBranchNamed ? undefined : branchLineId]
+    [
+      hasHeldReasonLine ? props.heldReasonLineId : undefined,
+      isBranchNamed ? undefined : branchLineId,
+    ]
       .filter((lineId) => lineId !== undefined)
       .join(" ") || undefined;
 

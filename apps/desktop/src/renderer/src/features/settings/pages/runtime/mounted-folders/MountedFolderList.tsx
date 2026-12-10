@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
@@ -18,6 +19,7 @@ import {
   createMountInventoryRead,
   type MountInventory,
   type MountInventoryCalls,
+  type UnreadMounts,
 } from "./mount-inventory/read.js";
 
 /**
@@ -42,6 +44,8 @@ export function MountedFolderList(props: {
   // opened is terminal without one, because the read requests no snapshot then and the
   // effect below re-runs only when the session or the transport moves.
   const [openingOrdinal, setOpeningOrdinal] = useState(0);
+  // A press of the unread mounts' `Try again` can end in the same words; the count says them again.
+  const [readAgainCount, setReadAgainCount] = useState(0);
   const inventoryRead = useMemo(
     () => createMountInventoryRead({ calls, sessionId, clock, sessionStore }),
     // `openingOrdinal` is the re-open: moving it builds a fresh read, and the effect below
@@ -85,8 +89,14 @@ export function MountedFolderList(props: {
   // differently. The focus refresh re-reads on every return, so the sentence names counts
   // and nothing that moves on its own.
   useAnnounceWhenChanged(mountSettlementSentence(state), "polite", { isReadSettlement: true });
-  // The failed line names no cause, so the cause goes to the diagnostic capture, once per refusal.
-  const failedRefusal = state.kind === "failed" ? state.refusal : undefined;
+  // The failed lines name no cause the app wrote, so the cause goes to the diagnostic capture,
+  // once per refusal: the whole list's, or the first of the mounts that could not be read.
+  const failedRefusal =
+    state.kind === "failed"
+      ? state.refusal
+      : state.kind === "loaded"
+        ? state.value.unreadMounts?.refusal
+        : undefined;
   useEffect(() => {
     if (failedRefusal !== undefined) {
       recordRejectedRequest(MOUNTED_FOLDERS_SOURCE, "folders-not-read", failedRefusal);
@@ -117,28 +127,53 @@ export function MountedFolderList(props: {
       />
     );
   }
-  if (state.value.readings.length === 0) {
+  const { readings, unreadMounts } = state.value;
+  if (readings.length === 0 && unreadMounts === undefined) {
     return (
       <Nothing kind="empty" placement="block" title="This session has mounted no repositories" />
     );
   }
+  // Mounts whose read failed are read again by the app itself. Under rows that loaded, their line
+  // waits until those tries are spent; with no row loaded it stands where the rows would be, and
+  // `Try again` joins it once the tries are spent.
+  const isUnreadLineShown =
+    unreadMounts !== undefined && (readings.length === 0 || unreadMounts.retryStanding === "spent");
   return (
     <>
-      <ul className="meridian-mount-list">
-        {state.value.readings.map((mount) => (
-          <li key={mount.id} className="meridian-mount-list__item">
-            <MountedFolderRow mount={mount} />
-          </li>
-        ))}
-      </ul>
-      {state.value.unreadMountCount > 0 ? (
-        <p className="meridian-settings-page__aside">
-          {formatCount(state.value.unreadMountCount)} further mounts in this session were not read.
-          The inventory opens a bounded number of mounts per visit.
-        </p>
+      {readings.length === 0 ? null : (
+        <ul className="meridian-mount-list">
+          {readings.map((mount) => (
+            <li key={mount.id} className="meridian-mount-list__item">
+              <MountedFolderRow mount={mount} />
+            </li>
+          ))}
+        </ul>
+      )}
+      {isUnreadLineShown ? (
+        <InlineRefusal
+          code={unreadMounts.refusal.code}
+          detail={unreadMountsLine(unreadMounts)}
+          isQuiet
+          onTryAgain={
+            unreadMounts.retryStanding === "spent"
+              ? () => {
+                  setReadAgainCount((count) => count + 1);
+                  inventoryRead.refresh("user-request");
+                }
+              : undefined
+          }
+          attempt={readAgainCount}
+        />
       ) : null}
     </>
   );
+}
+
+/** `Couldn't load <N> mounts`, with the cause every failed read shares after ` · `. */
+function unreadMountsLine(unreadMounts: UnreadMounts): string {
+  const { count } = unreadMounts;
+  const line = `Couldn't load ${formatCount(count)} ${count === 1 ? "mount" : "mounts"}`;
+  return unreadMounts.cause === undefined ? line : `${line} · ${unreadMounts.cause}`;
 }
 
 // The subsystem a refused folder read is recorded under.
@@ -146,11 +181,9 @@ const MOUNTED_FOLDERS_SOURCE = "settings/runtime/mounted-folders";
 
 /**
  * The one sentence this list announces, `undefined` while the read is in flight, or `null` where it
- * failed, whose refusal line speaks for itself.
+ * failed or read no mount, whose refusal line speaks for itself.
  *
- * The counts are what speech lacks: on screen the rows are the count. The unread tail is
- * named in the same sentence, since a bounded read that said only what it opened would
- * report a smaller session.
+ * The counts are what speech lacks: on screen the rows are the count.
  */
 function mountSettlementSentence(
   state: PushDrivenReadState<MountInventory>,
@@ -161,12 +194,11 @@ function mountSettlementSentence(
   if (state.kind === "failed") {
     return null;
   }
-  const { readings, unreadMountCount } = state.value;
+  const { readings, unreadMounts } = state.value;
   if (readings.length === 0) {
-    return "Mounts read for this session: it has mounted no repositories.";
+    return unreadMounts === undefined
+      ? "Mounts read for this session: it has mounted no repositories."
+      : null;
   }
-  return unreadMountCount === 0
-    ? `Mounts read for this session: ${formatCount(readings.length)}.`
-    : `Mounts read for this session: ${formatCount(readings.length)}, ` +
-        `with ${formatCount(unreadMountCount)} more not read.`;
+  return `Mounts read for this session: ${formatCount(readings.length)}.`;
 }

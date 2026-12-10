@@ -20,7 +20,7 @@ import type { AppearanceMembers } from "#renderer/services/window/appearance-cli
 import { ChangedFromDefaultMark } from "../../components/ChangedFromDefaultMark.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
 import type { SettingsControl } from "../../types.js";
-import { APPEARANCE_CONTROLS, COLOR_SCHEME_HEADING, COLOR_SCHEME_HINT } from "./controls.js";
+import { APPEARANCE_CONTROLS, COLOR_SCHEME_HEADING } from "./controls.js";
 import { useSchemeSaveFailure } from "./hooks/useSchemeSaveFailure.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { SCHEME_ATTRIBUTE, type SchemeSaveFailure } from "#shared/appearance.js";
@@ -102,16 +102,11 @@ export function AppearancePage(props: AppearancePageProps): ReactNode {
             isStanding={schemeSave.isStanding}
           />
         )}
-        <p className="meridian-settings-page__aside">{COLOR_SCHEME_HINT}</p>
         {appliedScheme === undefined ? (
           <Nothing
             kind="error"
             placement="inline"
             title="This window is carrying a scheme this app does not define."
-            detail={
-              "No option is shown as current, because none of them is. " +
-              "Choosing one below replaces it."
-            }
           />
         ) : null}
       </section>

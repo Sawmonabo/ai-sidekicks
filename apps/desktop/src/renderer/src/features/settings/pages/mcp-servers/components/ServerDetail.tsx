@@ -277,7 +277,6 @@ export function ServerDetail(props: {
           {isConfirmingRemoval ? (
             <RemoveServerConfirm
               serverName={entry.serverName}
-              provider={entry.provider}
               onCancel={() => {
                 setIsConfirmingRemoval(false);
               }}

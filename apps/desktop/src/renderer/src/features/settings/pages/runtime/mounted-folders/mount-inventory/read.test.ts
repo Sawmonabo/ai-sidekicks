@@ -1,17 +1,14 @@
-// The inventory composes two calls, fails whole when either rejects, and never asks
-// for more mounts than its cap.
+// The inventory composes two calls, reading each distinct mount once.
 
 import { describe, expect, it } from "vitest";
 
 import { ManualClock } from "#renderer/lib/clock.js";
-import { MOUNT_INVENTORY_READ_CAP } from "./caps.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { createMountInventoryRead, type MountInventoryCalls } from "./read.js";
 import {
   MOUNT_A,
   MOUNT_B,
   SESSION_ID,
-  mountIdAt,
   mountReadFor,
   workspaceListWith,
 } from "../MountedFolderList.test-support.js";
@@ -24,8 +21,8 @@ import { countStoreListeners } from "#test/helpers/session/store/listeners.js";
  * Let the scheduler's in-flight read settle without advancing the clock.
  *
  * One macrotask turn, not a counted run of microtask flushes: the read awaits a list, then
- * a `Promise.all` over as many mounts as the cap admits, so the tick count depends on the
- * fixture and a counted flush would under-settle on twenty mounts.
+ * the mount reads, so the tick count depends on the fixture and a counted flush would
+ * under-settle.
  */
 async function settle(): Promise<void> {
   await new Promise((resolve) => {
@@ -74,48 +71,6 @@ describe("mount inventory read", () => {
     expect(read.state.kind).toBe("loaded");
     read.dispose();
     expect(clock.pendingCount).toBe(0);
-  });
-
-  it("fails the whole read when one mount's call rejects", async () => {
-    const clock = new ManualClock();
-    const { calls } = callsAnswering({ mountIds: [MOUNT_A, MOUNT_B] });
-    const read = createMountInventoryRead({
-      calls: {
-        ...calls,
-        mountRead: (request, signal) =>
-          request.repoMountId === MOUNT_B
-            ? Promise.reject(new Error("no such mount"))
-            : calls.mountRead(request, signal),
-      },
-      sessionId: SESSION_ID,
-      clock,
-      sessionStore: undefined,
-    });
-    read.start();
-    clock.advance(PAST_REFRESH_DEBOUNCE_MS);
-    await settle();
-    expect(read.state.kind).toBe("failed");
-    read.dispose();
-  });
-
-  it("stops at the cap and reports how many it did not read", async () => {
-    const clock = new ManualClock();
-    const mountIds = Array.from({ length: MOUNT_INVENTORY_READ_CAP + 3 }, (_unused, index) =>
-      mountIdAt(index),
-    );
-    const { calls, asked } = callsAnswering({ mountIds });
-    const read = createMountInventoryRead({
-      calls,
-      sessionId: SESSION_ID,
-      clock,
-      sessionStore: undefined,
-    });
-    read.start();
-    clock.advance(PAST_REFRESH_DEBOUNCE_MS);
-    await settle();
-    const state = read.state;
-    expect(asked.filter((call) => call === "mountRead")).toHaveLength(MOUNT_INVENTORY_READ_CAP);
-    expect(state.kind === "loaded" ? state.value.unreadMountCount : undefined).toBe(3);
   });
 });
 

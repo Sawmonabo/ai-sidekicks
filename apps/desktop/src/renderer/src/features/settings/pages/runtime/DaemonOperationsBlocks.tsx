@@ -7,11 +7,10 @@
 //
 // Every control confirms, and the confirmation names what it will interrupt: stopping ends
 // every run on this machine, and a person who reads only the verb has not been told that. A
-// confirmation is one intended act, so once answered both actions are refused until the
+// confirmation is one intended act, so once answered both actions are disabled until the
 // dispatch settles, or a double-click on a destructive verb would send two. The handler's
-// tick decides the refusal (`hooks/useDaemonControl.ts`); this file says so on screen. A call
-// the service refuses closes the confirmation and draws the service's own words under the
-// controls, which stay drawn.
+// tick decides the refusal (`hooks/useDaemonControl.ts`). A call the service refuses closes the
+// confirmation and draws the service's own words under the controls, which stay drawn.
 //
 // The blocks derive no eligibility: no field reports whether an operation would be
 // permitted, so graying one out would invent the answer. Disabling both confirmation actions
@@ -23,7 +22,6 @@ import { useCallback, useMemo, useState, type ReactNode } from "react";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
-import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -59,30 +57,22 @@ const DAEMON_CONTROL_ORIGIN = "daemon-control";
 /** The code a rejected stop or restart that carried none of its own is reported under. */
 const DAEMON_CONTROL_FAILED = "daemon-control-failed";
 
-/**
- * Why both confirmation actions are refused once one dispatch has gone out.
- *
- * A sentence, never a bare disable: a control grayed out with no cause reads as broken.
- * Cancel is disabled too because nothing behind the bridge is cancelable, and a Cancel
- * offered after the call went out would read as retracting it. Both actions leave together
- * when the settlement clears the confirmation.
- */
-const DISPATCHED_REASON =
-  "Sent. It cannot be taken back, so both actions wait until the background service answers.";
+/** The line under each confirm's question: what either control interrupts. */
+const RUNNING_WORK_STOPS = "Running work stops";
 
-/** What each control does and the question its confirm asks. Written once. */
+/** What each control does, and the question its confirm asks over its one line. Written once. */
 const CONTROL_COPY: Readonly<
-  Record<DaemonControl, { readonly verb: string; readonly confirmation: string }>
+  Record<DaemonControl, { readonly verb: string; readonly question: string; readonly line: string }>
 > = {
   stop: {
     verb: "Stop",
-    confirmation:
-      "Stop the background service? Work in flight stops, and nothing " +
-      "new starts until it is running again.",
+    question: "Stop the background service?",
+    line: RUNNING_WORK_STOPS,
   },
   restart: {
     verb: "Restart",
-    confirmation: "Restart the background service? Work in flight stops.",
+    question: "Restart the background service?",
+    line: RUNNING_WORK_STOPS,
   },
 };
 
@@ -156,7 +146,7 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
         ) : (
           renderControlConfirm(
             confirming,
-            control.inFlight === undefined ? undefined : DISPATCHED_REASON,
+            control.inFlight !== undefined,
             () => {
               control.put(confirming).catch((error: unknown) => {
                 setControlRefusal(
@@ -280,52 +270,47 @@ function renderUsageReading(reading: UsageReading | undefined, clockLocale: stri
 }
 
 /**
- * The confirm step: the question, the verb, and the two ways out of it.
+ * The confirm step: the question over its line, the verb, and the two ways out of it.
  *
- * `dispatchedReason` is `undefined` while the confirmation is a question and a sentence once
- * it has been answered, so one value carries both the disable and its cause. A disabled button
- * keeps focus, so the press that answers does not drop focus to the page.
+ * Once answered, both actions are disabled until the dispatch settles: Cancel too, since nothing
+ * behind the bridge is cancelable. A disabled button keeps focus, so the press that answers does
+ * not drop focus to the page.
  */
 function renderControlConfirm(
   control: DaemonControl,
-  dispatchedReason: string | undefined,
+  isDispatched: boolean,
   onConfirm: () => void,
   onCancel: () => void,
 ): ReactNode {
   const copy = CONTROL_COPY[control];
-  const isDispatched = dispatchedReason !== undefined;
   return (
     <div className="meridian-settings-page__state">
       {/* The question appears on the press, holding its words, so it says them. */}
-      <AnnouncedLine element="p" words={copy.confirmation} politeness="polite" />
+      <AnnouncedLine element="div" words={`${copy.question} ${copy.line}`} politeness="polite">
+        <p>{copy.question}</p>
+        <p className="meridian-settings-page__aside">{copy.line}</p>
+      </AnnouncedLine>
       <div className="meridian-settings-page__actions">
-        <HoverLabel text={dispatchedReason} textRole="description">
-          <Button
-            className={
-              "meridian-settings-page__action " +
-              "meridian-settings-page__action--destructive meridian-action-button"
-            }
-            disabled={isDispatched}
-            focusableWhenDisabled
-            onClick={onConfirm}
-          >
-            {copy.verb}
-          </Button>
-        </HoverLabel>
-        <HoverLabel text={dispatchedReason} textRole="description">
-          <Button
-            className="meridian-settings-page__action meridian-action-button"
-            disabled={isDispatched}
-            focusableWhenDisabled
-            onClick={onCancel}
-          >
-            Cancel
-          </Button>
-        </HoverLabel>
+        <Button
+          className={
+            "meridian-settings-page__action " +
+            "meridian-settings-page__action--destructive meridian-action-button"
+          }
+          disabled={isDispatched}
+          focusableWhenDisabled
+          onClick={onConfirm}
+        >
+          {copy.verb}
+        </Button>
+        <Button
+          className="meridian-settings-page__action meridian-action-button"
+          disabled={isDispatched}
+          focusableWhenDisabled
+          onClick={onCancel}
+        >
+          Cancel
+        </Button>
       </div>
-      {isDispatched ? (
-        <AnnouncedLine element="p" words={dispatchedReason} politeness="polite" />
-      ) : null}
     </div>
   );
 }
@@ -334,7 +319,7 @@ function renderControlConfirm(
  * What came back from the last control.
  *
  * "Sent", never "stopped": the call answers that the runtime accepted the request, and the
- * supervisor's own report says what happened to it.
+ * supervisor's state on the page says what happened to it.
  */
 function renderControlSettlement(settlement: DaemonControlSettlement | undefined): ReactNode {
   if (settlement === undefined) {
@@ -346,14 +331,11 @@ function renderControlSettlement(settlement: DaemonControlSettlement | undefined
     <AnnouncedLine
       element="p"
       className="meridian-settings-page__state"
-      words={`${verb} sent. ${SUPERVISOR_STATE_NOTE}`}
+      words={`${verb} sent`}
       politeness="polite"
       attempt={settlement}
     >
-      <Chip label={verb} /> sent. {SUPERVISOR_STATE_NOTE}
+      <Chip label={verb} /> sent
     </AnnouncedLine>
   );
 }
-
-/** What a sent control's line says after the control's name. */
-const SUPERVISOR_STATE_NOTE = "The supervisor's state above is what says what happened to it.";

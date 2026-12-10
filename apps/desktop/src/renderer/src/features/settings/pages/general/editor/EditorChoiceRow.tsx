@@ -1,7 +1,7 @@
 // `Editor that opens files`: `System default`, then every editor the app looks for. One this
 // machine lacks keeps its place, dimmed, cannot be picked and reads `(not installed)` after its
-// name. A chosen editor this machine does not have draws the line that says files open in the
-// system default, which is where main opens them; one the list no longer names at all stands as
+// name. A chosen editor this machine does not have carries the row's line saying files open in
+// the system default, which is where main opens them; one the list no longer names at all stands as
 // the value with no words in the choice, since no name is known for it, so `System default` can
 // still be picked. The row stands with its label from the first frame, as every settings-file
 // control's does, and the editors are read once the file has been. A list that failed says so in
@@ -60,12 +60,8 @@ export function EditorChoiceRow(props: EditorChoiceRowProps): ReactNode {
 /** `System default`, the first entry and the value `null` stands for. */
 const SYSTEM_DEFAULT_OPTION: PreferenceChoiceOption = { value: "", label: "System default" };
 
-/** The code the line for a chosen editor this machine does not have is drawn under. */
-const EDITOR_NOT_FOUND_CODE = "editor-not-found";
-
-/** The line for a chosen editor this machine does not have. */
-const EDITOR_NOT_FOUND_LINE =
-  "That editor could not be found. Pick another, or files open in the system default.";
+/** The row's line while the chosen editor is not on this machine: where files open instead. */
+const SYSTEM_DEFAULT_OPENS_LINE = "Files open in the system default";
 
 // The choice over the editors main lists, mounted once the settings file has been read.
 function EditorChoice(props: EditorChoiceRowProps): ReactNode {
@@ -117,21 +113,17 @@ function EditorChoice(props: EditorChoiceRowProps): ReactNode {
     chosenEditorId !== null &&
     !entries.some((entry) => entry.id === chosenEditorId && entry.installed);
   return (
-    <>
-      <PreferenceChoiceRow
-        control={GENERAL_CONTROLS.editor}
-        options={editorOptions(entries, chosenEditorId)}
-        value={chosenEditorId ?? SYSTEM_DEFAULT_OPTION.value}
-        defaultOption={SYSTEM_DEFAULT_OPTION}
-        isPending={preferences.isPending("editorId")}
-        onChoose={(value) => {
-          preferences.choose("editorId", value === SYSTEM_DEFAULT_OPTION.value ? null : value);
-        }}
-      />
-      {isChosenEditorMissing ? (
-        <InlineRefusal code={EDITOR_NOT_FOUND_CODE} detail={EDITOR_NOT_FOUND_LINE} isStanding />
-      ) : null}
-    </>
+    <PreferenceChoiceRow
+      control={GENERAL_CONTROLS.editor}
+      descriptionLines={isChosenEditorMissing ? [SYSTEM_DEFAULT_OPENS_LINE] : undefined}
+      options={editorOptions(entries, chosenEditorId)}
+      value={chosenEditorId ?? SYSTEM_DEFAULT_OPTION.value}
+      defaultOption={SYSTEM_DEFAULT_OPTION}
+      isPending={preferences.isPending("editorId")}
+      onChoose={(value) => {
+        preferences.choose("editorId", value === SYSTEM_DEFAULT_OPTION.value ? null : value);
+      }}
+    />
   );
 }
 

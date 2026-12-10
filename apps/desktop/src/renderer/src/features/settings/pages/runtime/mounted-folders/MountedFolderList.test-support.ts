@@ -29,11 +29,6 @@ export function workspaceIdAt(index: number): WorkspaceListResponse["workspaces"
   return `019b7911-0002-7000-8000-${suffix}` as WorkspaceListResponse["workspaces"][number]["id"];
 }
 
-/** One mount id, derived from its position so a list of any length is on-contract. */
-export function mountIdAt(index: number): string {
-  return `019b7911-0004-7000-8000-${String(index).padStart(12, "0")}`;
-}
-
 /** A workspace list naming each of `mountIds`, in order. */
 export function workspaceListWith(mountIds: readonly string[]): WorkspaceListResponse {
   return {

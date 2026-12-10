@@ -5,12 +5,12 @@ import type { RepoMountReadResponse } from "@ai-sidekicks/contracts/repo/folders
 import { mountHealthReading, mountLifecycleReading } from "#renderer/store/mount-axis-readings.js";
 
 /**
- * Whether a card offers its bind controls. The withheld arm carries the sentence saying why,
- * so a control is never disabled without a reason.
+ * Whether a card offers its bind controls. The withheld arm carries the line saying why, or
+ * `undefined` where the card's chip already says it (a detached mount).
  */
 export type BindControlAvailability =
   | { readonly available: true }
-  | { readonly available: false; readonly unavailableBecause: string };
+  | { readonly available: false; readonly unavailableBecause: string | undefined };
 
 const BIND_CONTROLS_AVAILABLE: BindControlAvailability = { available: true };
 

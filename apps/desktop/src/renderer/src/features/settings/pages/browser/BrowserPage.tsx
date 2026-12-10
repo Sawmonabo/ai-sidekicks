@@ -16,11 +16,11 @@ import { useSettingsFileLoadingDelay } from "../../machine/hooks/useSettingsFile
 import type { SettingsControl } from "../../types.js";
 import { BROWSER_CONTROLS } from "./controls.js";
 
-/** One switch: the member it writes, the control search finds, and the lines under it. */
+/** One switch: the member it writes, the control search finds, and the one line under it. */
 interface BrowserSwitchRow {
   readonly member: MachineSettingsSwitchMember;
   readonly control: SettingsControl;
-  readonly descriptionLines: readonly string[];
+  readonly descriptionLine: string;
 }
 
 /** The page's switches, in the order it draws them. */
@@ -28,29 +28,17 @@ const BROWSER_SWITCH_ROWS: readonly BrowserSwitchRow[] = [
   {
     member: "rememberSiteData",
     control: BROWSER_CONTROLS.rememberSiteData,
-    descriptionLines: [
-      "Logins survive a restart. The Preview pane, a sidekick's browser tools and a workflow's " +
-        "browser steps all share this one set.",
-    ],
+    descriptionLine: "Keeps logins after restart · shared with sidekicks and workflows",
   },
   {
     member: "browserToolsForAgents",
     control: BROWSER_CONTROLS.browserToolsForAgents,
-    descriptionLines: [
-      "Off leaves the browser tools out of what every sidekick is handed; the app's other tools " +
-        "stay.",
-      "Every call a sidekick makes still goes through that session's own permission level. " +
-        "Nothing here loosens that.",
-    ],
+    descriptionLine: "Calls still follow the session's permission level",
   },
   {
     member: "sandboxBackgroundBrowser",
     control: BROWSER_CONTROLS.sandboxBackgroundBrowser,
-    descriptionLines: [
-      "On runs each page in Chromium's sandbox in the browser the background service opens when " +
-        "no desktop app is open, for every session, and for every workflow left on Settings " +
-        "default. Takes effect when that browser next starts.",
-    ],
+    descriptionLine: "Applies when the background browser next starts",
   },
 ];
 
@@ -75,7 +63,7 @@ export function BrowserPage(props: BrowserPageProps): React.JSX.Element {
             preferences={preferences}
             member={row.member}
             control={row.control}
-            descriptionLines={row.descriptionLines}
+            descriptionLines={[row.descriptionLine]}
             isPastLoadingDelay={isPastLoadingDelay}
           />
         ))}
