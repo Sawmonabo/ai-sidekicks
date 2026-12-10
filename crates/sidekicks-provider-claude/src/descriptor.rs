@@ -40,6 +40,9 @@ const CLAUDE_HOST_SESSION_ID_VARIABLE: &str = "CLAUDE_CODE_HOST_SESSION_ID";
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     id: "claude",
     name: "Claude Code",
+    // Its own word for its settings files together, as its error report says it (`Invalid
+    // settings`).
+    settings_file_word: "settings",
     release_notes_address,
     plan_words: &[],
     built_in_tools: &CLAUDE_BUILT_IN_TOOLS,

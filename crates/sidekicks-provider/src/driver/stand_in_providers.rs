@@ -41,6 +41,7 @@ pub const STAND_IN_AGENT_LINE_START: &str = ": stand-in agent command; ";
 const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     id: "stand-in-a",
     name: "Stand-in A",
+    settings_file_word: "settings",
     release_notes_address: first_release_notes_address,
     plan_words: &[],
     built_in_tools: &[],
@@ -114,6 +115,7 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
 const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     id: "stand-in-b",
     name: "Stand-in B",
+    settings_file_word: "config file",
     release_notes_address: second_release_notes_address,
     plan_words: &[],
     built_in_tools: &[],

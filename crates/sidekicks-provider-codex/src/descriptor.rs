@@ -29,6 +29,8 @@ use crate::written_names::CODEX_WRITTEN_NAME_FORMS;
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     id: "codex",
     name: "Codex",
+    // Its own word for `config.toml`, as its loader's messages and its app-server protocol say it.
+    settings_file_word: "config file",
     release_notes_address,
     plan_words: &[
         ("free", "Free"),

@@ -416,6 +416,7 @@ mod tests {
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "first",
         name: "First",
+        settings_file_word: "settings",
         release_notes_address: |_version| String::new(),
         plan_words: &[],
         built_in_tools: &[],

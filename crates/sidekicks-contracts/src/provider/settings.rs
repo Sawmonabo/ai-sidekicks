@@ -292,6 +292,9 @@ pub struct ProviderSection {
     pub name: ProviderDeclarationText,
     /// The word a person types to run the provider, such as `codex`.
     pub command_word: ProviderDeclarationText,
+    /// The provider's own word for its settings file, such as `config file`, which the
+    /// conversation's ignored-settings line names when the provider's report names no file.
+    pub settings_file_word: ProviderDeclarationText,
     /// The words its plan ids read as, unique by plan id; may be empty.
     #[garde(dive)]
     pub plan_words: UniqueList<ProviderPlanWord, 0, { usize::MAX }>,

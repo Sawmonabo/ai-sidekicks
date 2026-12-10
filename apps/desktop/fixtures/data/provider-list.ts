@@ -14,8 +14,8 @@ import type { ScenarioReply } from "#renderer/services/daemon/scenario/reply.fix
 
 /** The two providers' sections, Claude Code first, then Codex, each plan word its driver's own. */
 export const PROVIDER_SECTIONS: readonly ProviderSection[] = [
-  providerSection("claude" as ProviderId, "Claude Code", "claude", false, []),
-  providerSection("codex" as ProviderId, "Codex", "codex", true, [
+  providerSection("claude" as ProviderId, "Claude Code", "settings", "claude", false, []),
+  providerSection("codex" as ProviderId, "Codex", "config file", "codex", true, [
     { plan: "team", word: "Business" },
   ]),
 ];
@@ -27,12 +27,13 @@ export const PROVIDER_LIST_REPLY: ScenarioReply = {
 };
 
 /**
- * One provider's section, named, with its command word, whether its driver emulates a `local`
- * tool-server scope, and its plan words, and otherwise empty.
+ * One provider's section, named, with its word for its settings file, its command word, whether
+ * its driver emulates a `local` tool-server scope, and its plan words, and otherwise empty.
  */
 function providerSection(
   provider: ProviderId,
   name: string,
+  settingsFileWord: string,
   commandWord: string,
   isLocalScopeEmulated: boolean,
   planWords: readonly ProviderPlanWord[],
@@ -41,6 +42,7 @@ function providerSection(
     provider,
     name,
     commandWord,
+    settingsFileWord,
     planWords: [...planWords],
     builtInTools: [],
     appSetEnvironmentNames: [],

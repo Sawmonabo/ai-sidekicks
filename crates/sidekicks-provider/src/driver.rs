@@ -109,6 +109,9 @@ pub struct ProviderDescriptor {
     pub id: &'static str,
     /// The provider's name as a person reads it.
     pub name: &'static str,
+    /// The provider's own word for its settings file, as its own messages name it, which the
+    /// conversation's ignored-settings line names when the provider's report names no file.
+    pub settings_file_word: &'static str,
     /// The address of the provider's official release notes for a version as its command printed
     /// it: that version's own notes where it is a canonical semantic version, else the notes' first
     /// page.

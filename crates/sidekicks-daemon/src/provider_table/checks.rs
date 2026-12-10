@@ -1,6 +1,7 @@
 //! The provider table's checks, run as the crate compiles: every id matches the provider id
-//! pattern, no two providers share one, every name, command word and resume command holds as
-//! declaration text, and every resume command starts with its provider's command word.
+//! pattern, no two providers share one, every name, settings-file word, command word and resume
+//! command holds as declaration text, and every resume command starts with its provider's command
+//! word.
 
 use sidekicks_contracts::provider::declaration::PROVIDER_DECLARATION_TEXT_MAX_LEN;
 use sidekicks_contracts::provider::id::is_provider_id;
@@ -15,7 +16,7 @@ const _: () = assert!(
 const _: () = assert!(has_unique_ids(PROVIDERS), "two providers share an id");
 const _: () = assert!(
     has_declarable_words(PROVIDERS),
-    "a provider's name, command word or resume command is not declaration text"
+    "a provider's name, settings-file word, command word or resume command is not declaration text"
 );
 const _: () = assert!(
     has_resume_commands_by_word(PROVIDERS),
@@ -34,9 +35,10 @@ const fn has_valid_ids(table: &[&ProviderDescriptor]) -> bool {
     true
 }
 
-/// Whether every name, command word and resume command in `table` holds as declaration text: no
-/// NUL, no more bytes than its cap counts code points, and a visible ASCII character, so it is not
-/// blank. A provider with no command name has no command word, which fails.
+/// Whether every name, settings-file word, command word and resume command in `table` holds as
+/// declaration text: no NUL, no more bytes than its cap counts code points, and a visible ASCII
+/// character, so it is not blank. A provider with no command name has no command word, which
+/// fails.
 const fn has_declarable_words(table: &[&ProviderDescriptor]) -> bool {
     let mut i = 0;
     while i < table.len() {
@@ -44,6 +46,7 @@ const fn has_declarable_words(table: &[&ProviderDescriptor]) -> bool {
             return false;
         };
         if !is_declarable(table[i].name)
+            || !is_declarable(table[i].settings_file_word)
             || !is_declarable(command_word)
             || !is_declarable(table[i].terminal_resume_command)
         {
