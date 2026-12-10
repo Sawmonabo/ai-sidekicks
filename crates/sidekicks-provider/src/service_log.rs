@@ -143,19 +143,32 @@ pub async fn read_provider_service_log_tail(
     // bytes read hold the cap's code points where the log's last lines print text, and fewer where
     // those bytes are mostly control sequences, since a sequence shows nothing. A read that starts
     // inside the log starts after its first line break, so no sequence the start cut into shows a
-    // piece; one with no line break is read whole.
+    // piece; with no line break, after the first string terminator (BEL or `ESC \`), which ends
+    // any string sequence the start cut into, else at the first byte read.
     let count = u64::try_from(4 * PROVIDER_FAILURE_DETAIL_MAX_LEN + 3)
         .expect("the tail's byte count fits 64 bits");
     let (start, bytes) = read_last_bytes(log_file, count).await?;
-    let from_line = if start > 0 {
-        (bytes.iter())
+    let from = if start > 0 {
+        bytes
+            .iter()
             .position(|byte| *byte == b'\n')
-            .map_or(0, |line_break| line_break + 1)
+            .map(|line_break| line_break + 1)
+            .or_else(|| {
+                bytes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, byte)| match byte {
+                        0x07 => Some(index + 1),
+                        0x1b if bytes.get(index + 1) == Some(&b'\\') => Some(index + 2),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(0)
     } else {
         0
     };
     let mut tail = OutputTail::new();
-    tail.push(&bytes[from_line..]);
+    tail.push(&bytes[from..]);
     cap_provider_service_log(log_file, SERVICE_LOG_CAP_BYTES).await?;
     Ok(tail)
 }

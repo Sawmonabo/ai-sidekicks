@@ -79,9 +79,8 @@ pub(crate) async fn carry_uncommitted_work(
     to_folder: &Path,
     worktree_id: &WorktreeId,
 ) -> Result<Option<CarriedStash>, WorktreeRefusal> {
-    let message = format!("{CARRY_STASH_MESSAGE} ({worktree_id})");
-    let subject_end = format!(": {message}");
-    let is_carry_stash = |entry: &StashEntry| entry.subject.ends_with(&subject_end);
+    let message = carry_stash_message(worktree_id);
+    let is_carry_stash = carry_stash_matcher(&message);
     let push = GitCall::write(in_folder(
         from_folder,
         &[
@@ -161,6 +160,25 @@ pub(crate) fn kept_stash_failure(
     )
 }
 
+/// The stash a carry onto `worktree_id`'s tree left in the repository `folder` belongs to, found by
+/// the message naming that tree; `None` where none is left. Fails with git's failure.
+pub(crate) async fn find_carried_stash(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+    worktree_id: &WorktreeId,
+) -> Result<Option<CarriedStash>, GitError> {
+    let message = carry_stash_message(worktree_id);
+    Ok(
+        find_stash(git, place, folder, carry_stash_matcher(&message))
+            .await?
+            .map(|entry| CarriedStash {
+                commit: entry.commit,
+                folder: folder.to_path_buf(),
+            }),
+    )
+}
+
 /// Drops the carry's stash, wherever another stash has pushed it in the list; a stash already gone
 /// is nothing to drop. Fails with git's failure.
 pub(crate) async fn drop_carried_stash(
@@ -180,6 +198,18 @@ pub(crate) async fn drop_carried_stash(
         git.run(place, drop).await?;
     }
     Ok(())
+}
+
+// The message of a carry's stash onto `worktree_id`'s tree.
+fn carry_stash_message(worktree_id: &WorktreeId) -> String {
+    format!("{CARRY_STASH_MESSAGE} ({worktree_id})")
+}
+
+// Whether a stash entry is the one `message` names: its reflog subject, `On <branch>: <message>`,
+// ends with it.
+fn carry_stash_matcher(message: &str) -> impl Fn(&StashEntry) -> bool {
+    let subject_end = format!(": {message}");
+    move |entry| entry.subject.ends_with(&subject_end)
 }
 
 // One entry of the stash list.

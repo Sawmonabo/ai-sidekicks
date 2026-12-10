@@ -93,6 +93,7 @@ fn restart_failure(error: ProviderSessionError, session_id: SessionId) -> Handle
         | ProviderSessionError::NotResumable(_)
         | ProviderSessionError::Closed { .. }
         | ProviderSessionError::BeingDeleted { .. }
+        | ProviderSessionError::DaemonStopping { .. }
         | ProviderSessionError::NotOpen { .. }
         | ProviderSessionError::HeldCallsOpen { .. }
         | ProviderSessionError::Cursor(_)

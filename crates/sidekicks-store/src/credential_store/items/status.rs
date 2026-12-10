@@ -63,7 +63,7 @@ impl SecretItems {
             return Ok(None);
         }
         let reason = match place {
-            Some(SecretsPlace::PlainFile { reason }) => Some(reason),
+            Some(SecretsPlace::PlainFile { reason }) => reason,
             Some(
                 SecretsPlace::OperatingSystem
                 | SecretsPlace::SealedFile

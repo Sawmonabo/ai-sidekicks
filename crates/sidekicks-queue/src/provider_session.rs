@@ -62,6 +62,7 @@ use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::events::session::appender::SessionEventAppender;
+use tokio_util::sync::CancellationToken;
 
 use crate::provider_session::account_starts::SessionAccountStarts;
 use crate::provider_session::errors::ProviderSessionError;
@@ -169,6 +170,8 @@ pub struct ProviderSessionsDeps {
     /// The answers to questions kept while no process held their session, which a held lead's
     /// continue carries.
     pub orphaned_questions: Arc<dyn OrphanedAnswerSource<QuestionId>>,
+    /// The daemon's stop, once begun refusing every start before any driver call.
+    pub stop: CancellationToken,
 }
 
 // A session this daemon opened, where its process stands as the driver answers, and that driver.
@@ -736,6 +739,7 @@ impl StoredSessionPosture for ProviderSessions {
                 | ProviderSessionError::NotResumable(_)
                 | ProviderSessionError::Closed { .. }
                 | ProviderSessionError::BeingDeleted { .. }
+                | ProviderSessionError::DaemonStopping { .. }
                 | ProviderSessionError::NotOpen { .. }
                 | ProviderSessionError::HeldCallsOpen { .. }
                 | ProviderSessionError::NoConversation { .. }

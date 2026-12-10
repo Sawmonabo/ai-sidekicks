@@ -47,6 +47,13 @@ pub struct RunStartRequest {
     pub running_statements: Option<Box<dyn FnOnce() -> Vec<WriteStatement> + Send>>,
 }
 
+/// A driver step refused because the daemon's stop has begun. The engine's start leaves a run
+/// whose driver step fails with it among its causes `starting`, for the settle of the runs the
+/// stop or the next start finds live, since the stop is no failure of the run.
+#[derive(Debug, thiserror::Error)]
+#[error("the background service is stopping")]
+pub struct DaemonStopRefusal;
+
 /// What the engine's `continue_run` needs: the run's turn start and the item the queue admitted
 /// to continue it, which a press of `Continue` with nothing waiting sends as the person's word. A
 /// continue keeps the provider its run ran on.

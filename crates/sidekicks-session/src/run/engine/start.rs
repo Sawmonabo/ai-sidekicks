@@ -48,7 +48,9 @@ use crate::run::engine::live::{ContinuingGuard, StartingGuard, StartingRun};
 use crate::run::engine::{RunEngine, with_cleanup_failures};
 use crate::run::read::{RunRead, RunStateReader, read_run_provider, read_turn_taken_through};
 use crate::run::refusals::{RunRefusal, require_expected_version};
-use crate::run::start_request::{RunContinueRequest, RunStartRequest, RunTurnStart};
+use crate::run::start_request::{
+    DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
+};
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
 // The states a resume continues: a run still finishing its step, or one already held.
@@ -73,7 +75,9 @@ impl RunEngine {
     /// posture the posture gate resolved, then `running` stamped with that posture. A gate's
     /// failure ends the run `failed` with the gate's failure as its cause, unless an interrupt
     /// claimed or ended it first, and is returned; a run interrupted in its gates is never handed
-    /// to the driver; a driver's failure ends the run `failed` and is returned, and so does a
+    /// to the driver; a driver step the daemon's stop refused ([`DaemonStopRefusal`]) writes no
+    /// end, the run left `starting`, and is returned; any other failure of the driver's ends the
+    /// run `failed` and is returned, and so does a
     /// `running` write that fails once the driver has the run, after the driver's turn is
     /// interrupted. A lead run whose driver step is refused for a turn in flight while a newer lead
     /// run of its session, a turn its provider started, counts as current gives way to it: it
@@ -190,6 +194,11 @@ impl RunEngine {
             lock(&self.live).carried_output_speeds.insert(run_id, speed);
         }
         if let Err(source) = start_driver(resolved_posture.clone()).await {
+            // The stop is no failure of the run, so no end is written; the run stays `starting`
+            // for the stop's settle of the runs it finds live, or the next start's.
+            if is_daemon_stop_refusal(&*source as &(dyn Error + 'static)) {
+                return Err(RunEngineError::Driver { run_id, source });
+            }
             let driver_error = self
                 .driver_step_failure(starting.session_id, run_id, source)
                 .await;
@@ -764,6 +773,12 @@ fn failure_words(error: &RunEngineError) -> String {
         error
     };
     describe_error(own)
+}
+
+// Whether the daemon's stop refused a driver step, wherever in the failure's causes it sits.
+fn is_daemon_stop_refusal(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |&cause| cause.source())
+        .any(<dyn Error>::is::<DaemonStopRefusal>)
 }
 
 // The refusal a driver's failed start carries, wherever in the failure's causes it sits.

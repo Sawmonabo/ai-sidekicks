@@ -288,8 +288,8 @@ impl CodexServiceRecovery {
     /// Tells every session on a service that stays down after its crash window filled, naming how
     /// its process last ended, the newest end recovery read, else, for a loop of failed restarts
     /// after an end the daemon could not read, `start_failure`, the failure of the restart that
-    /// filled the window. A loop with neither, whose ends no wait read, posts nothing. The queue
-    /// hears each session's process gone first, so its next run opens it again.
+    /// filled the window, else that its last end was unread. The queue hears each session's
+    /// process gone first, so its next run opens it again.
     pub(crate) async fn crash_loop(
         &self,
         service: &Arc<CodexService>,
@@ -303,6 +303,7 @@ impl CodexServiceRecovery {
                 .insert(service.id(), sessions.clone());
             state.last_exit.get(&service.id()).cloned()
         };
+        let is_end_unread = (exit.is_none() && start_failure.is_none()).then_some(true);
         let (exit_code, signal, silent_seconds, start_failure) = match (exit, start_failure) {
             (Some(ProcessExit::Code(ended)), _) => (Some(ended.exit_code), None, None, None),
             (Some(ProcessExit::Signal(ended)), _) => (None, Some(ended.signal), None, None),
@@ -316,16 +317,7 @@ impl CodexServiceRecovery {
                     UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
                 )),
             ),
-            (None, None) => {
-                tracing::warn!(
-                    provider_account_id = service
-                        .provider_account_id()
-                        .as_ref()
-                        .map(ProviderAccountId::as_str),
-                    "a codex service stays down after a crash loop whose ends no wait read"
-                );
-                return;
-            }
+            (None, None) => (None, None, None, None),
         };
         for session_id in sessions {
             // The next reading's start ends the banner where the person's restart does not.
@@ -340,6 +332,7 @@ impl CodexServiceRecovery {
                     signal: signal.clone(),
                     silent_seconds,
                     start_failure: start_failure.clone(),
+                    is_end_unread,
                 },
             )
             .await;

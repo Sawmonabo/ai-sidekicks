@@ -216,8 +216,8 @@ pub(crate) struct LiveClaudeSession {
     /// `None` before the tool-server front registered them.
     pub(crate) tool_servers: Option<Arc<dyn SpawnInProcessToolServers>>,
     /// The exit the process ended with, set once it ended, for a rewind's predecessor whose exit
-    /// is taken up only once its fork fails.
-    pub(crate) process_exit: OnceLock<ProcessExit>,
+    /// is taken up only once its fork fails; `None` within for an end no wait read.
+    pub(crate) process_exit: OnceLock<Option<ProcessExit>>,
     /// Set once the process's task has ended: after its `Exit` arrival, by when the task has taken
     /// whole every arrival its reader queued before the exit, or on an abort or a panic.
     pub(crate) task_ended: SetOnce<()>,

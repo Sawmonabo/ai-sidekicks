@@ -162,8 +162,9 @@ impl ProviderSessions {
     /// provider refused, [`ProviderSessionError::ResumedRuns`] for runs the resume named that were
     /// not settled, and as the composition, the driver or the binding's record fails. A restart
     /// whose provider no driver answers, or is not installed, posts the `providerMissing` notice
-    /// first.
+    /// first. Waits first, as an opening does, until no sign-in or reset holds the leg's account.
     pub async fn restart(&self, session_id: SessionId) -> Result<(), ProviderSessionError> {
+        let _account_free = self.hold_start_account_free(session_id, None).await?;
         let _hold = self.deps.transition_lock.acquire(session_id).await;
         self.refuse_ended(session_id).await?;
         let leg = read_session_leg(&self.deps.pool, session_id)
@@ -198,11 +199,17 @@ impl ProviderSessions {
     /// never called, [`ProviderSessionError::ResumeRefused`] for a resume the provider refused,
     /// [`ProviderSessionError::ResumedRuns`] for runs the resume named that were not settled, and
     /// as the composition, the driver or the binding's record fails. A resume whose provider no
-    /// driver answers, or is not installed, posts the `providerMissing` notice first.
+    /// driver answers, or is not installed, posts the `providerMissing` notice first. Waits first,
+    /// as an opening does, until no sign-in or reset holds the leg's account.
     pub async fn resume_after_restart(
         &self,
         session_id: SessionId,
     ) -> Result<ResumedSession, ProviderSessionError> {
+        let _account_free = if self.is_opened(session_id) {
+            None
+        } else {
+            self.hold_start_account_free(session_id, None).await?
+        };
         let _hold = self.deps.transition_lock.acquire(session_id).await;
         self.refuse_ended(session_id).await?;
         self.close_held_fork(session_id).await?;
@@ -219,11 +226,13 @@ impl ProviderSessions {
     /// held it and the words of each paused run `continued_words` carries, once none is still owed.
     /// Fails for an ended session, one with no conversation, the provider's refusal (its answers
     /// owed to the next resume) and as the composition, the driver or the binding's record fails.
+    /// Waits first, as an opening does, until no sign-in or reset holds the leg's account.
     pub(crate) async fn resume_after_answer(
         &self,
         session_id: SessionId,
         continued_words: &ContinuedWords<'_>,
     ) -> Result<(), ProviderSessionError> {
+        let _account_free = self.hold_start_account_free(session_id, None).await?;
         // Resumed under the transition lock even where this process opened the conversation, so
         // the resume carries the continue: a driver holding the session live lets its record go
         // and takes it again, one holding nothing brings a process up, and nothing is resumed
@@ -606,8 +615,10 @@ impl ProviderSessions {
             .map_err(|cause| ProviderSessionError::ResumedRuns { session_id, cause })
     }
 
-    // Brings `session_id`'s process up for the idle sleep under the session's transition lock.
+    // Brings `session_id`'s process up for the idle sleep under the session's transition lock, once
+    // no sign-in or reset holds the account it starts on, since a driver's wake may start one too.
     async fn wake(&self, session_id: SessionId) -> Result<SessionSleepState, ProviderSessionError> {
+        let _account_free = self.hold_start_account_free(session_id, None).await?;
         let _hold = self.deps.transition_lock.acquire(session_id).await;
         // Read under the lock, so a close that took it first refuses the wake.
         self.refuse_ended(session_id).await?;

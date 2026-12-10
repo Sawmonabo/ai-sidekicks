@@ -66,6 +66,7 @@ use sidekicks_store::events::log_service::{
 use sidekicks_store::events::session::appender::{SessionEventAppender, UnsequencedEventEnvelope};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use tokio_util::sync::CancellationToken;
 
 use super::test_opening::{
     OrphanedAnswersStandIn, RecordedProcessFollowing, RecordedResumedRuns,
@@ -382,6 +383,7 @@ impl Opening {
             resumed_runs: resumed_runs.registered(),
             orphaned_approvals: Arc::clone(&orphaned_approvals) as Arc<_>,
             orphaned_questions: Arc::new(OrphanedAnswersStandIn::<QuestionId>::default()),
+            stop: CancellationToken::new(),
         }));
         execution_postures
             .set_stored_postures(Arc::downgrade(&sessions) as Weak<_>)

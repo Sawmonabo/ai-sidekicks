@@ -162,15 +162,15 @@ pub(crate) enum CrashMonitorEndFailure {
 /// land after the stop's end record, are the waits `bound` does not cut; then the stop token and
 /// the cut of the engine's interrupt hands, so the work under way ends and no hand holds a lock a
 /// mutating call waits on; then, within what is left of `bound`, the recovery's session ends, whose
-/// waits the token ends, the socket, so no new call comes, the mutating calls under way, the
-/// machine keys' background read, the capability refresh, the providers' registration, the tool
-/// servers' client, the wait for the engine's interrupt hands, the run queue, the worktree
-/// cleanup's requests and the start's background tasks, the clone service with its askpass broker,
-/// the worktrees' setup commands, the repository services' background work, the attention
-/// decisions, the keep-awake hold, the session services' follows with the chats' write watch and
-/// file recount, whose watermark a clean end stores, the renames' name pushes, the highlighter, the
-/// terminals, the provider accounts' sign-ins, the start's sweep of new accounts' homes and the
-/// account observer, the scheduler, the working-folder watch, the projects list, the search index,
+/// waits the token ends, the socket, so no new call comes, the provider accounts' sign-ins and the
+/// start's sweep of new accounts' homes, the mutating calls under way, the machine keys' background
+/// read, the capability refresh, the providers' registration, the tool servers' client, the wait
+/// for the engine's interrupt hands, the run queue, the worktree cleanup's requests and the start's
+/// background tasks, the clone service with its askpass broker, the worktrees' setup commands, the
+/// repository services' background work, the attention decisions, the keep-awake hold, the session
+/// services' follows with the chats' write watch and file recount, whose watermark a clean end
+/// stores, the renames' name pushes, the highlighter, the terminals, the account observer, the
+/// scheduler, the working-folder watch, the projects list, the search index,
 /// the MCP binding edits' settle pass, the MCP server sign-ins, the store of each awake session's
 /// timed fires, the drivers, the person's Stop's drain of the live runs, the turn end captures
 /// under way, the git trees a failed call left and, last, the kept worktrees' reads. The drivers
@@ -219,6 +219,20 @@ pub(crate) async fn stop_work(
         if let Err(failure) = wait_within(remaining(), "socket", gateway.stop()).await {
             failures.push(failure);
         }
+    }
+    // Before the mutating calls and the run queue are waited out, since a start, a restart or a
+    // resume waits out a sign-in on its account; before the drivers, whose services the flows
+    // run on; and before the observer, which a finished sign-in hands its account.
+    if let Some(provider_accounts) = &mut process.provider_accounts {
+        process
+            .stop_record
+            .write_step(DaemonStopStep::SignIns)
+            .await;
+        if !provider_accounts.end_sign_ins(remaining()).await {
+            failures.push(DaemonStopFailure::SignInsRunning);
+        }
+        // Before the drivers, whose legs its sign-outs run through.
+        failures.extend(provider_accounts.end_minted_home_sweep(remaining()).await);
     }
     if let Some(in_flight) = process.in_flight.take() {
         let running = in_flight.wait_for_pending_within(None, remaining()).await;
@@ -453,19 +467,8 @@ pub(crate) async fn stop_work(
         let drain = session.terminals.drain(terminals_bound).await;
         tracing::info!("{}", describe_drain(drain));
     }
+    // Before the scheduler, whose jobs and timers it holds.
     if let Some(provider_accounts) = &mut process.provider_accounts {
-        process
-            .stop_record
-            .write_step(DaemonStopStep::SignIns)
-            .await;
-        // Before the drivers, whose services the flows run on, and before the observer, which a
-        // finished sign-in hands its account.
-        if !provider_accounts.end_sign_ins(remaining()).await {
-            failures.push(DaemonStopFailure::SignInsRunning);
-        }
-        // Before the drivers, whose legs its sign-outs run through.
-        failures.extend(provider_accounts.end_minted_home_sweep(remaining()).await);
-        // Before the scheduler, whose jobs and timers it holds.
         provider_accounts.stop();
     }
     // Before the drivers, since a job it runs may still call into them.

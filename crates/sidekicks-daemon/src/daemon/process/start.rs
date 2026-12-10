@@ -477,6 +477,7 @@ impl DaemonProcess {
                 stop_intent: Arc::clone(&self.stop_intent),
                 stop_work: stop_work_step,
                 close_data_folder: close_data_folder_step,
+                work_stop: self.work_stop.clone(),
             },
         )
         .await?;

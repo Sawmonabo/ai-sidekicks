@@ -411,6 +411,7 @@ async fn fixture() -> Fixture {
             first_observations,
         )),
         mcp_first_observations: mcp_first_observations.boxed(),
+        stop: CancellationToken::new(),
     })
     .expect("the session services build");
     Fixture {

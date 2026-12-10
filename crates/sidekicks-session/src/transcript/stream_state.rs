@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use rusqlite::types::Type;
 use rusqlite::{Connection, named_params};
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::envelope::EventEnvelope;
@@ -32,14 +31,13 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_store::database::stored_column::StoredJsonFault;
 use sidekicks_store::events::content::codec::{
     StoredBodyColumns, stored_body_columns_sql, stored_body_encoding_sql, stored_body_length_sql,
 };
 use sidekicks_store::events::session::read::{payload_damage_of, readable_event_sql};
 use sidekicks_store::transcript::rejoin::is_row_ending_event_type;
 
-use crate::run::read::{RunStateReader, read_run_failure_cause};
+use crate::run::read::{FailureCauseRead, RunStateReader, read_run_failure_cause};
 use crate::run::transitions::is_run_terminal_event_type;
 use crate::transcript::block_cut::{BlockCutError, BlockParse, StreamingBlockCut, prose_body_of};
 use crate::transcript::child_run::read_child_counts;
@@ -260,6 +258,8 @@ struct ChildTally {
     is_counted: bool,
     /// Whether `failure_cause` was read for the failed state it reads now.
     is_cause_read: bool,
+    /// Whether that read found a cause that reads as one, or none stored.
+    is_cause_readable: bool,
 }
 
 /// The rows and child runs one session stream is following.
@@ -400,8 +400,9 @@ impl TranscriptStreamState {
     /// through this event, read on `reader` when the stream first meets the child, and complete
     /// unless some of its events cannot be read, as of `observed_at`, with the cause of its own
     /// failure: taken from its `agent.run.failed`, or read once from the log at the first of its
-    /// events framed while it reads failed. Fails when SQLite refuses a read or a stored cause does
-    /// not read as one.
+    /// events framed while it reads failed; a cause that does not read as one is logged, read as
+    /// none and marks the child incomplete, so one bad row never ends the stream. Fails when SQLite
+    /// refuses a read.
     pub fn child_run_summary(
         &mut self,
         reader: &Connection,
@@ -422,13 +423,18 @@ impl TranscriptStreamState {
                 if tally.state != RunState::Failed {
                     tally.failure_cause = None;
                     tally.is_cause_read = false;
+                    tally.is_cause_readable = true;
                 } else if event.event_type.0.as_str() == SessionEventType::AgentRunFailed.as_str() {
-                    tally.failure_cause = failure_cause_of(event)?;
+                    let cause = failure_cause_of(event, &run_id);
+                    tally.is_cause_readable = cause.is_readable;
+                    tally.failure_cause = cause.cause;
                     tally.is_cause_read = true;
                 } else if !tally.is_cause_read {
                     // A turn's end framed before the run's failure, in the same write.
-                    tally.failure_cause =
+                    let cause =
                         read_run_failure_cause(reader, &event.session_id, &run_id, read_bound)?;
+                    tally.is_cause_readable = cause.is_readable;
+                    tally.failure_cause = cause.cause;
                     tally.is_cause_read = true;
                 }
             }
@@ -446,7 +452,10 @@ impl TranscriptStreamState {
             state: tally.state,
             failure_cause: tally.failure_cause.clone(),
             event_count: SafeInt::new(tally.readable).expect("an event count is a safe integer"),
-            completeness: if tally.is_counted && tally.readable == tally.total {
+            completeness: if tally.is_counted
+                && tally.is_cause_readable
+                && tally.readable == tally.total
+            {
                 ChildRunCompleteness::Complete {}
             } else {
                 ChildRunCompleteness::Incomplete {
@@ -529,6 +538,7 @@ fn seed_child_tally(
     Ok(counts.remove(&run_key).map(|count| ChildTally {
         parent_run_id,
         is_cause_read: count.is_counted && count.state == RunState::Failed,
+        is_cause_readable: count.is_cause_readable,
         state: count.state,
         failure_cause: count.failure_cause,
         total: count.total,
@@ -537,22 +547,15 @@ fn seed_child_tally(
     }))
 }
 
-// The cause `event`, an `agent.run.failed`, carries; `None` for one that carries none. Fails when
-// the cause does not read as one.
-fn failure_cause_of(event: &EventEnvelope) -> rusqlite::Result<Option<RunFailureCause>> {
-    event
-        .payload
-        .get("failureCause")
-        .map(|cause| {
-            serde_json::from_value::<RunFailureCause>(cause.clone()).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    Type::Text,
-                    Box::new(StoredJsonFault::from(error)),
-                )
-            })
-        })
-        .transpose()
+// The cause `event`, `run_id`'s `agent.run.failed`, carries, none for one that carries none.
+fn failure_cause_of(event: &EventEnvelope, run_id: &RunId) -> FailureCauseRead {
+    FailureCauseRead::of(
+        run_id.text().as_str(),
+        event
+            .payload
+            .get("failureCause")
+            .map(|cause| serde_json::from_value(cause.clone())),
+    )
 }
 
 // The text of the row anchored at `anchor_sequence` before `event`, from its readable pieces.

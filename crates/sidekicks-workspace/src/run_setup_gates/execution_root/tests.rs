@@ -723,7 +723,9 @@ async fn a_first_creation_a_stop_cut_short_is_adopted_not_made_again() {
     // Catches the tree a preparation is making left unnamed on its workspace, or not read back by
     // the settling of a cut preparation: a stop after the creator made the tree, before the
     // bracket completed, leaves the workspace `preparing` at the project's own checkout, and the
-    // next run makes a second tree beside the first.
+    // next run makes a second tree beside the first. Catches too the carry's stash that stop left
+    // in the person's repository kept after the tree holding its work is adopted, or another
+    // stash dropped in its place.
     let fixture = GateFixture::new().await;
     fixture.bind(ExecutionMode::ProvisionedWorktree).await;
     fixture
@@ -749,6 +751,32 @@ async fn a_first_creation_a_stop_cut_short_is_adopted_not_made_again() {
             [fixture.roots.repository.to_string_lossy()],
         )
         .expect("the workspace is left as a stop after the tree's creation leaves it");
+    let worktree_id = fixture
+        .text("SELECT id FROM worktrees")
+        .expect("the tree's id");
+    let repository = &fixture.roots.repository;
+    for (file, message) in [
+        (
+            "carried.txt",
+            format!("uncommitted work carried to a new worktree ({worktree_id})"),
+        ),
+        ("mine.txt", "the person's own".to_owned()),
+    ] {
+        std::fs::write(repository.join(file), "work\n").expect("the work is written");
+        git_in(
+            &fixture.roots.git,
+            repository,
+            &[
+                "stash",
+                "push",
+                "--quiet",
+                "--include-untracked",
+                "--message",
+                &message,
+            ],
+        )
+        .await;
+    }
 
     let second_run = test_run_id();
     fixture
@@ -762,6 +790,15 @@ async fn a_first_creation_a_stop_cut_short_is_adopted_not_made_again() {
             "SELECT execution_root FROM run_execution_contexts WHERE run_id = '{second_run}'"
         )),
         Some(tree)
+    );
+    assert_eq!(
+        git_in(
+            &fixture.roots.git,
+            repository,
+            &["stash", "list", "--format=%gs"]
+        )
+        .await,
+        "On main: the person's own"
     );
 }
 

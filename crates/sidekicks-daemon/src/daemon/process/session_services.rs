@@ -98,6 +98,7 @@ use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
 use sidekicks_workspace::run_setup_gates::RunSetupGate;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::daemon::process::approvals::{
     ApprovalAttachments, ApprovalStart, Approvals, build_approvals, start_approval_attachments,
@@ -206,6 +207,8 @@ pub(crate) struct SessionServiceStart {
     /// The run that records each MCP binding the status tracker first observes, ending once the
     /// tracker is let go; spawned with the services.
     pub(crate) mcp_first_observations: BoxFuture<'static, ()>,
+    /// The daemon's stop, which refuses every provider start once begun.
+    pub(crate) stop: CancellationToken,
 }
 
 /// The session services, each built once for the daemon's life.
@@ -386,6 +389,7 @@ pub(crate) fn build_session_services(
         scheduler,
         mcp_status,
         mcp_first_observations,
+        stop,
     } = start;
     // The fallible steps first, so a failure leaves no follow or task begun.
     let terminals = Arc::new(Terminals::new(spawner, console_helper(daemon_program)?));
@@ -551,6 +555,7 @@ pub(crate) fn build_session_services(
         resumed_runs: Arc::clone(&resumed_runs),
         orphaned_approvals: Arc::clone(&approvals.service) as Arc<_>,
         orphaned_questions: Arc::clone(&questions) as Arc<_>,
+        stop,
     }));
     execution_postures
         .set_stored_postures(Arc::downgrade(&provider_sessions) as Weak<_>)

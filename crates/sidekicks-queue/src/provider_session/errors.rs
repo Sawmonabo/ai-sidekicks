@@ -22,6 +22,7 @@ use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::binding_cursors::RunBindingCursorError;
+use sidekicks_session::run::start_request::DaemonStopRefusal;
 use sidekicks_std::port_registration::PortRegistrationError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 
@@ -88,6 +89,16 @@ pub enum ProviderSessionError {
     BeingDeleted {
         /// The session.
         session_id: SessionId,
+    },
+    /// The daemon's stop has begun, so no provider process starts for the session.
+    #[error("no process starts for session {session_id}")]
+    DaemonStopping {
+        /// The session.
+        session_id: SessionId,
+        /// The stop's refusal, which the run engine reads to leave a run whose start it refused
+        /// unended.
+        #[source]
+        refusal: DaemonStopRefusal,
     },
     /// The session has no provider session open in this daemon.
     #[error("session {session_id} has no provider session open")]
@@ -321,6 +332,7 @@ impl ProviderSessionError {
             | Self::NoContractVersion { .. }
             | Self::ResumeRefused { .. }
             | Self::NotResumable(_)
+            | Self::DaemonStopping { .. }
             | Self::NotOpen { .. }
             | Self::HeldCallsOpen { .. }
             | Self::NoConversation { .. }

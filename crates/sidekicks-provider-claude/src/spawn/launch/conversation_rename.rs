@@ -5,6 +5,7 @@
 //! ends.
 
 use sidekicks_contracts::run::control::ProcessExit;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio::time::timeout;
 
@@ -116,16 +117,17 @@ fn is_ended_before_answering(error: &ClaudeSessionError) -> bool {
     )
 }
 
-// The failure of a process that ended before it answered, in the words its error output left.
+// The failure of a process that ended before it answered, in the words its error output left; an
+// end no wait read left none.
 fn compose_process_end_failure(end: &ClaudeProcessEnd) -> ClaudeSessionError {
-    let output_tail = match claude_process_exit_of(end) {
+    let output_tail = claude_process_exit_of(end).map(|exit| match exit {
         ProcessExit::Code(exit) => exit.output_tail,
         ProcessExit::Signal(exit) => exit.output_tail,
         ProcessExit::Silent(exit) => exit.output_tail,
-    };
+    });
     ClaudeSessionError::Unavailable {
         reason: ClaudeSessionUnavailableReason::ProcessExited,
-        detail: Some(output_tail.into_string()),
+        detail: output_tail.map(FreeFormText::into_string),
         session_id: None,
         run_id: None,
     }

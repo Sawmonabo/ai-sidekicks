@@ -78,6 +78,7 @@ use sidekicks_workspace::managed::service::managed_workspaces_folder;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
+use tokio_util::sync::CancellationToken;
 
 use crate::daemon::artifact_methods::ArtifactMethods;
 use crate::daemon::backup::methods::BackupMethodsDeps;
@@ -223,6 +224,8 @@ pub(crate) struct MethodInputsStart<'start> {
     pub(crate) stop_work: EraseStep,
     /// The erase's step that closes everything that holds a file in the data folder.
     pub(crate) close_data_folder: EraseStep,
+    /// The daemon's stop, which refuses every provider start once begun.
+    pub(crate) work_stop: CancellationToken,
 }
 
 /// What the start runs next and the stop ends, of what it built for the method tables.
@@ -314,6 +317,7 @@ pub(crate) async fn register_method_inputs(
         stop_intent,
         stop_work,
         close_data_folder,
+        work_stop,
     } = start;
     let wake_helper_spawner = spawner.clone();
     let resource_copy_spawner = spawner.clone();
@@ -466,6 +470,7 @@ pub(crate) async fn register_method_inputs(
         scheduler: Arc::clone(&scheduler),
         mcp_status: Arc::clone(&mcp.status),
         mcp_first_observations: mcp.first_observations,
+        stop: work_stop,
     })?;
     let mcp_sign_ins = build_sign_ins(&McpSignInStart {
         providers: &registry,

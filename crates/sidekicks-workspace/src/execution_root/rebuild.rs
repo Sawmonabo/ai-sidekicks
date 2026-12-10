@@ -19,6 +19,9 @@
 //!   by a rebuild whose later step failed, is bound to it as it stands when git lists the tree's
 //!   branch checked out at exactly that folder: nothing is written into it and no notice is posted.
 //!   Any other standing folder is refused and never written into.
+//! - A tree bound so that a first creation a stop cut short had carried uncommitted work onto
+//!   holds that work, so the carry's stash, kept until the tree was adopted, is dropped once it
+//!   is; a tree made again holds none of it, so its stash is kept.
 //! - A tree bound so whose git record still has the rebuild's own spelling, which its row was never
 //!   stamped with, is a rebuild a stop cut short after its checkout: it is finished, its notice
 //!   posted and its id stamped, and its work put back but for every path `git status` lists there,
@@ -51,6 +54,7 @@ use crate::git::turn_snapshot::retention::RunContextKey;
 use crate::git::turn_snapshot::uncommitted_work::{
     TreeRun, TreeRunCaptures, put_back_uncommitted_work,
 };
+use crate::git::worktree::carry::find_carried_stash;
 use crate::git::worktree::creation::rebuild::{
     find_listed_tree, is_rebuild_leftover, rebuild_tree,
 };
@@ -238,8 +242,37 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             self.workspaces
                 .post_worktree_rebuilt(workspace.session_id, tree.branch)
                 .await?;
+        } else {
+            self.drop_adopted_carry_stash(&workspace, &mount, tree.worktree_id)
+                .await;
         }
         Ok(())
+    }
+
+    // Drops the stash a carry onto `worktree_id`'s tree left in `mount`'s repository, now the
+    // tree holding its work is adopted; a stash that cannot be found or dropped only repeats that
+    // work, so the failure is logged.
+    async fn drop_adopted_carry_stash(
+        &self,
+        workspace: &WorkspaceRow,
+        mount: &AttachedMount,
+        worktree_id: WorktreeId,
+    ) {
+        let place = workspace.place.as_ref();
+        match find_carried_stash(&self.git, place, &mount.canonical_root, &worktree_id).await {
+            Ok(Some(carried)) => {
+                self.creator
+                    .drop_carried_stash(&carried, &worktree_id, place)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                %worktree_id,
+                "an adopted worktree's carried-work stash could not be looked for, so any stash \
+                 left stays in the repository"
+            ),
+        }
     }
 
     /// Makes `rebuilt`'s tree again in `mount`'s repository and puts back its uncommitted work, or
