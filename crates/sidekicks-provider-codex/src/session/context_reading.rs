@@ -8,7 +8,7 @@
 //! the window. The fixed start is kept on the session's binding, so a resume reads it back.
 
 use std::error::Error;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -29,7 +29,6 @@ use crate::model_windows::{
 };
 use crate::notification_routing::CodexContextWindowReading;
 use crate::service::home::CodexConversationHome;
-use crate::service::supervisor::CodexService;
 use crate::session::state::CodexSessionRecord;
 
 /// The key of a binding's recovery data that keeps its conversation's fixed start, in tokens.
@@ -92,9 +91,6 @@ pub(crate) struct CodexSessionContextReadings {
     // The settings the last reading was composed for, or is being composed for off the session's
     // task; `None` before the first, so the opening publishes one.
     published_for: Option<CodexReadingSettings>,
-    // The service the last reading's settings were read on, whose build and account its
-    // calibrated limit is measured for.
-    published_on: Weak<CodexService>,
     // What was published, so a reading composed off the session's task is dropped once another
     // was published after it began, or a later settings change began, and what the binding keeps,
     // which a mark off the session's task reads as the task last left it.
@@ -173,7 +169,6 @@ impl CodexSessionContextReadings {
             kept_on: Arc::default(),
             binding_writes: Arc::default(),
             published_for: None,
-            published_on: Weak::new(),
             published: Arc::new(Mutex::new(PublishedReadings {
                 fixed_start_tokens: kept.fixed_start_tokens,
                 ..PublishedReadings::default()
@@ -255,7 +250,6 @@ impl CodexSessionContextReadings {
             }
         }
         self.published_for = Some(settings);
-        self.published_on = Arc::downgrade(&record.service);
         self.keep_context(parts, record);
     }
 
@@ -285,18 +279,6 @@ impl CodexSessionContextReadings {
         if self.note_binding(record) {
             self.keep_marked_context(parts);
         }
-        // A known limit stands while the model, window and service do, so it is not looked up on
-        // every frame.
-        let on_service = Arc::downgrade(&record.service);
-        if let Some(published) = &self.published_for
-            && published.calibrated_limit_tokens.is_some()
-            && published.model == record.thread_settings.model
-            && published.requested_window == record.thread_settings.model_context_window
-            && self.published_on.ptr_eq(&on_service)
-        {
-            return;
-        }
-        self.published_on = on_service;
         let settings = CodexReadingSettings::of(parts, record);
         if self.published_for.as_ref() == Some(&settings) {
             return;
