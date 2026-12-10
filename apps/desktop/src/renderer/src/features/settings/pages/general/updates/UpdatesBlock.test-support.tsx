@@ -134,6 +134,7 @@ function preferencesAtDefaults(
       pendingMembers: new Set(),
       refusalByMember: new Map(),
       readRefusal: undefined,
+      readRetryStanding: undefined,
     },
     settings: MACHINE_SETTINGS_DEFAULTS,
     isPending: () => false,

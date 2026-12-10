@@ -18,22 +18,33 @@
 // nothing else, so a trigger (repair, focus, reconnect, a person asking again) re-attempts the
 // open and success clears the refusal. `#opening` is the single flight, because a seam may
 // signal synchronously from inside its own `subscribe`. `dispose()` beats all of it.
+//
+// A read built to retry its failures by itself takes its timed retries (`ReadRetries`) through the
+// scheduler, and its `failed` arm says whether it is still retrying or its retries are spent.
 import type { Unsubscribe } from "#shared/preload-api.js";
 
 import { Emitter } from "#renderer/lib/emitter.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { type ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { RefreshScheduler, type RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
+import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { type ReadRound } from "#renderer/lib/reads/scope.js";
 import { SUBSCRIBE_FAILED } from "#renderer/lib/reads/failure-codes.js";
 import { keepStandingRefusal } from "#renderer/lib/reads/refresh/standing-refusal.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 
-/** What a push-driven read has to show. Total; every arm renders something. */
+/**
+ * What a push-driven read has to show. Total; every arm renders something. `retryStanding` is
+ * present only on a read built to retry its failures by itself.
+ */
 export type PushDrivenReadState<TValue> =
   | { readonly kind: "not-loaded" }
   | { readonly kind: "loaded"; readonly value: TValue }
-  | { readonly kind: "failed"; readonly refusal: ExtendedRefusal };
+  | {
+      readonly kind: "failed";
+      readonly refusal: ExtendedRefusal;
+      readonly retryStanding?: RetryStanding;
+    };
 
 /** Options for a `PushDrivenRead`. */
 export interface PushDrivenReadOptions<TValue> {
@@ -53,6 +64,11 @@ export interface PushDrivenReadOptions<TValue> {
   readonly subscribe: (onChangeSignal: () => void) => Unsubscribe;
   /** Names this read in a refusal, so a failure says which read failed. */
   readonly origin: string;
+  /**
+   * Whether a failed read or open is retried by itself on the retry waits before it waits for an
+   * event. Absent, a failure waits for an event at once.
+   */
+  readonly shouldRetryFailedReads?: boolean;
 }
 
 /**
@@ -65,6 +81,8 @@ export class PushDrivenRead<TValue> {
   readonly #options: PushDrivenReadOptions<TValue>;
   readonly #changes = new Emitter<void>("push-driven read");
   readonly #scheduler: RefreshScheduler;
+  /** The timed retries, on a read built to retry its failures by itself. */
+  readonly #retries: ReadRetries | undefined;
   #state: PushDrivenReadState<TValue> = { kind: "not-loaded" };
   #unsubscribe: Unsubscribe | undefined;
   #opening = false;
@@ -72,6 +90,8 @@ export class PushDrivenRead<TValue> {
 
   public constructor(options: PushDrivenReadOptions<TValue>) {
     this.#options = options;
+    this.#retries =
+      options.shouldRetryFailedReads === true ? new ReadRetries(options.clock) : undefined;
     this.#scheduler = new RefreshScheduler({
       clock: options.clock,
       perform: async (reasons, round) => {
@@ -79,9 +99,10 @@ export class PushDrivenRead<TValue> {
       },
       // The perform body already turns a rejection into the `failed` arm, so this covers only a
       // throw from that conversion; without it the scheduler re-throws inside a timer callback
-      // that no view can render.
+      // that no view can render. It settles as any failed read does, so a retrying read still
+      // counts it and arms its next retry.
       onError: (error) => {
-        this.#settle({ kind: "failed", refusal: this.#refusalFor(error) });
+        this.#settleFailed(this.#refusalFor(error), []);
       },
     });
   }
@@ -150,6 +171,7 @@ export class PushDrivenRead<TValue> {
       return;
     }
     this.#disposed = true;
+    this.#retries?.cancel();
     this.#scheduler.dispose();
     this.#releaseSubscription();
   }
@@ -208,6 +230,7 @@ export class PushDrivenRead<TValue> {
       if (round.signal.aborted) {
         return;
       }
+      this.#retries?.noteRead();
       this.#settle({ kind: "loaded", value });
     } catch (error) {
       if (round.signal.aborted) {
@@ -219,14 +242,29 @@ export class PushDrivenRead<TValue> {
     }
   }
 
-  /** Settles `failed`, leaving the standing refusal in place where nothing new failed. */
+  /**
+   * Settles `failed`, leaving the standing refusal in place where nothing new failed, and arms the
+   * next timed retry while the read has retries left.
+   */
   #settleFailed(refusal: ExtendedRefusal, reasons: readonly RefreshReason[]): void {
-    const standing = this.#state.kind === "failed" ? this.#state.refusal : undefined;
-    const kept = keepStandingRefusal(standing, refusal, reasons);
-    if (kept === standing) {
+    const retryStanding = this.#retries?.noteFailed(() => {
+      this.refresh("timed-retry");
+    });
+    const state = this.#state;
+    const standing = state.kind === "failed" ? state : undefined;
+    const kept = keepStandingRefusal(standing?.refusal, refusal, reasons);
+    if (
+      standing !== undefined &&
+      kept === standing.refusal &&
+      retryStanding === standing.retryStanding
+    ) {
       return;
     }
-    this.#settle({ kind: "failed", refusal: kept });
+    this.#settle(
+      retryStanding === undefined
+        ? { kind: "failed", refusal: kept }
+        : { kind: "failed", refusal: kept, retryStanding },
+    );
   }
 
   #settle(next: PushDrivenReadState<TValue>): void {

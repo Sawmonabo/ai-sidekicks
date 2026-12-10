@@ -19,7 +19,7 @@ import type { Unsubscribe } from "#shared/preload-api.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { withDaemonSubscribe } from "#test/helpers/fixture/bridge.js";
 import type { ScenarioEngine } from "../daemon/engine.fixture.js";
-import { REOPEN_WAITS_MS } from "../transport/reopen-backoff.js";
+import { RETRY_WAITS_MS } from "#renderer/lib/reads/refresh/retries.js";
 import { createFixtureBridge } from "../platform/bridge.fixture.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { SessionEventSubscriber } from "./subscriber.js";
@@ -172,7 +172,7 @@ describe("SessionEventSubscriber: a stream that ends while its session is open",
     expect(secondCursor).toBeDefined();
     expect(secondCursor).not.toBe(firstCursor);
     opens[1]?.end(LINK_FAILED);
-    engine.advance(REOPEN_WAITS_MS[1]! - 1);
+    engine.advance(RETRY_WAITS_MS[1]! - 1);
     expect(opens).toHaveLength(2);
     engine.advance(1);
 
@@ -228,7 +228,7 @@ describe("SessionEventSubscriber: a stream that ends while its session is open",
       expect(opens).toHaveLength(1);
 
       // No returning edge comes, since the wire never went away: the wait alone opens it again.
-      engine.advance(REOPEN_WAITS_MS[1]!);
+      engine.advance(RETRY_WAITS_MS[1]!);
       expect(opens.map((open) => open.request)).toEqual([
         { sessionId: SESSION_ID },
         { sessionId: SESSION_ID },

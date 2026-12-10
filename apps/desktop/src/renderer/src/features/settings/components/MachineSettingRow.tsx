@@ -1,9 +1,10 @@
 // One control kept in the machine's settings file, drawn from the first frame. Until the file has
 // been read the row stands with its label and its lines and, once the page's one loading delay has
 // run out, `Loading…` in the control's place, so it never shows a value it does not hold and the
-// page does not move when the read lands; a read that failed puts `Couldn't load settings` with
-// `Try again` there instead. Once read, the caller draws the control's own row, and a refused
-// write draws its strip under it with `Try again` sending the same change again.
+// page does not move when the read lands; a read that failed puts `Couldn't load settings` there
+// instead, in the quiet look while the app retries by itself, and `Try again` joins it once those
+// retries are spent. Once read, the caller draws the control's own row, and a refused write
+// draws its strip under it with `Try again` sending the same change again.
 
 import { useState, type ReactNode } from "react";
 
@@ -42,7 +43,7 @@ export function MachineSettingRow(props: MachineSettingRowProps): React.JSX.Elem
   // A read's `Try again` clears the refusal and reopens in one act, so a reopen that fails at once
   // leaves the same line drawn; the press count says it again.
   const [readAgainCount, setReadAgainCount] = useState(0);
-  const { reading, readRefusal } = preferences.snapshot;
+  const { reading, readRefusal, readRetryStanding } = preferences.snapshot;
   if (reading === undefined) {
     return (
       <PreferenceRow
@@ -61,10 +62,15 @@ export function MachineSettingRow(props: MachineSettingRowProps): React.JSX.Elem
             <InlineRefusal
               code={readRefusal.code}
               detail="Couldn't load settings"
-              onTryAgain={() => {
-                setReadAgainCount((count) => count + 1);
-                preferences.readAgain();
-              }}
+              isQuiet
+              onTryAgain={
+                readRetryStanding === "spent"
+                  ? () => {
+                      setReadAgainCount((count) => count + 1);
+                      preferences.readAgain();
+                    }
+                  : undefined
+              }
               attempt={readAgainCount}
             />
           )

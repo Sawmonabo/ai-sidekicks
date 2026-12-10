@@ -1,11 +1,13 @@
 // The React binding for this window's machine-settings store.
 
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 
 import type { MachineSettings } from "@ai-sidekicks/contracts/machine/settings";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useKeyBoundValue } from "#renderer/hooks/useKeyBoundValue.js";
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { requestReadOnWindowFocus } from "#renderer/store/reads/triggers.js";
 import type { MachineSettingsStore } from "../store.js";
 import {
   NOTHING_CHOSEN,
@@ -51,6 +53,12 @@ export function useMachineSettings(bridge: PlatformBridge): MachineSettingsBindi
   );
   const read = useCallback(() => store?.snapshot() ?? NOTHING_CHOSEN, [store]);
   const snapshot = useSyncExternalStore(subscribe, read, read);
+  // The window's return re-opens a refused feed; the transport's return is the feed's own.
+  const ownerWindow = useOwnerWindow();
+  useEffect(
+    () => (store === undefined ? undefined : requestReadOnWindowFocus(store, ownerWindow)),
+    [store, ownerWindow],
+  );
   return {
     snapshot,
     settings: effectiveSettings(snapshot),

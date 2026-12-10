@@ -9,6 +9,12 @@
 // first open that throws is re-raised unchanged, as `openObservedSubscription` does, since most
 // owners already have an arm for a stream that could not open; an owner without one has it wait
 // for the returning edge, or has it reported and tried again as a re-open that throws is.
+//
+// An owner that hands its `ReadRetries` bounds the timed retries instead: every end before a
+// delivery and every open that throws reaches it as a refusal and takes one retry, armed on the
+// retry waits while retries are left (so a declining daemon is asked again a bounded number of
+// times), then only the returning edge or the owner's own re-open asks again; a delivery clears
+// them.
 
 import {
   describeSubscriptionEnd,
@@ -17,11 +23,12 @@ import {
 } from "#shared/daemon/forwarding.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { RealClock, type Clock } from "#renderer/lib/clock.js";
+import type { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import {
   diagnosticStampAt,
   windowDiagnosticCapture,
 } from "#renderer/lib/diagnostic-capture/capture.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { lossyStringify } from "#renderer/lib/wire/errors.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import { openObservedSubscription } from "./observed-subscription.js";
@@ -45,7 +52,10 @@ export type FirstOpenFailure = "rethrow" | "reopenOnReconnect" | "refuseAndRetry
  * `onReopened` runs after each re-open, never the first, for an owner whose stream does not
  * restate everything when it opens. `onReopenRefusal` receives each refusal, of a re-open that
  * throws or of a stream the daemon refused before delivering, and `undefined` when a re-open works
- * after one. `firstOpenFailure` defaults to `rethrow`; `clock` times the waits.
+ * after one. `firstOpenFailure` defaults to `rethrow`; `clock` times the waits. `retries`, the
+ * owner's own, bounds the timed retries after a refusal and is noted before `onReopenRefusal`
+ * runs, so the owner reads where the stream stands from it; absent, an open that throws is tried
+ * again on the waits for as long as it throws.
  */
 export interface ReopeningSubscriptionOptions<Payload = unknown> {
   readonly signal: TransportReconnectSignal;
@@ -56,6 +66,7 @@ export interface ReopeningSubscriptionOptions<Payload = unknown> {
   readonly onReopenRefusal?: (refusal: Refusal | undefined) => void;
   readonly firstOpenFailure?: FirstOpenFailure;
   readonly clock?: Clock;
+  readonly retries?: ReadRetries;
 }
 
 /** Open the stream `options` names and keep it open until the returned handle releases it. */
@@ -74,6 +85,9 @@ const LIVE_UPDATES_PAUSED = "Live updates paused · Reconnecting…";
 
 /** The subsystem a failed re-open's refusal names. */
 const REOPEN_REFUSAL_ORIGIN = "subscription-reopen";
+
+/** The code of the app's own refusal for an open that failed with no code of its own. */
+const REOPEN_FAILED_CODE = "subscription-reopen-failed";
 
 /** One stream kept open, from its first open to its release. */
 class ReopeningSubscription<Payload> {
@@ -131,6 +145,9 @@ class ReopeningSubscription<Payload> {
     const handle = openObservedSubscription(signal, () =>
       open(
         (payload) => {
+          if (!hasDelivered) {
+            this.#options.retries?.noteRead();
+          }
           hasDelivered = true;
           onFrame(payload);
         },
@@ -152,6 +169,11 @@ class ReopeningSubscription<Payload> {
           } else if (end.reason === "unsendable") {
             // The app's own refusal of a subscribe that never left, as a call reads it.
             this.#refuse(normalizeWireRejection(REOPEN_REFUSAL_ORIGIN, requestUnsendable()));
+          } else if (this.#options.retries !== undefined) {
+            // An owner counting its retries counts any end before a delivery as a failed read, a
+            // clean `completed` end too, since its stream's first delivery is the read; so it
+            // never stands as still retrying with nothing armed.
+            this.#refuse(refuse(REOPEN_REFUSAL_ORIGIN, REOPEN_FAILED_CODE, LIVE_UPDATES_PAUSED));
           }
           this.#reopenOnReconnect();
         },
@@ -189,17 +211,23 @@ class ReopeningSubscription<Payload> {
     );
     this.#refuse(
       normalizeWireRejection(REOPEN_REFUSAL_ORIGIN, openFailure, {
-        code: "subscription-reopen-failed",
+        code: REOPEN_FAILED_CODE,
         detail: LIVE_UPDATES_PAUSED,
       }),
     );
-    // Never at once: an open that just threw is tried again after a wait.
-    this.#backoff.skipImmediateReopen();
-    this.#reopenAfterWait();
+    // Never at once: an open that just threw is tried again after a wait. An owner's own retries
+    // armed that wait in `#refuse`, and only while retries were left.
+    if (this.#options.retries === undefined) {
+      this.#backoff.skipImmediateReopen();
+      this.#reopenAfterWait();
+    }
     this.#reopenOnReconnect();
   }
 
   #refuse(refusal: Refusal): void {
+    this.#options.retries?.noteFailed(() => {
+      this.#reopen();
+    });
     this.#isRefused = true;
     this.#options.onReopenRefusal?.(refusal);
   }
@@ -225,6 +253,7 @@ class ReopeningSubscription<Payload> {
     this.#stopWaitingForEdge?.();
     this.#stopWaitingForEdge = undefined;
     this.#backoff.cancel();
+    this.#options.retries?.cancel();
   }
 }
 

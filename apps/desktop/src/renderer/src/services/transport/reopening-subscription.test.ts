@@ -10,9 +10,10 @@ import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import { describe, expect, it, vi } from "vitest";
 
 import { ManualClock } from "#renderer/lib/clock.js";
+import { RETRY_WAITS_MS } from "#renderer/lib/reads/refresh/retries.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { TransportReconnectSignal } from "./reconnect.js";
-import { REOPEN_SETTLED_MS, REOPEN_WAITS_MS } from "./reopen-backoff.js";
+import { REOPEN_SETTLED_MS } from "./reopen-backoff.js";
 import { openReopeningSubscription, type ReopenableStreamOpen } from "./reopening-subscription.js";
 
 /** The refusal the scripted daemon declines a stream with. */
@@ -79,7 +80,7 @@ describe("a stream kept open", () => {
 
     stream.deliverAndEnd();
     expect(stream.opens).toHaveLength(2);
-    for (const [step, waitMs] of REOPEN_WAITS_MS.slice(1, 4).entries()) {
+    for (const [step, waitMs] of RETRY_WAITS_MS.slice(1, 4).entries()) {
       stream.deliverAndEnd();
       clock.advance(waitMs - 1);
       expect(stream.opens).toHaveLength(2 + step);
@@ -117,7 +118,7 @@ describe("a stream kept open", () => {
       expect.objectContaining({ detail: "Live updates paused · Reconnecting…" }),
     ]);
     // Tried again at the next wait, and refused again.
-    clock.advance(REOPEN_WAITS_MS[1]!);
+    clock.advance(RETRY_WAITS_MS[1]!);
     expect(refusals).toHaveLength(2);
     // The returning edge comes before the wait after that, and the re-open works.
     signal.observe("reachable");
@@ -148,7 +149,7 @@ describe("a stream kept open", () => {
       expect.objectContaining({ detail: "Live updates paused · Reconnecting…" }),
     ]);
 
-    clock.advance(REOPEN_WAITS_MS[1]!);
+    clock.advance(RETRY_WAITS_MS[1]!);
     expect(stream.opens).toHaveLength(1);
     expect(refusals.at(-1)).toBeUndefined();
   });
@@ -177,7 +178,7 @@ describe("a stream kept open", () => {
       }),
     ]);
     // Never in a loop: nothing is opened again until the transport comes back.
-    clock.advance(REOPEN_WAITS_MS.at(-1)!);
+    clock.advance(RETRY_WAITS_MS.at(-1)!);
     expect(stream.opens).toHaveLength(1);
 
     signal.observe("unreachable");

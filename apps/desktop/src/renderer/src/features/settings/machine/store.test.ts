@@ -14,7 +14,7 @@ import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import { MACHINE_SETTINGS_STREAM } from "#shared/daemon/streams.js";
 import { collectSentDiagnostics } from "#test/helpers/sent-diagnostics.js";
-import { REOPEN_WAITS_MS } from "#renderer/services/transport/reopen-backoff.js";
+import { RETRY_WAITS_MS } from "#renderer/lib/reads/refresh/retries.js";
 import { TransportReconnectSignal } from "#renderer/services/transport/reconnect.js";
 import { MachineSettingsStore, type MachineSettingsService } from "./store.js";
 import { effectiveSettings } from "./snapshot.js";
@@ -163,7 +163,7 @@ describe("machine settings — a feed that ends", () => {
 
     service.endFeed();
     expect(service.subscriptions).toBe(0);
-    vi.advanceTimersByTime(REOPEN_WAITS_MS.at(-1)!);
+    vi.advanceTimersByTime(RETRY_WAITS_MS.at(-1)!);
     expect(service.subscriptions).toBe(1);
 
     // Nothing is drawn for a feed that stopped, so the diagnostics are where each one is seen.

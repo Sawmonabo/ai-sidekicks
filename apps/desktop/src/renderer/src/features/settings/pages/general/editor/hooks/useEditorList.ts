@@ -2,7 +2,7 @@
 //
 // Nothing announces that an editor was installed or removed, so the list is read again whenever
 // the window regains focus or the transport comes back: a person who installs an editor and
-// returns to the page sees it pickable.
+// returns to the page sees it pickable. A list that fails is read again by itself first.
 
 import type { EditorEntry } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
@@ -28,6 +28,7 @@ export function useEditorList(bridge: PlatformBridge, clock: Clock): EditorListB
         origin: EDITOR_LIST_ORIGIN,
         read: () => bridge.native.listEditors(),
         subscribe: () => () => undefined,
+        shouldRetryFailedReads: true,
       }),
   );
   return {

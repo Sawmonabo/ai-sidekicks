@@ -4,7 +4,9 @@
 // system default, which is where main opens them; one the list no longer names at all stands as
 // the value with no words in the choice, since no name is known for it, so `System default` can
 // still be picked. The row stands with its label from the first frame, as every settings-file
-// control's does, and the editors are read once the file has been.
+// control's does, and the editors are read once the file has been. A list that failed says so in
+// the quiet look while the app reads it again by itself, and `Try again` joins it once its retries
+// are spent.
 
 import { useState, type ReactNode } from "react";
 
@@ -95,10 +97,15 @@ function EditorChoice(props: EditorChoiceRowProps): ReactNode {
           <InlineRefusal
             code={state.refusal.code}
             detail="Couldn't load editors"
-            onTryAgain={() => {
-              setReadAgainCount((count) => count + 1);
-              editors.readAgain();
-            }}
+            isQuiet
+            onTryAgain={
+              state.retryStanding === "spent"
+                ? () => {
+                    setReadAgainCount((count) => count + 1);
+                    editors.readAgain();
+                  }
+                : undefined
+            }
             attempt={readAgainCount}
           />
         ) : null}

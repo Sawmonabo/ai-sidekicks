@@ -1,17 +1,11 @@
 // The waits between re-opens of one daemon stream. A stream that ends after it delivered is opened
 // again at once, then after growing waits while each re-opened stream ends at once, so a stream
 // that delivers and ends every time is not opened in a loop; one that stays open a while starts the
-// waits over. Every stream the renderer keeps open re-opens through this one rule.
+// waits over. Every stream the renderer keeps open re-opens through this one rule, on the waits a
+// failed read is tried again on (`lib/reads/refresh/retries.ts`), the last repeating.
 
 import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
-import { SERVICE_START_BACKOFF_MS } from "#shared/daemon/restart-backoff.js";
-
-/**
- * The waits before each re-open in a row of streams that ended at once or re-opens that threw, in
- * milliseconds: the first is at once, then main's waits between starts of the service, the last
- * repeating.
- */
-export const REOPEN_WAITS_MS: readonly number[] = [0, ...SERVICE_START_BACKOFF_MS];
+import { RETRY_WAITS_MS } from "#renderer/lib/reads/refresh/retries.js";
 
 /** How long a stream stays open before its end starts the re-open waits over, in milliseconds. */
 export const REOPEN_SETTLED_MS = 10_000;
@@ -47,7 +41,7 @@ export class ReopenBackoff {
     if (this.#waitHandle !== undefined) {
       return;
     }
-    const waitMs = REOPEN_WAITS_MS[Math.min(this.#reopensInARow, REOPEN_WAITS_MS.length - 1)]!;
+    const waitMs = RETRY_WAITS_MS[Math.min(this.#reopensInARow, RETRY_WAITS_MS.length - 1)]!;
     this.#reopensInARow += 1;
     if (waitMs === 0) {
       reopen();

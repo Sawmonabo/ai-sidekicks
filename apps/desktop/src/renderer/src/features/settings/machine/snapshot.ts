@@ -10,6 +10,7 @@ import {
   type MachineSettingsReading,
 } from "@ai-sidekicks/contracts/machine/settings";
 
+import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 
 /**
@@ -28,6 +29,11 @@ export interface MachineSettingsSnapshot {
   readonly refusalByMember: ReadonlyMap<MachineSettingsMember, Refusal>;
   /** Why the feed could not be opened, until it opens again or delivers. */
   readonly readRefusal: Refusal | undefined;
+  /**
+   * Where the feed stands after a refusal: still retried by itself, or its retries spent;
+   * `undefined` until a refusal and again once it delivers.
+   */
+  readonly readRetryStanding: RetryStanding | undefined;
 }
 
 /** The members of the change arms in `Change`, taken arm by arm. */
@@ -42,6 +48,7 @@ export const NOTHING_CHOSEN: MachineSettingsSnapshot = {
   pendingMembers: new Set(),
   refusalByMember: new Map(),
   readRefusal: undefined,
+  readRetryStanding: undefined,
 };
 
 /** The settings a row shows: the service's answer, or the defaults before it answered. */

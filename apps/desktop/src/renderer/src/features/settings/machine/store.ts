@@ -9,7 +9,14 @@ import type {
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import { MACHINE_SETTINGS_STREAM } from "#shared/daemon/streams.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
+import { RealClock, type Clock } from "#renderer/lib/clock.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
+import { RefreshScheduler, type RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
+import {
+  NO_TRIGGERING_EVENT_KINDS,
+  type ReadTriggerTarget,
+} from "#renderer/store/reads/triggers.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { normalizeWireRejection, type RejectionFallback } from "#renderer/lib/wire/rejection.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -50,14 +57,33 @@ export type MachineSettingsService = Pick<PlatformBridge["machineSettings"], "wr
  *
  * The feed is the read: the bridge's subscription delivers the file as it stands and then
  * each written change, so a delivery always installs and no separate read is made. A feed that
- * could not open publishes why and is tried again after a wait and when the transport comes back,
- * as one that ended before delivering is; one that ended after delivering opens again at once,
- * and its first delivery is the file as it stands, so nothing written meanwhile is missed.
+ * could not open, or ended before delivering, publishes why and is retried by itself on the
+ * retry waits until its retries are spent, and again whenever the transport comes back or the
+ * window regains focus; the store publishes which of the two it is in. One that ended after
+ * delivering opens again at once, and its first delivery is the file as it stands, so nothing
+ * written meanwhile is missed.
  */
-export class MachineSettingsStore {
+export class MachineSettingsStore implements ReadTriggerTarget {
+  /** Empty: no session event bears on the machine's settings file. */
+  public readonly triggeringEventKinds: ReadonlySet<string> = NO_TRIGGERING_EVENT_KINDS;
   readonly #machineSettings: MachineSettingsService;
   readonly #transportReconnect: TransportReconnectSignal;
   readonly #changes = new Emitter<void>("machine settings change");
+  /** The clock the feed's waits and the triggered reads run on. */
+  readonly #clock: Clock = new RealClock();
+  /**
+   * The feed's timed retries after a refusal, kept across a `Try again`'s re-open so a press reads
+   * again without starting the retries over; only a delivery does.
+   */
+  readonly #feedRetries = new ReadRetries(this.#clock);
+  /** Coalesces the triggers' reads, which several pages may each report, into one re-open. */
+  readonly #triggeredReads = new RefreshScheduler({
+    clock: this.#clock,
+    perform: () => {
+      this.#reopenWhileRefused();
+      return Promise.resolve();
+    },
+  });
   #snapshot: MachineSettingsSnapshot = NOTHING_CHOSEN;
   #unsubscribe: Unsubscribe | undefined;
   #disposed = false;
@@ -102,10 +128,16 @@ export class MachineSettingsStore {
       },
       onReopenRefusal: (refusal) => {
         if (!this.#disposed) {
-          this.#publish({ ...this.#snapshot, readRefusal: refusal });
+          this.#publish({
+            ...this.#snapshot,
+            readRefusal: refusal,
+            readRetryStanding: this.#feedRetries.standing,
+          });
         }
       },
       firstOpenFailure: "refuseAndRetry",
+      clock: this.#clock,
+      retries: this.#feedRetries,
     });
   }
 
@@ -120,9 +152,18 @@ export class MachineSettingsStore {
     this.start();
   }
 
+  /**
+   * Ask for a read, as the window's return does: coalesced, it opens the feed again only if its
+   * last open was refused, since a held feed is already live.
+   */
+  public requestRead(reason: RefreshReason): void {
+    this.#triggeredReads.request(reason);
+  }
+
   /** Terminal. A reply landing after this writes nothing. */
   public dispose(): void {
     this.#disposed = true;
+    this.#triggeredReads.dispose();
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
   }
@@ -195,7 +236,19 @@ export class MachineSettingsStore {
       return;
     }
     this.#answers.supersede(this, ANSWER_KEY);
-    this.#publish({ ...this.#snapshot, reading, readRefusal: undefined });
+    this.#publish({
+      ...this.#snapshot,
+      reading,
+      readRefusal: undefined,
+      readRetryStanding: this.#feedRetries.standing,
+    });
+  }
+
+  /** A window return re-opens only a refused feed; a held one is already live. */
+  #reopenWhileRefused(): void {
+    if (this.#snapshot.readRefusal !== undefined) {
+      this.readAgain();
+    }
   }
 
   #settleWrite(member: MachineSettingsMember): void {

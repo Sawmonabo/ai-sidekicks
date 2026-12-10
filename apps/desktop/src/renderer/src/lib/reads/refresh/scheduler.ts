@@ -14,7 +14,8 @@ import { ReadScope, type ReadRound } from "../scope.js";
  *
  * `user-request` is a person pressing the control that reads again. It is its own reason, never
  * recorded as `subscribe` or `terminal-event`, which are claims about the system. It coalesces
- * like the rest and does not jump the queue.
+ * like the rest and does not jump the queue. `timed-retry` is a failed read's own timed retry
+ * (`retries.ts`), which no person asked for.
  */
 export type RefreshReason =
   | "subscribe"
@@ -22,7 +23,8 @@ export type RefreshReason =
   | "reconnect"
   | "terminal-event"
   | "gap-repull"
-  | "user-request";
+  | "user-request"
+  | "timed-retry";
 
 /**
  * The read a scheduler performs. Rejections are surfaced, never swallowed. The round is handed

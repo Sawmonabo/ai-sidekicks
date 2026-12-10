@@ -8,7 +8,7 @@ import { openObservedSubscription } from "../transport/observed-subscription.js"
 import { createFixtureBridge } from "../platform/bridge.fixture.js";
 import { type PlatformBridge } from "../platform/bridge.js";
 import { withDaemonSubscribe } from "#test/helpers/fixture/bridge.js";
-import { REOPEN_WAITS_MS } from "../transport/reopen-backoff.js";
+import { RETRY_WAITS_MS } from "#renderer/lib/reads/refresh/retries.js";
 import type { ScenarioEngine } from "../daemon/engine.fixture.js";
 import { CONCURRENT_STREAMING_SCENARIO } from "#fixtures/scenarios/concurrent-streaming.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
@@ -148,7 +148,7 @@ describe("SessionEventSubscriber: failed opens, and what one returning edge is w
     expect(subscriber.boundSessionIds).toEqual([]);
 
     // The first wait after a failure is the one past none.
-    engine.advance(REOPEN_WAITS_MS[1]!);
+    engine.advance(RETRY_WAITS_MS[1]!);
     await landReads(engine);
     expect(readCount).toBe(2);
     expect(subscriber.boundSessionIds).toEqual([SESSION_ID]);
@@ -161,7 +161,7 @@ describe("SessionEventSubscriber: failed opens, and what one returning edge is w
     registry.open(SESSION_ID);
     await landReads(engine);
     expect(readCount).toBe(3);
-    engine.advance(REOPEN_WAITS_MS.at(-1)! * 2);
+    engine.advance(RETRY_WAITS_MS.at(-1)! * 2);
     await landReads(engine);
     expect(readCount).toBe(3);
     bridge.transportReconnect.observe("reachable");

@@ -2,7 +2,8 @@
 // The list, tail, cancel, retry and reorder are calls it is handed. The tail opens first and the
 // snapshot is read behind it, since a list read with no stream up is stale on arrival. Rows change
 // only when the daemon says so (a cancel, retry or reorder only confirms the request); canceled
-// and replaced rows stay in the feed.
+// and replaced rows stay in the feed. A snapshot read that fails is retried by itself on the
+// retry waits before the feed says its retries are spent.
 
 import type {
   AgentQueueItemCreateRequest,
@@ -19,6 +20,8 @@ import {
 } from "#renderer/store/reads/triggers.js";
 import { ReadScope } from "#renderer/lib/reads/scope.js";
 import { RefreshScheduler, type RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
+import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
+import { keepStandingRefusal } from "#renderer/lib/reads/refresh/standing-refusal.js";
 import { PendingItemCalls, type QueueItemCall } from "./pending-calls.js";
 import { QueueOrder } from "./order.js";
 import { drawsWaitingRow, waitingRowWordsOf } from "./item-words.js";
@@ -73,6 +76,11 @@ export interface QueueCalls {
  * `refused` when the newest one failed, so an empty list is never mistaken for an empty queue.
  */
 export interface QueueFeed extends WireReadState {
+  /**
+   * Where a failed snapshot read stands: still retried by itself, or its retries spent.
+   * `undefined` while the newest read did not fail.
+   */
+  readonly readRetryStanding: RetryStanding | undefined;
   /** In queue order: each row's `position`, lowest first. */
   readonly items: readonly QueueItemSummary[];
   /** Items whose cancel is in flight, so the control disables rather than re-fires. */
@@ -110,6 +118,8 @@ export class SessionQueueReading implements ReadTriggerTarget {
   readonly #sessionId: string;
   readonly #calls: QueueCalls;
   readonly #refresh: RefreshScheduler;
+  /** The snapshot read's own timed retries after it fails. */
+  readonly #snapshotRetries: ReadRetries;
   readonly #cancels: PendingItemCalls;
   readonly #retries: PendingItemCalls;
   readonly #order = new QueueOrder();
@@ -159,8 +169,9 @@ export class SessionQueueReading implements ReadTriggerTarget {
     this.#retries = new PendingItemCalls((queueItemId) => this.#retry(queueItemId), publish);
     this.#refresh = new RefreshScheduler({
       clock,
-      perform: () => this.#readSnapshot(),
+      perform: (reasons) => this.#readSnapshot(reasons),
     });
+    this.#snapshotRetries = new ReadRetries(clock);
     this.#feed = this.#composeFeed();
   }
 
@@ -195,6 +206,7 @@ export class SessionQueueReading implements ReadTriggerTarget {
         // The last view left: close the stream and forget the reading, so a later view reads
         // afresh instead of being handed a list nobody kept current.
         this.#isRetired = true;
+        this.#snapshotRetries.cancel();
         this.#refresh.dispose();
         this.#readLine.abandon();
         this.#closeTail?.();
@@ -217,10 +229,10 @@ export class SessionQueueReading implements ReadTriggerTarget {
     });
     // Taken now rather than behind the scheduler's window: the tail is already up, and the
     // fold accounts for the rows it delivers before the snapshot lands.
-    void this.#readSnapshot();
+    void this.#readSnapshot(["subscribe"]);
   }
 
-  async #readSnapshot(): Promise<void> {
+  async #readSnapshot(reasons: readonly RefreshReason[]): Promise<void> {
     if (this.#closeTail === undefined) {
       return;
     }
@@ -229,18 +241,27 @@ export class SessionQueueReading implements ReadTriggerTarget {
     try {
       items = await this.#calls.list(this.#sessionId);
     } catch (rejection) {
-      // The rows already folded stay; only the read failed, and the view says so. Its cause goes
-      // to the diagnostic capture, since the view's line names none.
+      // The rows already folded stay; only the read failed, and it is retried by itself while
+      // retries are left. Its cause goes to the diagnostic capture, since the view's line names
+      // none. A refusal in the same words as the standing one keeps it, so it is not said again.
       round.settle(() => {
         recordRejectedRequest(QUEUE_LIST_ORIGIN, "queue-not-read", rejection);
+        this.#snapshotRetries.noteFailed(() => {
+          this.#refresh.request("timed-retry");
+        });
         this.#phase = "refused";
-        this.#readRefusal = coerceToRefusal(rejection, QUEUE_LIST_ORIGIN);
+        this.#readRefusal = keepStandingRefusal(
+          this.#readRefusal,
+          coerceToRefusal(rejection, QUEUE_LIST_ORIGIN),
+          reasons,
+        );
         this.#publish();
       });
       return;
     }
     // A superseded round and an abandoned line each install nothing.
     round.settle(() => {
+      this.#snapshotRetries.noteRead();
       this.#order.replaceWithSnapshot(items);
       this.#items = this.#order.items();
       this.#phase = "read";
@@ -281,6 +302,7 @@ export class SessionQueueReading implements ReadTriggerTarget {
       readAgain: this.#readAgain,
       phase: this.#phase,
       readRefusal: this.#readRefusal,
+      readRetryStanding: this.#snapshotRetries.standing,
       items: this.#items,
     };
   }

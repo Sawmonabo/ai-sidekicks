@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import { bridgeAnswering, withDaemonSubscribe } from "#test/helpers/fixture/bridge.js";
 import { ManualClock } from "#renderer/lib/clock.js";
-import { REOPEN_WAITS_MS } from "../transport/reopen-backoff.js";
+import { RETRY_WAITS_MS } from "#renderer/lib/reads/refresh/retries.js";
 import { subscribeWorkflowNotices, type WorkflowNoticeFrame } from "./workflow-notices.js";
 
 /** One open the stream made: what delivers a frame on it, and what ends it. */
@@ -85,7 +85,7 @@ describe("the workflow stream", () => {
 
     // The next try comes after a wait, and once it works the reader hears the stream reopened.
     isRefusing = false;
-    clock.advance(REOPEN_WAITS_MS[1]!);
+    clock.advance(RETRY_WAITS_MS[1]!);
     expect(frames.map((frame) => frame.kind)).toStrictEqual([
       "reopenRefused",
       "notice",

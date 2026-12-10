@@ -2,7 +2,9 @@
 // The line reads a code the service registered as its words, since the service's sentence can
 // name an id, and a refusal the app wrote as its own sentence. Handed a try-again, it draws the
 // strip shape instead: no mark, the screen's own sentence for the failed read or write, and the
-// faint `Try again` word at the right end of the line.
+// faint `Try again` word at the right end of the line. Quiet, the strip is a read the app retries
+// by itself, said while it retries and after: its words in the secondary ink, nothing red, and
+// `Try again` only once the caller hands it.
 // `props.ts` declares the grammar and the props every shape shares.
 //
 // Not a live region: the line speaks through the app's announcer, on the assertive lane kept for
@@ -37,15 +39,21 @@ export interface InlineRefusalProps extends RefusalProps {
    * drawn but not said until it changes.
    */
   readonly isStanding?: boolean | undefined;
+  /**
+   * The strip in its quiet look, for a read the app reads again by itself: the secondary ink and
+   * no red, with or without `onTryAgain`.
+   */
+  readonly isQuiet?: boolean | undefined;
 }
 
 /**
- * Beside the control that was pressed, with its mark and the code's words; or, given `onTryAgain`,
- * a page's strip for a failed write or read, with no mark, `detail` as the caller worded it, and
- * `Try again` ending the line. Nothing changed either way.
+ * Beside the control that was pressed, with its mark and the code's words; or, given `onTryAgain`
+ * or `isQuiet`, a page's strip for a failed write or read, with no mark, `detail` as the caller
+ * worded it, and `Try again` ending the line when given. Nothing changed either way.
  */
 export function InlineRefusal(props: InlineRefusalProps): React.JSX.Element {
-  const isStrip = props.onTryAgain !== undefined;
+  const isQuiet = props.isQuiet === true;
+  const isStrip = isQuiet || props.onTryAgain !== undefined;
   const detail = formatWireString(props.detail);
   const words = isStrip ? detail : refusalCause(props.code, props.reason, detail);
   useAnnounceWhenChanged(
@@ -54,8 +62,12 @@ export function InlineRefusal(props: InlineRefusalProps): React.JSX.Element {
     { attempt: props.attempt, isStanding: props.isStanding },
   );
   const shapeClassName = isStrip ? "meridian-refusal--strip" : "meridian-refusal--inline";
+  const lookClassName = isQuiet ? " meridian-refusal--quiet" : "";
   return (
-    <span className={`meridian-refusal ${shapeClassName}`} data-refusal-code={props.code}>
+    <span
+      className={`meridian-refusal ${shapeClassName}${lookClassName}`}
+      data-refusal-code={props.code}
+    >
       {isStrip ? null : <Glyph name="alert" size={GLYPH_SIZE_CHROME} />}
       <span className="meridian-refusal__message">{words}</span>
       {props.action !== undefined ? (

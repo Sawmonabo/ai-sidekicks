@@ -12,8 +12,7 @@ import "./TranscriptFeed.css";
 import { useCallback, useLayoutEffect, useMemo, useState } from "react";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { type MissingTargetLineProps } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useUntilNextAct } from "#renderer/hooks/useUntilNextAct.js";
@@ -363,9 +362,10 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   useLayoutEffect(() => {
     waitingRowsChannel.publish();
   }, [waitingRowsChannel, waitingRows]);
-  // A refused read of the queue says so where its rows would stand; the cause went to the
-  // diagnostic capture, and the line names none.
-  const queueReadRefusal = findReadRefusal(queue);
+  // A refused read of the queue says so where its rows would stand once the app's own retries are
+  // spent, and nothing while it still retries by itself; the cause went to the diagnostic capture,
+  // and the line names none.
+  const queueReadRefusal = queue.readRetryStanding === "spent" ? findReadRefusal(queue) : undefined;
 
   // `Load earlier` comes from `history/`, over the daemon's verdict about the log before the head.
   return (
@@ -393,12 +393,12 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
                         }
                         tailLine={
                           queueReadRefusal === undefined ? undefined : (
-                            <Nothing
-                              kind="error"
-                              placement="block"
-                              title="Couldn't load queue"
+                            <InlineRefusal
+                              code={queueReadRefusal.code}
+                              detail="Couldn't load queued messages"
+                              isQuiet
+                              onTryAgain={queue.readAgain}
                               attempt={queueReadRefusal}
-                              action={<TryAgainButton onPress={queue.readAgain} />}
                             />
                           )
                         }
