@@ -34,6 +34,7 @@ use tokio::time::Instant;
 use crate::command::channel::stop::StoppedCommandParties;
 use crate::command::helper_background::HelperBackgroundParams;
 use crate::driver::agent_tools::AgentToolCaller;
+use crate::driver::attachments::PictureRefusal;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
@@ -52,7 +53,7 @@ use crate::driver::daemon_stop::DaemonStopIntent;
 use crate::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
 use crate::driver::mcp_server::project_servers::ProjectMcpServers;
 use crate::driver::mcp_server::read::{McpServersReadRequest, ProviderMcpServersReading};
-use crate::driver::mcp_server::resources::McpResourceSource;
+use crate::driver::mcp_server::resources::{McpResourceReadSource, McpResourceSource};
 use crate::driver::mcp_server::session_switch::SessionMcpServers;
 use crate::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
@@ -165,18 +166,7 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     /// message once held and no longer in the conversation, `UnconfirmedCut` where only the
     /// provider's own cut can confirm it gone, and `Held` wherever it cannot tell; fails as the
     /// read fails. With its own record empty, as after a restart, a driver reads the provider's
-    /// stored history: Claude Code its transcript, `CutAway` only where a cut's own row, written
-    /// after the last turn and never taken back, names the entry holding the message, and `Held`
-    /// otherwise; Codex the conversation's turns. The Codex driver answers `CutAway` only from its
-    /// own record of a cut Codex applied or of a refused cut that showed the cut made, both sent
-    /// with Codex's listing first brought up to its own record. Where Codex lists turns and none
-    /// listed since the message's send, or running at it, is the turn its record or
-    /// `params.target_turn_id` names or holds the message's id or `params.target_turn_opener_id`,
-    /// which a fork's copy keeps, the listing can lag that record, so the Codex driver answers
-    /// `UnconfirmedCut` when it knows a turn of the message and `Held` when it knows none, as it
-    /// does where Codex lists no turn or, on a legacy thread, shows only each turn's first
-    /// message. Asked when [`rewind_target_ask`](Self::rewind_target_ask) says: on Codex before its
-    /// cut, on Claude Code after a refusal.
+    /// stored history. Asked when [`rewind_target_ask`](Self::rewind_target_ask) says.
     fn read_rewind_target(
         &self,
         params: RewindConversationParams,
@@ -258,18 +248,26 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     fn message_handing(&self) -> MessageHanding;
 
     /// Whether resolving a message's skill picks starts a provider process where none runs the
-    /// session, which the memory gate then weighs: a fixed fact of the driver, like
-    /// [`message_handing`](Self::message_handing). A driver that reads its picks from the
-    /// provider's own list does.
+    /// session, which the memory gate then weighs: a fixed fact of the driver. A driver that reads
+    /// its picks from the provider's own list does.
     fn skill_resolve_starts_process(&self) -> bool {
         true
     }
 
-    /// The largest picture the provider takes, as the bytes of its base64 text, which the staging
-    /// of a message's files checks each picture against: a fixed fact of the driver, like
-    /// [`message_handing`](Self::message_handing); `None` where the provider sets no limit.
-    fn picture_base64_size_limit(&self) -> Option<u64> {
+    /// The provider's own refusal of a picture too large for it, which staging asks for each
+    /// file: a fixed fact of the driver; `None` where it sets no limit.
+    fn picture_refusal(&self) -> Option<PictureRefusal> {
         None
+    }
+
+    /// How many files one message takes, a fixed fact of the driver; `None` where it sets none.
+    fn attachment_count_limit(&self) -> Option<u64> {
+        None
+    }
+
+    /// Whether the provider takes a message's files at all, a fixed fact of the driver.
+    fn takes_attachments(&self) -> bool {
+        true
     }
 
     /// The reader of the telemetry the provider's processes export, which the daemon hands the
@@ -510,6 +508,15 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         session_id: SessionId,
         server_name: McpServerName,
     ) -> BoxFuture<'_, Result<McpResourceSource, DriverError>>;
+
+    /// Where `uri`, a resource of `server_name`, is read: the provider's own read, the reach the
+    /// list uses, or the provider's sign-in, never read. Refused as the list is.
+    fn read_mcp_resource(
+        &self,
+        session_id: SessionId,
+        server_name: McpServerName,
+        uri: String,
+    ) -> BoxFuture<'_, Result<McpResourceReadSource, DriverError>>;
 
     /// The switch of a session's own set of tool servers, where the driver starts each session
     /// with one; `None` where it does not.

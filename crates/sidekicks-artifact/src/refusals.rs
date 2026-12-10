@@ -18,6 +18,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::settle_all::DescribeEach;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
+use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::session::appender::SessionEventAppendError;
 use tokio::task::JoinError;
 
@@ -46,6 +47,9 @@ pub enum ArtifactError {
     /// SQLite refused a read, or a stored column does not read as its type.
     #[error("a read of the artifact rows failed")]
     Database(#[from] rusqlite::Error),
+    /// A write of rows the store keeps beside the artifacts was not kept.
+    #[error(transparent)]
+    Write(#[from] WriteError),
     /// A failure kept whole beside the failures of cleaning up after it.
     #[error(transparent)]
     WithCleanup(Box<CleanupFailures<ArtifactError, io::Error>>),
@@ -240,7 +244,8 @@ fn into_refusal(error: ArtifactError) -> Result<DomainError, ArtifactError> {
         | ArtifactError::StreamWriteDropped
         | ArtifactError::Append(_)
         | ArtifactError::Read(_)
-        | ArtifactError::Database(_)) => Err(fault),
+        | ArtifactError::Database(_)
+        | ArtifactError::Write(_)) => Err(fault),
     }
 }
 

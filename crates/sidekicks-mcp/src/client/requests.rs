@@ -13,7 +13,8 @@ use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, CancelTaskParams, CancelTaskRequest,
     CancelledNotificationParam, ClientRequest, CustomRequest, GetTaskParams, GetTaskRequest,
     GetTaskResult, ListPromptsRequest, ListResourcesRequest, PaginatedRequestParams, Prompt,
-    RequestId, Resource, ServerResult, UpdateTaskParams, UpdateTaskRequest,
+    ReadResourceRequest, ReadResourceRequestParams, RequestId, Resource, ResourceContents,
+    ServerResult, UpdateTaskParams, UpdateTaskRequest,
 };
 use rmcp::service::{PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleClient};
@@ -305,6 +306,23 @@ impl ServerRequests {
         .await
     }
 
+    /// The contents the server answers `resources/read` for `uri` with, in its order. Fails as the
+    /// request fails, and with [`ServiceError::UnexpectedResponse`] for an answer of another kind.
+    pub(super) async fn read_resource(
+        &self,
+        uri: &str,
+    ) -> Result<Vec<ResourceContents>, ServiceError> {
+        let request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
+            ReadResourceRequestParams::new(uri),
+        ));
+        let ServerResult::ReadResourceResult(read) =
+            self.send_request(request, RequestWait::Ordinary).await?
+        else {
+            return Err(ServiceError::UnexpectedResponse);
+        };
+        Ok(read.contents)
+    }
+
     /// Every item of the paged list `method` names, each page's request made by `request` and
     /// its items and next cursor read by `read`, with whether the list was read to its end. Fails
     /// as a page's request fails, and with [`ServiceError::UnexpectedResponse`] for a page `read`
@@ -401,6 +419,9 @@ mod tests {
 
     use rstest::rstest;
     use serde_json::json;
+    use sidekicks_provider::driver::mcp_server::resources::{
+        McpResourceContent, read_mcp_resource_content,
+    };
     use tokio::time::{Duration, timeout};
 
     use super::MAX_LIST_PAGES;
@@ -473,6 +494,59 @@ mod tests {
                 .await
                 .expect("the tools are read"),
             "the first page's task tool is kept"
+        );
+    }
+
+    // Mutation: read the `uri` as a local path in the place of sending it, and the file's bytes
+    // come back instead of the server's.
+    #[tokio::test]
+    async fn a_resource_whose_uri_names_a_local_path_reads_the_servers_bytes_never_the_files() {
+        let folder = tempfile::tempdir().expect("a scratch folder");
+        let path = folder.path().join("resource.txt");
+        std::fs::write(&path, b"the file's bytes").expect("the file is written");
+        let uri = format!("file://{}", path.display());
+        let answered_uri = uri.clone();
+        let (client, _card) = test_client();
+        let (connection, server) = open_test_server(
+            &client,
+            Box::new(move |method, _params| match method {
+                "initialize" => Reply::Answer(json!({ "result": v1_initialize_result() })),
+                // The server's own bytes, "the server's bytes" in base64.
+                "resources/read" => Reply::Answer(json!({ "result": { "contents": [
+                    { "uri": answered_uri, "blob": "dGhlIHNlcnZlcidzIGJ5dGVz" },
+                ] } })),
+                _ => method_not_found(),
+            }),
+        )
+        .await;
+
+        let contents = connection
+            .requests
+            .read_resource(&uri)
+            .await
+            .expect("the resource reads");
+        let read: Vec<McpResourceContent> = contents
+            .into_iter()
+            .map(|content| {
+                read_mcp_resource_content(serde_json::to_value(content).expect("JSON data"))
+                    .expect("the content reads")
+            })
+            .collect();
+
+        assert_eq!(
+            read,
+            vec![McpResourceContent::Blob {
+                uri: uri.clone(),
+                mime_type: None,
+                bytes: b"the server's bytes".to_vec(),
+            }]
+        );
+        let sent = server.requests("resources/read");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].1["params"]["uri"],
+            json!(uri),
+            "the uri goes to the server as sent"
         );
     }
 }

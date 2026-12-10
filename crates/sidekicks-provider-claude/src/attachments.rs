@@ -4,7 +4,6 @@
 //! refused before it is read, in Claude Code's own words.
 
 use std::error::Error;
-use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 
@@ -16,7 +15,8 @@ use serde::de::value::StrDeserializer;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::attachments::{
-    AttachmentResolver, ProviderAttachment, compose_attachment_text, resolve_message_attachments,
+    AttachmentResolver, PictureRefusal, ProviderAttachment, compose_attachment_text,
+    resolve_message_attachments,
 };
 
 use crate::session::transport::user_message::{
@@ -27,6 +27,26 @@ use crate::session::transport::user_message::{
 /// a request and Anthropic's API enforces as its 5 MB per-image limit.
 pub(crate) const CLAUDE_PICTURE_BASE64_LIMIT: u64 = 5_242_880;
 
+/// Claude Code's picture limit, as the driver answers it to staging.
+pub(crate) const CLAUDE_PICTURE_REFUSAL: PictureRefusal = PictureRefusal {
+    refusal: refuse_claude_picture,
+};
+
+/// Claude Code's own refusal of a file of `media_type` whose bytes are `byte_length` long: `Some`
+/// only for a type its image block takes whose base64 text passes
+/// [`CLAUDE_PICTURE_BASE64_LIMIT`]. Base64 spends four characters on every three bytes, so the
+/// size is known from the file's length. The one check staging and a run's start both make.
+pub(crate) fn refuse_claude_picture(media_type: &str, byte_length: u64) -> Option<String> {
+    claude_picture_media_type(media_type)?;
+    let base64_size = byte_length.div_ceil(3).saturating_mul(4);
+    (base64_size > CLAUDE_PICTURE_BASE64_LIMIT).then(|| {
+        format!(
+            "Image base64 size ({base64_size}) exceeds API limit \
+             ({CLAUDE_PICTURE_BASE64_LIMIT}). Please resize the image before sending."
+        )
+    })
+}
+
 /// Why a message's files could not be composed into Claude Code's blocks.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudeAttachmentError {
@@ -34,15 +54,12 @@ pub(crate) enum ClaudeAttachmentError {
     #[error("the message's attachments could not be bound to their stored copies")]
     Unbound(#[source] Box<dyn Error + Send + Sync>),
     /// A picture is larger than Claude Code takes, in Claude Code's own refusal led by its name.
-    #[error(
-        "{file_name}: Image base64 size ({base64_size}) exceeds API limit \
-         ({CLAUDE_PICTURE_BASE64_LIMIT}). Please resize the image before sending."
-    )]
+    #[error("{file_name}: {refusal}")]
     PictureTooLarge {
         /// The picture's own name.
         file_name: String,
-        /// Its size in base64.
-        base64_size: u64,
+        /// Claude Code's own sentence.
+        refusal: String,
     },
     /// A picture's stored copy could not be read.
     #[error("the picture's stored copy at {} could not be read", .path.display())]
@@ -103,30 +120,16 @@ async fn compose_attachment_block(
         .await
         .map_err(unreadable)?
         .len();
-    let data = encode_claude_picture(resolved.file_name.as_str(), byte_length, async {
-        tokio::fs::read(&resolved.path).await.map_err(unreadable)
-    })
-    .await?;
+    if let Some(refusal) = refuse_claude_picture(resolved.media_type.as_str(), byte_length) {
+        return Err(ClaudeAttachmentError::PictureTooLarge {
+            file_name: resolved.file_name.as_str().to_owned(),
+            refusal,
+        });
+    }
+    let data = STANDARD.encode(tokio::fs::read(&resolved.path).await.map_err(unreadable)?);
     Ok(ClaudeUserContentBlock::Image {
         source: ClaudePictureSource::Base64 { media_type, data },
     })
-}
-
-// A picture of `byte_length` bytes in base64, its size checked before `read` reads it: base64
-// spends four characters on every three bytes, so the size is known from the file's metadata.
-async fn encode_claude_picture(
-    file_name: &str,
-    byte_length: u64,
-    read: impl Future<Output = Result<Vec<u8>, ClaudeAttachmentError>>,
-) -> Result<String, ClaudeAttachmentError> {
-    let base64_size = byte_length.div_ceil(3).saturating_mul(4);
-    if base64_size > CLAUDE_PICTURE_BASE64_LIMIT {
-        return Err(ClaudeAttachmentError::PictureTooLarge {
-            file_name: file_name.to_owned(),
-            base64_size,
-        });
-    }
-    Ok(STANDARD.encode(read.await?))
 }
 
 // The image block's format for a media type read from a file's bytes, by the names the block
@@ -134,4 +137,30 @@ async fn encode_claude_picture(
 fn claude_picture_media_type(media_type: &str) -> Option<ClaudePictureMediaType> {
     ClaudePictureMediaType::deserialize(StrDeserializer::<serde::de::value::Error>::new(media_type))
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLAUDE_PICTURE_BASE64_LIMIT, refuse_claude_picture};
+
+    #[test]
+    fn claude_codes_picture_check_refuses_past_its_limit_and_only_its_image_types() {
+        // The longest file whose base64 text is exactly the limit, at four characters per three
+        // bytes; one byte more takes a fourth group.
+        let at_limit = CLAUDE_PICTURE_BASE64_LIMIT / 4 * 3;
+        assert_eq!(refuse_claude_picture("image/png", at_limit), None);
+        assert_eq!(
+            refuse_claude_picture("image/png", at_limit + 1).as_deref(),
+            Some(
+                format!(
+                    "Image base64 size ({}) exceeds API limit ({CLAUDE_PICTURE_BASE64_LIMIT}). \
+                     Please resize the image before sending.",
+                    CLAUDE_PICTURE_BASE64_LIMIT + 4
+                )
+                .as_str()
+            )
+        );
+        // A picture its image block does not take goes as a path, so no size refuses it.
+        assert_eq!(refuse_claude_picture("image/tiff", at_limit * 2), None);
+    }
 }

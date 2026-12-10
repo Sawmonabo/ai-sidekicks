@@ -1,12 +1,15 @@
-//! What one working server of a session offers to attach: the list its provider read for the
-//! daemon, or how the daemon reaches the server to read the list itself. A reach holds the
-//! server's values, so it lives only in memory, and its `Debug` prints none of them.
+//! What one working server of a session offers to attach, and a resource's content: the list or
+//! the read its provider made for the daemon, or how the daemon reaches the server to make it
+//! itself. A reach holds the server's values, so it lives only in memory, and its `Debug` prints
+//! none of them.
 
 use std::fmt;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::Value;
+use serde_with::base64::Base64;
+use serde_with::serde_as;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
@@ -34,6 +37,45 @@ pub enum McpResourceSource {
     },
     /// The provider holds the server's sign-in or makes its credentials itself, which the daemon
     /// never reads, so the daemon cannot reach it.
+    SignedInByProvider,
+}
+
+/// One content a server's `resources/read` answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpResourceContent {
+    /// A text content as the server sent it.
+    Text {
+        /// The content's own address.
+        uri: String,
+        /// The media type the server declared, advisory only.
+        mime_type: Option<String>,
+        /// The text.
+        text: String,
+    },
+    /// A blob content, decoded from its base64.
+    Blob {
+        /// The content's own address.
+        uri: String,
+        /// The media type the server declared, advisory only.
+        mime_type: Option<String>,
+        /// The decoded bytes.
+        bytes: Vec<u8>,
+    },
+}
+
+/// Where a session's server's resource content comes from, as its driver answers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum McpResourceReadSource {
+    /// The provider read it itself.
+    Read(Vec<McpResourceContent>),
+    /// The daemon reads it itself over the same reach the list uses.
+    Reach {
+        /// The binding the session serves the server from.
+        binding: McpServerBindingRef,
+        /// How the server is reached.
+        reach: Box<McpServerReach>,
+    },
+    /// The provider holds the server's sign-in; the daemon never reads it.
     SignedInByProvider,
 }
 
@@ -79,6 +121,26 @@ struct ListedResource {
     size: Option<u64>,
 }
 
+// One content as MCP's `TextResourceContents` or `BlobResourceContents` writes it.
+#[serde_as]
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadContent {
+    Text {
+        uri: String,
+        #[serde(default, rename = "mimeType")]
+        mime_type: Option<String>,
+        text: String,
+    },
+    Blob {
+        uri: String,
+        #[serde(default, rename = "mimeType")]
+        mime_type: Option<String>,
+        #[serde_as(as = "Base64")]
+        blob: Vec<u8>,
+    },
+}
+
 /// The refusal of `server_name`, which is not one of the session's tool servers:
 /// `mcp.server.notRunning`.
 pub fn not_a_session_server(server_name: &McpServerName) -> DomainError {
@@ -104,6 +166,31 @@ pub fn read_listed_mcp_resource(resource: Value) -> Option<SessionMcpResource> {
         description: listed.description.and_then(ComposedText::new),
         mime_type: listed.mime_type.and_then(ComposedText::new),
         size: listed.size.and_then(SafeInt::new),
+    })
+}
+
+/// `content`, one content as MCP's `resources/read` writes it, text or a base64 blob decoded to
+/// its bytes; `None` for one that is neither or whose blob is not base64, which fails the read.
+pub fn read_mcp_resource_content(content: Value) -> Option<McpResourceContent> {
+    Some(match serde_json::from_value::<ReadContent>(content).ok()? {
+        ReadContent::Text {
+            uri,
+            mime_type,
+            text,
+        } => McpResourceContent::Text {
+            uri,
+            mime_type,
+            text,
+        },
+        ReadContent::Blob {
+            uri,
+            mime_type,
+            blob,
+        } => McpResourceContent::Blob {
+            uri,
+            mime_type,
+            bytes: blob,
+        },
     })
 }
 

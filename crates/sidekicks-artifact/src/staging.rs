@@ -1,0 +1,479 @@
+//! The files staged for each session's next message: one `session_staged_attachments` row per
+//! staged artifact, in staging order. Staging copies the bytes into the store first, through the
+//! same admission and pipeline a client's ingest stream runs, so a row always names an artifact
+//! that holds the bytes the daemon read. Unstaging deletes the row and leaves the artifact.
+//!
+//! A retried item finds its answer again: a staged one by its row's client staging id, a refused
+//! one in a bounded record of the latest refusals, kept in memory only, so a retry after the daemon
+//! restarts is staged afresh.
+
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use futures::future::BoxFuture;
+use rusqlite::{Connection, named_params};
+use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::draft::{
+    ArtifactIngestCapacityExhaustedCode, ArtifactTooLargeCode, CopyFailedReason,
+    ProviderRefusedReason, SessionAttachmentCopyFailure, SessionAttachmentDiskFull,
+    SessionAttachmentIngestBusy, SessionAttachmentLimitReason, SessionAttachmentLimitRefusal,
+    SessionAttachmentProviderRefusal, SessionAttachmentRefusal, SessionAttachmentRefusalCause,
+    SessionAttachmentRefusedCode, SessionAttachmentSummary,
+};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::attachments::PictureRefusal;
+use sidekicks_session::directory::lookups::{SessionWriteError, write_while_session_exists};
+use sidekicks_session::staged_attachments::{StagedAttachments, StagedAttachmentsError};
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::{
+    optional_text_column, safe_int_column, text_column,
+};
+use sidekicks_store::database::writer::DatabaseWriter;
+
+use crate::attachment_resolver::StoredTextUnfit;
+use crate::ingest::service::ArtifactIngestService;
+use crate::ingest::service::in_process::{InProcessIngest, IngestedCopy};
+use crate::refusals::ArtifactError;
+use crate::validation::MANIFEST_FILE_NAME_SQL;
+
+/// How many answered refusals the store keeps, across every session, the oldest let go first.
+const REMEMBERED_REFUSALS: usize = 256;
+
+// The cause a copy failed with when the path names something that is neither a file nor a folder.
+const NOT_A_REGULAR_FILE: &str = "Not a regular file";
+
+// The cause a copy failed with when the file held more bytes by its end than when it was opened.
+const FILE_CHANGED_WHILE_COPIED: &str = "File changed while copying";
+
+// Stages one artifact after the session's last, in the same statement that reads the last place.
+const INSERT_STAGED_SQL: &str = "INSERT INTO session_staged_attachments
+  (session_id, artifact_id, client_staging_id, position, staged_at)
+  SELECT @sessionId, @artifactId, @clientStagingId,
+    COALESCE((SELECT MAX(position) FROM session_staged_attachments
+              WHERE session_id = @sessionId), 0) + 1,
+    @stagedAt";
+
+const DELETE_STAGED_SQL: &str = "DELETE FROM session_staged_attachments
+  WHERE session_id = @sessionId AND artifact_id = @artifactId";
+
+const STAGED_ID_SQL: &str = "SELECT 1 FROM session_staged_attachments
+  WHERE session_id = @sessionId AND client_staging_id = @clientStagingId";
+
+// Each staged artifact in staging order, with the name its manifest keeps and the media type and
+// size its payload reference records.
+static STAGED_SET_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT staged.artifact_id, {MANIFEST_FILE_NAME_SQL}, refs.media_type, refs.size_bytes
+  FROM session_staged_attachments AS staged
+  JOIN artifact_manifests AS manifests
+    ON manifests.id = staged.artifact_id AND manifests.session_id = staged.session_id
+  JOIN artifact_payload_refs AS refs ON refs.id = (
+    SELECT id FROM artifact_payload_refs WHERE manifest_id = manifests.id
+    ORDER BY created_at DESC, id DESC LIMIT 1)
+  WHERE staged.session_id = @sessionId
+  ORDER BY staged.position"
+    )
+});
+
+/// One thing to copy into the store and stage.
+pub enum StagingSource {
+    /// A local file, by its path.
+    File {
+        /// The file's path.
+        path: PathBuf,
+    },
+    /// Bytes read from elsewhere (a tool server's resource content), named `file_name`.
+    Bytes {
+        /// The name the bytes are stored under.
+        file_name: String,
+        /// The bytes.
+        bytes: Vec<u8>,
+    },
+}
+
+/// What an earlier call answered for one client staging id.
+pub enum EarlierStaging {
+    /// The item is staged; the set read answers it.
+    Staged,
+    /// The item was refused with this refusal.
+    Refused(SessionAttachmentRefusal),
+}
+
+/// A source opened for its copy: its name, its size when opened and its reader.
+struct OpenedSource {
+    file_name: String,
+    size_bytes: u64,
+    reader: Box<dyn Read + Send>,
+}
+
+/// Each session's staged files, staged and unstaged through the daemon's writer and read through
+/// its read pool, with the latest refusals in memory.
+pub struct StagedAttachmentStore {
+    reads: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
+    ingest: Arc<ArtifactIngestService>,
+    /// The latest answered refusals, oldest first, at most [`REMEMBERED_REFUSALS`].
+    refusals: Mutex<VecDeque<(SessionId, SessionAttachmentRefusal)>>,
+}
+
+impl StagedAttachmentStore {
+    /// The store reading through `reads`, writing its rows through `writer` and copying bytes in
+    /// through `ingest`.
+    pub fn new(
+        reads: Arc<DatabaseReadPool>,
+        writer: Arc<DatabaseWriter>,
+        ingest: Arc<ArtifactIngestService>,
+    ) -> Self {
+        Self {
+            reads,
+            writer,
+            ingest,
+            refusals: Mutex::default(),
+        }
+    }
+
+    /// Copies `source` into the store through the same admission and pipeline `artifact.ingest.*`
+    /// runs and stages it under `client_staging_id`. `Ok(Err(cause))` is a per-item refusal:
+    /// free disk (`DiskFull` with the room), waiting on others (`IngestBusy`), a failed copy
+    /// (`CopyFailed` with the daemon's cause), a file `picture_limit` refuses
+    /// (`ProviderRefused` with the limit's own sentence), a folder (`Limit` `Folder`), a
+    /// non-regular file (`CopyFailed`). `Err` is a fault of the daemon, or `session.notFound`.
+    pub async fn stage(
+        &self,
+        session_id: SessionId,
+        client_staging_id: &ClientUuid,
+        source: StagingSource,
+        picture_limit: Option<&PictureRefusal>,
+    ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, ArtifactError>
+    {
+        let opened = match source {
+            StagingSource::File { path } => {
+                match tokio::task::spawn_blocking(move || open_file(&path)).await? {
+                    Ok(opened) => opened,
+                    Err(cause) => return Ok(Err(cause)),
+                }
+            }
+            StagingSource::Bytes { file_name, bytes } => OpenedSource {
+                file_name,
+                size_bytes: u64::try_from(bytes.len()).expect("a length fits in u64"),
+                reader: Box::new(io::Cursor::new(bytes)),
+            },
+        };
+        let picture_limit = picture_limit.copied();
+        let ingested = self
+            .ingest
+            .ingest_in_process(
+                session_id,
+                &opened.file_name,
+                opened.size_bytes,
+                opened.reader,
+                move |media_type, size_bytes| {
+                    provider_refusal(picture_limit, media_type, size_bytes)
+                },
+            )
+            .await;
+        let copy = match ingested {
+            Ok(InProcessIngest::Stored(copy)) => copy,
+            Ok(InProcessIngest::SourceFailed(failure)) => {
+                return Ok(Err(copy_failed(read_failure_cause(&failure))));
+            }
+            Ok(InProcessIngest::SourceGrew) => {
+                return Ok(Err(copy_failed(FILE_CHANGED_WHILE_COPIED)));
+            }
+            Ok(InProcessIngest::Refused(cause)) => return Ok(Err(cause)),
+            Err(ArtifactError::Refused(refusal)) => return admission_refusal(refusal).map(Err),
+            Err(fault) => return Err(fault),
+        };
+        self.insert_staged(session_id, client_staging_id, &copy)
+            .await?;
+        Ok(Ok(summary_of(copy)))
+    }
+
+    /// What an earlier call answered for `client_staging_id` in `session_id`, if anything: staged
+    /// while its row stands, refused while the record keeps its refusal. Fails as the read does.
+    pub async fn earlier_answer(
+        &self,
+        session_id: SessionId,
+        client_staging_id: &ClientUuid,
+    ) -> Result<Option<EarlierStaging>, ArtifactError> {
+        let staging_id = client_staging_id.as_str().to_owned();
+        let is_staged = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                Ok::<_, ArtifactError>(connection.prepare_cached(STAGED_ID_SQL)?.exists(
+                    named_params! {
+                        "@sessionId": session_id.text().as_str(),
+                        "@clientStagingId": staging_id,
+                    },
+                )?)
+            })
+            .await?;
+        if is_staged {
+            return Ok(Some(EarlierStaging::Staged));
+        }
+        let refusals = lock(&self.refusals);
+        Ok(refusals
+            .iter()
+            .rev()
+            .find(|(refused_session_id, refusal)| {
+                *refused_session_id == session_id && refusal.client_staging_id == *client_staging_id
+            })
+            .map(|(_, refusal)| EarlierStaging::Refused(refusal.clone())))
+    }
+
+    /// Records `refusal` so a retry of its id answers it again, letting the oldest record go past
+    /// [`REMEMBERED_REFUSALS`].
+    pub fn remember_refusal(&self, session_id: SessionId, refusal: SessionAttachmentRefusal) {
+        let mut refusals = lock(&self.refusals);
+        if refusals.len() == REMEMBERED_REFUSALS {
+            refusals.pop_front();
+        }
+        refusals.push_back((session_id, refusal));
+    }
+
+    /// The staged set of `session_id`, in staging order. Fails as the read does, or when a stored
+    /// media type does not read as one.
+    pub async fn staged_set(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionAttachmentSummary>, ArtifactError> {
+        self.reads
+            .read(ReadLength::Short, move |connection| {
+                Ok::<_, ArtifactError>(read_staged_set(connection, &session_id)?)
+            })
+            .await
+    }
+
+    /// Unstages `artifact_id` and answers the set left; an id not staged answers the set as it is.
+    /// The artifact itself is not deleted. Fails with `session.notFound` for a session this daemon
+    /// holds no row for, and as the write or the read does.
+    pub async fn unstage(
+        &self,
+        session_id: SessionId,
+        artifact_id: &ArtifactId,
+    ) -> Result<Vec<SessionAttachmentSummary>, ArtifactError> {
+        let unstage = WriteStatement {
+            sql: Cow::Borrowed(DELETE_STAGED_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", session_id.text().as_str()),
+                text_binding("@artifactId", artifact_id.text().as_str()),
+            ]),
+            expected_row_count: None,
+        };
+        write_while_session_exists(&self.writer, &session_id, unstage)
+            .await
+            .map_err(artifact_error_of)?;
+        self.staged_set(session_id).await
+    }
+
+    // Stages the stored copy after the session's last staged file, while the session has a row.
+    async fn insert_staged(
+        &self,
+        session_id: SessionId,
+        client_staging_id: &ClientUuid,
+        copy: &IngestedCopy,
+    ) -> Result<(), ArtifactError> {
+        let staged_at = WireInstant::now();
+        let stage = WriteStatement {
+            sql: Cow::Borrowed(INSERT_STAGED_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", session_id.text().as_str()),
+                text_binding("@artifactId", copy.artifact_id.text().as_str()),
+                text_binding("@clientStagingId", client_staging_id.as_str()),
+                text_binding("@stagedAt", staged_at.as_str()),
+            ]),
+            expected_row_count: Some(1),
+        };
+        write_while_session_exists(&self.writer, &session_id, stage)
+            .await
+            .map_err(artifact_error_of)?;
+        Ok(())
+    }
+}
+
+impl StagedAttachments for StagedAttachmentStore {
+    fn read(
+        &self,
+        session_id: &SessionId,
+    ) -> BoxFuture<'_, Result<Vec<SessionAttachmentSummary>, StagedAttachmentsError>> {
+        let session_id = *session_id;
+        Box::pin(async move {
+            self.staged_set(session_id)
+                .await
+                .map_err(StagedAttachmentsError::new)
+        })
+    }
+}
+
+// Opens the file at `path` for its copy, or answers why it is not copied: a folder, something that
+// is not a regular file, or a failure to read it, named by its kind.
+fn open_file(path: &Path) -> Result<OpenedSource, SessionAttachmentRefusalCause> {
+    // Read before opening, since opening a pipe would wait for a writer.
+    let found =
+        std::fs::metadata(path).map_err(|failure| copy_failed(read_failure_cause(&failure)))?;
+    refuse_unless_regular(&found)?;
+    let file = File::open(path).map_err(|failure| copy_failed(read_failure_cause(&failure)))?;
+    // The opened file's own kind, in case another took the path's place since it was read.
+    let opened = file
+        .metadata()
+        .map_err(|failure| copy_failed(read_failure_cause(&failure)))?;
+    refuse_unless_regular(&opened)?;
+    Ok(OpenedSource {
+        file_name: path.to_string_lossy().into_owned(),
+        size_bytes: opened.len(),
+        reader: Box::new(file),
+    })
+}
+
+// A folder's refusal, or a copy failure for anything else that is not a regular file.
+fn refuse_unless_regular(
+    metadata: &std::fs::Metadata,
+) -> Result<(), SessionAttachmentRefusalCause> {
+    if metadata.is_dir() {
+        return Err(SessionAttachmentRefusalCause::Limit(
+            SessionAttachmentLimitRefusal {
+                code: SessionAttachmentRefusedCode,
+                reason: SessionAttachmentLimitReason::Folder,
+            },
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(copy_failed(NOT_A_REGULAR_FILE));
+    }
+    Ok(())
+}
+
+// The provider's own refusal of a file of `media_type` and `size_bytes`, as `picture_limit`
+// answers it; a file it takes, or no limit at all, passes.
+fn provider_refusal(
+    picture_limit: Option<PictureRefusal>,
+    media_type: &str,
+    size_bytes: u64,
+) -> Option<SessionAttachmentRefusalCause> {
+    let sentence = (picture_limit?.refusal)(media_type, size_bytes)?;
+    Some(SessionAttachmentRefusalCause::ProviderRefused(
+        SessionAttachmentProviderRefusal {
+            code: SessionAttachmentRefusedCode,
+            reason: ProviderRefusedReason,
+            provider_message: NonEmptyText::new(sentence)
+                .expect("a provider's refusal of a file has words"),
+        },
+    ))
+}
+
+// The admission's refusal as the item's cause: a disk that cannot hold the file with the room it
+// has, or the uploads at their bound; any other refusal stays the call's.
+fn admission_refusal(refusal: DomainError) -> Result<SessionAttachmentRefusalCause, ArtifactError> {
+    if refusal.code == RefusalCode::ArtifactIngestCapacityExhausted {
+        return Ok(SessionAttachmentRefusalCause::IngestBusy(
+            SessionAttachmentIngestBusy {
+                code: ArtifactIngestCapacityExhaustedCode,
+            },
+        ));
+    }
+    if refusal.code != RefusalCode::ArtifactTooLarge {
+        return Err(refusal.into());
+    }
+    let available_bytes = refusal
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("availableBytes"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(SafeInt::new);
+    match available_bytes {
+        Some(available_bytes) => Ok(SessionAttachmentRefusalCause::DiskFull(
+            SessionAttachmentDiskFull {
+                code: ArtifactTooLargeCode,
+                available_bytes,
+            },
+        )),
+        None => Err(refusal.into()),
+    }
+}
+
+// A failed copy with the daemon's own cause, a short phrase the strip shows after `·`.
+fn copy_failed(cause: &'static str) -> SessionAttachmentRefusalCause {
+    SessionAttachmentRefusalCause::CopyFailed(SessionAttachmentCopyFailure {
+        code: SessionAttachmentRefusedCode,
+        reason: CopyFailedReason,
+        detail: NonEmptyText::new(cause.to_owned()).expect("a copy failure's cause has words"),
+    })
+}
+
+// Why reading the file failed, by the kind of the system's failure, as a short phrase.
+fn read_failure_cause(failure: &io::Error) -> &'static str {
+    let kind = failure.kind();
+    if kind == io::ErrorKind::NotFound {
+        "File not found"
+    } else if kind == io::ErrorKind::PermissionDenied {
+        "Permission denied"
+    } else {
+        "Read failed"
+    }
+}
+
+// The staged file as the set answers it: what the store found in the bytes.
+fn summary_of(copy: IngestedCopy) -> SessionAttachmentSummary {
+    SessionAttachmentSummary {
+        artifact_id: copy.artifact_id,
+        file_name: copy.file_name,
+        mime_type: NonEmptyText::new(copy.media_type).expect("a read media type is never empty"),
+        size_bytes: SafeInt::new(copy.size_bytes)
+            .expect("an admitted copy is no larger than the free disk, a safe size"),
+    }
+}
+
+// The session's staged set read on `connection`, in staging order; a manifest that keeps no name
+// is named by its id. Fails as SQLite does, or when a stored column does not read as its type.
+fn read_staged_set(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> rusqlite::Result<Vec<SessionAttachmentSummary>> {
+    connection
+        .prepare_cached(&STAGED_SET_SQL)?
+        .query_map(
+            named_params! { "@sessionId": session_id.text().as_str() },
+            |row| {
+                let artifact_id = text_column(row, 0, |text| ArtifactId::new(&text))?;
+                let file_name = optional_text_column(row, 1, |text| {
+                    BoundedText::new(text).ok_or(StoredTextUnfit("file name"))
+                })?
+                .unwrap_or_else(|| {
+                    BoundedText::new(artifact_id.text().as_str().to_owned())
+                        .expect("an artifact id is a name that fits")
+                });
+                Ok(SessionAttachmentSummary {
+                    artifact_id,
+                    file_name,
+                    mime_type: text_column(row, 2, |text| {
+                        NonEmptyText::new(text).ok_or(StoredTextUnfit("media type"))
+                    })?,
+                    size_bytes: safe_int_column(row, 3)?,
+                })
+            },
+        )?
+        .collect()
+}
+
+// A write kept only while its session has a row, as the artifact calls fail.
+fn artifact_error_of(error: SessionWriteError) -> ArtifactError {
+    match error {
+        SessionWriteError::Refused(refusal) => refusal.into(),
+        SessionWriteError::Write(write) => write.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

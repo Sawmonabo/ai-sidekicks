@@ -1,11 +1,11 @@
 //! The session directory's part of the daemon's schema. `sessions` is a projection: its
 //! event-derived columns are written in each event's own write and equal a rebuild from the log,
 //! while its group, working-folder move and permission level are written by their services and
-//! never rebuilt. The rest is row-canonical state no event history holds: the composer's draft and
-//! review notes, each session's latest context reading, a project's groups, the links, tags and
-//! computed related lists, the create and convert requests a retry resumes from, and the console
-//! state the spawn path reads. A session's close deletes its kept context reading in the close's
-//! own write, by a trigger on its state.
+//! never rebuilt. The rest is row-canonical state no event history holds: the composer's draft,
+//! staged files and review notes, each session's latest context reading, a project's groups, the
+//! links, tags and computed related lists, the create and convert requests a retry resumes from,
+//! and the console state the spawn path reads. A session's close deletes its kept context reading
+//! in the close's own write, by a trigger on its state.
 
 use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::repo::mount::ExecutionMode;
@@ -75,6 +75,23 @@ CREATE TABLE session_drafts (
   revision    INTEGER NOT NULL CHECK (revision >= 1), -- one more at each save and return
   updated_at  TEXT NOT NULL                     -- RFC 3339 UTC, ms precision
 ) STRICT;
+
+-- The files staged for the session's next message, one row per staged artifact in staging order.
+-- A retried item finds its rows by its client staging id; a resource whose read answers several
+-- contents stages each under the item's one id. The queue item that sends a file deletes its row
+-- in the item's own write.
+CREATE TABLE session_staged_attachments (
+  session_id         TEXT NOT NULL,
+  artifact_id        TEXT NOT NULL,             -- by value: a higher crate's table
+  client_staging_id  TEXT NOT NULL,
+  position           INTEGER NOT NULL,          -- staging order within the session
+  staged_at          TEXT NOT NULL,             -- RFC 3339 UTC, ms precision
+  PRIMARY KEY (session_id, artifact_id)
+) STRICT, WITHOUT ROWID;
+
+-- A retry finds the item already staged under its client staging id.
+CREATE INDEX idx_session_staged_attachments_staging_id
+  ON session_staged_attachments(session_id, client_staging_id);
 
 -- Each note is held until it is sent as a steer, posted with a review or
 -- discarded. The client mints its id, so a resent add is one note. Whether its

@@ -189,7 +189,7 @@ A conversion records each file as its copy lands without waiting for that record
 
 ## Session Console State (Plan-001)
 
-The daemon's own session-scoped store for what a session holds outside its event log. [Spec-001 §State And Data Implications](../../specs/001-session-core.md#state-and-data-implications) declares the composer draft, its staged attachments and the review notes left on a file's lines durable here, so that a half-written message, its files and an unsent review reach the person's other devices. The staged files' columns are defined with the verbs that write them, `session.attachment.add` / `session.attachment.remove` ([api-payload-contracts §Operations Not Yet Built](../contracts/api-payload-contracts.md#operations-not-yet-built)). The first block below holds the draft, which `session.draft.update` writes, and the columns the spawn path reads: the session's own step bound, a Claude Code session's own advisor and the session's `Auto memory` switch. The second holds the review notes, which `session.reviewNote.add` / `session.reviewNote.update` / `session.reviewNote.delete` write ([Gitflow Payload Contracts](../contracts/gitflow-payloads.md)).
+The daemon's own session-scoped store for what a session holds outside its event log. [Spec-001 §State And Data Implications](../../specs/001-session-core.md#state-and-data-implications) declares the composer draft, its staged attachments and the review notes left on a file's lines durable here, so that a half-written message, its files and an unsent review reach the person's other devices. The first block below holds the draft, which `session.draft.update` writes, the staged files, which `session.attachment.add` / `session.attachment.remove` write, and the columns the spawn path reads: the session's own step bound, a Claude Code session's own advisor and the session's `Auto memory` switch. The second holds the review notes, which `session.reviewNote.add` / `session.reviewNote.update` / `session.reviewNote.delete` write ([Gitflow Payload Contracts](../contracts/gitflow-payloads.md)).
 
 It is **configuration, not session history**: it is not events-canonical and is not rebuilt from the event log. A session's step bound is a preference the person set, so a log that can rebuild what a turn did has nothing to say about it.
 
@@ -214,6 +214,21 @@ CREATE TABLE session_drafts (
   updated_at  TEXT NOT NULL                     -- RFC 3339 UTC, ms precision
 ) STRICT;
 
+-- One row per staged artifact, in staging order. Staging copies the file into the artifact store
+-- first, so a row names an artifact that exists; the artifact keeps its own life when its row goes.
+CREATE TABLE session_staged_attachments (
+  session_id         TEXT NOT NULL,
+  artifact_id        TEXT NOT NULL,             -- kept by value: the artifact tables sit higher
+  client_staging_id  TEXT NOT NULL,             -- the client's id for the item; a retry with it
+                                                -- answers the item already staged
+  position           INTEGER NOT NULL,          -- staging order within the session
+  staged_at          TEXT NOT NULL,             -- RFC 3339 UTC, ms precision
+  PRIMARY KEY (session_id, artifact_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX idx_session_staged_attachments_staging_id
+  ON session_staged_attachments(session_id, client_staging_id);
+
 CREATE TABLE session_console_state (
   session_id          TEXT NOT NULL PRIMARY KEY,  -- one row per session: written at `session.create` for a Claude Code session (its advisor), and for any other session on the first press that needs it
   max_steps_per_turn  INTEGER
@@ -228,6 +243,8 @@ CREATE TABLE session_console_state (
   updated_at          TEXT NOT NULL
 ) STRICT;
 ```
+
+A staged file's row is written once its copy lands in the artifact store, and every device reads the same set through `session.read`. `session.attachment.remove` deletes the row and leaves the artifact. Send takes the set: the queue item that carries a message's `attachments` deletes, in its own write, the rows of the artifacts it carries, so no device sees a sent file still staged, while a file staged after the press stays. A refused item has no row: the daemon keeps the last 256 refusals in memory, so a retry of a refused item answers the same cause until the daemon restarts. The session's purge deletes its staged rows in the same write as its other rows.
 
 The number is carried onto a spawn through `runtime_bindings.spawn_config` and counted by the daemon per turn on every provider, a Claude Code process also started with the number plus one as `--max-turns`, a backstop the daemon's interrupt comes before; a change reaches the session's next turn and never the turn in flight. The mode is read when a restart resumes the session, so a session left in Plan comes back in Plan. The advisor rides the same path: every Claude Code process started for the session (after a restart, a resume or a provider switch, and a helper the bridge starts) reads `advisor_model` at launch. So does the `Auto memory` switch once it is set: every process the daemon starts for the session carries it.
 

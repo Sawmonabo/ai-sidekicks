@@ -22,7 +22,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::mcp::event::McpSubscribeEmission;
 use sidekicks_contracts::mcp::governance::McpServerStatusChangedNotice;
-use sidekicks_contracts::mcp::server::McpServerStatus;
+use sidekicks_contracts::mcp::server::{McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{
@@ -137,10 +137,9 @@ enum SessionMcpChange {
 /// one is already registered.
 pub(crate) fn register_mcp_servers(
     registry: &mut MethodRegistryBuilder,
-    methods: McpServerMethods,
+    methods: Arc<McpServerMethods>,
 ) -> Result<(), RegistrationError> {
     let switches = SessionMcpSwitches::new(&methods.followers);
-    let methods = Arc::new(methods);
     let following = (Arc::clone(&methods), Arc::clone(&switches));
     registry.register_subscription::<SessionMcpServerSubscribe, _>(
         move |request: SessionAddressedRequest,
@@ -321,15 +320,7 @@ async fn list_resources(
         server_name,
     } = request;
     let (_, driver) = methods.sources.resolve_driver(session_id).await?;
-    let is_working = methods
-        .statuses
-        .session_server_readings(session_id)
-        .iter()
-        .any(|read| {
-            read.server_name == server_name
-                && read.reading == McpServerReading::Observed(McpServerStatus::Connected)
-        });
-    if !is_working {
+    if !is_server_working(&methods.statuses, session_id, &server_name) {
         return Err(DomainError::new(
             format!("{} is not working in this session", server_name.as_str()),
             RefusalCode::McpServerNotRunning,
@@ -382,6 +373,22 @@ async fn list_resources(
         resources,
         complete,
     })
+}
+
+/// Whether a live leg of `session_id` reads `server_name` as connected, the check before anything
+/// of the server's is read.
+pub(crate) fn is_server_working(
+    statuses: &McpServerStatusTracker,
+    session_id: SessionId,
+    server_name: &McpServerName,
+) -> bool {
+    statuses
+        .session_server_readings(session_id)
+        .iter()
+        .any(|read| {
+            read.server_name == *server_name
+                && read.reading == McpServerReading::Observed(McpServerStatus::Connected)
+        })
 }
 
 impl SessionMcpSwitches {

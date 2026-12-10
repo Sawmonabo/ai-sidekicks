@@ -1,7 +1,8 @@
-//! What one of a session's servers offers to attach, read by the daemon itself where its provider
-//! lists it to no one: one connection made for the read alone, a second copy of a program server
-//! or a connection to a server at an address, `resources/list` read page by page over it, then
-//! closed. A program server runs one copy at a time per binding.
+//! What one of a session's servers offers to attach, and one resource's content, read by the
+//! daemon itself where its provider lists and reads them to no one: one connection made for the
+//! call alone, a second copy of a program server or a connection to a server at an address,
+//! `resources/list` read page by page or `resources/read` sent over it, then closed. A program
+//! server runs one copy at a time per binding.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -14,7 +15,10 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::session::controls::methods::SessionMcpResource;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::Spawner;
-use sidekicks_provider::driver::mcp_server::resources::{McpServerReach, read_listed_mcp_resource};
+use sidekicks_provider::driver::mcp_server::resources::{
+    McpResourceContent, McpServerReach, read_listed_mcp_resource, read_mcp_resource_content,
+};
+use sidekicks_std::keyed_lock::KeyHold;
 
 use crate::binding::store::McpBindingKey;
 use crate::client::McpClient;
@@ -42,6 +46,27 @@ pub enum McpResourceListError {
     List(#[source] ServiceError),
 }
 
+/// Why a server's resource could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum McpResourceReadError {
+    /// The copy did not start, or the connection did not open.
+    #[error("the tool server could not be reached")]
+    Reach(#[source] Box<dyn Error + Send + Sync>),
+    /// The read's request failed.
+    #[error("the tool server's resource could not be read")]
+    Read(#[source] ServiceError),
+    /// A content the server answered is neither text nor a base64 blob.
+    #[error("the tool server answered a resource content that does not read")]
+    Unreadable,
+}
+
+// A connection made for one resource call, with the hold on its binding's one program copy,
+// which is released only once the connection, and the copy with it, is closed.
+struct ResourceConnection<'client> {
+    connection: McpServerConnection,
+    _copy: Option<KeyHold<'client, McpBindingKey>>,
+}
+
 impl McpClient {
     /// The resources of `binding`'s server, one of `session_id`'s, reached as `reach` says: a
     /// program started on `spawner` as a copy in its provider process's environment, one at a time
@@ -55,8 +80,67 @@ impl McpClient {
         reach: McpServerReach,
         spawner: &Spawner,
     ) -> Result<McpServerResources, McpResourceListError> {
+        let opened = self
+            .open_resource_connection(session_id, binding, reach, spawner)
+            .await
+            .map_err(McpResourceListError::Reach)?;
+        let listed = opened.connection.requests.list_all_resources().await;
+        opened.connection.close().await;
+        let (resources, complete) = listed.map_err(McpResourceListError::List)?;
+        Ok(McpServerResources {
+            resources: resources
+                .iter()
+                .filter_map(|resource| {
+                    read_listed_mcp_resource(
+                        serde_json::to_value(resource).expect("an MCP resource is JSON data"),
+                    )
+                })
+                .collect(),
+            complete,
+        })
+    }
+
+    /// The content `binding`'s server, one of `session_id`'s, answers `resources/read` for `uri`
+    /// with, every content in its order, reached as [`Self::list_server_resources`] reaches it,
+    /// one copy at a time per binding; `uri` is sent to the server alone and never read here. The
+    /// connection is closed, and a copy ended, before this answers. Fails as
+    /// [`McpResourceReadError`] says.
+    pub async fn read_server_resource(
+        &self,
+        session_id: SessionId,
+        binding: &McpServerBindingRef,
+        reach: McpServerReach,
+        uri: &str,
+        spawner: &Spawner,
+    ) -> Result<Vec<McpResourceContent>, McpResourceReadError> {
+        let opened = self
+            .open_resource_connection(session_id, binding, reach, spawner)
+            .await
+            .map_err(McpResourceReadError::Reach)?;
+        let read = opened.connection.requests.read_resource(uri).await;
+        opened.connection.close().await;
+        read.map_err(McpResourceReadError::Read)?
+            .into_iter()
+            .map(|content| {
+                read_mcp_resource_content(
+                    serde_json::to_value(content).expect("an MCP resource content is JSON data"),
+                )
+                .ok_or(McpResourceReadError::Unreadable)
+            })
+            .collect()
+    }
+
+    // Opens the connection one resource call is made over: a program's copy, waiting for the
+    // binding's copy before it starts one, or the server at its address.
+    async fn open_resource_connection(
+        &self,
+        session_id: SessionId,
+        binding: &McpServerBindingRef,
+        reach: McpServerReach,
+        spawner: &Spawner,
+    ) -> Result<ResourceConnection<'_>, Box<dyn Error + Send + Sync>> {
         let scope = self.connection_scope(session_id, binding.server_name().clone());
-        let connection = match reach {
+        match reach {
             McpServerReach::Stdio {
                 program,
                 arguments,
@@ -64,7 +148,7 @@ impl McpClient {
                 server_environment,
                 working_folder,
             } => {
-                let _copy = self
+                let copy = self
                     .resource_copies
                     .acquire(McpBindingKey::of(binding))
                     .await;
@@ -81,61 +165,41 @@ impl McpClient {
                     McpServerBaseEnvironment::ProviderProcess(&process_environment),
                     scope,
                 )
-                .await
-                .map_err(|error| McpResourceListError::Reach(Box::new(error)))?;
-                return list_and_close(&connection).await;
+                .await?;
+                Ok(ResourceConnection {
+                    connection,
+                    _copy: Some(copy),
+                })
             }
             McpServerReach::Address { address, headers } => {
-                let headers = read_headers(headers)?;
-                McpServerConnection::connect_http(
+                let connection = McpServerConnection::connect_http(
                     &address,
                     None,
-                    headers,
+                    read_headers(headers)?,
                     Arc::new(NoAuthorization),
                     None,
                     scope,
                 )
-                .await
-                .map_err(|error| McpResourceListError::Reach(Box::new(error)))?
+                .await?;
+                Ok(ResourceConnection {
+                    connection,
+                    _copy: None,
+                })
             }
-        };
-        list_and_close(&connection).await
+        }
     }
-}
-
-// Reads every page of `connection`'s resources, then closes it, a copy's process ended with it,
-// whether the read passed or failed.
-async fn list_and_close(
-    connection: &McpServerConnection,
-) -> Result<McpServerResources, McpResourceListError> {
-    let listed = connection.requests.list_all_resources().await;
-    connection.close().await;
-    let (resources, complete) = listed.map_err(McpResourceListError::List)?;
-    Ok(McpServerResources {
-        resources: resources
-            .iter()
-            .filter_map(|resource| {
-                read_listed_mcp_resource(
-                    serde_json::to_value(resource).expect("an MCP resource is JSON data"),
-                )
-            })
-            .collect(),
-        complete,
-    })
 }
 
 // The entry's headers as each request carries them; one whose name or value no request can carry
 // fails the reach.
 fn read_headers(
     headers: Vec<(String, String)>,
-) -> Result<HashMap<HeaderName, HeaderValue>, McpResourceListError> {
+) -> Result<HashMap<HeaderName, HeaderValue>, Box<dyn Error + Send + Sync>> {
     headers
         .into_iter()
-        .map(|(name, value)| {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|error| McpResourceListError::Reach(Box::new(error)))?;
-            let value = HeaderValue::from_str(&value)
-                .map_err(|error| McpResourceListError::Reach(Box::new(error)))?;
+        .map(|(name, value)| -> Result<_, Box<dyn Error + Send + Sync>> {
+            let name = HeaderName::from_bytes(name.as_bytes())?;
+            let value = HeaderValue::from_str(&value)?;
             Ok((name, value))
         })
         .collect()

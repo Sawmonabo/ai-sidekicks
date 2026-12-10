@@ -27,6 +27,7 @@ use sidekicks_provider::command::channel::stop::StoppedCommandParties;
 use sidekicks_provider::command::helper_background::HelperBackgroundParams;
 use sidekicks_provider::command::running_set::takes_no_input;
 use sidekicks_provider::driver::agent_tools::AgentToolCaller;
+use sidekicks_provider::driver::attachments::PictureRefusal;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::account::{HelperModeAccountLegs, ProviderAccountLegs};
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -49,7 +50,7 @@ use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
-use sidekicks_provider::driver::mcp_server::resources::McpResourceSource;
+use sidekicks_provider::driver::mcp_server::resources::{McpResourceReadSource, McpResourceSource};
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
@@ -87,12 +88,12 @@ use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
 
-use crate::attachments::CLAUDE_PICTURE_BASE64_LIMIT;
+use crate::attachments::CLAUDE_PICTURE_REFUSAL;
 use crate::delivery::turn_readings::read_claude_task_list_change;
 use crate::inbox::deliver::deliver_claude_session_message;
 use crate::inbox::held_wait::compose_claude_wait_end_text;
 use crate::lifecycle::ClaudeDriver;
-use crate::live_sessions::{read_claude_registry_folders, read_standalone_sessions};
+use crate::live_sessions::{read_registry_folders, read_standalone_sessions};
 use crate::mcp::config::compose_claude_mcp_entry;
 use crate::mcp::{read_claude_mcp_servers, reread_claude_live_mcp_statuses};
 use crate::session::establishment::context::{CLAUDE_ADVISOR_ROW_ID, read_claude_row_choice};
@@ -326,8 +327,8 @@ impl ProviderDriver for ClaudeDriver {
         false
     }
 
-    fn picture_base64_size_limit(&self) -> Option<u64> {
-        Some(CLAUDE_PICTURE_BASE64_LIMIT)
+    fn picture_refusal(&self) -> Option<PictureRefusal> {
+        Some(CLAUDE_PICTURE_REFUSAL)
     }
 
     fn session_advisor_pick(&self, app_values: &ProviderRowValues) -> Option<Option<String>> {
@@ -543,6 +544,15 @@ impl ProviderDriver for ClaudeDriver {
         server_name: McpServerName,
     ) -> BoxFuture<'_, Result<McpResourceSource, DriverError>> {
         self.list_mcp_resources(session_id, server_name).boxed()
+    }
+
+    fn read_mcp_resource(
+        &self,
+        session_id: SessionId,
+        server_name: McpServerName,
+        _uri: String,
+    ) -> BoxFuture<'_, Result<McpResourceReadSource, DriverError>> {
+        self.read_mcp_resource(session_id, server_name).boxed()
     }
 
     fn compact_context(
@@ -866,20 +876,6 @@ impl ProviderDriver for ClaudeDriver {
         }
         .boxed()
     }
-}
-
-/// Every folder Claude Code's live-session registry is kept in: the person's config folder and
-/// each account's home. Fails while the account registry is unregistered and as the read fails.
-async fn read_registry_folders(driver: &ClaudeDriver) -> Result<Vec<PathBuf>, DriverError> {
-    let accounts = driver
-        .sources
-        .ports
-        .provider_account_registry
-        .require_port()
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    read_claude_registry_folders(&driver.sources.base_environment, accounts)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
 /// A pick as Claude Code takes it: the name and folder `skill.list` gave, both checked non-empty.

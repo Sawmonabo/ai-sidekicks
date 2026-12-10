@@ -590,11 +590,6 @@ impl RepositoryReader for ResolvedRepositories {
 /// The inbox addresses of every session, answered by the first driver in the table's order whose
 /// sessions answer an inbox, in each of `session_places`; this computer has no WSL 2 distribution.
 /// Fails when no driver answers one, or a place is foreign to this computer's system.
-#[expect(
-    dead_code,
-    reason = "the daemon's start builds session.read's addresses \
-              through it"
-)]
 pub(crate) fn compose_session_inbox_addresses(
     registry: &ProviderRegistry,
     session_places: &[SessionPlace],

@@ -50,6 +50,7 @@ pub mod hand_back;
 mod not_delivered;
 pub mod plan_message;
 pub mod send_now;
+pub mod staged_set;
 pub mod summary;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_items;
@@ -340,8 +341,7 @@ pub enum QueueItemBody {
 }
 
 impl QueueItemBody {
-    /// The person's message the item carries, `None` for a review, a compaction or a plan
-    /// message.
+    /// The person's message the item carries, `None` for a review, a compaction or a plan message.
     pub fn as_message(&self) -> Option<&QueueMessageBody> {
         match self {
             Self::Message(message) => Some(message),

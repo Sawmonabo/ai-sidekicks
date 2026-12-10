@@ -71,6 +71,8 @@ use crate::validation::{
     validate_and_store,
 };
 
+pub(crate) mod in_process;
+
 // The mode of a spool file: its owner's alone.
 const SPOOL_FILE_MODE: u32 = 0o600;
 

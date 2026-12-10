@@ -1,6 +1,7 @@
 //! The staged files a message carries, as a driver hands them to its provider: each bound to the
 //! stored copy the provider reads, in the order they were staged, and one the daemon could not bind
-//! standing in its own place as an unresolved marker, so no file is ever left out unsaid.
+//! standing in its own place as an unresolved marker, so no file is ever left out unsaid; and a
+//! provider's refusal of a picture too large for it.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -14,6 +15,14 @@ use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText, is_blank};
+
+/// A provider's own refusal of a picture too large for it, which staging asks for each file.
+#[derive(Clone, Copy, Debug)]
+pub struct PictureRefusal {
+    /// The provider's own sentence refusing a file of `media_type` whose bytes are `byte_length`
+    /// long; `None` where the provider takes it.
+    pub refusal: fn(media_type: &str, byte_length: u64) -> Option<String>,
+}
 
 /// One staged file bound to its stored copy: the absolute path the provider reads, the file's own
 /// name, the media type read from its bytes and its size.

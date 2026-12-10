@@ -53,7 +53,7 @@ use sidekicks_provider::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
-use sidekicks_provider::driver::mcp_server::resources::McpResourceSource;
+use sidekicks_provider::driver::mcp_server::resources::{McpResourceReadSource, McpResourceSource};
 use sidekicks_provider::driver::mcp_server::session_switch::SessionMcpServers;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
@@ -288,6 +288,15 @@ impl ProviderDriver for CodexDriver {
         async move { Ok(self.parts()?.rewind.rewind(&params).await?) }.boxed()
     }
 
+    // With its own record empty, the driver reads the conversation's turns. It answers `CutAway`
+    // only from its own record of a cut Codex applied or of a refused cut that showed the cut
+    // made, both sent with Codex's listing first brought up to its own record. Where Codex lists
+    // turns and none listed since the message's send, or running at it, is the turn its record or
+    // `params.target_turn_id` names or holds the message's id or `params.target_turn_opener_id`,
+    // which a fork's copy keeps, the listing can lag that record, so it answers `UnconfirmedCut`
+    // when it knows a turn of the message and `Held` when it knows none, as it does where Codex
+    // lists no turn or, on a legacy thread, shows only each turn's first message. Asked before
+    // its cut.
     fn read_rewind_target(
         &self,
         params: RewindConversationParams,
@@ -551,6 +560,15 @@ impl ProviderDriver for CodexDriver {
         server_name: McpServerName,
     ) -> BoxFuture<'_, Result<McpResourceSource, DriverError>> {
         self.list_mcp_resources(session_id, server_name).boxed()
+    }
+
+    fn read_mcp_resource(
+        &self,
+        session_id: SessionId,
+        server_name: McpServerName,
+        uri: String,
+    ) -> BoxFuture<'_, Result<McpResourceReadSource, DriverError>> {
+        self.read_mcp_resource(session_id, server_name, uri).boxed()
     }
 
     fn compact_context(

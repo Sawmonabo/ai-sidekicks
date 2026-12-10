@@ -10,8 +10,6 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use jiff::Timestamp;
-use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -98,6 +96,7 @@ use crate::daemon::process::method_inputs::plan_hand_off::build_plan_hand_off;
 use crate::daemon::process::method_inputs::recovery::{
     RecoveryServiceStart, RecoveryServices, build_recovery_services,
 };
+use crate::daemon::process::method_inputs::wire_forms::filesystem_path;
 use crate::daemon::process::method_inputs::worktree::{
     WorktreeServiceStart, WorktreeServices, build_worktree_services,
 };
@@ -107,7 +106,8 @@ use crate::daemon::process::provider_accounts::{
 };
 use crate::daemon::process::provider_port::{ProviderPortStart, build_provider_port};
 use crate::daemon::process::providers::{
-    DriverPortOwners, Providers, native_session_places, register_driver_ports,
+    DriverPortOwners, Providers, compose_session_inbox_addresses, native_session_places,
+    register_driver_ports,
 };
 use crate::daemon::process::repo_services::{
     ManagedWritesWatermarkFile, RepoServices, managed_writes_watermark_path,
@@ -147,6 +147,7 @@ pub(crate) mod error;
 pub(crate) mod mcp;
 mod plan_hand_off;
 mod recovery;
+pub(crate) mod wire_forms;
 mod worktree;
 
 /// What the method tables' services are built from: what the start opened, read and built first.
@@ -520,6 +521,7 @@ pub(crate) async fn register_method_inputs(
         version.clone(),
     )?);
     let mcp_dispatch = Arc::new(McpToolDispatch::new(Arc::clone(&writer)));
+    let session_places = native_session_places(&base_environment);
     register_driver_ports(
         &providers.ports,
         DriverPortOwners {
@@ -540,7 +542,7 @@ pub(crate) async fn register_method_inputs(
             reviewer_denials: Arc::clone(&session.approvals.denials),
             writer: Arc::clone(&writer),
             approval_rules: Arc::clone(&session.approvals.rules),
-            session_places: native_session_places(&base_environment),
+            session_places: Arc::clone(&session_places),
             repository_resolver: RepoRootResolver::new(git.clone()),
             run_pauses: Arc::clone(&session.pauses),
             usage: Arc::clone(&session.usage),
@@ -565,7 +567,7 @@ pub(crate) async fn register_method_inputs(
     let shells = Arc::new(
         build_shell_table(ShellTableStart {
             terminals: Arc::clone(&session.terminals),
-            machine_device_id,
+            machine_device_id: machine_device_id.clone(),
             reads: Arc::clone(&reads),
             appender: Arc::clone(&session.appender),
             settings: Arc::clone(&settings),
@@ -789,6 +791,9 @@ pub(crate) async fn register_method_inputs(
             run_safety_holds: Arc::clone(&session.run_safety_holds),
             sessions: Arc::clone(&session.sessions),
             drafts: Arc::clone(&session.drafts),
+            staged_attachments: Arc::clone(&artifacts.staged_attachments),
+            inbox_addresses: Arc::new(compose_session_inbox_addresses(&registry, &session_places)?),
+            machine_device_id,
             tags: Arc::clone(&session.tags),
             session_groups: Arc::new(SessionGroupService::new(
                 Arc::clone(&database.writer),
@@ -798,6 +803,7 @@ pub(crate) async fn register_method_inputs(
             related_ranking: Arc::clone(&session.related_ranking),
             list_feed: Arc::clone(&session.list_feed),
             questions: Arc::clone(&session.questions),
+            approvals: Arc::clone(&session.approvals.service),
             damaged_history: stored.damaged_history,
             highlighter: Arc::clone(&session.highlighter),
             shells: Arc::clone(&shells),
@@ -875,26 +881,5 @@ pub(crate) async fn register_method_inputs(
         provider_accounts: accounts.observation,
         mcp_client,
         offered_session_tools: port.offered_session_tools,
-    })
-}
-
-/// This machine's own device id, which the served socket and a run's hold on a shell name: a
-/// machine's id is the device of every local connection to its service. Fails with
-/// [`MethodInputsError::MachineDeviceId`] when the stored id is no device id.
-pub(crate) fn device_id_of(machine_id: &MachineId) -> Result<DeviceId, MethodInputsError> {
-    DeviceId::new(machine_id.as_str().to_owned()).ok_or_else(|| {
-        MethodInputsError::MachineDeviceId {
-            machine_id: machine_id.clone(),
-        }
-    })
-}
-
-// `path` as the wire carries a folder.
-fn filesystem_path(path: &Path) -> Result<FilesystemPath, MethodInputsError> {
-    FilesystemPath::new(path.to_string_lossy().into_owned()).map_err(|source| {
-        MethodInputsError::FolderPathText {
-            path: path.to_path_buf(),
-            source,
-        }
     })
 }

@@ -63,9 +63,8 @@ use crate::daemon::process::damage_gate::DispatchDamageWatch;
 use crate::daemon::process::database::{DatabaseFileStart, open_database_file};
 use crate::daemon::process::jobs::{IdleMemoryCollect, JobDeps, schedule_jobs};
 use crate::daemon::process::mcp_attribution::McpAttributionFills;
-use crate::daemon::process::method_inputs::{
-    MethodInputsStart, device_id_of, register_method_inputs,
-};
+use crate::daemon::process::method_inputs::wire_forms::device_id_of;
+use crate::daemon::process::method_inputs::{MethodInputsStart, register_method_inputs};
 use crate::daemon::process::method_tables::gate_chain;
 use crate::daemon::process::providers::pricing::{PricingStart, build_pricing};
 use crate::daemon::process::providers::stored_rows::apply_stored_rows;
@@ -367,6 +366,7 @@ impl DaemonProcess {
             ArtifactMethodsDeps {
                 event_log: Arc::clone(&event_log),
                 reads: Arc::clone(&reads),
+                writer: Arc::clone(&writer),
                 data_folder: data_folder.clone(),
                 clock: Arc::clone(&wall_clock),
             },

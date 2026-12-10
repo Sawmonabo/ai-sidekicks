@@ -1,5 +1,6 @@
 //! Session methods served on the socket.
 
+pub(crate) mod attachments;
 pub(crate) mod changes;
 pub(crate) mod context;
 pub(crate) mod controls;

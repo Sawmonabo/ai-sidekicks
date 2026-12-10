@@ -15,6 +15,7 @@ use serde::Deserialize;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     StandaloneTerminalActivity, StandaloneTerminalSession,
 };
@@ -24,6 +25,7 @@ use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::DESCRIPTOR;
 use crate::inbox::address::is_inbox_socket_name;
+use crate::lifecycle::ClaudeDriver;
 use crate::spawn::environment::claude_config_folder;
 use crate::spawn::launch::ClaudeProcessLauncher;
 
@@ -77,6 +79,23 @@ struct RegistryFile {
     cwd: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     host_session_id: Option<String>,
+}
+
+/// Every folder Claude Code's live-session registry is kept in, as
+/// [`read_claude_registry_folders`] reads them for `driver`. Fails while the account registry is
+/// unregistered and as the read fails.
+pub(crate) async fn read_registry_folders(
+    driver: &ClaudeDriver,
+) -> Result<Vec<PathBuf>, DriverError> {
+    let accounts = driver
+        .sources
+        .ports
+        .provider_account_registry
+        .require_port()
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    read_claude_registry_folders(&driver.sources.base_environment, accounts)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
 /// The config folders whose registries name the Claude Code sessions on this machine: the

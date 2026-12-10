@@ -54,7 +54,10 @@ static SELECT_FILE_NAME_SQL: LazyLock<String> = LazyLock::new(|| {
 /// A stored media type or file name that does not fit its type, which no write stores.
 #[derive(Debug, thiserror::Error)]
 #[error("the stored {0} does not fit its type")]
-struct StoredTextUnfit(&'static str);
+pub(crate) struct StoredTextUnfit(
+    /// What the stored text was to be: a media type, a file name.
+    pub(crate) &'static str,
+);
 
 /// One attachment's stored payload as its row names it.
 struct StoredPayload {

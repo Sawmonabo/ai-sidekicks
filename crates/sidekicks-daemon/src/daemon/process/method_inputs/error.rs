@@ -8,6 +8,7 @@ use sidekicks_ipc::registry::RegistrationError;
 use sidekicks_mcp::client::McpClientError;
 use sidekicks_std::port_registration::PortRegistrationError;
 
+use crate::daemon::process::providers::SessionInboxAddressesError;
 use crate::daemon::process::session_services::SessionServiceStartError;
 use crate::daemon::process::shell_table::ShellTableStartError;
 
@@ -29,6 +30,9 @@ pub(crate) enum MethodInputsError {
     /// The filtered HTTP pools the MCP server sign-ins' OAuth calls go through could not be built.
     #[error("the MCP server sign-ins' HTTP pools could not be built")]
     McpSignInPools(#[source] reqwest::Error),
+    /// No session's inbox addresses can be composed.
+    #[error(transparent)]
+    SessionInboxAddresses(#[from] SessionInboxAddressesError),
     /// A method was registered twice.
     #[error(transparent)]
     Registration(#[from] RegistrationError),

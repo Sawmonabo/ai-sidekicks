@@ -17,6 +17,7 @@ use sidekicks_artifact::attachment_resolver::ArtifactAttachmentResolver;
 use sidekicks_artifact::ingest::service::ArtifactIngestService;
 use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_artifact::publish::ArtifactPublishService;
+use sidekicks_artifact::staging::StagedAttachmentStore;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_platforms::{WallClock, volume_free_bytes};
 use sidekicks_std::scheduler::budget::{
@@ -26,6 +27,7 @@ use sidekicks_std::scheduler::{
     JobCadence, JobCondition, ScheduleError, ScheduledJobHandle, ScheduledJobOutcome, Scheduler,
 };
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
@@ -75,6 +77,8 @@ pub(crate) struct ArtifactMethodsDeps {
     pub(crate) event_log: Arc<EventLogService>,
     /// The daemon's database readers.
     pub(crate) reads: Arc<DatabaseReadPool>,
+    /// The daemon's one writer, which each session's staged set is written through.
+    pub(crate) writer: Arc<DatabaseWriter>,
     /// The daemon's data folder; the store lives in its `artifacts` folder.
     pub(crate) data_folder: PathBuf,
     /// The clock a stream's lifetime is read on.
@@ -105,6 +109,8 @@ pub(crate) struct ArtifactMethods {
     pub(crate) payloads: Arc<PayloadStore>,
     /// The spools' folder, on the store's volume, where a chat's versions spool too.
     pub(crate) spool_folder: PathBuf,
+    /// Each session's staged files, copied in through the same ingest `artifact.ingest.*` runs.
+    pub(crate) staged_attachments: Arc<StagedAttachmentStore>,
     ingest: Arc<ArtifactIngestService>,
     reads: Arc<DatabaseReadPool>,
 }
@@ -188,6 +194,11 @@ pub(crate) async fn register_artifact_methods(
     register_artifact_publish(registry, Arc::clone(&publisher))?;
     register_artifact_list(registry, Arc::clone(&deps.reads))?;
     register_artifact_read(registry, Arc::clone(&deps.reads), Arc::clone(&payloads))?;
+    let staged_attachments = Arc::new(StagedAttachmentStore::new(
+        Arc::clone(&deps.reads),
+        deps.writer,
+        Arc::clone(&ingest),
+    ));
     Ok(ArtifactMethods {
         publisher,
         attachments: Arc::new(ArtifactAttachmentResolver::new(
@@ -197,6 +208,7 @@ pub(crate) async fn register_artifact_methods(
         ingest,
         payloads,
         spool_folder,
+        staged_attachments,
         reads: deps.reads,
     })
 }
@@ -253,6 +265,7 @@ mod tests {
             ArtifactMethodsDeps {
                 event_log: Arc::clone(&store.event_log),
                 reads: Arc::clone(&store.reads),
+                writer: Arc::clone(&store.writer),
                 data_folder: data_folder.path().to_path_buf(),
                 clock: Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
             },

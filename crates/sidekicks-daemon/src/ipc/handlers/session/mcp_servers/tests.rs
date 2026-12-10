@@ -13,7 +13,9 @@ use sidekicks_contracts::session::controls::methods::{
     McpResourceListRequest, McpServerSwitchScope, SessionMcpServer,
     SessionMcpServerEnabledUpdateRequest, SessionMcpServerList,
 };
+use sidekicks_contracts::session::draft::SessionAttachmentRefusalCause;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::feed::{CreditGate, Feed};
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
@@ -24,7 +26,7 @@ use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_stat
 use sidekicks_mcp::status::open_test_tracker;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::contract::MockProviderDriver;
-use sidekicks_provider::driver::mcp_server::resources::McpResourceSource;
+use sidekicks_provider::driver::mcp_server::resources::{McpResourceReadSource, McpResourceSource};
 use sidekicks_provider::driver::mcp_server::session_switch::{
     McpSessionSwitch, MockSessionMcpServers,
 };
@@ -53,6 +55,7 @@ use super::{
 use crate::daemon::release_version::this_build_release_version;
 use crate::daemon::schema::schema_parts;
 use crate::ipc::handlers::driver::{DRIVER_METHODS_STATEMENT_CAPACITY, DriverMethodSources};
+use crate::ipc::handlers::session::attachments::resource::read_resource;
 use crate::orchestration::session_directory::SessionDirectory;
 
 // A session on the first provider over the driver `driver` builds on the session's binding
@@ -115,6 +118,37 @@ async fn a_server_the_session_does_not_read_as_working_is_refused_before_the_dri
     .await;
 
     assert_eq!(refusal_of(answer).0, RefusalCode::McpServerNotRunning);
+}
+
+// A resource of a server whose sign-in the provider holds is refused with that cause after the one
+// driver read. Killed by the arm answering an empty read (then refused `No content`), by the arm
+// given another arm's cause, and by the driver asked twice or not at all.
+#[tokio::test]
+async fn a_resource_of_a_server_signed_in_by_its_provider_is_refused_without_a_connection() {
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_read_mcp_resource()
+        .times(1)
+        .returning(|_, _, _| Box::pin(async { Ok(McpResourceReadSource::SignedInByProvider) }));
+    let fixture = session_reading(|_| driver, McpServerReading::Observed(Connected)).await;
+
+    let detail = resource_refusal_detail(&fixture).await;
+
+    assert_eq!(detail, "Signed in by the provider");
+}
+
+// A resource of a server the session's leg reads as failed is refused before the driver is asked.
+// Killed by the working check removed or moved after the driver's read.
+#[tokio::test]
+async fn a_resource_of_a_server_the_session_does_not_read_as_working_is_refused_before_the_driver()
+{
+    let mut driver = MockProviderDriver::new();
+    driver.expect_read_mcp_resource().never();
+    let fixture = session_reading(|_| driver, McpServerReading::Observed(Failed)).await;
+
+    let detail = resource_refusal_detail(&fixture).await;
+
+    assert_eq!(detail, "Server not running");
 }
 
 // With a feed open, switching `tracker` off calls the driver once with the whole set, `tracker`
@@ -374,4 +408,28 @@ fn refusal_of(answer: Result<impl std::fmt::Debug, HandlerError>) -> (RefusalCod
         panic!("the list is refused: {answer:?}");
     };
     (refusal.code, refusal.message)
+}
+
+// The cause the staging read of a resource of `fixture`'s server answers, which must be a failed
+// copy.
+async fn resource_refusal_detail(fixture: &Fixture) -> String {
+    let (_, driver) = fixture
+        .methods
+        .sources
+        .resolve_driver(fixture.session_id)
+        .await
+        .expect("the session's driver resolves");
+    let uri = NonEmptyText::new("file:///notes.md".to_owned()).expect("an address");
+    let answer = read_resource(
+        &fixture.methods,
+        &*driver,
+        fixture.session_id,
+        &fixture.server_name,
+        &uri,
+    )
+    .await;
+    let Err(SessionAttachmentRefusalCause::CopyFailed(failure)) = answer else {
+        panic!("the read is refused as a failed copy: {answer:?}");
+    };
+    failure.detail.into_string()
 }

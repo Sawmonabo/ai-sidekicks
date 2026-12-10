@@ -193,11 +193,12 @@ const RUN_KEYED_DELETES: [&str; 5] = [
 // readers drop the session's entries, and an entry's delivery before the entry it is found through.
 // The messaging rows go at either end of a pair, a message held from the session or a wait on it
 // among them. A fork of the session stays whole and names no parent once its parent is gone.
-const DELETES_THROUGH_SESSION_ROW: [&str; 52] = [
+const DELETES_THROUGH_SESSION_ROW: [&str; 53] = [
     "DELETE FROM session_snapshots WHERE session_id = @sessionId",
     "DELETE FROM recovery_checkpoints WHERE session_id = @sessionId",
     "DELETE FROM session_events WHERE session_id = @sessionId",
     "DELETE FROM session_drafts WHERE session_id = @sessionId",
+    "DELETE FROM session_staged_attachments WHERE session_id = @sessionId",
     "DELETE FROM session_context_readings WHERE session_id = @sessionId",
     "DELETE FROM session_kept_schedules WHERE session_id = @sessionId",
     "DELETE FROM session_review_notes WHERE session_id = @sessionId",

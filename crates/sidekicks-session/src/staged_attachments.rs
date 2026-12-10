@@ -21,7 +21,14 @@ pub trait StagedAttachments: Send + Sync {
 /// Why the files staged for a session could not be read.
 #[derive(Debug, thiserror::Error)]
 #[error("the files staged for a session could not be read")]
-pub struct StagedAttachmentsError(#[source] pub(crate) Box<dyn Error + Send + Sync>);
+pub struct StagedAttachmentsError(#[source] Box<dyn Error + Send + Sync>);
+
+impl StagedAttachmentsError {
+    /// A failed read of the staged files, caused by `source`.
+    pub fn new(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self(source.into())
+    }
+}
 
 impl From<StagedAttachmentsError> for HandlerError {
     /// A staged-files read that failed is a fault in the daemon.

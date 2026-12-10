@@ -52,8 +52,9 @@ const WAIT: Duration = Duration::from_secs(10);
 // or kept undo outcomes left, any of the messaging deletes left out (its row on the session, at
 // either end of a pair, stays, and the reminder's note keeps the marker), either orphaned answers'
 // delete left out (its row stays, and the question's answer keeps the marker), either question
-// delete left out (the question or its paired answer stays), and the usage sightings' delete left
-// out (the session's sighting stays, its key keeping the marker).
+// delete left out (the question or its paired answer stays), the usage sightings' delete left
+// out (the session's sighting stays, its key keeping the marker), and the staged files' delete
+// left out (the staged row stays, its artifact id keeping the marker).
 #[tokio::test]
 async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log() {
     let fixture = purge_fixture().await;
@@ -175,6 +176,12 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
             "INSERT INTO question_orphaned_answers
                (question_id, session_id, run_id, answer, recorded_at)
                VALUES ('question-1', ?1, 'run-1', ?2, ?3)",
+            [session, MARKER, at],
+        ),
+        (
+            "INSERT INTO session_staged_attachments
+               (session_id, artifact_id, client_staging_id, position, staged_at)
+               VALUES (?1, ?2, '01900000-0000-7000-8000-000000000001', 1, ?3)",
             [session, MARKER, at],
         ),
     ] {
@@ -314,6 +321,8 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
         ("approval_orphaned_answers WHERE session_id = ?1", session),
         ("question_orphaned_answers WHERE session_id = ?1", session),
         ("questions WHERE session_id = ?1", session),
+        // A file staged for the session's next message.
+        ("session_staged_attachments WHERE session_id = ?1", session),
         ("question_answer_items WHERE question_id = ?1", "question-1"),
         ("usage_sightings WHERE session_id = ?1", session),
     ] {

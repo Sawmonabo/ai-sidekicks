@@ -5,6 +5,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use sidekicks_approval::service::ApprovalService;
+use sidekicks_artifact::staging::StagedAttachmentStore;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_ipc::presence::PresenceRegister;
 use sidekicks_ipc::protocol_negotiation::ProtocolNegotiator;
@@ -14,6 +17,7 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_recovery::damaged_history::DamagedHistory;
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_recovery::write_gate::RecoveryWriteGate;
+use sidekicks_session::addresses::SessionInboxAddresses;
 use sidekicks_session::agent_tree::controls::ChildRunControls;
 use sidekicks_session::attention::delivery::web_address::sender::WebAddressSender;
 use sidekicks_session::attention::service::AttentionService;
@@ -31,6 +35,7 @@ use sidekicks_session::readings::turn::TurnReadings;
 use sidekicks_session::related::ranking::SessionRelatedRanking;
 use sidekicks_session::review_note::store::SessionReviewNoteStore;
 use sidekicks_session::service::SessionService;
+use sidekicks_session::staged_attachments::StagedAttachments;
 use sidekicks_session::tags::SessionTagService;
 use sidekicks_session::working_folder::SessionWorkingFolders;
 use sidekicks_shell::table::ShellTable;
@@ -84,6 +89,9 @@ use crate::ipc::handlers::run::control::{RunControlServices, register_run_contro
 use crate::ipc::handlers::run::queue::{RunQueueMethods, register_run_queue};
 use crate::ipc::handlers::run::safety_holds::RunSafetyHolds;
 use crate::ipc::handlers::run::state::register_run_state_subscribe;
+use crate::ipc::handlers::session::attachments::{
+    SessionAttachmentMethods, register_session_attachments,
+};
 use crate::ipc::handlers::session::changes::register_session_changes;
 use crate::ipc::handlers::session::context::register_context_subscribe;
 use crate::ipc::handlers::session::controls::{SessionControlMethods, register_session_controls};
@@ -97,6 +105,7 @@ use crate::ipc::handlers::session::links::register_session_links;
 use crate::ipc::handlers::session::list::register_session_list;
 use crate::ipc::handlers::session::max_steps::register_session_max_steps;
 use crate::ipc::handlers::session::mcp_servers::{McpServerMethods, register_mcp_servers};
+use crate::ipc::handlers::session::read::register_session_read;
 use crate::ipc::handlers::session::recovery::register_session_recovery_methods;
 use crate::ipc::handlers::session::restart::register_session_restart;
 use crate::ipc::handlers::session::review_note::register_session_review_notes;
@@ -161,6 +170,12 @@ pub(crate) struct MethodTableServices {
     pub(crate) sessions: Arc<SessionService>,
     /// Each session's draft.
     pub(crate) drafts: Arc<SessionDraftStore>,
+    /// Each session's staged files.
+    pub(crate) staged_attachments: Arc<StagedAttachmentStore>,
+    /// Every session's inbox addresses, which the session read lays in.
+    pub(crate) inbox_addresses: Arc<SessionInboxAddresses>,
+    /// This machine's own device, the only caller whose paths a stage copies.
+    pub(crate) machine_device_id: DeviceId,
     /// Each session's tags.
     pub(crate) tags: Arc<SessionTagService>,
     /// The project sessions' named groups.
@@ -173,6 +188,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) list_feed: Arc<SessionListFeed>,
     /// The questions card's service.
     pub(crate) questions: Arc<QuestionsService>,
+    /// The approval cards' service, which a stage asks whether a card waits on the person.
+    pub(crate) approvals: Arc<ApprovalService>,
     /// The sessions whose history is damaged.
     pub(crate) damaged_history: Arc<DamagedHistory>,
     /// The code highlighter.
@@ -282,13 +299,31 @@ pub(crate) fn register_method_tables(
     )?;
     register_transcript_reads(
         builder,
-        services.sessions,
+        Arc::clone(&services.sessions),
         Arc::clone(&services.session_search.index),
     )?;
     register_session_list(builder, services.list_feed)?;
     register_mcp_methods(builder, services.mcp_methods)?;
     register_session_event_subscribe(builder, services.event_log, Arc::clone(&services.providers))?;
-    register_session_draft(builder, services.drafts)?;
+    register_session_draft(builder, Arc::clone(&services.drafts))?;
+    register_session_read(
+        builder,
+        services.sessions,
+        services.drafts,
+        Arc::clone(&services.staged_attachments) as Arc<dyn StagedAttachments>,
+        services.inbox_addresses,
+    )?;
+    let mcp_servers = Arc::new(services.mcp_servers);
+    register_session_attachments(
+        builder,
+        SessionAttachmentMethods {
+            store: services.staged_attachments,
+            servers: Arc::clone(&mcp_servers),
+            approvals: services.approvals,
+            questions: Arc::clone(&services.questions),
+            machine_device_id: services.machine_device_id,
+        },
+    )?;
     register_session_changes(builder, services.session_changes, services.mcp_client)?;
     register_session_review_notes(builder, services.review_notes)?;
     register_session_snapshots(builder, services.session_snapshots)?;
@@ -300,7 +335,7 @@ pub(crate) fn register_method_tables(
     )?;
     register_session_controls(builder, services.session_controls)?;
     register_session_max_steps(builder, services.session_max_steps)?;
-    register_mcp_servers(builder, services.mcp_servers)?;
+    register_mcp_servers(builder, mcp_servers)?;
     register_session_goal_methods(builder, services.session_goals)?;
     register_session_tags(builder, services.tags)?;
     register_session_groups(builder, services.session_groups)?;

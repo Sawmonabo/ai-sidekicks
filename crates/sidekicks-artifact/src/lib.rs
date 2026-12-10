@@ -18,6 +18,7 @@ pub mod publish;
 pub mod read;
 pub(crate) mod refusals;
 pub mod schema;
+pub mod staging;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_store;
 pub mod validation;

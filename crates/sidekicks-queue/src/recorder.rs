@@ -33,6 +33,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_session::auto_title::{AttachmentKind, message_first_words};
 use sidekicks_session::queue_store::send_now::clear_sent_now_statement;
+use sidekicks_session::queue_store::staged_set::take_sent_attachments_statement;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemExit, QueueItemOutcome, QueueItemReader, QueueItemRecord,
     admit_undelivered_statement, cancel_undelivered_statement,
@@ -274,6 +275,8 @@ impl QueueRecorder {
                 supersede_undelivered_statement(&retried.id, &item.now),
             );
         }
+        // Last, after every guard, so no guard's index moves.
+        statements.extend(take_sent_attachments_statement(&item));
         let created = SessionEvent::AgentQueueItemCreated(AgentQueueItemCreatedPayload {
             session_id: item.session_id,
             queue_item_id: item.id,
