@@ -45,6 +45,7 @@ pub mod search;
 pub mod service;
 pub mod staged_attachments;
 pub mod tags;
+pub mod tool_server_switch_offs;
 pub mod transcript;
 pub mod usage_record;
 pub mod waiting_changes;

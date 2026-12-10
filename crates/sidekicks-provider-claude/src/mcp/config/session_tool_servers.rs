@@ -56,19 +56,15 @@ pub(crate) struct ClaudeSessionToolServers {
     pub(crate) person_config: Option<PathBuf>,
     /// The working folder's own servers in the person's config.
     pub(crate) project_servers: Option<ClaudeProjectToolServers>,
-    /// The servers the person's config switches off for the project, as Claude Code wrote them,
-    /// with the project's key; `None` where the key or the person's config could not be read.
-    pub(crate) switch_offs: Option<ClaudeProjectSwitchOffs>,
+    /// The project's key in Claude Code's config, the main checkout's root; `None` where it could
+    /// not be worked out.
+    pub(crate) project_key: Option<String>,
+    /// The servers the person's config switches off for the project, as Claude Code wrote them;
+    /// `None` where the key or the person's config could not be read.
+    pub(crate) switch_offs: Option<Vec<String>>,
     /// The project `.mcp.json` names kept out, as Claude Code wrote them: the person's config's
     /// own list for the project.
     pub(crate) disabled_mcpjson_server_names: Vec<String>,
-}
-
-/// The servers the person switched off for one project, by the project's key in Claude Code's
-/// config, the main checkout's root.
-pub(crate) struct ClaudeProjectSwitchOffs {
-    project_key: String,
-    server_names: Vec<String>,
 }
 
 /// The working folder's own servers from the person's config, as written, values and secrets
@@ -110,6 +106,7 @@ pub(crate) async fn read_claude_session_tool_servers(
     let mut read = ClaudeSessionToolServers {
         person_config: None,
         project_servers: None,
+        project_key: None,
         switch_offs: None,
         disabled_mcpjson_server_names: Vec::new(),
     };
@@ -129,11 +126,8 @@ pub(crate) async fn read_claude_session_tool_servers(
         }
     };
     // An absent config switches nothing off.
-    if let (Some(None), Some(project_key)) = (&person_config, &project_key) {
-        read.switch_offs = Some(ClaudeProjectSwitchOffs {
-            project_key: project_key.clone(),
-            server_names: Vec::new(),
-        });
+    if let (Some(None), Some(_)) = (&person_config, &project_key) {
+        read.switch_offs = Some(Vec::new());
     }
     if let Some(Some(mut config)) = person_config {
         if config.get(MCP_SERVERS_MEMBER).is_some_and(Value::is_object) {
@@ -143,10 +137,7 @@ pub(crate) async fn read_claude_session_tool_servers(
             match ClaudePersonConfigFile::deserialize(&config) {
                 Ok(file) => {
                     let project = file.project(project_key);
-                    read.switch_offs = Some(ClaudeProjectSwitchOffs {
-                        project_key: project_key.clone(),
-                        server_names: switched_off_names(&file, project_key),
-                    });
+                    read.switch_offs = Some(switched_off_names(&file, project_key));
                     if let Some(project) = project {
                         read.disabled_mcpjson_server_names =
                             read_raw_names(&project.disabled_mcpjson_servers);
@@ -167,6 +158,7 @@ pub(crate) async fn read_claude_session_tool_servers(
             });
         }
     }
+    read.project_key = project_key;
     read
 }
 
@@ -190,10 +182,10 @@ pub(crate) async fn read_claude_project_switch_offs(
 /// chat's own switch-offs, which `status_sink`, the process's leg, answers, with every server off
 /// for the app's runs that the leg answers too; writing only that list, so Claude Code starts none
 /// of them and its own switch in the session works in place. Nothing is written where the process
-/// runs on the person's own config, where the project's key or the person's config could not be
-/// read, or where a chat's own could not; a write that does not land is recorded under
-/// `provider_account_id`, the account the process runs on, and the process starts with the home's
-/// own list.
+/// runs on the person's own config, where the project's key could not be worked out, where a
+/// project session's person config could not be read, or where a chat's own could not; a write that
+/// does not land is recorded under `provider_account_id`, the account the process runs on, and the
+/// process starts with the home's own list.
 pub(crate) async fn mirror_claude_switch_offs(
     homes: &ClaudeSessionConfigHomes,
     read: &ClaudeSessionToolServers,
@@ -201,7 +193,7 @@ pub(crate) async fn mirror_claude_switch_offs(
     provider_account_id: Option<ProviderAccountId>,
 ) {
     let own_config = &homes.own.person_config;
-    let Some(switch_offs) = &read.switch_offs else {
+    let Some(project_key) = &read.project_key else {
         return;
     };
     if *own_config == homes.person.person_config {
@@ -212,7 +204,11 @@ pub(crate) async fn mirror_claude_switch_offs(
         None => SessionSwitchOffs::Project,
     };
     let mut server_names = match session_switch_offs {
-        SessionSwitchOffs::Project => switch_offs.server_names.clone(),
+        // A project's list is the person's, which an unread config leaves as the home holds it.
+        SessionSwitchOffs::Project => match &read.switch_offs {
+            Some(switch_offs) => switch_offs.clone(),
+            None => return,
+        },
         SessionSwitchOffs::Chat(names) => {
             names.iter().map(|name| name.as_str().to_owned()).collect()
         }
@@ -228,7 +224,7 @@ pub(crate) async fn mirror_claude_switch_offs(
     }
     let outcome = edit_claude_project_switch_offs(
         own_config,
-        &switch_offs.project_key,
+        project_key,
         &server_names,
         tokio::time::Instant::now() + SWITCH_OFF_MIRROR_WAIT,
     )

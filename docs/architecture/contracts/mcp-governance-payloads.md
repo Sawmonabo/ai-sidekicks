@@ -524,8 +524,8 @@ interface McpLiveApplicationResult {
 // `project`: the provider's own switch, at once in the live process and in the person's config,
 // which every later session of the project starts with; a config write that does not land puts
 // the live process back and is refused `provider.unavailable` with the provider's words; in a chat,
-// the chat's own, in its live process alone and kept with the chat, which its every later start
-// takes; a chat with no process is refused `mcp.server.notRunning`
+// the chat's own, kept in the chat's record and sent to its live process, which its every later
+// start takes; a server off for the app's runs is refused `mcp.server.notRunning`
 //   mcp.resource.list {sessionId, serverName} → {serverName, resources, complete} // what a working
 // server offers, for the composer's attachment row; refused for a server that is off or not working
 // Scope applicability is per operation (Spec-024 §Configuration Mutation), never a blanket rule.

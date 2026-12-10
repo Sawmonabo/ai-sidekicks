@@ -120,15 +120,6 @@ impl LiveClaudeSession {
         readings.reported_servers.clone()
     }
 
-    /// Waits until each list of the process's servers handed to its sink so far is kept; `false`
-    /// where the newest write failed. A process bound to no sink waits for nothing.
-    pub(crate) async fn wait_for_kept_servers(&self) -> bool {
-        match &self.spawn_bound_legs.on_mcp_server_status {
-            Some(sink) => sink.wait_for_kept_servers().await,
-            None => true,
-        }
-    }
-
     /// Whether a turn's end asks for the servers' status: while the leg is live and any server it
     /// reported last read starting or unknown.
     pub(crate) fn is_any_mcp_server_unsettled(&self) -> bool {

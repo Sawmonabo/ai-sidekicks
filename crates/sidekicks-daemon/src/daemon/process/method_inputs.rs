@@ -605,8 +605,7 @@ pub(crate) async fn register_method_inputs(
         project_list_feed: Arc::clone(&project_list_feed),
         scheduler: Arc::clone(&scheduler),
     });
-    // The create finishes the sessions a clone holds once it attaches, and a session unarchived
-    // before its create finished.
+    // The create finishes sessions a clone holds once it attaches, and ones unarchived mid-create.
     let clone_attached = Arc::new(PortRegistration::new("clone attached"));
     clone_attached.register(Arc::clone(&workspace.creation) as Arc<dyn CloneAttachedListener>)?;
     session
@@ -809,6 +808,7 @@ pub(crate) async fn register_method_inputs(
                 spawner: resource_copy_spawner,
                 followers: Arc::clone(&database.followers),
                 tool_servers: Arc::clone(&mcp.session_tool_servers),
+                writer: Arc::clone(&database.writer),
             },
             session_goals: Arc::new(SessionGoals {
                 pool: Arc::clone(&reads),
@@ -886,8 +886,7 @@ fn filesystem_path(path: &Path) -> Result<FilesystemPath, MethodInputsError> {
     })
 }
 
-// The machine settings' check of a new `Branch names` pattern against every project that keeps
-// none of its own.
+// Checks a new machine `Branch names` pattern against every project that keeps none of its own.
 fn machine_pattern_refusal(projects: Arc<ProjectService>) -> FindBranchPatternRefusal {
     Arc::new(move |pattern| {
         let projects = Arc::clone(&projects);

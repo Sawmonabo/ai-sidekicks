@@ -87,10 +87,10 @@ pub struct McpServerStatusUpdate {
 pub enum SessionSwitchOffs {
     /// The provider's own list for the session's project.
     Project,
-    /// A chat's own, the servers its kept report shows switched off.
+    /// A chat's own, the servers the person switched off in it, as the chat's record keeps them.
     Chat(Vec<McpServerName>),
-    /// A chat's own, whose kept report could not be read: the process starts with the list its
-    /// home already holds.
+    /// A chat's own, whose record could not be read: the process starts with the list its home
+    /// already holds.
     Unread,
 }
 
@@ -108,12 +108,6 @@ pub trait McpServerStatusSink: Send + Sync {
     /// while no process runs; a driver whose switch of a tool server is the project's calls it as
     /// the list changes. A sink that keeps nothing drops it.
     fn keep_reported_servers(&self, _servers: Vec<ReportedToolServer>) {}
-
-    /// Waits until each list handed to `keep_reported_servers` so far is kept, or a newer one is;
-    /// `false` where the newest write failed. A sink that keeps nothing answers `true` at once.
-    fn wait_for_kept_servers(&self) -> BoxFuture<'static, bool> {
-        ready(true).boxed()
-    }
 
     /// Which servers the leg's process starts switched off; a sink that keeps nothing answers the
     /// provider's own list for the project.

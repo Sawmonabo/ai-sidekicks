@@ -45,9 +45,9 @@ pub struct ProjectToolServer {
 pub enum SessionToolServerFolder {
     /// The project's, in the provider's own config for the project of the working folder.
     Project(PathBuf),
-    /// The session's own, in a session in no project: its live process's, which the session's
-    /// kept report carries to each later start.
-    Chat,
+    /// The session's own, in a chat: the servers the person switched off in it, as the daemon's
+    /// record of the chat keeps them, which each later start of the chat carries.
+    Chat(Vec<McpServerName>),
 }
 
 /// The list and switch of a provider whose switch of a tool server is the project's.
@@ -56,7 +56,7 @@ pub trait ProjectMcpServers: Send + Sync {
     /// The servers `session_id` shows: its live process's last report, each on unless the
     /// provider reported it switched off; else `kept`, the servers its binding kept from its last
     /// report, each on unless the provider's own config switches it off for the project of
-    /// `folder`, or in a chat unless `kept` reports it switched off; `None` where neither is, or
+    /// `folder`, or in a chat unless the chat's record holds it off; `None` where neither is, or
     /// where only `kept` is and no folder is in place. Fails as the provider's config cannot be
     /// read.
     fn read(
@@ -70,9 +70,9 @@ pub trait ProjectMcpServers: Send + Sync {
     /// folder, which every later session of the project starts with: in `session_id`'s live
     /// process at once, then in the provider's own config, read back; with no process, in the
     /// config alone. A config write that does not land puts the live process back and fails with
-    /// the provider's own words where it gave any. In a chat, in its live process alone, answered
-    /// once the process's report showing the switch is kept; refused `mcp.server.notRunning` with
-    /// no process. Fails too as the live process refuses the switch, and as the report is not kept.
+    /// the provider's own words where it gave any. In a chat, whose record the daemon has already
+    /// written, in its live process alone, and nothing where none runs. Fails too as the live
+    /// process refuses the switch.
     fn switch(
         &self,
         session_id: SessionId,

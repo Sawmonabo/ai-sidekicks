@@ -4,10 +4,10 @@
 //! own `mcp_toggle`, the project's for every later session: sent to the live process at once,
 //! then written to the person's own config, which every session's start mirrors into its account
 //! home; a write that does not land puts the live process back. A switch for a project from
-//! outside a session is the same config write alone. In a chat, a session in no project, the
-//! switch is the chat's own: `mcp_toggle` to its live process alone, nothing written to the
-//! person's config, answered once the process's report showing it is kept, which each later start
-//! of the chat mirrors into its account home. A server's `On for runs`, the daemon's own switch,
+//! outside a session is the same config write alone. In a chat the switch is the chat's own: the
+//! daemon keeps it in the chat's record, which each later start of the chat mirrors into its
+//! account home, and it reaches the chat's live process as `mcp_toggle`; nothing is written to the
+//! person's config. A server's `On for runs`, the daemon's own switch,
 //! reaches each live session as the same `mcp_toggle`.
 
 use std::io;
@@ -26,7 +26,6 @@ use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::mcp_server::project_servers::{
     ProjectMcpServers, ProjectToolServer, ReportedToolServer, SessionToolServerFolder,
 };
-use sidekicks_provider::driver::mcp_server::resources::not_a_session_server;
 use sidekicks_provider::driver::mcp_server::status::SessionSwitchOffs;
 use sidekicks_std::keyed_lock::KeyedLock;
 
@@ -72,7 +71,7 @@ impl ClaudeProjectServers {
 
     // The servers the live process last reported, each on unless Claude Code reported it
     // switched off; else `kept`, each switched as the person's config switches it for the project
-    // of `folder`, or in a chat as `kept` reports it.
+    // of `folder`, or in a chat as its record keeps it.
     async fn read_servers(
         &self,
         session_id: SessionId,
@@ -98,11 +97,11 @@ impl ClaudeProjectServers {
         };
         let working_folder = match folder {
             SessionToolServerFolder::Project(working_folder) => working_folder,
-            SessionToolServerFolder::Chat => {
+            SessionToolServerFolder::Chat(switch_offs) => {
                 return Ok(Some(
                     kept.into_iter()
                         .map(|server| {
-                            let enabled = server.status.is_some();
+                            let enabled = !switch_offs.contains(&server.server_name);
                             list_server(server, enabled)
                         })
                         .collect(),
@@ -168,25 +167,18 @@ impl ClaudeProjectServers {
         written
     }
 
-    // Switches the server in the chat's live process, read back from its report, and answers once
-    // that report is kept, which the chat's later starts take; refused `mcp.server.notRunning`
-    // with no process, since nothing else holds the chat's switch.
+    // Switches the server in the chat's live process, read back from its report; a chat with no
+    // process takes the switch from its record at its next start.
     async fn switch_chat_server(
         &self,
         session_id: SessionId,
         server_name: McpServerName,
         enabled: bool,
     ) -> Result<(), DriverError> {
-        let live = self
-            .live_session(session_id)
-            .ok_or_else(|| not_a_session_server(&server_name))?;
-        switch_live_process(&live, &server_name, enabled).await?;
-        if live.wait_for_kept_servers().await {
-            return Ok(());
+        match self.live_session(session_id) {
+            Some(live) => switch_live_process(&live, &server_name, enabled).await,
+            None => Ok(()),
         }
-        Err(DriverError::Internal(Box::new(io::Error::other(
-            "the chat's switch of its tool server was not kept",
-        ))))
     }
 
     // Carries `binding`'s run switch to each live session: off in each that runs it, on in each
@@ -201,10 +193,19 @@ impl ClaudeProjectServers {
             .get()
             .map_or_default(|parts| parts.slots().live_sessions());
         join_all(live_sessions.iter().map(|live| async {
-            let is_switched_other_way = live.reported_tool_servers().is_some_and(|servers| {
-                servers.iter().any(|server| {
-                    server.server_name == server_name && server.status.is_some() != enabled
-                })
+            let Some(reported) = live.reported_tool_servers() else {
+                // A process that has not reported its servers yet takes the switch at its next
+                // start, from the mirror.
+                record_unheard_claude_failure(
+                    DriverDiagnosticKind::ProcessReportFailed,
+                    live.session_id,
+                    "the tool server's switch for runs, before the process reported its servers",
+                    &io::Error::other("the process has not reported its tool servers yet"),
+                );
+                return;
+            };
+            let is_switched_other_way = reported.iter().any(|server| {
+                server.server_name == server_name && server.status.is_some() != enabled
             });
             if !is_switched_other_way
                 || (enabled && self.is_held_off_by_session(live, &server_name).await)
@@ -224,8 +225,8 @@ impl ClaudeProjectServers {
     }
 
     // Whether `live`'s own list holds `server_name` off: its project's in the person's config, a
-    // chat's in its kept report. A list that cannot be read holds it off, so nothing comes back
-    // on by itself.
+    // chat's in its record. A list that cannot be read is recorded and holds it off, so nothing
+    // comes back on by itself.
     async fn is_held_off_by_session(
         &self,
         live: &LiveClaudeSession,
@@ -235,20 +236,29 @@ impl ClaudeProjectServers {
             return false;
         };
         match sink.read_switch_offs().await {
-            // A chat's kept report shows a server off for runs as off too, so a chat takes it back.
-            SessionSwitchOffs::Chat(_) => false,
+            SessionSwitchOffs::Chat(switch_offs) => switch_offs.contains(server_name),
             SessionSwitchOffs::Unread => true,
             SessionSwitchOffs::Project => {
                 let working_folder = &live.spawn_bound_legs.working_directory;
-                match self.project_config(working_folder).await {
+                let read = match self.project_config(working_folder).await {
                     Ok((person_config, project_key)) => {
                         read_claude_project_switch_offs(&person_config, &project_key)
                             .await
-                            .map_or(true, |names| {
-                                names.iter().any(|name| name == server_name.as_str())
-                            })
+                            .map_err(|error| DriverError::Internal(Box::new(error)))
                     }
-                    Err(_unread) => true,
+                    Err(error) => Err(error),
+                };
+                match read {
+                    Ok(names) => names.iter().any(|name| name == server_name.as_str()),
+                    Err(error) => {
+                        record_unheard_claude_failure(
+                            DriverDiagnosticKind::ToolServerConfigUnread,
+                            live.session_id,
+                            "the project's switch-offs for the tool server's switch for runs",
+                            &error,
+                        );
+                        true
+                    }
                 }
             }
         }
@@ -320,7 +330,7 @@ impl ProjectMcpServers for ClaudeProjectServers {
             SessionToolServerFolder::Project(working_folder) => self
                 .switch_server(session_id, working_folder, server_name, enabled)
                 .boxed(),
-            SessionToolServerFolder::Chat => self
+            SessionToolServerFolder::Chat(_) => self
                 .switch_chat_server(session_id, server_name, enabled)
                 .boxed(),
         }

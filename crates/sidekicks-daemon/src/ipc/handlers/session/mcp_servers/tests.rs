@@ -318,6 +318,11 @@ async fn session_reading(
     ));
     let providers = Arc::new(registry_of_first_provider(Arc::new(driver(bindings))));
     let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> = Arc::new(|_: &SessionId| None);
+    let writer = Arc::new(
+        DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
+            .await
+            .expect("the writer opens its database"),
+    );
     let methods = Arc::new(McpServerMethods {
         sources: Arc::new(DriverMethodSources {
             directory: Arc::new(SessionDirectory {
@@ -343,17 +348,14 @@ async fn session_reading(
         tool_servers: Arc::new(McpSessionToolServers::new(
             Arc::new(McpAttributionTable::default()),
             McpBindingStore::new(
-                Arc::new(
-                    DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-                        .await
-                        .expect("the writer opens its database"),
-                ),
+                Arc::clone(&writer),
                 Arc::new(DatabaseReadPool::new(
                     database.path(),
                     DRIVER_METHODS_STATEMENT_CAPACITY,
                 )),
             ),
         )),
+        writer,
     });
     Fixture {
         _database: database,

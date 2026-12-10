@@ -85,29 +85,23 @@ impl McpSessionToolServers {
         provider: &ProviderId,
         root: Option<&AttachedProjectRoot>,
     ) -> Result<Vec<SessionToolServer>, McpSessionToolServersError> {
-        match self.table.wait_for_first_fill(provider).await {
-            McpFirstFill::Filled => {}
-            McpFirstFill::Failed => self.refill(provider).await?,
-        }
         let root = root
             .map(attached_root_path)
             .transpose()
             .map_err(McpSessionToolServersError::RootPath)?;
-        let declarations = self.table.config_declarations(provider);
-        let stored = self.store.read_provider_bindings(provider).await?;
-        Ok(
-            resolve_declared_rows(declarations.iter().collect(), Some(&stored))
-                .into_iter()
-                .filter(|row| {
-                    is_in_session_scope(&row.declaration.binding, root.as_ref())
-                        && !is_switched_off_in(row, root.as_ref())
-                })
-                .map(|row| SessionToolServer {
-                    is_enabled: row.own_switch() == Some(true),
-                    binding: row.declaration.binding,
-                })
-                .collect(),
-        )
+        Ok(self
+            .read_rows(provider)
+            .await?
+            .into_iter()
+            .filter(|row| {
+                is_in_session_scope(&row.declaration.binding, root.as_ref())
+                    && !is_switched_off_in(row, root.as_ref())
+            })
+            .map(|row| SessionToolServer {
+                is_enabled: row.own_switch() == Some(true),
+                binding: row.declaration.binding,
+            })
+            .collect())
     }
 
     /// The bindings of `provider` whose switch the daemon keeps and whose `On for runs` is off,
@@ -117,25 +111,37 @@ impl McpSessionToolServers {
         &self,
         provider: &ProviderId,
     ) -> Result<Vec<McpServerBindingRef>, McpSessionToolServersError> {
+        Ok(self
+            .read_rows(provider)
+            .await?
+            .into_iter()
+            .filter(|row| {
+                row.declaration.is_switch_kept_by_daemon
+                    && row
+                        .stored
+                        .as_ref()
+                        .is_some_and(|stored| stored.enabled_override == Some(false))
+            })
+            .map(|row| row.declaration.binding)
+            .collect())
+    }
+
+    // `provider`'s binding rows, from the table's declarations and the store's rows, once the
+    // table's first fill of the provider ended, after one read of the provider where it failed.
+    async fn read_rows(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Vec<McpBindingRow>, McpSessionToolServersError> {
         match self.table.wait_for_first_fill(provider).await {
             McpFirstFill::Filled => {}
             McpFirstFill::Failed => self.refill(provider).await?,
         }
         let declarations = self.table.config_declarations(provider);
         let stored = self.store.read_provider_bindings(provider).await?;
-        Ok(
-            resolve_declared_rows(declarations.iter().collect(), Some(&stored))
-                .into_iter()
-                .filter(|row| {
-                    row.declaration.is_switch_kept_by_daemon
-                        && row
-                            .stored
-                            .as_ref()
-                            .is_some_and(|stored| stored.enabled_override == Some(false))
-                })
-                .map(|row| row.declaration.binding)
-                .collect(),
-        )
+        Ok(resolve_declared_rows(
+            declarations.iter().collect(),
+            Some(&stored),
+        ))
     }
 
     // Reads `provider` through the inventory under its hold, unless an opening that held it first

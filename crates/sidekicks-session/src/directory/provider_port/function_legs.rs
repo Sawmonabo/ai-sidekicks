@@ -5,20 +5,20 @@
 //! with, and each relaunch a driver starts on its own or that keeps its binding, with the set the
 //! session's leg stored. The producer also keeps each whole list a process reports, where its
 //! driver hands one, on the process's binding, and answers a chat's process which servers it
-//! starts switched off: those the chat's newest kept list shows switched off; and every process
-//! which of the provider's servers are off for the app's runs.
+//! starts switched off, the chat's own kept record, and every process which of the provider's
+//! servers are off for the app's runs.
 
 use std::error::Error;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use futures::FutureExt as _;
-use futures::future::{BoxFuture, ready};
+use futures::future::BoxFuture;
 
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_status_producer};
@@ -29,12 +29,14 @@ use sidekicks_provider::driver::mcp_server::status::{
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_workspace::project::records::AttachedProjectRoot;
+use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 use tokio::sync::watch;
 
 use super::{SessionDirectoryProviderPort, SessionDirectoryProviderPortError};
-use crate::run::stored_leg::{read_session_leg, read_session_reported_tool_servers};
+use crate::run::stored_leg::read_session_leg;
+use crate::tool_server_switch_offs::read_session_switch_offs;
 
 /// Hands each binding a session's process runs under the function legs bound to it.
 pub type SessionFunctionLegsFor =
@@ -44,8 +46,7 @@ pub type SessionFunctionLegsFor =
 // write at a time, the newest list replacing one not yet written, and tells the tracker once each
 // is written, so the session's open lists are read again whatever the names resolve to. The writer
 // starts at the first list, so a driver that hands none starts nothing, and ends once the producer
-// is let go. Each list is numbered as it is handed over, so a wait knows when it, or a newer one,
-// is written.
+// is let go.
 struct ReportedToolServerKeeper {
     producer: McpServerStatusProducer,
     tracker: Arc<McpServerStatusTracker>,
@@ -55,13 +56,7 @@ struct ReportedToolServerKeeper {
     tool_servers: Arc<McpSessionToolServers>,
     provider: ProviderId,
     binding_id: RuntimeBindingId,
-    // Whether the session is in a project, whose provider keeps its switch-offs itself.
-    is_in_project: bool,
-    kept: OnceLock<watch::Sender<(u64, Vec<ReportedToolServer>)>>,
-    // The number of the newest list handed over, 0 before the first.
-    handed: AtomicU64,
-    // The number of the newest list written, and whether its write landed.
-    written: Arc<watch::Sender<(u64, bool)>>,
+    kept: OnceLock<watch::Sender<Vec<ReportedToolServer>>>,
 }
 
 impl SessionDirectoryProviderPort {
@@ -89,7 +84,6 @@ impl SessionDirectoryProviderPort {
         let store = Arc::clone(self.deps.binding_cursors.binding_store());
         let pool = Arc::clone(&self.deps.pool);
         let composer = Arc::clone(&self.deps.mcp_tool_servers);
-        let is_in_project = root.is_some();
         Ok(Arc::new(move |binding_id| ResumeFunctionLegs {
             on_mcp_server_status: Some(Arc::new(ReportedToolServerKeeper {
                 producer: open_mcp_leg_status_producer(
@@ -105,10 +99,7 @@ impl SessionDirectoryProviderPort {
                 tool_servers: Arc::clone(&composer),
                 provider: provider.clone(),
                 binding_id: binding_id.clone(),
-                is_in_project,
                 kept: OnceLock::new(),
-                handed: AtomicU64::new(0),
-                written: Arc::new(watch::Sender::new((0, true))),
             })),
         }))
     }
@@ -167,6 +158,15 @@ impl SessionDirectoryProviderPort {
     }
 }
 
+// Why a session's shape could not be read for its switch-offs.
+#[derive(Debug, thiserror::Error)]
+enum SwitchOffsReadError {
+    #[error(transparent)]
+    Pool(#[from] sidekicks_store::database::connection::read_pool::DatabaseReadError),
+    #[error(transparent)]
+    Folder(WorkingFolderReadError),
+}
+
 impl McpServerStatusSink for ReportedToolServerKeeper {
     fn report_status(&self, emission: McpServerStatusEmission) {
         self.producer.report_status(emission);
@@ -180,73 +180,61 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
     // then the one kept before, while a live one reads its process.
     fn keep_reported_servers(&self, servers: Vec<ReportedToolServer>) {
         let kept = self.kept.get_or_init(|| {
-            let (kept, mut pending) = watch::channel((0, Vec::new()));
+            let (kept, mut pending) = watch::channel(Vec::new());
             let store = Arc::clone(&self.store);
             let tracker = Arc::clone(&self.tracker);
-            let written = Arc::clone(&self.written);
             let (session_id, binding_id) = (self.session_id, self.binding_id.clone());
             tokio::spawn(async move {
                 while pending.changed().await.is_ok() {
-                    let (number, servers) = pending.borrow_and_update().clone();
-                    let write = store
+                    let servers = pending.borrow_and_update().clone();
+                    if let Err(error) = store
                         .keep_reported_tool_servers(&binding_id, &servers)
-                        .await;
-                    if let Err(error) = &write {
+                        .await
+                    {
                         tracing::warn!(
-                            error = error as &(dyn Error + 'static),
+                            error = &error as &(dyn Error + 'static),
                             binding_id = binding_id.as_str(),
                             "the tool servers a session's process reported were not kept"
                         );
                     }
-                    written.send_replace((number, write.is_ok()));
                     tracker.note_reported_list(session_id);
                 }
             });
             kept
         });
-        // Lists are handed over one at a time, under the driver's lock on its readings.
-        let number = self.handed.fetch_add(1, Ordering::SeqCst) + 1;
-        kept.send_replace((number, servers));
+        kept.send_replace(servers);
     }
 
-    fn wait_for_kept_servers(&self) -> BoxFuture<'static, bool> {
-        let handed = self.handed.load(Ordering::SeqCst);
-        let mut written = self.written.subscribe();
-        async move {
-            // The writer holds the sender as long as the keeper, so a closed channel is a
-            // keeper let go before its list was written.
-            written
-                .wait_for(|(number, _)| *number >= handed)
-                .await
-                .is_ok_and(|written| written.1)
-        }
-        .boxed()
-    }
-
-    // A chat's own switch-offs, from its newest kept list; a read that fails is logged, and the
-    // process then starts with what its home holds, so no server comes back on by itself.
+    // A project session's are its provider's own; a chat's, by the session's shape, its own kept
+    // record. A read that fails is logged, and the process then starts with what its home holds,
+    // so no server comes back on by itself.
     fn read_switch_offs(&self) -> BoxFuture<'static, SessionSwitchOffs> {
-        if self.is_in_project {
-            return ready(SessionSwitchOffs::Project).boxed();
-        }
         let (pool, session_id) = (Arc::clone(&self.pool), self.session_id);
         async move {
-            match read_session_reported_tool_servers(&pool, session_id).await {
-                Ok(kept) => SessionSwitchOffs::Chat(
-                    kept.unwrap_or_default()
-                        .into_iter()
-                        .filter(|server| server.status.is_none())
-                        .map(|server| server.server_name)
-                        .collect(),
-                ),
-                Err(error) => {
+            let shape = pool
+                .read(ReadLength::Short, move |reader| {
+                    read_working_folder(reader, &session_id)
+                        .map(|folder| folder.shape)
+                        .map_err(SwitchOffsReadError::Folder)
+                })
+                .await;
+            let read = match shape {
+                Ok(SessionShape::Project) => return SessionSwitchOffs::Project,
+                Ok(SessionShape::Chat) => read_session_switch_offs(&pool, session_id)
+                    .await
+                    .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>),
+                Err(error) => Err(Box::new(error) as Box<dyn Error + Send + Sync>),
+            };
+            read.map_or_else(
+                |error| {
                     tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
-                        "a chat's kept tool servers could not be read for its process's start"
+                        error = &*error as &(dyn Error + 'static),
+                        "a chat's switch-offs could not be read for its process's start"
                     );
                     SessionSwitchOffs::Unread
-                }
-            }
+                },
+                SessionSwitchOffs::Chat,
+            )
         }
         .boxed()
     }

@@ -1,6 +1,6 @@
 # Session Tables (Plan-001)
 
-The session tables of the daemon's one SQLite schema: the session directory, one row per session the daemon hosts with its groups, links, tags, related lists and the create and convert requests a retry resumes from, each session's console state, and each session's latest context reading. The [Local SQLite Schema](local-sqlite-schema.md) holds its pragmas, its conventions and every other area.
+The session tables of the daemon's one SQLite schema: the session directory, one row per session the daemon hosts with its groups, links, tags, related lists and the create and convert requests a retry resumes from, each session's console state, each chat's own tool server switch-offs, and each session's latest context reading. The [Local SQLite Schema](local-sqlite-schema.md) holds its pragmas, its conventions and every other area.
 
 ## Session Directory (Plan-001)
 
@@ -257,6 +257,20 @@ CREATE TABLE session_review_notes (
 ```
 
 A note is held here until it is composed into the draft as a steer, posted with a review or discarded. Whether its line is still there (`stranded`) is read from git on each read and never stored: `quote` is taken from that side's file at the note's comparison, and the note reads stranded once that line is gone from the file or no longer says what `quote` holds. The session's purge deletes its notes in the same write as its other rows.
+
+---
+
+## Chat Tool Server Switch-Offs
+
+A chat's own switch of the person's tool servers, for a provider whose sessions load the person's servers themselves (Claude Code): one row per server the person switched off in the chat, by the name the provider reports it under. The session's switch writes the row before it reaches the chat's live process and puts it back where the process refuses; switching the server back on deletes it, and the session's purge deletes every row of the session. Each start of the chat's process sends the rows again as the provider's own switch-offs for the chat's folder, so an off holds across a restart and an account switch. Row-canonical daemon state, never rebuilt from the event log; nothing in the person's own provider config holds it.
+
+```sql
+CREATE TABLE session_tool_server_switch_offs (
+  session_id   TEXT NOT NULL,
+  server_name  TEXT NOT NULL,
+  PRIMARY KEY (session_id, server_name)
+) STRICT, WITHOUT ROWID;
+```
 
 ---
 

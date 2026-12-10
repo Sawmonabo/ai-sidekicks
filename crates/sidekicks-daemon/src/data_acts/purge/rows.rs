@@ -233,6 +233,7 @@ const DELETES_THROUGH_SESSION_ROW: [&str; 51] = [
     "DELETE FROM agent_bridge_handles WHERE session_id = @sessionId",
     "DELETE FROM agents WHERE session_id = @sessionId",
     "DELETE FROM session_budgets WHERE session_id = @sessionId",
+    "DELETE FROM session_tool_server_switch_offs WHERE session_id = @sessionId",
     "DELETE FROM usage_sightings WHERE session_id = @sessionId",
     "DELETE FROM runs WHERE session_id = @sessionId",
     "DELETE FROM projection_cursors WHERE session_id = @sessionId",
