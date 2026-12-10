@@ -8,6 +8,7 @@ import type {
   RememberedRuleSense,
   RememberedScopeKind,
 } from "@ai-sidekicks/contracts/approval";
+import type { ToolCallActionKind } from "@ai-sidekicks/contracts/provider/tool-call";
 
 /** The palette category the approval rows and the rule revocations sit under. */
 export const APPROVAL_COMMAND_GROUP = "Approvals";
@@ -19,6 +20,23 @@ export const APPROVAL_CATEGORY_LABELS: Readonly<Record<ApprovalCategory, string>
   networkAccess: "Reach the network",
   destructiveGit: "Change git history",
   gate: "Pass a gate",
+};
+
+/** The act an ask names, the noun that opens the card's summary line. */
+export const APPROVAL_ACTION_NOUNS: Readonly<Record<ToolCallActionKind, string>> = {
+  command: "Shell command",
+  commandInput: "Terminal input",
+  fileChange: "File change",
+  fileRead: "File read",
+  search: "Search",
+  network: "Network request",
+  tool: "Tool call",
+};
+
+/** The label over the fixed-width block of what is asked about, for the kinds that carry one. */
+export const APPROVAL_ACTION_BLOCK_LABELS: Readonly<Partial<Record<ToolCallActionKind, string>>> = {
+  command: "Command",
+  commandInput: "Terminal input",
 };
 
 /** What a state is called on screen. */

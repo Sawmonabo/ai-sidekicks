@@ -7,6 +7,8 @@
 // with the left and right arrows, which do not scroll the page. The first press on a plain
 // `Decline` opens one optional `why not` line under the faces; a second press, or Enter in the
 // line, declines with what is typed there, and every decline sends that line while it is open.
+// Under the title stand the summary line, the provider's own reason line when the ask carries one,
+// and what it asks about in a fixed-width block; each keeps every word, wrapping rather than cut.
 
 import type {
   ApprovalDecision,
@@ -15,15 +17,15 @@ import type {
   RememberedScope,
 } from "@ai-sidekicks/contracts/approval";
 import { useCallback, useId, useRef, useState } from "react";
-import { Collapsible } from "@base-ui/react/collapsible";
 import { isHTMLElement } from "@floating-ui/utils/dom";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { clampedRowIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { RefusalWithRemedy } from "../../components/RefusalWithRemedy/RefusalWithRemedy.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { approvalAnswer, isApprovalAnswerable } from "../offer.js";
-import { ApprovalResource } from "./ApprovalResource.js";
+import { approvalSummaryLine, type ApprovalPlace } from "../summary.js";
 import {
+  APPROVAL_ACTION_BLOCK_LABELS,
   APPROVAL_CATEGORY_LABELS,
   APPROVAL_STATE_LABELS,
   RULE_SCOPE_LABELS,
@@ -45,6 +47,10 @@ export interface ApprovalCardProps {
   /** The refusal this record's last answer came back with, if any. */
   readonly refusal: Refusal | undefined;
   readonly onResolve: (request: ApprovalResolveRequest) => void;
+  /** Where the ask acts; absent for a session with no worktree, which drops the place. */
+  readonly place?: ApprovalPlace;
+  /** Who asked, given only when it is not the session's own agent. */
+  readonly askedBy?: string;
   /**
    * Extra body between the header and the action row, where a provider's permission ask is
    * framed.
@@ -162,16 +168,22 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
         />
       </header>
 
-      {props.children}
+      {record.action === undefined ? null : (
+        <p className="meridian-approval-card__summary">
+          {approvalSummaryLine(record.action, props.place, props.askedBy)}
+        </p>
+      )}
+      {record.reason === undefined ? null : (
+        <p className="meridian-approval-card__reason">{record.reason}</p>
+      )}
+      {record.action === undefined ? null : (
+        <AskedAbout
+          label={APPROVAL_ACTION_BLOCK_LABELS[record.action.kind]}
+          targets={record.action.targets}
+        />
+      )}
 
-      <Collapsible.Root>
-        <Collapsible.Trigger className="meridian-disclosure-trigger">
-          What was asked for
-        </Collapsible.Trigger>
-        <Collapsible.Panel className="meridian-approval-card__disclosure-panel">
-          <ApprovalResource descriptor={record.resourceDescriptor} />
-        </Collapsible.Panel>
-      </Collapsible.Root>
+      {props.children}
 
       {answerable ? (
         <>
@@ -245,6 +257,31 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
 
       {props.refusal === undefined ? null : <RefusalWithRemedy refusal={props.refusal} />}
     </article>
+  );
+}
+
+/**
+ * What the ask is about, each target whole in its own fixed-width run, under its label where its
+ * kind has one.
+ */
+function AskedAbout(props: {
+  readonly label: string | undefined;
+  readonly targets: readonly string[];
+}): React.JSX.Element {
+  return (
+    <section className="meridian-approval-card__asked" aria-label={props.label}>
+      {props.label === undefined ? null : (
+        <span className="meridian-approval-card__asked-label">{props.label}</span>
+      )}
+      <div className="meridian-approval-card__asked-targets">
+        {props.targets.map((target, index) => (
+          // A file change may name the same path twice; the order is the only stable key.
+          <pre className="meridian-approval-card__asked-target" key={index}>
+            {target}
+          </pre>
+        ))}
+      </div>
+    </section>
   );
 }
 

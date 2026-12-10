@@ -31,7 +31,25 @@
   font-weight: 500;
 }
 
-.meridian-approval-card__disclosure-panel {
+.meridian-approval-card__summary,
+.meridian-approval-card__reason {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.meridian-approval-card__summary {
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-approval-card__reason {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+/* What the ask is about, whole: it wraps rather than cuts, and past a height kept to a share of
+   the window it scrolls inside itself, so the answers below stay in reach. */
+.meridian-approval-card__asked {
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
@@ -40,33 +58,26 @@
   border-radius: var(--meridian-radius-sm);
 }
 
-.meridian-approval-card__resource {
-  display: grid;
-  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
-  gap: var(--meridian-space-1) var(--meridian-space-2);
-  margin: 0;
-}
-
-.meridian-approval-card__resource-member {
-  display: contents;
-}
-
-.meridian-approval-card__resource dt,
-.meridian-approval-card__resource dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
-.meridian-approval-card__resource dt {
-  color: var(--meridian-text-muted);
-}
-
-.meridian-approval-card__resource-empty {
-  max-width: 62ch;
-  margin: 0;
+.meridian-approval-card__asked-label {
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
-  line-height: 1.5;
+}
+
+.meridian-approval-card__asked-targets {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.meridian-approval-card__asked-target {
+  margin: 0;
+  color: var(--meridian-text);
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* One filled primary action per card: `Approve once` wears `meridian-accent-fill`, last in the

@@ -1,13 +1,13 @@
 // What an answer sends: an answer the contract accepts, no second press while one is in flight,
 // the three answers in their fixed order with the standing allow absent where none is offered, a
 // rule made only by the press whose label names it, the project scope and the host block only
-// where offered, the `why not` line riding a decline, a keyboard-walkable row, and the requested
-// resource shown in full before the person answers. The card and the palette rows withdraw
-// together on a settled refusal. Payload assertions drive the real `onResolve`, so they check the
-// wire request.
+// where offered, the `why not` line riding a decline, a keyboard-walkable row, and the provider's
+// reason line whole under the summary, absent where the ask carries none. The card and the palette
+// rows withdraw together on a settled refusal. Payload assertions drive the real `onResolve`, so
+// they check the wire request.
 
 import { createElement } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ApprovalResolveRequest } from "@ai-sidekicks/contracts/approval";
 import { describe, expect, it } from "vitest";
 
@@ -282,5 +282,23 @@ describe("the palette withdraws exactly where the card does", () => {
       "approve",
       "reject",
     ]);
+  });
+});
+
+describe("the provider's reason line", () => {
+  it("is drawn whole under the summary, and is absent where the ask carries none", () => {
+    const reason = "asked because this command has not been allowed in this session";
+    const action = { kind: "command", targets: ["pnpm install --frozen-lockfile"] };
+    renderCard(pendingRecord({ action, reason }));
+
+    const reasonLine = screen.getByText(reason);
+    expect(reasonLine.previousElementSibling?.textContent).toBe("Shell command");
+    cleanup();
+
+    renderCard(pendingRecord({ action }));
+    expect(screen.getByText("Shell command").nextElementSibling?.className).toBe(
+      "meridian-approval-card__asked",
+    );
+    expect(document.querySelector(".meridian-approval-card__reason")).toBeNull();
   });
 });
