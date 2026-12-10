@@ -1,17 +1,17 @@
-//! The runs a session's resume named, settled as the provider answered for each before the resumed
-//! binding is recorded. For each lead run the answer names that is still live and has started, the
-//! session's waiting messages are first looked up by their ids in the provider's own record of the
-//! conversation, read through the driver that resumed it, since after a restart nothing remembers
-//! which were handed: one it holds is admitted into the run, so no hand sends it again, one it lacks
-//! waits for the queue's own hand under the same id, and an unreadable record has the run finalized
-//! as gone with the messages still waiting for it ended not delivered in the same write, or in one
-//! of their own where the finalize leaves the run as it is. Each named run still live is finalized
-//! from the state it was stored in before the restart, and one its provider runs on has each of its
-//! pending interrupts handed again, a person's or a limit's, so a stop asked before the restart
-//! still reaches its turn; a live run the answer leaves out is left to the restart settle, and so
-//! is left one a start in this daemon is opening with no binding yet, whose own start follows. A run
-//! the resume's continue carries on from a wait whose asks are all answered is moved to running
-//! before its runs are taken.
+//! The runs a session's resume named, settled as the provider answered for each before the
+//! resumed binding is recorded. For each lead run the answer names that is still live and has
+//! started, the session's waiting messages are first looked up by their ids in the provider's own
+//! record of the conversation, read through the driver that resumed it, since after a restart
+//! nothing remembers which were handed: one it holds is admitted into the run, so no hand sends it
+//! again, one it lacks waits for the queue's own hand under the same id, and an unreadable record
+//! has the run finalized as gone with the messages still waiting for it ended not delivered in the
+//! same write, or in one of their own where the finalize leaves the run as it is. Each named run
+//! still live is finalized from the state it was stored in before the restart, and one its provider
+//! runs on has each of its pending interrupts handed again, a person's or a limit's, so a stop
+//! asked before the restart still reaches its turn. A live run the answer leaves out is left to the
+//! restart settle; one a start in this daemon is opening with no binding yet is left to that start.
+//! A run the resume's continue carries on from a wait whose asks are all answered is moved to
+//! running before its runs are taken.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -195,10 +195,9 @@ impl ResumedRunsFinalize {
 
     // Looks the session's waiting messages up by their ids in the record `driver` keeps of the
     // session's conversation, admitting each it holds into lead run `run_id`; answers the turn the
-    // run is finalized
-    // from: `answered`, or gone where the record is unreadable, since what the provider holds is
-    // unknown, beside the messages still waiting for the run and the companions that end them not
-    // delivered in its write. A read with no answer back leaves both.
+    // run is finalized from: `answered`, or gone where the record is unreadable, since what the
+    // provider holds is unknown, beside the messages still waiting for the run and the companions
+    // that end them not delivered in its write. A read with no answer back leaves both.
     async fn settle_sent(
         &self,
         driver: &dyn ProviderDriver,
@@ -346,6 +345,7 @@ mod tests {
     use sidekicks_provider::driver::message_handing::{
         HandMoment, MessageHanding, NextTurnHandMoment,
     };
+    use sidekicks_provider::driver::registry::test_provider;
     use sidekicks_provider::driver::run_control::{
         ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, TakenMessages,
     };
@@ -365,8 +365,9 @@ mod tests {
     use sidekicks_session::questions::schema::schema_parts;
     use sidekicks_session::queue_store::{QueueItemReader, RecordedQueueItemState};
     use sidekicks_session::run::engine::test_fixture::{
-        append, insert_run, stored_run_state, test_engine,
+        append, held_driver, insert_run, stored_run_state, test_engine, turn_start,
     };
+    use sidekicks_session::run::start_request::RunStartRequest;
     use sidekicks_std::port_registration::PortRegistration;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
@@ -538,11 +539,13 @@ mod tests {
     // untouched. A lead the daemon's stop or crash left `starting` before its binding was written,
     // with its message still waiting, is settled through the driver that resumed the session, never
     // its own binding: that driver's record is read once, holds nothing of it, and the lead ends
-    // as gone, its message left waiting.
+    // as gone, its message left waiting. A lead a start in this daemon is opening, its driver held
+    // with no binding yet, is left to that start: its record is not read and it stays `starting`.
     // Killed by the finalize handed a fixed `Gone` (the still-running run ends), by a named run
     // that has ended failing the whole ingress, by an unnamed run finalized, by the finalize
     // reading the unbound lead's binding (no binding fails the whole resume), by its record left
-    // unread, and by its message ended or admitted.
+    // unread, by its message ended or admitted, and by the run being opened settled as gone (it
+    // ends `interrupted` and its start's `running` write is refused).
     #[tokio::test]
     async fn each_named_run_is_finalized_from_its_own_answer() {
         let mut driver = MockProviderDriver::new();
@@ -560,7 +563,8 @@ mod tests {
                 });
         }
         let fixture = fixture(driver).await;
-        let (gone, still_running, unnamed, ended, unbound) = (
+        let (gone, still_running, unnamed, ended, unbound, opening) = (
+            test_run_id(),
             test_run_id(),
             test_run_id(),
             test_run_id(),
@@ -572,31 +576,52 @@ mod tests {
         }
         insert_run(&fixture.database, fixture.session_id, unbound, "starting");
         let unbound_item = queue_message(&fixture.log.writer, fixture.session_id, unbound).await;
+        insert_run(&fixture.database, fixture.session_id, opening, "queued");
+        let (start_driver, opening_has_begun, release_opening) = held_driver();
+        let start = fixture.finalize.deps.run_engine.start_run(RunStartRequest {
+            turn: turn_start(opening, start_driver),
+            opening_words: None,
+            provider: test_provider(),
+            output_speed: None,
+            running_statements: None,
+        });
         let answer = |run_id, turn| ResumedRunAnswer { run_id, turn };
 
-        fixture
-            .finalize
-            .finalize(
-                fixture.driver.as_ref(),
-                ResumedRuns {
-                    session_id: fixture.session_id,
-                    runs: vec![
-                        answer(ended, ProviderTurnAnswer::Gone),
-                        answer(unbound, ProviderTurnAnswer::Gone),
-                        answer(gone, ProviderTurnAnswer::Gone),
-                        answer(still_running, ProviderTurnAnswer::StillRunning),
-                    ],
-                },
-            )
-            .await
-            .expect("the named runs are finalized with no binding read");
+        // The finalize runs while the start's driver is opening the run, as a wake's resume does.
+        let finalize_while_opening = async {
+            opening_has_begun
+                .await
+                .expect("the start reaches its driver");
+            fixture
+                .finalize
+                .finalize(
+                    fixture.driver.as_ref(),
+                    ResumedRuns {
+                        session_id: fixture.session_id,
+                        runs: vec![
+                            answer(ended, ProviderTurnAnswer::Gone),
+                            answer(unbound, ProviderTurnAnswer::Gone),
+                            answer(opening, ProviderTurnAnswer::Gone),
+                            answer(gone, ProviderTurnAnswer::Gone),
+                            answer(still_running, ProviderTurnAnswer::StillRunning),
+                        ],
+                    },
+                )
+                .await
+                .expect("the named runs are finalized with no binding read");
+            let opening_state = stored_run_state(&fixture.database, &opening).0;
+            release_opening
+                .send(())
+                .expect("the start still waits in its driver");
+            opening_state
+        };
+        let (opened, opening_state) = tokio::join!(Box::pin(start), finalize_while_opening);
 
-        let unbound_reads = records_read
-            .lock()
-            .expect("the reads are readable")
-            .iter()
-            .filter(|run_id| **run_id == unbound)
-            .count();
+        assert_eq!(opening_state, "starting", "left to its start");
+        opened.expect("the start writes the run it opened running");
+        let reads = records_read.lock().expect("the reads are readable");
+        assert!(!reads.contains(&opening), "its record is not read");
+        let unbound_reads = reads.iter().filter(|run_id| **run_id == unbound).count();
         assert_eq!(unbound_reads, 1, "the unbound lead's record is read once");
         for ended_by_restart in [gone, unbound] {
             assert_eq!(
