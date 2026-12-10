@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 use super::{RawReply, RawRequest, typed_request};
 use crate::error::{ClientError, LinkFault, RemoteError, ReplyError, RequestError};
 use crate::terminal_write::ShellQueues;
+use crate::transport::daemon_requests::DaemonRequestAnswers;
 use crate::transport::link::LinkShared;
 use crate::transport::subscription::{
     OpenedSubscription, SubscriptionHandle, SubscriptionShared, probe_subscription_id,
@@ -103,6 +104,8 @@ pub(crate) struct ClientShared {
     state: Mutex<ClientState>,
     /// The shells' write queues, one per shell, which every pane typing over this client shares.
     pub(crate) shell_queues: ShellQueues,
+    /// The caller's answers to the requests the daemon sends, by method.
+    pub(crate) daemon_requests: DaemonRequestAnswers,
 }
 
 impl Answer {

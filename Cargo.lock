@@ -8588,6 +8588,8 @@ version = "0.0.0"
 dependencies = [
  "chromiumoxide_cdp",
  "psl",
+ "sidekicks-contracts",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8793,6 +8795,7 @@ dependencies = [
  "sidekicks-agent",
  "sidekicks-approval",
  "sidekicks-artifact",
+ "sidekicks-browser",
  "sidekicks-client",
  "sidekicks-contracts",
  "sidekicks-ipc",

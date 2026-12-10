@@ -7,8 +7,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
+use sidekicks_contracts::jsonrpc::message::JsonRpcError;
 use sidekicks_contracts::jsonrpc::negotiation::{
     CONNECTION_INITIALIZE_METHOD, ConnectionInitializeRequest, ConnectionInitializeResponse,
     DaemonHandshake,
@@ -21,6 +23,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use self::calls::{Answer, CallKey, ClientShared};
+use super::daemon_requests::{DaemonRequest, DaemonRequestAnswer};
 use super::link::{self, Link, LinkShared};
 use super::subscription::{Subscription, read_raw_value, read_typed_value};
 use crate::error::{ClientError, LinkFault, RemoteError, ReplyError, RequestError};
@@ -240,6 +243,41 @@ impl JsonRpcClient {
         async move { Ok(opening.await?.into_stream(read_raw_value)) }
     }
 
+    /// Makes `answer` this client's answer to the daemon's `method` requests, replacing any before
+    /// it; a request for a method with no answer is answered with method-not-found.
+    pub fn answer_daemon_requests_raw(&self, method: &str, answer: DaemonRequestAnswer) {
+        self.shared.daemon_requests.register(method, answer);
+    }
+
+    /// The typed `answer_daemon_requests_raw` for `M`: the params are read with their
+    /// attachments and held to their garde rules, which fails the request as
+    /// `request.paramsInvalid`, and the result is written with its attachments.
+    pub fn answer_daemon_requests<M, F, Fut>(&self, answer: F)
+    where
+        M: Method + 'static,
+        M::Params: 'static,
+        F: Fn(M::Params) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<M::Result, JsonRpcError>> + Send + 'static,
+    {
+        let answer = Arc::new(answer);
+        let raw: DaemonRequestAnswer = Arc::new(
+            move |request: DaemonRequest| -> BoxFuture<'static, Result<RawReply, JsonRpcError>> {
+                let answer = Arc::clone(&answer);
+                Box::pin(async move {
+                    let params = read_daemon_params::<M>(request)?;
+                    let result = answer(params).await?;
+                    let (json, attachments) = attachment::write(&result)
+                        .map_err(|error| JsonRpcError::internal(error.to_string()))?;
+                    let json = String::from_utf8(json).expect("serde_json writes UTF-8");
+                    let json = RawValue::from_string(json)
+                        .map_err(|error| JsonRpcError::internal(error.to_string()))?;
+                    Ok(RawReply { json, attachments })
+                })
+            },
+        );
+        self.answer_daemon_requests_raw(M::DESCRIPTOR.method, raw);
+    }
+
     /// A typed call sent on `link` alone, past the cap, never held; fails with the link's fault
     /// once it has ended.
     pub(crate) fn call_on<M>(
@@ -364,6 +402,24 @@ pub(crate) fn typed_request<M: Method>(params: &M::Params) -> Result<RawRequest,
         descriptor,
         params: Some(params),
         attachments,
+    })
+}
+
+/// Reads a daemon's request params as `M`'s params with their attachments, checked as a server
+/// checks what it receives; fails as `request.paramsInvalid`.
+fn read_daemon_params<M>(request: DaemonRequest) -> Result<M::Params, JsonRpcError>
+where
+    M: Method,
+    M::Params: 'static,
+{
+    let json = request.params.as_deref().map_or("null", RawValue::get);
+    // The refusal names no value and its error is not logged, since its sources can quote one.
+    attachment::parse_received(json.as_bytes(), request.attachments).map_err(|_refusal| {
+        JsonRpcError::refusal(
+            RefusalCode::RequestParamsInvalid,
+            "The daemon's request params break their contract".to_owned(),
+            None,
+        )
     })
 }
 

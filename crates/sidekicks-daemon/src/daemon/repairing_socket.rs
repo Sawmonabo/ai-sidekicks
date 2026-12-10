@@ -241,6 +241,7 @@ async fn bind_repairing_socket(
         // No presence method is served while the file is repaired, so no heartbeat is filed.
         presence: Arc::default(),
         hooks: Arc::new(RepairingSocketHooks),
+        page_host: Arc::default(),
     };
     prepare_run_folder(deps.run_folder).await?;
     let caller_process_reader = Arc::clone(&deps.caller_process_reader);

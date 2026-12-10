@@ -22,7 +22,6 @@ ignored-paths = [
   "src/host.rs",
   "src/input_owner.rs",
   "src/marks.rs",
-  "src/page_link.rs",
   "src/pages.rs",
   "src/relay.rs",
   "src/saves.rs",
@@ -34,6 +33,10 @@ ignored-paths = [
 
 [lib]
 doctest = false
+
+[dependencies]
+sidekicks-contracts.workspace = true
+thiserror.workspace = true
 
 # Resolve the DevTools and site-data dependencies until browser features use them.
 [target."cfg(false)".dependencies]

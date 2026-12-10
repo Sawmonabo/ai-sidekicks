@@ -1,15 +1,16 @@
 //! One connection of the local socket: the reader, which returns each message's credit as it takes
 //! it and holds every request to its gates in order (the id's bound, the envelope's
 //! `protocolVersion`, a call slot, the subscription limit) before it dispatches it; the table of
-//! calls a `$/cancelRequest` can reach; and the close every path ends in. At most
+//! calls a `$/cancelRequest` can reach; each reply routed to the daemon's own call it names; and
+//! the close every path ends in, which fails the daemon's calls and ends the page host. At most
 //! `SLOTLESS_REPLIES_MAX` replies to messages that took no slot wait unsent; past it the reader
 //! takes no message, though it reads every frame. A subscription cancel, a stop, a ping or one of
-//! main's per-event Preview reports takes a running count, at most `MAX_CALLS_IN_FLIGHT`, and one that finds none waits, in arrival order,
-//! while every other message is taken; a `terminal.write` is bounded instead by its handler's
-//! per-shell window, past which it answers `terminal.write.limitReached`.
-//! What a client can make a connection hold meanwhile is lane 0's window, the only lane the
-//! daemon admits: a waiting message keeps its credit, and credit owed for a partial message goes
-//! back only once no message waits.
+//! main's per-event Preview reports takes a running count, at most `MAX_CALLS_IN_FLIGHT`, and one
+//! that finds none waits, in arrival order, while every other message is taken; a
+//! `terminal.write` is bounded instead by its handler's per-shell window, past which it answers
+//! `terminal.write.limitReached`. What a client can make a connection hold meanwhile is lane 0's
+//! window, the only lane the daemon admits: a waiting message keeps its credit, and credit owed
+//! for a partial message goes back only once no message waits.
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
@@ -48,6 +49,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
 
+use super::outbound::{OutboundCalls, OutboundResult};
+use super::page_host::is_page_host_claim;
 use super::writer::{Outbox, drive_subscription, encode_message, encode_response, write_pieces};
 use super::{
     CONNECTION_CLOSE_WAIT, GatewayServices, SupervisionDisconnectReason, SupervisionHooks,
@@ -86,6 +89,8 @@ struct CancelTable {
 struct ConnectionReader {
     transport: TransportId,
     caller_process: Option<PinnedProcess>,
+    /// Whether this daemon admits the desktop's client by its signature.
+    is_signed_build: bool,
     services: Arc<GatewayServices>,
     outbox: Arc<Outbox>,
     close: Arc<ConnectionClose>,
@@ -98,6 +103,8 @@ struct ConnectionReader {
     /// One count per counted slotless call still running, held until its reply takes its place.
     slotless_running: Arc<Semaphore>,
     cancel_table: Arc<CancelTable>,
+    /// The calls the daemon sent this connection, each reply routed back by its id.
+    outbound: Arc<OutboundCalls>,
     incoming: IncomingLanes,
     next_call: u64,
 }
@@ -136,6 +143,8 @@ struct PendingCall {
     slotless_replies: Arc<Semaphore>,
     /// What the handler left to run once its result is queued.
     after_reply: AfterReply,
+    /// Whether this call took the page-host role anew, which a failed call gives back.
+    takes_page_host: bool,
 }
 
 /// Serves one accepted connection until it closes, its replies and streams going out through
@@ -148,6 +157,7 @@ pub(crate) async fn serve_connection<S>(
     outbox: Arc<Outbox>,
     transport: TransportId,
     caller_process: Option<PinnedProcess>,
+    is_signed_build: bool,
     services: Arc<GatewayServices>,
     stop: CancellationToken,
 ) where
@@ -161,9 +171,11 @@ pub(crate) async fn serve_connection<S>(
         Arc::clone(&close),
     ));
     let calls = CancellationToken::new();
+    let outbound = Arc::new(OutboundCalls::new(Arc::clone(&outbox)));
     let reader = ConnectionReader {
         transport,
         caller_process,
+        is_signed_build,
         services: Arc::clone(&services),
         outbox: Arc::clone(&outbox),
         close: Arc::clone(&close),
@@ -172,6 +184,7 @@ pub(crate) async fn serve_connection<S>(
         slotless_replies: Arc::new(Semaphore::new(SLOTLESS_REPLIES_MAX)),
         slotless_running: Arc::new(Semaphore::new(MAX_CALLS_IN_FLIGHT)),
         cancel_table: Arc::new(CancelTable::default()),
+        outbound: Arc::clone(&outbound),
         incoming: IncomingLanes::default(),
         next_call: 0,
     };
@@ -182,6 +195,8 @@ pub(crate) async fn serve_connection<S>(
     // Before its calls and subscriptions end, so what the connection bound is released as its end
     // rather than as each subscription's.
     close.disconnect();
+    services.page_host.release(transport);
+    outbound.fail_all();
     calls.cancel();
     services.subscriptions.cleanup_transport(transport);
     services.negotiator.cleanup_transport(transport);
@@ -456,20 +471,37 @@ impl ConnectionReader {
             Ok(JsonRpcMessage::Notification { method, params }) => {
                 self.notice(&method, params.as_deref(), attachments);
             }
-            // A client sends no response: refused under its id when that id may be echoed.
-            Ok(JsonRpcMessage::Response { id, .. } | JsonRpcMessage::ErrorResponse { id, .. }) => {
-                let id = if is_within_bound(&id) {
-                    id
-                } else {
-                    JsonRpcId::Null
-                };
-                self.reply(
-                    CallFailure::Message(MessageError::NotAMessage),
-                    id,
-                    reserve.place.take(),
-                );
+            // A reply answers a call the daemon sent; one naming none of the daemon's ids is
+            // refused under its id when that id may be echoed.
+            Ok(JsonRpcMessage::Response { id, result }) => {
+                let answer = Ok(OutboundResult {
+                    result,
+                    attachments,
+                });
+                if !self.outbound.settle(&id, answer) {
+                    self.refuse_reply(id, reserve);
+                }
+            }
+            Ok(JsonRpcMessage::ErrorResponse { id, error }) => {
+                if !self.outbound.settle(&id, Err(error)) {
+                    self.refuse_reply(id, reserve);
+                }
             }
         }
+    }
+
+    /// Refuses a reply naming no call the daemon sent, under its id when that id may be echoed.
+    fn refuse_reply(&self, id: JsonRpcId, reserve: &mut Reserve) {
+        let id = if is_within_bound(&id) {
+            id
+        } else {
+            JsonRpcId::Null
+        };
+        self.reply(
+            CallFailure::Message(MessageError::NotAMessage),
+            id,
+            reserve.place.take(),
+        );
     }
 
     /// Dispatches a counted request with the running count it waited for; its credit goes back now.
@@ -537,6 +569,29 @@ impl ConnectionReader {
             self.reply(refused(refusal), id, reserve.place.take());
             return;
         };
+        // The role is taken before the handler runs, so a second connection never reaches it; a
+        // signed build gives it only to the desktop's client its signature admitted. A claim that
+        // took the role anew gives it back if its call fails.
+        let mut takes_page_host = false;
+        if is_page_host_claim(&request.method) {
+            let is_page_host_caller = !self.is_signed_build
+                || self
+                    .services
+                    .negotiator
+                    .is_admitted_by_signature(self.transport);
+            match self
+                .services
+                .page_host
+                .claim(self.transport, &self.outbound, is_page_host_caller)
+            {
+                Ok(is_new) => takes_page_host = is_new,
+                Err(refusal) => {
+                    let place = permit.or_else(|| reserve.place.take());
+                    self.reply(refused(refusal), id, place);
+                    return;
+                }
+            }
+        }
         let is_subscribe = self
             .services
             .registry
@@ -575,6 +630,7 @@ impl ConnectionReader {
             cancel_table: Arc::clone(&self.cancel_table),
             slotless_replies: Arc::clone(&self.slotless_replies),
             after_reply,
+            takes_page_host,
         };
         tokio::spawn(pending.answer(answer));
     }
@@ -681,13 +737,18 @@ impl PendingCall {
                         .await;
                 }
             }
-            Err(error) => push_error_reply(
-                &self.outbox,
-                &self.close,
-                CallFailure::Dispatch(error),
-                self.id,
-                self.permit,
-            ),
+            Err(error) => {
+                if self.takes_page_host {
+                    self.services.page_host.release(self.transport);
+                }
+                push_error_reply(
+                    &self.outbox,
+                    &self.close,
+                    CallFailure::Dispatch(error),
+                    self.id,
+                    self.permit,
+                );
+            }
         }
     }
 }

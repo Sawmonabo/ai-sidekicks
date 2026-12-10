@@ -21,10 +21,13 @@ use sidekicks_platforms::{PinnedProcess, bind_socket_listener};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use self::page_host::PageHostRole;
 use self::writer::Outbox;
 use crate::bootstrap::SecureDefaults;
 
 mod connection;
+mod outbound;
+pub(crate) mod page_host;
 mod writer;
 
 /// How long a closing connection may send what lane 0 already holds, a stop's own reply among
@@ -85,6 +88,8 @@ pub(crate) struct GatewayServices {
     pub(crate) presence: Arc<PresenceRegister>,
     /// The listener's and the connections' observers.
     pub(crate) hooks: Arc<dyn SupervisionHooks>,
+    /// Which connection's main the daemon's calls to a page reach, ended as it closes.
+    pub(crate) page_host: Arc<PageHostRole>,
 }
 
 /// The local socket's listener, serving each connection on its own task until the stop.
@@ -145,6 +150,7 @@ async fn accept_connections(
                 Ok(stream) => {
                     let transport = next_transport_id();
                     let reader = Arc::clone(&caller_process_reader);
+                    let is_signed_build = reader.admits_by_signature();
                     let services = Arc::clone(&services);
                     let stop = connections_stop.clone();
                     connections.spawn(async move {
@@ -158,6 +164,7 @@ async fn accept_connections(
                             Outbox::new(),
                             transport,
                             caller_process,
+                            is_signed_build,
                             services,
                             stop,
                         )

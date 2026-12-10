@@ -40,6 +40,10 @@ impl ProcessTableReader {
 }
 
 impl CallerProcessReader for ProcessTableReader {
+    fn admits_by_signature(&self) -> bool {
+        self.desktop_client.is_some()
+    }
+
     fn read_peer_process(&self, stream: Stream) -> BoxFuture<'_, PeerRead> {
         async move {
             tokio::task::spawn_blocking(move || {

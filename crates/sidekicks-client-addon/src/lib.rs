@@ -18,7 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use napi::Env;
-use napi::bindgen_prelude::{AsyncBlock, AsyncBlockBuilder, Buffer};
+use napi::bindgen_prelude::{AsyncBlock, AsyncBlockBuilder, Buffer, Promise};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use serde_json::Value;
@@ -47,6 +47,10 @@ use sidekicks_platforms::{ChildEnd, daemon_run_folder, pin_identified_process, p
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
+use self::daemon_requests::DaemonRequestOutcome;
+
+mod daemon_requests;
+
 /// How long a connect waits for the daemon's answer to its handshake, in milliseconds; a start
 /// waits this long for a daemon it started.
 #[napi]
@@ -57,7 +61,8 @@ pub const HANDSHAKE_DEADLINE_MS: u32 = millis(HANDSHAKE_DEADLINE);
 #[napi]
 pub const DAEMON_FLUSH_WAIT_MS: u32 = millis(DAEMON_FLUSH_WAIT);
 
-/// An answer's JSON text and the attachments its `{"$bytes": n}` placeholders index.
+/// A reply's or a daemon's request's JSON text and the attachments its `{"$bytes": n}`
+/// placeholders index.
 #[napi(object)]
 pub struct WireReply {
     /// The JSON text.
@@ -258,6 +263,26 @@ pub async fn wait_for_daemon(
 )]
 #[napi]
 impl DaemonClient {
+    /// Hands the daemon's `method` requests to `on_request`, whose outcome goes back to the daemon
+    /// under the request's id; a method with no answer handed over is answered with
+    /// method-not-found, and a request `on_request` cannot answer with an internal error.
+    // The type is spelled whole, as the binding generator reads a callback's types from it.
+    #[napi(catch_unwind)]
+    pub fn answer_daemon_requests(
+        &self,
+        method: String,
+        on_request: ThreadsafeFunction<
+            WireReply,
+            Promise<DaemonRequestOutcome>,
+            WireReply,
+            napi::Status,
+            false,
+        >,
+    ) {
+        self.client
+            .answer_daemon_requests_raw(&method, daemon_requests::answer_through(on_request));
+    }
+
     /// Calls `method` with `params_json` and its attachments, after checking the params against the
     /// method's contract; `call_id` is the page's own, for `cancel_call`, which reaches the call as
     /// soon as this returns. A refused check answers as the outcome's `unsent_refusal`, sending
@@ -802,10 +827,7 @@ fn checked_request(
     attachments: Vec<Buffer>,
     is_subscription: bool,
 ) -> Result<RawRequest, Value> {
-    let attachments = attachments
-        .into_iter()
-        .map(|attachment| Bytes::from(Vec::<u8>::from(attachment)))
-        .collect();
+    let attachments = attachment_bytes(attachments);
     untyped_call::checked_request(method, params_json, attachments, is_subscription)
         .map_err(|refusal| wire_value(&refusal))
 }
@@ -814,10 +836,22 @@ fn checked_request(
 fn wire_reply(reply: RawReply) -> WireReply {
     WireReply {
         json: reply.json.get().to_owned(),
-        attachments: reply
-            .attachments
-            .into_iter()
-            .map(|attachment| Buffer::from(attachment.to_vec()))
-            .collect(),
+        attachments: buffers(reply.attachments),
     }
+}
+
+/// The page's attachments as the client sends them.
+fn attachment_bytes(attachments: Vec<Buffer>) -> Vec<Bytes> {
+    attachments
+        .into_iter()
+        .map(|attachment| Bytes::from(Vec::<u8>::from(attachment)))
+        .collect()
+}
+
+/// The client's attachments as the page reads them.
+fn buffers(attachments: Vec<Bytes>) -> Vec<Buffer> {
+    attachments
+        .into_iter()
+        .map(|attachment| Buffer::from(attachment.to_vec()))
+        .collect()
 }

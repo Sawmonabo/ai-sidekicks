@@ -32,6 +32,10 @@ pub struct ScriptedReader {
 }
 
 impl CallerProcessReader for ScriptedReader {
+    fn admits_by_signature(&self) -> bool {
+        true
+    }
+
     fn read_peer_process(&self, _stream: Stream) -> BoxFuture<'_, PeerRead> {
         futures::future::ready(Err(io::Error::other("no peer is read here"))).boxed()
     }

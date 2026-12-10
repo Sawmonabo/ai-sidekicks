@@ -302,8 +302,8 @@ impl Outbox {
         })
     }
 
-    /// Queues a response or a notification on lane 0, holding `permit` until its last piece is
-    /// cut; dropped at once once the connection closed.
+    /// Queues a response, a notification or a request the daemon sends on lane 0, holding
+    /// `permit` until its last piece is cut; dropped at once once the connection closed.
     pub(crate) fn push_reply(&self, message: Bytes, permit: Option<OwnedSemaphorePermit>) {
         self.push_control_lane(OutgoingMessage {
             remaining: message,

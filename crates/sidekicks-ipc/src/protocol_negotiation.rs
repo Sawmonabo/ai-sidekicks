@@ -306,6 +306,12 @@ impl ProtocolNegotiator {
         }
     }
 
+    /// Whether `transport`'s handshake latched admitted by its caller's signature, as the
+    /// desktop's signed client; `false` before its handshake latches.
+    pub fn is_admitted_by_signature(&self, transport: TransportId) -> bool {
+        matches!(self.latched(transport), Some((_, Admission::Signature)))
+    }
+
     /// Drops the closed connection's state, so a caller read that ends after the close latches
     /// nothing; a no-op for a connection with none.
     pub fn cleanup_transport(&self, transport: TransportId) {

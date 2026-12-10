@@ -53,4 +53,8 @@ pub trait CallerProcessReader: Send + Sync {
         caller: PinnedProcess,
         responsible: PinnedProcess,
     ) -> BoxFuture<'_, io::Result<Option<SignatureCheck>>>;
+
+    /// Whether this daemon admits the desktop's client by its signature, which only a signed
+    /// build does.
+    fn admits_by_signature(&self) -> bool;
 }

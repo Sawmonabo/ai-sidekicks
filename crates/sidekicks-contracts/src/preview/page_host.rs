@@ -389,7 +389,7 @@ methods! {
             takes_call_slot: false,
             params: PreviewPageTargetReportRequest,
             result: PreviewReceivedResponse,
-            refusals: [PreviewPageHostAlreadyHeld],
+            refusals: [PreviewPageHostAlreadyHeld, AuthCallerRefused],
         },
         /// Main returns a page's debugger results and events.
         PreviewPageDebuggerReport = mutation "preview.page.debugger.report" {
@@ -413,7 +413,7 @@ methods! {
             mutating: false,
             params: EmptyPayload,
             result: PreviewPageStagingFolderReadResponse,
-            refusals: [PreviewPageHostAlreadyHeld],
+            refusals: [PreviewPageHostAlreadyHeld, AuthCallerRefused],
         },
         /// Main reports that input at the machine reached a page.
         PreviewPageLocalInputReport = mutation "preview.page.localInput.report" {

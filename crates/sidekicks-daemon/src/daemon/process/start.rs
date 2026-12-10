@@ -629,6 +629,7 @@ impl DaemonProcess {
                 process_state: Arc::clone(&self.process_state),
                 shells: inputs.shells,
             }),
+            page_host: Arc::default(),
         };
         self.gateway = Some(
             bind_socket(

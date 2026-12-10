@@ -49,6 +49,7 @@ use crate::daemon::process::damage_gate::DispatchDamageWatch;
 
 mod call_cap;
 mod close;
+mod page_host;
 mod requests;
 mod subscription_lanes;
 
@@ -192,6 +193,7 @@ fn harness() -> Harness {
         subscriptions,
         presence: Arc::default(),
         hooks: Arc::clone(&hooks) as Arc<dyn SupervisionHooks>,
+        page_host: Arc::default(),
     });
     Harness {
         services,
@@ -214,6 +216,7 @@ impl Harness {
             Arc::clone(&outbox),
             transport,
             None,
+            false,
             Arc::clone(&self.services),
             stop.clone(),
         ));

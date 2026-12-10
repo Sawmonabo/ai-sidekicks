@@ -26,6 +26,7 @@ publish = false
 sidekicks-agent = { path = "crates/sidekicks-agent" }
 sidekicks-approval = { path = "crates/sidekicks-approval" }
 sidekicks-artifact = { path = "crates/sidekicks-artifact" }
+sidekicks-browser = { path = "crates/sidekicks-browser" }
 sidekicks-client = { path = "crates/sidekicks-client" }
 sidekicks-contracts = { path = "crates/sidekicks-contracts" }
 sidekicks-ipc = { path = "crates/sidekicks-ipc" }

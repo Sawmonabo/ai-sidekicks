@@ -24,6 +24,7 @@ use tokio::time::Instant;
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
 
+use super::daemon_requests::DaemonRequest;
 use super::json_rpc::RawReply;
 use super::json_rpc::calls::ClientShared;
 use super::subscription::{QueuedValue, SubscriptionShared, probe_subscription_id, read_end};
@@ -490,7 +491,8 @@ fn receive_frame(
     Ok(())
 }
 
-/// Routes a lane-0 message: an answer to its call by id; a notification there is dropped.
+/// Routes a lane-0 message: an answer to its call by id, a daemon's request to the answer the
+/// caller registered for it; a notification there is dropped.
 fn route_control(
     client: &Weak<ClientShared>,
     link: &Arc<LinkShared>,
@@ -506,10 +508,22 @@ fn route_control(
             }),
         ),
         JsonRpcMessage::ErrorResponse { id, error } => (id, Err(RemoteError::from(error))),
-        JsonRpcMessage::Notification { method, .. } | JsonRpcMessage::Request { method, .. } => {
+        JsonRpcMessage::Request {
+            id, method, params, ..
+        } => {
+            if let Some(client) = client.upgrade() {
+                let request = DaemonRequest {
+                    params,
+                    attachments,
+                };
+                client.daemon_requests.answer(link, id, &method, request);
+            }
+            return;
+        }
+        JsonRpcMessage::Notification { method, .. } => {
             tracing::debug!(
                 method = method.as_str(),
-                "A daemon message on lane 0 that is no answer was dropped"
+                "A daemon notification on lane 0 was dropped"
             );
             return;
         }
