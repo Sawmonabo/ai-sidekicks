@@ -119,7 +119,7 @@ impl TranscriptLine {
     }
 }
 
-// Whether `text` is a person's prompt, as the conversation's outline reads one.
+// Whether `text` is a person's prompt, as `ConversationEntry` reads one.
 fn is_person_prompt(text: &str) -> bool {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     ConversationEntry::read(&mut deserializer)

@@ -287,6 +287,7 @@ impl ClaudeDriver {
                 },
             )),
             ports: Arc::clone(&services.ports),
+            agent_sdk: Arc::clone(&agent_sdk),
         });
         let parts = Arc::new(OnceLock::new());
         Self {

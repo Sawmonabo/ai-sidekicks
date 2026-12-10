@@ -9,8 +9,8 @@ use sidekicks_platforms::Spawner;
 use tokio_util::task::TaskTracker;
 
 use super::call::{
-    AGENT_SDK_CALL_DEADLINE, AgentSdkCall, AgentSdkReady, AgentSdkRunError, agent_sdk_script,
-    run_agent_sdk_call,
+    AGENT_SDK_CALL_DEADLINE, AGENT_SDK_CALL_OUTPUT_BOUND, AgentSdkCall, AgentSdkReady,
+    AgentSdkRunError, agent_sdk_script, run_agent_sdk_call,
 };
 
 // Deletes each conversation its inputs name, one after another, so two calls for one id never
@@ -46,6 +46,7 @@ pub(crate) async fn delete_claude_conversations(
             .collect(),
         environment: delete.environment,
         deadline: AGENT_SDK_CALL_DEADLINE,
+        output_bound: AGENT_SDK_CALL_OUTPUT_BOUND,
     };
     let tree_ends = TaskTracker::new();
     run_agent_sdk_call(spawner, &ready.bun, &ready.module, call, &tree_ends).await?;

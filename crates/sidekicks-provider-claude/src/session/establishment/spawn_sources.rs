@@ -23,6 +23,7 @@ use sidekicks_provider::spawn_environment::{ReservedEnvironmentNames, SessionEnv
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use crate::DESCRIPTOR;
+use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::delivery::commands::ClaudeCommandChannels;
 use crate::delivery::requests::answers::{claude_project_folder, read_claude_repository};
 use crate::mcp::config::ClaudePersonConfigFiles;
@@ -70,6 +71,8 @@ pub(crate) struct ClaudeSpawnSources {
     pub(crate) command_channels: Arc<ClaudeCommandChannels>,
     /// The handles the daemon registers after the drivers.
     pub(crate) ports: Arc<DriverPorts>,
+    /// The Agent SDK's calls, which read a conversation's messages as Claude Code does.
+    pub(crate) agent_sdk: Arc<ClaudeAgentSdkCalls>,
 }
 
 /// Where a session's Claude Code settings are read from, read once for one process's environment

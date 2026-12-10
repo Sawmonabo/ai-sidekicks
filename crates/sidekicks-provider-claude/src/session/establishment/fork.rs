@@ -31,7 +31,7 @@ use super::errors::ClaudeEstablishmentError;
 use super::{ClaudeModelCheck, ClaudeSessionEstablishment, ClaudeSessionStart};
 use crate::run::routes::ClaudeBoundRun;
 use crate::run::start::claude_session_unavailable;
-use crate::session::conversation_file::{conversation_file_of, read_claude_conversation_outline};
+use crate::session::conversation_file::read_claude_conversation_outline;
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::state::{ClaudeUsageEstablishment, LiveClaudeSession};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
@@ -251,32 +251,25 @@ impl ClaudeSessionEstablishment {
         position: SafeInt<0>,
     ) -> Result<(String, String), String> {
         let handle = &predecessor.provider_session_id;
-        let outline =
-            match conversation_file_of(&predecessor.spawn_bound_legs.spawn_environment, handle)
-                .await
-            {
-                Ok(Some(file)) => {
-                    read_claude_conversation_outline(&file)
-                        .await
-                        .map_err(|error| {
-                            format!("The conversation {handle} could not be read: {error}")
-                        })?
-                }
-                Ok(None) => return Err(format!("The conversation {handle} has no file.")),
-                Err(error) => {
-                    return Err(format!(
-                        "The conversation {handle} could not be found: {error}"
-                    ));
-                }
-            };
+        let outline = read_claude_conversation_outline(
+            &self.sources.spawner,
+            &self.sources.agent_sdk,
+            &predecessor.spawn_bound_legs.spawn_environment,
+            handle,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "The conversation {handle} could not be read: {}",
+                describe_error(&error)
+            )
+        })?
+        .ok_or_else(|| format!("The conversation {handle} has no file."))?;
         let kept = usize::try_from(position.get()).unwrap_or(usize::MAX);
         let resume_at = kept
             .checked_sub(1)
             .and_then(|index| outline.turn_end_uuids.get(index));
-        let dropped = outline
-            .prompt_uuids
-            .get(kept)
-            .filter(|uuid| !uuid.is_empty());
+        let dropped = outline.prompt_uuids.get(kept);
         match (resume_at, dropped) {
             (Some(resume_at), Some(dropped)) => Ok((resume_at.clone(), dropped.clone())),
             _ => Err(format!(

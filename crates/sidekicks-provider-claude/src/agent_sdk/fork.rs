@@ -5,7 +5,6 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::Deserialize;
 use sidekicks_platforms::Spawner;
@@ -15,7 +14,8 @@ use uuid::Uuid;
 
 use super::AgentSdkModule;
 use super::call::{
-    AGENT_SDK_CALL_DEADLINE, AgentSdkCall, AgentSdkRunError, agent_sdk_script, run_agent_sdk_call,
+    AGENT_SDK_CALL_OUTPUT_BOUND, AgentSdkCall, AgentSdkRunError, agent_sdk_script,
+    conversation_read_deadline, run_agent_sdk_call,
 };
 
 // Forks the conversation its inputs name up to their entry, under their title, and prints the
@@ -25,10 +25,6 @@ const FORK_SCRIPT: &str = agent_sdk_script!(
      const forked = await sdk.forkSession(sessionId, { upToMessageId, title }); \
      process.stdout.write(JSON.stringify({ sessionId: forked.sessionId }));"
 );
-
-// The SDK reads the whole conversation file; this allows several times its read rate on a busy
-// machine, so no healthy fork of a large conversation is cut.
-const FORK_DEADLINE_PER_MIB: Duration = Duration::from_millis(500);
 
 // The extension of a conversation's file, which the fork's file shares.
 const CONVERSATION_FILE_EXTENSION: &str = "jsonl";
@@ -296,15 +292,9 @@ fn fork_call(request: ClaudeForkRequest) -> AgentSdkCall {
             request.title.into(),
         ],
         environment: request.environment,
-        deadline: fork_deadline(request.source_bytes),
+        deadline: conversation_read_deadline(request.source_bytes),
+        output_bound: AGENT_SDK_CALL_OUTPUT_BOUND,
     }
-}
-
-// A call's own deadline and the allowance for each MiB of the source file, a part MiB counted
-// whole.
-fn fork_deadline(source_bytes: u64) -> Duration {
-    let mebibytes = u32::try_from(source_bytes.div_ceil(1024 * 1024)).unwrap_or(u32::MAX);
-    AGENT_SDK_CALL_DEADLINE.saturating_add(FORK_DEADLINE_PER_MIB.saturating_mul(mebibytes))
 }
 
 // The fork's id when the script printed one in the hyphenated lowercase form `randomUUID` gives,

@@ -15,11 +15,15 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::{lenient_object, skip_other_shapes};
 use sidekicks_std::missing_entry::MissingEntry;
 
+use crate::agent_sdk::call::{AgentSdkReadyError, ClaudeAgentSdkCalls};
+use crate::agent_sdk::session_messages::{
+    ClaudeSessionMessage, ClaudeSessionMessagesError, read_claude_session_messages,
+};
 use crate::session::conversation_file::lines::read_conversation_lines;
 use crate::session::conversation_file::plans::ClaudeConversationPlans;
 use crate::session::plan_files::find_claude_plan_files;
@@ -31,13 +35,28 @@ pub(crate) mod lines;
 pub(crate) mod peer_replies;
 pub(crate) mod plans;
 
-/// The turns one conversation file holds.
+/// The turns of one conversation, as the Agent SDK reads its messages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeConversationOutline {
     /// Index `n` is the uuid of the last entry of turn `n + 1`, so the length is the turn count.
     pub(crate) turn_end_uuids: Vec<String>,
     /// Index `n` is the uuid of the person's prompt that opens turn `n + 1`.
     pub(crate) prompt_uuids: Vec<String>,
+}
+
+/// Why a conversation's turns could not be read.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ClaudeConversationReadError {
+    /// The home's project folders could not be searched for the conversation's file, or its
+    /// length read.
+    #[error("the conversation's file could not be found")]
+    Search(#[source] io::Error),
+    /// bun or the Agent SDK's file was not ready for the read.
+    #[error("the Agent SDK was not ready to read the conversation")]
+    Unready(#[source] AgentSdkReadyError),
+    /// The Agent SDK's read answered no messages.
+    #[error("the Agent SDK could not read the conversation")]
+    Read(#[source] ClaudeSessionMessagesError),
 }
 
 /// Where Claude Code and the daemon keep the conversations' files of one Claude Code home.
@@ -69,9 +88,9 @@ enum ProjectEntry {
     SetAside,
 }
 
-// The members of an entry the outline, the taken read, the merged-command read and the fork reads
-// read, each read leniently: a member of another type reads as absent rather than dropping the
-// line, and nothing else is kept.
+// The members of an entry the turn count, the taken read, the merged-command read, the fork reads
+// and a reply wait's prompt check read, each read leniently: a member of another type reads as
+// absent rather than dropping the line, and nothing else is kept.
 #[derive(Deserialize)]
 struct ConversationEntry {
     #[serde(rename = "type", default, deserialize_with = "read_lenient")]
@@ -144,34 +163,72 @@ pub(crate) async fn find_claude_conversation_file(
     find_conversation_file_in(&project_folders, provider_session_id).await
 }
 
-/// Reads a conversation file's turns line by line; a line that is not a JSON object is skipped.
-/// Holds one line at a time, in a buffer up to twice the longest line, as the buffer doubles.
+/// Reads the turns of conversation `handle` in the Claude Code home `spawn_environment` names, as
+/// the Agent SDK's own read of its messages answers them under `agent_sdk`'s bun; `None`, with no
+/// SDK call, where the home names no config folder or holds no file of the conversation. Fails as
+/// the project folders cannot be searched, the SDK is not ready or its read answers no messages.
 pub(crate) async fn read_claude_conversation_outline(
-    file: &Path,
-) -> io::Result<ClaudeConversationOutline> {
+    spawner: &Spawner,
+    agent_sdk: &ClaudeAgentSdkCalls,
+    spawn_environment: &[(String, String)],
+    handle: &str,
+) -> Result<Option<ClaudeConversationOutline>, ClaudeConversationReadError> {
+    let Some(config_folder) = claude_config_folder(spawn_environment, PathRules::NATIVE) else {
+        return Ok(None);
+    };
+    let Some(file) = find_claude_conversation_file(&config_folder, handle)
+        .await
+        .map_err(ClaudeConversationReadError::Search)?
+    else {
+        return Ok(None);
+    };
+    let file_bytes = tokio::fs::metadata(&file)
+        .await
+        .map_err(ClaudeConversationReadError::Search)?
+        .len();
+    let ready = agent_sdk
+        .ready()
+        .await
+        .map_err(ClaudeConversationReadError::Unready)?;
+    let messages = read_claude_session_messages(
+        spawner,
+        &ready,
+        config_folder,
+        spawn_environment.to_vec(),
+        handle,
+        file_bytes,
+    )
+    .await
+    .map_err(ClaudeConversationReadError::Read)?;
+    Ok(Some(outline_messages(&messages)))
+}
+
+// The turns of `messages`, oldest first: a person's prompt, a user message holding no tool's
+// result, opens one, which the last message before the next prompt ends. A message Claude Code
+// wrote itself and a compaction's summary are no part of a turn.
+fn outline_messages(messages: &[ClaudeSessionMessage]) -> ClaudeConversationOutline {
     let mut outline = ClaudeConversationOutline::default();
-    let mut last_uuid: Option<String> = None;
-    let mut is_prompt_seen = false;
-    read_entries(file, |entry| {
-        if entry.is_person_prompt() {
-            if is_prompt_seen && let Some(uuid) = &last_uuid {
-                outline.turn_end_uuids.push(uuid.clone());
+    let mut last_uuid: Option<&str> = None;
+    for message in messages {
+        if message.is_meta || message.is_compact_summary {
+            continue;
+        }
+        if message.message_type == "user" && !message.has_tool_result {
+            if !outline.prompt_uuids.is_empty()
+                && let Some(uuid) = last_uuid
+            {
+                outline.turn_end_uuids.push(uuid.to_owned());
             }
-            is_prompt_seen = true;
-            outline
-                .prompt_uuids
-                .push(entry.uuid.clone().unwrap_or_default());
+            outline.prompt_uuids.push(message.uuid.clone());
         }
-        if let Some(uuid) = entry.uuid.filter(|uuid| !uuid.is_empty()) {
-            last_uuid = Some(uuid);
-        }
-        ControlFlow::Continue(())
-    })
-    .await?;
-    if is_prompt_seen && let Some(uuid) = last_uuid {
-        outline.turn_end_uuids.push(uuid);
+        last_uuid = Some(message.uuid.as_str());
     }
-    Ok(outline)
+    if !outline.prompt_uuids.is_empty()
+        && let Some(uuid) = last_uuid
+    {
+        outline.turn_end_uuids.push(uuid.to_owned());
+    }
+    outline
 }
 
 /// Which of `message_uuids` the conversation file holds on a `user` entry, in their given order:
@@ -371,23 +428,47 @@ pub(crate) async fn conversation_file_of(
     find_claude_conversation_file(&config_folder, handle).await
 }
 
-/// How many turns conversation `handle` holds in the Claude Code home `spawn_environment` names;
-/// one with no file yet holds none. Fails as its home cannot be listed or its file read.
+/// How many turns conversation `handle` holds in the Claude Code home `spawn_environment` names,
+/// counted in file order, which a resume reports as where the conversation stood and reads to
+/// check the file reads; one with no file yet holds none. Fails as its home cannot be listed or
+/// its file read.
 pub(crate) async fn read_turn_count(
     spawn_environment: &[(String, String)],
     handle: &str,
 ) -> io::Result<SafeInt<0>> {
     let count = match conversation_file_of(spawn_environment, handle).await? {
-        Some(file) => read_claude_conversation_outline(&file)
-            .await?
-            .turn_end_uuids
-            .len(),
+        Some(file) => count_turns_in_file_order(&file).await?,
         None => 0,
     };
     Ok(u64::try_from(count)
         .ok()
         .and_then(SafeInt::new)
         .expect("a conversation's turn count is far below the wire's integer cap"))
+}
+
+// The turns `file` holds in file order: each person's prompt opens one, which counts once an entry
+// with a uuid has been read. A line that is not a JSON object is skipped.
+async fn count_turns_in_file_order(file: &Path) -> io::Result<usize> {
+    let mut count = 0;
+    let mut is_uuid_seen = false;
+    let mut is_prompt_seen = false;
+    read_entries(file, |entry| {
+        if entry.is_person_prompt() {
+            if is_prompt_seen && is_uuid_seen {
+                count += 1;
+            }
+            is_prompt_seen = true;
+        }
+        if entry.uuid.is_some_and(|uuid| !uuid.is_empty()) {
+            is_uuid_seen = true;
+        }
+        ControlFlow::Continue(())
+    })
+    .await?;
+    if is_prompt_seen && is_uuid_seen {
+        count += 1;
+    }
+    Ok(count)
 }
 
 // Refuses an id that is not one plain path component, `[A-Za-z0-9_-]+`, since the purge joins it
@@ -533,3 +614,33 @@ lenient_object!(
     ConversationForkSource,
     ConversationAttachment
 );
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::outline_messages;
+    use crate::agent_sdk::session_messages::ClaudeSessionMessage;
+
+    // Killed by opening a turn at a tool's result, which would count three turns, and by ending a
+    // turn at any message but its last: `r2a` and `r2b`, two blocks of one reply around a tool's
+    // result, stay two messages by uuid and the turn ends at `r2b`.
+    #[test]
+    fn the_outline_opens_a_turn_at_each_prompt_and_ends_it_at_its_last_message() {
+        let answer = json!([
+            {"uuid": "p1", "type": "user", "hasToolResult": false, "isMeta": false, "isCompactSummary": false},
+            {"uuid": "r1", "type": "assistant", "hasToolResult": false, "isMeta": false, "isCompactSummary": false},
+            {"uuid": "p2", "type": "user", "hasToolResult": false, "isMeta": false, "isCompactSummary": false},
+            {"uuid": "r2a", "type": "assistant", "hasToolResult": false, "isMeta": false, "isCompactSummary": false},
+            {"uuid": "t2", "type": "user", "hasToolResult": true, "isMeta": false, "isCompactSummary": false},
+            {"uuid": "r2b", "type": "assistant", "hasToolResult": false, "isMeta": false, "isCompactSummary": false},
+        ]);
+        let messages: Vec<ClaudeSessionMessage> =
+            serde_json::from_value(answer).expect("the answer reads");
+
+        let outline = outline_messages(&messages);
+
+        assert_eq!(outline.prompt_uuids, ["p1", "p2"]);
+        assert_eq!(outline.turn_end_uuids, ["r1", "r2b"]);
+    }
+}

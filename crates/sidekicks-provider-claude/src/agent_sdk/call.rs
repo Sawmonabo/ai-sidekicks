@@ -51,12 +51,16 @@ pub(crate) use agent_sdk_script;
 /// bun is still ended.
 pub(crate) const AGENT_SDK_CALL_DEADLINE: Duration = Duration::from_secs(60);
 
+// The SDK reads a whole conversation file; this allows several times its read rate on a busy
+// machine, so no healthy read of a large conversation is cut.
+const DEADLINE_PER_CONVERSATION_MIB: Duration = Duration::from_millis(500);
+
 // How long a call waits for the installed version, the SDK's file and bun together: as long as the
 // capability read at the daemon's start, which reports the version, may itself take.
 const AGENT_SDK_READY_BOUND: Duration = Duration::from_mins(2);
 
-// A call's answer is short, a refusal one message.
-const CALL_OUTPUT_BOUND: usize = 64 * 1024;
+/// How much a call that answers a short line may write: a refusal is one message.
+pub(crate) const AGENT_SDK_CALL_OUTPUT_BOUND: usize = 64 * 1024;
 
 // A call needs no bun or Node setting of the person's, and such settings run code, connect out to
 // a debugger or write a cache.
@@ -115,6 +119,8 @@ pub(crate) struct AgentSdkCall {
     pub(crate) environment: Vec<(String, String)>,
     /// How long bun may run before its processes are ended.
     pub(crate) deadline: Duration,
+    /// How many bytes bun may write on each of its outputs before the run fails.
+    pub(crate) output_bound: usize,
 }
 
 /// Why bun or the SDK's file was not ready for a call.
@@ -263,6 +269,13 @@ impl ClaudeAgentSdkCalls {
     }
 }
 
+/// How long a call that reads a whole conversation file of `file_bytes` may run: a call's own
+/// deadline and an allowance for each MiB of the file, a part MiB counted whole.
+pub(crate) fn conversation_read_deadline(file_bytes: u64) -> Duration {
+    let mebibytes = u32::try_from(file_bytes.div_ceil(1024 * 1024)).unwrap_or(u32::MAX);
+    AGENT_SDK_CALL_DEADLINE.saturating_add(DEADLINE_PER_CONVERSATION_MIB.saturating_mul(mebibytes))
+}
+
 /// What `call`'s script wrote on standard output, run under the bun at `bun` on the SDK in
 /// `module`, answered once every process the run started has ended, so none writes after. The
 /// processes of a failed run are ended on a task `tree_ends` tracks, which a caller that drops this
@@ -275,10 +288,9 @@ pub(crate) async fn run_agent_sdk_call(
     call: AgentSdkCall,
     tree_ends: &TaskTracker,
 ) -> Result<Vec<u8>, AgentSdkRunError> {
-    let deadline = call.deadline;
+    let (deadline, output_bound) = (call.deadline, call.output_bound);
     let run = agent_sdk_run_request(bun, module, call);
-    let output =
-        run_program_to_end(spawner, run, deadline, CALL_OUTPUT_BOUND, Some(tree_ends)).await;
+    let output = run_program_to_end(spawner, run, deadline, output_bound, Some(tree_ends)).await;
     tree_ends.close();
     tree_ends.wait().await;
     let output = output.map_err(AgentSdkRunError::Run)?;
