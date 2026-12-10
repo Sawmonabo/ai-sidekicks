@@ -24,8 +24,8 @@ use crate::idle_sleep::{
 
 /// How many queued resumes bring their processes up at once. Each slot is one provider process's
 /// start, the costliest moment of its memory and processor, so two keep a start that finds many
-/// sleeping sessions to two such starts at a time; a slot given back wakes the resumes waiting for
-/// one, the longest waiting first.
+/// sleeping sessions to two such starts at a time; a slot given back wakes the resume that has
+/// waited longest for one.
 pub(super) const RESUME_SLOTS: usize = 2;
 
 /// The most checks a failed resume waits out before its next try: an hour at the check's five
@@ -101,6 +101,10 @@ impl QueuedResumeTurn<'_> {
             let Some(failure) = failure else {
                 return;
             };
+            // With no job left to resume for, the failure changes nothing.
+            if !holds_recurring_job(&entry.kept_schedules) {
+                return;
+            }
             entry.resume_retry.note_failure();
             entry.wake_failures.is_first_failure().then_some(failure)
         };
@@ -159,14 +163,15 @@ impl SessionStartTurn for QueuedResumeTurn<'_> {
             if !is_woken && slots.available_permits() == 0 && !slots.is_closed() {
                 freed.await;
             }
-            // The next waiter is woken too while a slot is free, so a wait for this session's
-            // account, which may be a sign-in's, never leaves a free slot unused.
-            if slots.available_permits() > 0 {
-                self.idle_sleep.resume_slot_freed.notify_one();
-            }
             !slots.is_closed()
         }
         .boxed()
+    }
+
+    fn pass_on(&self) {
+        if self.idle_sleep.resume_slots.available_permits() > 0 {
+            self.idle_sleep.resume_slot_freed.notify_one();
+        }
     }
 }
 

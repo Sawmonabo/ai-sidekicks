@@ -9,7 +9,9 @@
 //! that records its binding hands the driver the helpers live before it to re-attach.
 
 use std::error::Error;
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -45,11 +47,16 @@ use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::start_request::DaemonStopRefusal;
 use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use tokio::time::timeout;
 
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{ClaimedContinue, ContinuedWords};
 use crate::provider_session::resumed_runs::ResumedRuns;
 use crate::provider_session::{OpenedSession, ProviderSessions, close_unrecorded, posture_of};
+
+/// How long a queued resume's start waits for its account before a free turn goes to the next
+/// start, so a sign-in on one account leaves no turn idle.
+const START_TURN_ACCOUNT_WAIT: Duration = Duration::from_secs(1);
 
 /// A session's resume composed from its stored leg: the params its driver resumes it with, with no
 /// function legs, the posture and git folder the resumed process runs at, and the legs a caller
@@ -681,7 +688,17 @@ impl ProviderSessions {
         let _account_free = match start_turn {
             None => self.hold_start_account_free(session_id, None).await?,
             Some(turn) => loop {
-                let account_free = self.hold_start_account_free(session_id, None).await?;
+                let account_free = {
+                    let mut hold = pin!(self.hold_start_account_free(session_id, None));
+                    match timeout(START_TURN_ACCOUNT_WAIT, hold.as_mut()).await {
+                        Ok(held) => held?,
+                        // A sign-in holds the account, so a free turn goes to the next start.
+                        Err(_waiting) => {
+                            turn.pass_on();
+                            hold.await?
+                        }
+                    }
+                };
                 match turn.try_take() {
                     StartTurnTake::Taken => break account_free,
                     StartTurnTake::NotDue => return Ok(SessionSleepState::Asleep),

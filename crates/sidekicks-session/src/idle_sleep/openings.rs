@@ -47,6 +47,10 @@ pub trait SessionStartTurn: Send + Sync {
 
     /// Waits until a turn may be free; `false` once none ever will be, at the daemon's stop.
     fn wait_until_free(&self) -> BoxFuture<'_, bool>;
+
+    /// Hands a free turn on to the next start waiting for one, for a start whose account a
+    /// sign-in holds.
+    fn pass_on(&self);
 }
 
 /// What one try for a start turn found.

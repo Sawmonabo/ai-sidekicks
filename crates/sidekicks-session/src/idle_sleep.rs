@@ -452,7 +452,9 @@ impl SessionIdleSleep {
             let failure = match outcome {
                 Ok(()) | Err(IdleSleepError::NotWoken { .. }) => None,
                 // The daemon's stop drops every queued resume unlogged.
-                Err(failure) => (!DaemonStopRefusal::is_among_causes(&failure)).then_some(failure),
+                Err(failure) => (!DaemonStopRefusal::is_among_causes(&failure)
+                    && !self.resume_slots.is_closed())
+                .then_some(failure),
             };
             turn.settle_untaken(failure);
             return;
@@ -520,7 +522,10 @@ impl SessionIdleSleep {
                 if is_retried && !is_deferred && !is_stopped {
                     entry.resume_retry.note_failure();
                 }
-                self.arm_wake(session_id, entry);
+                // No wake is armed again past the daemon's stop, which cancelled them all.
+                if !is_stopped {
+                    self.arm_wake(session_id, entry);
+                }
             } else {
                 entry.served_fire = None;
                 entry.wake_failures.mark_succeeded();

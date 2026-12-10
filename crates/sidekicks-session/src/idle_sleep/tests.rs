@@ -201,7 +201,7 @@ impl SessionProcessWaker for DriverWake {
                         StartTurnTake::NotDue => return Ok(SessionSleepState::Asleep),
                         StartTurnTake::Busy => {
                             if !turn.wait_until_free().await {
-                                return Err(Box::new(DaemonStopRefusal));
+                                return Err(DaemonStopRefusal.into());
                             }
                         }
                     }
