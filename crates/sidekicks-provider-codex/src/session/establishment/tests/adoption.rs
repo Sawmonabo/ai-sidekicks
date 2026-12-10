@@ -213,6 +213,7 @@ async fn a_cold_resume_carries_every_daemon_entry() {
         &mut session,
         Vec::new(),
         AdoptionScript {
+            // Any registered route opens fresh entries for a conversation Codex does not hold.
             route: RouteScript::MovedAfterOpening,
             ..AdoptionScript::unloaded(json!([]), json!({}))
         },
@@ -225,6 +226,10 @@ async fn a_cold_resume_carries_every_daemon_entry() {
         .find(|resume| resume["params"]["threadId"] == ADOPTED_THREAD)
         .unwrap_or_else(|| panic!("the conversation is resumed: {:?}", adoption.result));
     let servers = &resume["params"]["config"][MCP_SERVERS_KEY];
+    assert!(
+        servers.get("sidekicks_workflow_browser").is_some(),
+        "{servers}"
+    );
     for name in DAEMON_TOOL_SERVER_NAMES {
         assert!(
             servers.get(name).is_some(),
