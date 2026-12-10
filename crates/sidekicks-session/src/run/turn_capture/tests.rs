@@ -231,7 +231,7 @@ async fn a_damaged_turn_end_fails_no_start_and_holds_its_runs_mark() {
 // marks, then the follow as it is dropped.
 async fn stop(capturing: TurnCapturing) {
     capturing.stop_capturing().await;
-    capturing.finish().await;
+    capturing.finish().await.settle().await;
 }
 
 /// A run of its own session in a repository whose execution root is a folder below its checkout,

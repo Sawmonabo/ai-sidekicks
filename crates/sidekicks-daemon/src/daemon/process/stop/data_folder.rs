@@ -80,15 +80,17 @@ pub(in crate::daemon::process) async fn close_data_folder_contents(
     // Before the file closes, since the marks write through its writer, and before the lock goes,
     // so no capture, pack, fold, sweep, edit copy or command window's copy writes into a folder an
     // erase deletes; cut first, so a spent bound still ends what a cut can end.
+    let mut marks_write = None;
     if let Some(turn_capturing) = process.turn_capturing.take() {
         turn_capturing.cut();
-        if let Err(failure) =
-            wait_within(remaining(), "turn captures' end", turn_capturing.finish()).await
-        {
-            failures.push(failure);
-            // Past the bound too, since nothing at the next start could tell a lock left in the
-            // person's repository from git's own; each is one index copy.
-            turn_capturing.wait_for_index_locks().await;
+        match wait_within(remaining(), "turn captures' end", turn_capturing.finish()).await {
+            Ok(queued) => marks_write = Some(queued),
+            Err(failure) => {
+                failures.push(failure);
+                // Past the bound too, since nothing at the next start could tell a lock left in
+                // the person's repository from git's own; each is one index copy.
+                turn_capturing.wait_for_index_locks().await;
+            }
         }
     }
     if let Some(database) = process.database.take() {
@@ -98,6 +100,14 @@ pub(in crate::daemon::process) async fn close_data_folder_contents(
                 .into_iter()
                 .map(DaemonStopFailure::from),
         );
+    }
+    // After the file's close, which commits the runs' marks or fails them; bound as well, since
+    // a close past its bound may leave the write unanswered.
+    if let Some(marks_write) = marks_write
+        && let Err(failure) =
+            wait_within(remaining(), "runs' turn-end marks", marks_write.settle()).await
+    {
+        failures.push(failure);
     }
     // Before the lock goes, so a start that takes the lock next meets no monitor of this one.
     if let Some(crash_monitor) = process.crash_monitor.take() {

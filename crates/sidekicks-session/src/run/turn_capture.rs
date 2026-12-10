@@ -42,7 +42,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::messages::WriteJob;
-use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::database::writer::{DatabaseWriter, PendingWrite, WriteError};
 use sidekicks_store::events::session::followers::{
     CommittedEvent, FollowerAttachment, SessionEventFollowers,
 };
@@ -253,20 +253,36 @@ impl TurnCapturing {
     /// the write of each run's mark, a turn end left unsettled staying past its run's mark, and
     /// waits out the file work the packing records, every capture's, pack's, fold's, sweep's,
     /// edit copy's and command window's, so nothing writes into an owner's folder once this
-    /// answers.
-    pub async fn finish(&self) {
+    /// answers. Answers the queued marks' write, which the caller settles once the database
+    /// file has closed.
+    pub async fn finish(&self) -> QueuedMarksWrite {
         self.cut();
         self.capture.captures.wait().await;
-        // Queued, not waited for: a write held for the file's check would spend the stop's bound,
-        // and the file's close commits it or fails it, a failure logged.
-        if let Some((_marks, pending)) = self.capture.enqueue_marks() {
-            tokio::spawn(async move {
-                if let Err(error) = pending.await {
-                    log_marks_unwritten(&error);
-                }
-            });
-        }
+        // Queued, not waited for here: a write held for the file's check would spend the stop's
+        // bound, and the file's close commits it or fails it.
+        let marks = QueuedMarksWrite(
+            self.capture
+                .enqueue_marks()
+                .map(|(_marks, pending)| pending),
+        );
         self.capture.snapshots.packing().end_folder_work().await;
+        marks
+    }
+}
+
+/// The write of each run's mark a stop queued, which the database file's close commits or fails.
+#[must_use = "a dropped write still lands, but its failure goes unlogged"]
+pub struct QueuedMarksWrite(Option<PendingWrite>);
+
+impl QueuedMarksWrite {
+    /// Waits for the write's answer, which comes by the database file's close at the latest, and
+    /// logs a write not kept.
+    pub async fn settle(self) {
+        if let Some(pending) = self.0
+            && let Err(error) = pending.await
+        {
+            log_marks_unwritten(&error);
+        }
     }
 }
 
