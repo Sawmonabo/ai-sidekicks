@@ -21,10 +21,14 @@ use crate::driver::command_sandbox::CommandSandboxNeeds;
 use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::account::HelperModeAccountLegs;
 use crate::driver::contract::error::DriverError;
+use crate::driver::install_table::{
+    InstallKindUpdate, LatestVersionAddress, LatestVersionMarker, ProviderCommand,
+    ProviderCommandLookup, ProviderInstallKind, ProviderUpdateCommand, read_homebrew_cask_version,
+};
 use crate::driver::{
-    BackgroundWork, DriverServices, HelperModeServices, ProviderAccountFolders, ProviderCommand,
-    ProviderCommandLookup, ProviderDescriptor, ProviderMemoryEstimates, ProviderRegistration,
-    ProviderSwitchBoundaries, ShellPrefixCommand, descriptor_in,
+    BackgroundWork, DriverServices, HelperModeServices, ProviderAccountFolders, ProviderDescriptor,
+    ProviderMemoryEstimates, ProviderRegistration, ProviderSwitchBoundaries, ShellPrefixCommand,
+    descriptor_in,
 };
 use crate::tool_server_name::McpServerNameRule;
 
@@ -35,6 +39,16 @@ pub const STAND_IN_PROVIDERS: &[&ProviderDescriptor] = &[&FIRST_STAND_IN, &SECON
 /// How the first stand-in starts the line it hands the command wrapper for an agent's command; the
 /// rest of the line is the command, and a line that starts any other way is no agent's command.
 pub const STAND_IN_AGENT_LINE_START: &str = ": stand-in agent command; ";
+
+// How a stand-in's install updates: its own `update`, reading a cask-shaped marker.
+const STAND_IN_UNKNOWN_INSTALL: InstallKindUpdate = InstallKindUpdate {
+    kind: ProviderInstallKind::Unknown,
+    command: ProviderUpdateCommand::OwnCommand(&["update"]),
+    marker: LatestVersionMarker {
+        address: LatestVersionAddress::Fixed("https://stand-in.invalid/latest.json"),
+        read_version: read_homebrew_cask_version,
+    },
+};
 
 // A provider that runs every shell command through the wrapper's link, keeps background work, and
 // keeps its agents' memory and its sign-in in folders of each account home.
@@ -49,10 +63,18 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         windows: Some(ProviderCommandLookup {
             names: &["stand-in-a"],
             install_folders: &[],
+            installer: "stand-in-a-install",
+            non_interactive: &[],
+            kinds: &[],
+            unknown: STAND_IN_UNKNOWN_INSTALL,
         }),
         unix: Some(ProviderCommandLookup {
             names: &["stand-in-a"],
             install_folders: &[],
+            installer: "stand-in-a-install",
+            non_interactive: &[],
+            kinds: &[],
+            unknown: STAND_IN_UNKNOWN_INSTALL,
         }),
     },
     managed_settings_folders: NO_SYSTEM_FOLDERS,
@@ -123,10 +145,18 @@ const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         windows: Some(ProviderCommandLookup {
             names: &["stand-in-b"],
             install_folders: &[],
+            installer: "stand-in-b-install",
+            non_interactive: &[],
+            kinds: &[],
+            unknown: STAND_IN_UNKNOWN_INSTALL,
         }),
         unix: Some(ProviderCommandLookup {
             names: &["stand-in-b"],
             install_folders: &[],
+            installer: "stand-in-b-install",
+            non_interactive: &[],
+            kinds: &[],
+            unknown: STAND_IN_UNKNOWN_INSTALL,
         }),
     },
     managed_settings_folders: NO_SYSTEM_FOLDERS,

@@ -406,9 +406,9 @@ mod tests {
         AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
     };
     use crate::driver::command_sandbox::CommandSandboxNeeds;
+    use crate::driver::install_table::ProviderCommand;
     use crate::driver::{
-        BackgroundWork, ProviderCommand, ProviderDescriptor, ProviderMemoryEstimates,
-        ProviderSwitchBoundaries,
+        BackgroundWork, ProviderDescriptor, ProviderMemoryEstimates, ProviderSwitchBoundaries,
     };
     use crate::tool_server_name::McpServerNameRule;
 

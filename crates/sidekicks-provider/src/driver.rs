@@ -48,6 +48,7 @@ use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::account::HelperModeAccountLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::daemon_stop::RecordedServices;
+use crate::driver::install_table::{ProviderCommand, ProviderCommandLookup};
 use crate::driver::ports::DriverPorts;
 use crate::output_validation::is_canonical_semver;
 use crate::process_registry::ProviderProcessRegistry;
@@ -72,6 +73,7 @@ pub mod diagnostics;
 pub mod error_causes;
 pub mod hook_pauses;
 pub mod idle_sleep;
+pub mod install_table;
 pub mod mcp_server;
 pub mod message_handing;
 pub mod ports;
@@ -120,7 +122,8 @@ pub struct ProviderDescriptor {
     pub plan_words: &'static [(&'static str, &'static str)],
     /// The provider's built-in tools in its own spelling, each with the words the picker draws.
     pub built_in_tools: &'static [(&'static str, &'static str)],
-    /// How the provider's command is found on each kind of operating system.
+    /// How the provider's command is found, installed and updated on each kind of operating
+    /// system.
     pub command: ProviderCommand,
     /// The folder on each operating system the provider reads the settings an administrator
     /// manages for everyone on the computer from; `None` where its documentation names none.
@@ -276,42 +279,6 @@ pub struct BackgroundWork {
     /// The variable and value that turn the provider's background work off, set on every
     /// provider's process and on the commands its conversation runs, so a nested run inherits it.
     pub off_switch: (&'static str, &'static str),
-}
-
-/// How a provider's command is found on each kind of operating system: Windows, and macOS and
-/// Linux together. `None` where the provider ships no build for that system.
-pub struct ProviderCommand {
-    /// On Windows.
-    pub windows: Option<ProviderCommandLookup>,
-    /// On macOS and Linux.
-    pub unix: Option<ProviderCommandLookup>,
-}
-
-/// Where a provider's command is looked for on one kind of operating system once the search paths
-/// hold none: the names it starts by and the folders its own installer puts it in.
-pub struct ProviderCommandLookup {
-    /// The command's names, tried in order.
-    pub names: &'static [&'static str],
-    /// The folders the provider's own installer puts its command in, searched in order.
-    pub install_folders: &'static [InstallFolder],
-}
-
-/// A folder a provider's installer puts its command in: path components under a base folder the
-/// platforms crate finds for the person, so no descriptor holds a separator.
-pub struct InstallFolder {
-    /// The folder the components are under.
-    pub base: InstallFolderBase,
-    /// The components below `base`, outermost first.
-    pub components: &'static [&'static str],
-}
-
-/// The folder an install folder sits under, which the platforms crate finds for the person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InstallFolderBase {
-    /// The person's home folder.
-    Home,
-    /// The person's own programs folder, which Windows has and macOS and Linux do not.
-    UserPrograms,
 }
 
 /// What one start of a provider costs in memory before this machine has measured it, each figure
@@ -635,8 +602,8 @@ impl ProviderDescriptor {
         ProviderId::new(self.id.to_owned()).expect("a table id matches the provider id pattern")
     }
 
-    /// How the provider's command is found on a system that follows `rules`; `None` where the
-    /// provider ships no build for that system.
+    /// How the provider's command is found, installed and updated on a system that follows
+    /// `rules`; `None` where the provider ships no build for that system.
     pub fn command_lookup(&self, rules: PathRules) -> Option<&ProviderCommandLookup> {
         match rules {
             PathRules::Posix => self.command.unix.as_ref(),

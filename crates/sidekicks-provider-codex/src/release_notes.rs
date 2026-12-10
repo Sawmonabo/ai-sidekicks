@@ -2,6 +2,8 @@
 
 use sidekicks_provider::output_validation::is_canonical_semver;
 
+use crate::descriptor::RELEASE_TAG_PREFIX;
+
 /// Codex's releases page; each release's tag is its version after a `rust-v` prefix.
 const RELEASES_ADDRESS: &str = "https://github.com/openai/codex/releases";
 
@@ -9,7 +11,7 @@ const RELEASES_ADDRESS: &str = "https://github.com/openai/codex/releases";
 /// semantic version.
 pub(super) fn release_notes_address(version: &str) -> String {
     if is_canonical_semver(version) {
-        format!("{RELEASES_ADDRESS}/tag/rust-v{version}")
+        format!("{RELEASES_ADDRESS}/tag/{RELEASE_TAG_PREFIX}{version}")
     } else {
         RELEASES_ADDRESS.to_owned()
     }

@@ -65,3 +65,65 @@ const fn descriptors_of<const N: usize>(
     }
     descriptors
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use sidekicks_provider::driver::ProviderDescriptor;
+    use sidekicks_provider::driver::install_table::{
+        LatestVersionAddress, ProviderInstallKind, ProviderUpdateCommand,
+    };
+
+    // Every family a provider ships a build for names its installer, lists each placed kind of
+    // install once, `Unknown` only in its own row, and gives every row an update that names what it
+    // runs or shows and a marker it reads. Killed by a family left with no installer, a kind listed
+    // twice, or a row with an empty update or marker.
+    #[rstest]
+    #[case::claude_code(&sidekicks_provider_claude::DESCRIPTOR)]
+    #[case::codex(&sidekicks_provider_codex::DESCRIPTOR)]
+    fn every_family_names_its_installer_and_each_kinds_update_and_marker(
+        #[case] descriptor: &ProviderDescriptor,
+    ) {
+        let families = [&descriptor.command.unix, &descriptor.command.windows];
+        for lookup in families.into_iter().flatten() {
+            assert!(!lookup.installer.trim().is_empty(), "{}", descriptor.id);
+            assert_eq!(
+                lookup.unknown.kind,
+                ProviderInstallKind::Unknown,
+                "{}",
+                descriptor.id
+            );
+            for (i, row) in lookup.kinds.iter().enumerate() {
+                assert!(
+                    row.kind != ProviderInstallKind::Unknown
+                        && lookup.kinds[..i]
+                            .iter()
+                            .all(|earlier| earlier.kind != row.kind),
+                    "{} lists {:?} twice or among the placed kinds",
+                    descriptor.id,
+                    row.kind
+                );
+            }
+            for row in lookup.kinds.iter().chain([&lookup.unknown]) {
+                let is_update_named = match row.command {
+                    ProviderUpdateCommand::OwnCommand(words)
+                    | ProviderUpdateCommand::Program(words) => !words.is_empty(),
+                    ProviderUpdateCommand::InstallerAtRelease { release_variable } => {
+                        !release_variable.is_empty()
+                    }
+                    ProviderUpdateCommand::Shown(command) => !command.trim().is_empty(),
+                };
+                let address = match row.marker.address {
+                    LatestVersionAddress::Fixed(address)
+                    | LatestVersionAddress::PerChannel(address) => address,
+                };
+                assert!(
+                    is_update_named && address.starts_with("https://"),
+                    "{} {:?}",
+                    descriptor.id,
+                    row.kind
+                );
+            }
+        }
+    }
+}

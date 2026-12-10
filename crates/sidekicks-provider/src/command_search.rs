@@ -25,7 +25,8 @@ use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::OnceCell;
 
-use crate::driver::{InstallFolderBase, ProviderDescriptor};
+use crate::driver::ProviderDescriptor;
+use crate::driver::install_table::InstallFolderBase;
 use crate::program_run::{ProgramRunRequest, run_program_to_end};
 use crate::spawn_environment::{place_folder_first_on_search_path, remove_environment_names};
 use crate::spawned_version::parse_cli_version_report;

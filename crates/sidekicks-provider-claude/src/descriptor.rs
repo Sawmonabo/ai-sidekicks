@@ -1,8 +1,9 @@
-//! Claude Code's fixed facts: its command, folders, sandbox, environment, tool servers and the
-//! forms of work it is kept from starting outside a session.
+//! Claude Code's fixed facts: its command and how it is installed and updated, folders, sandbox,
+//! environment, tool servers and the forms of work it is kept from starting outside a session.
 
 use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchBoundary;
 use sidekicks_contracts::mcp::server::config::{McpDeclaredConfigMember, McpTransport};
+use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::run::children::ChildStoppedState;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
@@ -13,9 +14,13 @@ use sidekicks_provider::driver::agent_tools::{
     AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
 };
 use sidekicks_provider::driver::command_sandbox::CommandSandboxNeeds;
+use sidekicks_provider::driver::install_table::{
+    InstallFolder, InstallFolderBase, InstallKindUpdate, LatestVersionAddress, LatestVersionMarker,
+    LatestVersionReadError, ProviderCommand, ProviderCommandLookup, ProviderInstallKind,
+    ProviderUpdateCommand, read_homebrew_cask_version, read_marker_version,
+};
 use sidekicks_provider::driver::{
-    BackgroundWork, InstallFolder, InstallFolderBase, ProviderCommand, ProviderCommandLookup,
-    ProviderDescriptor, ProviderMemoryEstimates, ProviderSwitchBoundaries,
+    BackgroundWork, ProviderDescriptor, ProviderMemoryEstimates, ProviderSwitchBoundaries,
 };
 
 use crate::account::credentials::{
@@ -35,6 +40,69 @@ use crate::written_names::CLAUDE_WRITTEN_NAME_FORMS;
 /// Code writes it into its registry entry, where other sessions send to it.
 const CLAUDE_HOST_SESSION_ID_VARIABLE: &str = "CLAUDE_CODE_HOST_SESSION_ID";
 
+// Claude Code's release channel marker, whose answer is the release's version alone.
+const CHANNEL_MARKER: LatestVersionMarker = LatestVersionMarker {
+    address: LatestVersionAddress::PerChannel("https://downloads.claude.ai/claude-code-releases/"),
+    read_version: read_claude_channel_version,
+};
+
+// `claude update`, which installs the newest release of the person's channel.
+const CLAUDE_UPDATE: ProviderUpdateCommand = ProviderUpdateCommand::OwnCommand(&["update"]);
+
+// How each kind of install updates on macOS and Linux. A Homebrew cask follows the channel its
+// name says, and a system package the channel of its repository; a system package's upgrade needs
+// an administrator, so it is shown and never run.
+const CLAUDE_UNIX_KINDS: &[InstallKindUpdate] = &[
+    updated_by_claude(ProviderInstallKind::Native),
+    updated_by_claude(ProviderInstallKind::GlobalPackage),
+    InstallKindUpdate {
+        kind: ProviderInstallKind::HomebrewCask("claude-code"),
+        command: ProviderUpdateCommand::Program(&["brew", "upgrade", "claude-code"]),
+        marker: LatestVersionMarker {
+            address: LatestVersionAddress::Fixed(
+                "https://formulae.brew.sh/api/cask/claude-code.json",
+            ),
+            read_version: read_homebrew_cask_version,
+        },
+    },
+    InstallKindUpdate {
+        kind: ProviderInstallKind::HomebrewCask("claude-code@latest"),
+        command: ProviderUpdateCommand::Program(&["brew", "upgrade", "claude-code@latest"]),
+        marker: LatestVersionMarker {
+            address: LatestVersionAddress::Fixed(
+                "https://formulae.brew.sh/api/cask/claude-code@latest.json",
+            ),
+            read_version: read_homebrew_cask_version,
+        },
+    },
+    InstallKindUpdate {
+        kind: ProviderInstallKind::Dpkg,
+        command: ProviderUpdateCommand::Shown("sudo apt update && sudo apt upgrade claude-code"),
+        marker: CHANNEL_MARKER,
+    },
+    InstallKindUpdate {
+        kind: ProviderInstallKind::Rpm,
+        command: ProviderUpdateCommand::Shown("sudo dnf upgrade claude-code"),
+        marker: CHANNEL_MARKER,
+    },
+    InstallKindUpdate {
+        kind: ProviderInstallKind::Apk,
+        command: ProviderUpdateCommand::Shown("apk update && apk upgrade claude-code"),
+        marker: CHANNEL_MARKER,
+    },
+];
+
+// How each kind of install updates on Windows.
+const CLAUDE_WINDOWS_KINDS: &[InstallKindUpdate] = &[
+    updated_by_claude(ProviderInstallKind::Native),
+    updated_by_claude(ProviderInstallKind::GlobalPackage),
+    InstallKindUpdate {
+        kind: ProviderInstallKind::WinGet,
+        command: ProviderUpdateCommand::Program(&["winget", "upgrade", "Anthropic.ClaudeCode"]),
+        marker: CHANNEL_MARKER,
+    },
+];
+
 /// Claude Code's fixed facts. Its plan ids read as their own words, and it reads no tool-server
 /// declaration member beyond the shared ones.
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
@@ -53,6 +121,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
                 base: InstallFolderBase::Home,
                 components: &[".local", "bin"],
             }],
+            installer: "irm https://claude.ai/install.ps1 | iex",
+            non_interactive: &[],
+            kinds: CLAUDE_WINDOWS_KINDS,
+            unknown: updated_by_claude(ProviderInstallKind::Unknown),
         }),
         unix: Some(ProviderCommandLookup {
             names: &["claude"],
@@ -67,6 +139,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
                     components: &[".claude", "local"],
                 },
             ],
+            installer: "curl -fsSL https://claude.ai/install.sh | bash",
+            non_interactive: &[],
+            kinds: CLAUDE_UNIX_KINDS,
+            unknown: updated_by_claude(ProviderInstallKind::Unknown),
         }),
     },
     // Where `managed-settings.json`, `managed-settings.d/` and `managed-mcp.json` sit.
@@ -272,6 +348,21 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     terminal_resume_command: "claude --resume",
 };
 
+// An install of `kind` that `claude update` keeps on the newest release of the person's channel.
+const fn updated_by_claude(kind: ProviderInstallKind) -> InstallKindUpdate {
+    InstallKindUpdate {
+        kind,
+        command: CLAUDE_UPDATE,
+        marker: CHANNEL_MARKER,
+    }
+}
+
+// The channel marker's answer, the version's text with any line end, as that version.
+fn read_claude_channel_version(body: &[u8]) -> Result<ProviderVersion, LatestVersionReadError> {
+    let text = std::str::from_utf8(body).map_err(LatestVersionReadError::NotText)?;
+    read_marker_version(text.trim())
+}
+
 /// Claude Code's descriptor for its own id, `None` for any other: the lookup the driver's tests
 /// hand an account registry, so a home they mint is furnished as Claude Code's.
 #[cfg(test)]
@@ -285,7 +376,17 @@ mod tests {
     use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
     use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
 
-    use super::DESCRIPTOR;
+    use super::{DESCRIPTOR, read_claude_channel_version};
+
+    // The channel marker's answer reads as its version, with or without a line end after it.
+    // Killed by a read that keeps the line end.
+    #[test]
+    fn channel_marker_answer_reads_as_its_version() {
+        for body in [&b"2.1.316"[..], &b"2.1.316\n"[..]] {
+            let version = read_claude_channel_version(body).expect("the marker's answer reads");
+            assert_eq!(version.as_str(), "2.1.316");
+        }
+    }
 
     // Claude Code's own background-work forms, by a subcommand, by a flag and by a line a shell
     // string hands on, are refused in its own words. Killed by `daemon`, `agents` or `--bg`

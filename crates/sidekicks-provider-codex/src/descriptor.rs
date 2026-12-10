@@ -1,8 +1,10 @@
-//! Codex's fixed facts: its command, folders, sandbox, environment, tool servers and the names
-//! it writes.
+//! Codex's fixed facts: its command and how it is installed and updated, folders, sandbox,
+//! environment, tool servers and the names it writes.
 
+use serde::Deserialize;
 use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchBoundary;
 use sidekicks_contracts::mcp::server::config::{McpDeclaredConfigMember, McpTransport};
+use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::run::children::ChildStoppedState;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
@@ -13,9 +15,13 @@ use sidekicks_provider::driver::agent_tools::{
     AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
 };
 use sidekicks_provider::driver::command_sandbox::CommandSandboxNeeds;
+use sidekicks_provider::driver::install_table::{
+    InstallFolder, InstallFolderBase, InstallKindUpdate, LatestVersionAddress, LatestVersionMarker,
+    LatestVersionReadError, ProviderCommand, ProviderCommandLookup, ProviderInstallKind,
+    ProviderUpdateCommand, read_homebrew_cask_version, read_marker_version,
+};
 use sidekicks_provider::driver::{
-    InstallFolder, InstallFolderBase, ProviderCommand, ProviderCommandLookup, ProviderDescriptor,
-    ProviderMemoryEstimates, ProviderSwitchBoundaries,
+    ProviderDescriptor, ProviderMemoryEstimates, ProviderSwitchBoundaries,
 };
 
 use crate::config_read::permission_profiles::SANDBOX_MODE_KEY;
@@ -24,6 +30,61 @@ use crate::release_notes::release_notes_address;
 use crate::service::registry::CODEX_SWITCHING_HOME_FOLDER;
 use crate::tools::CODEX_BUILT_IN_TOOLS;
 use crate::written_names::CODEX_WRITTEN_NAME_FORMS;
+
+/// The text every Codex release tag starts with, before the release's version.
+pub(crate) const RELEASE_TAG_PREFIX: &str = "rust-v";
+
+// Codex's release channel, whose answer names the newest release by its tag.
+const CHANNEL_MARKER: LatestVersionMarker = LatestVersionMarker {
+    address: LatestVersionAddress::Fixed("https://releases.openai.com/codex/channels/latest"),
+    read_version: read_codex_channel_version,
+};
+
+// `codex update`, which itself picks the update for the way Codex was installed, and says so in
+// its own words when it cannot tell.
+const CODEX_UPDATE: ProviderUpdateCommand = ProviderUpdateCommand::OwnCommand(&["update"]);
+
+// The variable naming the release Codex's installer installs.
+const CODEX_RELEASE_VARIABLE: &str = "CODEX_RELEASE";
+
+// The variable that keeps Codex's installer and its update from asking anything.
+const CODEX_NON_INTERACTIVE: &[(&str, &str)] = &[("CODEX_NON_INTERACTIVE", "1")];
+
+// Codex's installer on Windows, as Codex gives it.
+const CODEX_WINDOWS_INSTALLER: &str =
+    r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#;
+
+// A standalone install held at one release: rerunning its installer at the channel's release
+// keeps it pinned.
+const HELD_AT_RELEASE: InstallKindUpdate = InstallKindUpdate {
+    kind: ProviderInstallKind::PinnedNative,
+    command: ProviderUpdateCommand::InstallerAtRelease {
+        release_variable: CODEX_RELEASE_VARIABLE,
+    },
+    marker: CHANNEL_MARKER,
+};
+
+// How each kind of install updates on macOS and Linux.
+const CODEX_UNIX_KINDS: &[InstallKindUpdate] = &[
+    updated_by_codex(ProviderInstallKind::Native),
+    HELD_AT_RELEASE,
+    updated_by_codex(ProviderInstallKind::GlobalPackage),
+    InstallKindUpdate {
+        kind: ProviderInstallKind::HomebrewCask("codex"),
+        command: CODEX_UPDATE,
+        marker: LatestVersionMarker {
+            address: LatestVersionAddress::Fixed("https://formulae.brew.sh/api/cask/codex.json"),
+            read_version: read_homebrew_cask_version,
+        },
+    },
+];
+
+// How each kind of install updates on Windows.
+const CODEX_WINDOWS_KINDS: &[InstallKindUpdate] = &[
+    updated_by_codex(ProviderInstallKind::Native),
+    HELD_AT_RELEASE,
+    updated_by_codex(ProviderInstallKind::GlobalPackage),
+];
 
 /// Codex's fixed facts, which the daemon's table of providers lists.
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
@@ -59,6 +120,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
                 base: InstallFolderBase::UserPrograms,
                 components: &["OpenAI", "Codex", "bin"],
             }],
+            installer: CODEX_WINDOWS_INSTALLER,
+            non_interactive: CODEX_NON_INTERACTIVE,
+            kinds: CODEX_WINDOWS_KINDS,
+            unknown: updated_by_codex(ProviderInstallKind::Unknown),
         }),
         unix: Some(ProviderCommandLookup {
             names: &["codex"],
@@ -66,6 +131,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
                 base: InstallFolderBase::Home,
                 components: &[".local", "bin"],
             }],
+            installer: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            non_interactive: CODEX_NON_INTERACTIVE,
+            kinds: CODEX_UNIX_KINDS,
+            unknown: updated_by_codex(ProviderInstallKind::Unknown),
         }),
     },
     // Where its system `config.toml` and `requirements.toml` sit; macOS reads the Unix folder.
@@ -200,6 +269,32 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     terminal_resume_command: "codex resume",
 };
 
+// An install of `kind` that `codex update` keeps on the channel's newest release.
+const fn updated_by_codex(kind: ProviderInstallKind) -> InstallKindUpdate {
+    InstallKindUpdate {
+        kind,
+        command: CODEX_UPDATE,
+        marker: CHANNEL_MARKER,
+    }
+}
+
+// The channel's answer as its release's version, the tag less its prefix.
+fn read_codex_channel_version(body: &[u8]) -> Result<ProviderVersion, LatestVersionReadError> {
+    let release: CodexChannelRelease =
+        serde_json::from_slice(body).map_err(LatestVersionReadError::NotJson)?;
+    let version = release
+        .tag_name
+        .strip_prefix(RELEASE_TAG_PREFIX)
+        .ok_or(LatestVersionReadError::UnknownTag)?;
+    read_marker_version(version)
+}
+
+// The one member of the channel's answer the marker reads.
+#[derive(Deserialize)]
+struct CodexChannelRelease {
+    tag_name: String,
+}
+
 /// Codex's descriptor for its own id, `None` for any other: the lookup the driver's tests hand an
 /// account registry, so a home they mint is furnished as Codex's.
 #[cfg(test)]
@@ -211,7 +306,19 @@ pub(crate) fn find_codex_descriptor(provider_id: &str) -> Option<&'static Provid
 mod tests {
     use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
 
-    use super::DESCRIPTOR;
+    use super::{DESCRIPTOR, read_codex_channel_version};
+
+    // The channel's answer reads as its tag less `rust-v`, not as an asset's name. Killed by a
+    // read of another member or a tag kept whole.
+    #[test]
+    fn channel_answer_reads_as_its_tag_version() {
+        let body = br#"{
+            "assets": [{"name": "openai_codex_cli_bin-0.166.0-py3-none-win_arm64.whl"}],
+            "tag_name": "rust-v0.166.0"
+        }"#;
+        let version = read_codex_channel_version(body).expect("the channel's answer reads");
+        assert_eq!(version.as_str(), "0.166.0");
+    }
 
     // Codex defers whole tool-server entries, so the daemon's tool server marks no tool on its
     // listing; takes the tools' shared rules with the conversation, so the server sends it none on
