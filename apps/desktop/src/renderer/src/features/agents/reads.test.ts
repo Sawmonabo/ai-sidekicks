@@ -1,10 +1,11 @@
-// The Agents pane applies its opening acknowledgment and later updates. Child-link refreshes
-// are observed at the read, where a stale figure cannot pass as a fresh one.
+// The session's agent list applies its opening acknowledgment and later updates. Child-link
+// refreshes are observed at the read, where a stale figure cannot pass as a fresh one.
 
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { act } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
+import type { AgentSubscribeEntry } from "@ai-sidekicks/contracts/agent/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { ManualClock } from "#renderer/lib/clock.js";
@@ -16,7 +17,6 @@ import { REFRESH_MAX_WAIT_MS } from "#renderer/lib/reads/refresh/caps.js";
 import { RUN_QUEUED_EVENT_KIND } from "#renderer/store/session/events/run/state-kinds.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { createChildRunLinks } from "#renderer/services/daemon/child-run-links.js";
-import { listAgents } from "./reads.js";
 import { initializedStore } from "#test/helpers/session/store/fixtures.js";
 import { eventOfKind } from "#test/helpers/session/events.js";
 import { REJECTING_AGENTS_PANE_CALLS, unscriptedBridge } from "./reads.test-support.js";
@@ -25,7 +25,7 @@ const SESSION_ID = "019b7b30-0280-7c3d-8110-cca0117a0160" as SessionId;
 const LEAD_ID = "019b7b30-0280-7c3d-8110-cca0117a0161";
 const HELPER_ID = "019b7b30-0280-7c3d-8110-cca0117a0162";
 
-describe("the Agents pane's agent list", () => {
+describe("the session's agent list", () => {
   it("fills from the acknowledgment, then each message replaces or adds its own agent", () => {
     const deliveries: ((payload: unknown) => void)[] = [];
     const opened: unknown[] = [];
@@ -43,8 +43,11 @@ describe("the Agents pane's agent list", () => {
     const deliver = (payload: unknown): void => {
       deliveries[0]?.(payload);
     };
-    const names = (): readonly string[] =>
-      listAgents(sessionAgentLists.stateOf(feed, SESSION_ID), undefined).map((agent) => agent.name);
+    const served = (): readonly AgentSubscribeEntry[] => {
+      const state = sessionAgentLists.stateOf(feed, SESSION_ID);
+      return state.status === "served" ? state.agents : [];
+    };
+    const names = (): readonly string[] => served().map((agent) => agent.name);
 
     expect(opened).toStrictEqual([{ sessionId: SESSION_ID }]);
     // An agent ahead of the list moves nothing: the list restates it.
@@ -56,9 +59,6 @@ describe("the Agents pane's agent list", () => {
 
     deliver(agentEntry(HELPER_ID, "Reviewer"));
     expect(names()).toStrictEqual(["Lead", "Reviewer"]);
-    expect(listAgents(sessionAgentLists.stateOf(feed, SESSION_ID), HELPER_ID)).toStrictEqual([
-      agentEntry(HELPER_ID, "Reviewer"),
-    ]);
 
     deliver(agentEntry(LEAD_ID, "Planner"));
     expect(names()).toStrictEqual(["Planner", "Reviewer"]);

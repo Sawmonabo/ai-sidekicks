@@ -1,5 +1,5 @@
-// The Agents pane body as the registry loads it. Loader-backed, so the cards and their sheets
-// stay off the initial import graph.
+// The Sidekicks pane body as the registry loads it. Loader-backed, so the list and its sheet stay
+// off the initial import graph.
 
 import { createElement } from "react";
 
@@ -8,6 +8,7 @@ import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { paneBodyForKind } from "#renderer/registries/panes/body-for-kind.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { readChildRunLinks } from "#renderer/services/daemon/child-run-links.js";
+import { stopAllChildRuns } from "#renderer/services/daemon/child-run-stop.js";
 import type { AgentsPaneCalls } from "../reads.js";
 
 /**
@@ -26,7 +27,6 @@ function agentsPaneBody(calls: AgentsPaneCalls): (context: PaneContext) => React
       sessionId: context.sessionStore?.sessionId,
       entity: context.entity,
       children: createElement(AgentsPane, {
-        agentId: context.entity?.id,
         bridge: context.bridge,
         sessionStore: context.sessionStore,
         calls,
@@ -35,8 +35,8 @@ function agentsPaneBody(calls: AgentsPaneCalls): (context: PaneContext) => React
   );
 }
 
-/** The daemon's reads behind the pane, one object so the models are built once per session. */
-const AGENTS_PANE_CALLS: AgentsPaneCalls = { readChildRunLinks };
+/** The daemon's calls behind the pane, one object so the models are built once per session. */
+const AGENTS_PANE_CALLS: AgentsPaneCalls = { readChildRunLinks, stopAllChildRuns };
 
 /** The pane body the registry loads: the chrome over the daemon's reads. */
 export const Body: (context: PaneContext) => React.ReactNode = agentsPaneBody(AGENTS_PANE_CALLS);

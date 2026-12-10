@@ -6,7 +6,6 @@
 import type { AgentDefinition } from "@ai-sidekicks/contracts/agent/definition";
 import { compareCodeUnits } from "#renderer/lib/compare-code-units.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { NAMELESS_TOOL_ALLOWLIST_WORDING } from "../pane/tool-allowlist/position.js";
 
 /**
  * Where an axis's text came from. `wire` is the registry's own string, shown verbatim in
@@ -160,14 +159,14 @@ function pinnedAxis(
 
 /**
  * The allowlist's three states: `null` is the provider's default set, `[]` is no tools, a list
- * is exactly those. The first two must never render as each other, and read as the pane does.
+ * is exactly those. The first two must never render as each other.
  */
 function describeToolAllowlist(allowlist: readonly string[] | null): string {
   if (allowlist === null) {
-    return NAMELESS_TOOL_ALLOWLIST_WORDING["driver-default"].reading;
+    return "The provider's default set";
   }
   if (allowlist.length === 0) {
-    return NAMELESS_TOOL_ALLOWLIST_WORDING["no-tools"].reading;
+    return "No tools";
   }
   return `${formatCount(allowlist.length)} ${allowlist.length === 1 ? "tool" : "tools"}`;
 }

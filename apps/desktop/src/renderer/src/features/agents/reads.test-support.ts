@@ -15,4 +15,5 @@ export function unscriptedBridge(id: string): FixtureBridge {
 /** Calls that reject, so every read they feed settles as failed. */
 export const REJECTING_AGENTS_PANE_CALLS: AgentsPaneCalls = {
   readChildRunLinks: () => Promise.reject(new Error("no child run links are scripted")),
+  stopAllChildRuns: () => Promise.reject(new Error("no stop is scripted")),
 };

@@ -1,0 +1,163 @@
+// The Sidekicks pane's list view over one scripted tree: a lead's run child with a Codex helper
+// under it and a helper under that. A helper's row starts with the kind its provider wrote, its
+// nickname only in the name's hover; `Stop all running` asks the daemon to stop the whole tree.
+
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+
+import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
+import type { ChildHandle } from "@ai-sidekicks/contracts/agent/tree";
+import type {
+  AgentChildRunLinkListResponse,
+  ChildRunHead,
+  ChildRunLink,
+} from "@ai-sidekicks/contracts/orchestration";
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
+import type { AgentChildRunStopAllRequest } from "@ai-sidekicks/contracts/run/children";
+
+import { ManualClock } from "#renderer/lib/clock.js";
+import { REFRESH_MAX_WAIT_MS } from "#renderer/lib/reads/refresh/caps.js";
+import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
+import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
+import { initializedStore } from "#test/helpers/session/store/fixtures.js";
+import type { AgentsPaneCalls } from "../reads.js";
+import { unscriptedBridge } from "../reads.test-support.js";
+import { AgentsPane } from "./AgentsPane.js";
+
+const LEAD_AGENT_ID = "019b7b30-0280-7c3d-8110-cca0117a0161" as AgentId;
+const DOCS_AGENT_ID = "019b7b30-0280-7c3d-8110-cca0117a0163" as AgentId;
+const LEAD_RUN_ID = "019b7b30-0280-7c3d-8110-cca0117a0170" as RunId;
+const DOCS_RUN_ID = "019b7b30-0280-7c3d-8110-cca0117a0171" as RunId;
+const WORKER_HANDLE = "worker-1" as ChildHandle;
+const EXPLORER_HANDLE = "explorer-1" as ChildHandle;
+
+describe("the Sidekicks pane's list view", () => {
+  it("names a Codex helper by its kind with its nickname only on the name's hover", async () => {
+    const { container } = await renderPane(recordingCalls().calls);
+
+    const workerName = screen.getByText("worker");
+    expect(workerName.getAttribute("title")).toBe("Euler");
+    expect(container.textContent).not.toContain("Euler");
+    expect(container.textContent).toContain("Fix parser");
+  });
+
+  it("asks the daemon once to stop the session's whole tree", async () => {
+    const recorded = recordingCalls();
+    await renderPane(recorded.calls);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Stop all running" }));
+      await crossMacrotaskBoundary();
+    });
+
+    expect(recorded.stops).toStrictEqual([{ sessionId: "session-sidekicks-pane" }]);
+  });
+});
+
+/** The pane over a fresh session on frozen time, with its first read of the tree settled. */
+async function renderPane(calls: AgentsPaneCalls): Promise<ReturnType<typeof render>> {
+  const clock = new ManualClock(0);
+  const sessionStore = initializedStore("session-sidekicks-pane");
+  const { bridge } = unscriptedBridge("sidekicks-pane");
+  const rendered = render(
+    <PlatformBridgeProvider bridge={bridge} clock={clock}>
+      <AgentsPane bridge={bridge} sessionStore={sessionStore} calls={calls} />
+    </PlatformBridgeProvider>,
+  );
+  await act(async () => {
+    clock.advance(REFRESH_MAX_WAIT_MS);
+    for (let pass = 0; pass < 4; pass += 1) {
+      await crossMacrotaskBoundary();
+    }
+  });
+  return rendered;
+}
+
+/** Calls that answer the scripted tree and record each stop sent. */
+function recordingCalls(): {
+  readonly calls: AgentsPaneCalls;
+  readonly stops: AgentChildRunStopAllRequest[];
+} {
+  const stops: AgentChildRunStopAllRequest[] = [];
+  return {
+    stops,
+    calls: {
+      readChildRunLinks: () => Promise.resolve(SCRIPTED_TREE),
+      stopAllChildRuns: (_bridge, request) => {
+        stops.push(request);
+        return Promise.resolve({ children: [] });
+      },
+    },
+  };
+}
+
+/** A live head with the given name, ask and nickname. */
+function liveHead(
+  agentName: string,
+  ask: string,
+  ancestry: ChildRunHead["ancestry"],
+  nickname?: string,
+): ChildRunHead {
+  return {
+    agentName,
+    ...(nickname === undefined ? {} : { nickname }),
+    ask,
+    modelId: "gpt-6-luna",
+    effort: "medium",
+    toolCount: 3,
+    tokens: 8400,
+    spendUsdMicros: 39_100,
+    startedAt: "2026-12-10T21:00:00Z",
+    endedAt: null,
+    activity: null,
+    result: null,
+    failureReason: null,
+    ancestry,
+  };
+}
+
+const DOCS_RUN: ChildRunLink = {
+  kind: "run",
+  childRunId: DOCS_RUN_ID,
+  parentRunId: LEAD_RUN_ID,
+  agentId: DOCS_AGENT_ID,
+  state: "running",
+  head: liveHead("Docs", "Write the changelog line", [{ kind: "agent", agentId: LEAD_AGENT_ID }]),
+};
+
+const WORKER_HELPER: ChildRunLink = {
+  kind: "providerChild",
+  runId: DOCS_RUN_ID,
+  childHandle: WORKER_HANDLE,
+  state: "running",
+  isInBackground: false,
+  head: liveHead(
+    "worker",
+    "Fix parser",
+    [
+      { kind: "agent", agentId: LEAD_AGENT_ID },
+      { kind: "agent", agentId: DOCS_AGENT_ID },
+    ],
+    "Euler",
+  ),
+};
+
+const EXPLORER_HELPER: ChildRunLink = {
+  kind: "providerChild",
+  runId: DOCS_RUN_ID,
+  childHandle: EXPLORER_HANDLE,
+  parentChildHandle: WORKER_HANDLE,
+  state: "running",
+  isInBackground: false,
+  head: liveHead("explorer", "Find the grammar", [
+    { kind: "agent", agentId: LEAD_AGENT_ID },
+    { kind: "agent", agentId: DOCS_AGENT_ID },
+    { kind: "providerChild", runId: DOCS_RUN_ID, childHandle: WORKER_HANDLE },
+  ]),
+};
+
+const SCRIPTED_TREE: AgentChildRunLinkListResponse = {
+  children: [DOCS_RUN, WORKER_HELPER, EXPLORER_HELPER],
+  counts: { live: 3, total: 3, waiting: 0 },
+  rejectedCreates: [],
+};

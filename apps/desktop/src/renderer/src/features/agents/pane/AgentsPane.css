@@ -1,52 +1,22 @@
-/* The Agents pane body's columns. Pane head and border belong to the shared chrome sheet.
- * Two equal columns at body width, one when narrow. The breakpoint is on the container, not
- * the viewport, because the pane may be half the layout wide or all of it.
- */
+/* The Sidekicks pane body's list view. Pane head and border belong to the shared chrome sheet. */
 
 .meridian-agents {
-  container-type: inline-size;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  gap: var(--meridian-space-5);
+  gap: var(--meridian-space-3);
   padding: var(--meridian-space-5);
 }
 
-.meridian-agents__columns {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--meridian-space-5);
-  align-items: start;
-}
-
-@container (min-width: 45rem) {
-  .meridian-agents__columns {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  }
-}
-
-.meridian-agents__column {
+.meridian-child-runs__bar {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: center;
   gap: var(--meridian-space-3);
-  min-width: 0;
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface);
-  padding: var(--meridian-space-4);
 }
 
-.meridian-agents__column-title {
-  margin: 0;
-  font-size: var(--meridian-text-sm);
-  font-weight: 500;
-  letter-spacing: var(--meridian-tracking-heading);
-  text-transform: uppercase;
-  color: var(--meridian-text-faint);
-}
-
-/* The dispatched children as one tree: each level indents one step, with a 1px connector beside
- * the nested rows; a finished row dims where it stands. */
+/* The dispatched children as one tree: each level indents one step of the text size, with a 1px
+ * connector beside the nested rows; a finished row dims where it stands. */
 .meridian-child-runs {
   display: flex;
   flex-direction: column;
@@ -56,12 +26,26 @@
   list-style: none;
 }
 
+.meridian-child-runs__item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
+  margin-inline-start: calc(var(--meridian-child-run-depth) * 1em);
+  min-width: 0;
+}
+
 .meridian-child-runs__row {
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
-  margin-inline-start: calc(var(--meridian-child-run-depth) * var(--meridian-space-5));
   min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
 }
 
 .meridian-child-runs__row--nested {
@@ -73,15 +57,60 @@
   color: var(--meridian-text-muted);
 }
 
-.meridian-child-runs__line,
+/* Mark, name and task share the line; the task is cut with an ellipsis, never the model and
+ * effort after it. */
+.meridian-child-runs__line {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  min-width: 0;
+}
+
+.meridian-child-runs__mark {
+  display: inline-flex;
+  flex: none;
+}
+
+.meridian-child-runs__name {
+  flex: none;
+}
+
+.meridian-child-runs__task {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meridian-child-runs__tuning {
+  flex: none;
+  color: var(--meridian-text-faint);
+}
+
+.meridian-child-runs__activity,
+.meridian-child-runs__result,
 .meridian-child-runs__failed,
 .meridian-child-runs__foot {
   margin: 0;
   overflow-wrap: anywhere;
 }
 
+.meridian-child-runs__activity {
+  color: var(--meridian-child-run-state-color, inherit);
+}
+
+.meridian-child-runs__row[data-state="failed"] {
+  --meridian-child-run-state-color: var(--meridian-red-text);
+}
+
+.meridian-child-runs__row[data-state="waitingForApproval"],
+.meridian-child-runs__row[data-state="waitingForInput"] {
+  --meridian-child-run-state-color: var(--meridian-amber-text);
+}
+
 .meridian-child-runs__foot {
-  color: var(--meridian-text-muted);
+  color: var(--meridian-text-faint);
   font-size: var(--meridian-text-xs);
 }
 
