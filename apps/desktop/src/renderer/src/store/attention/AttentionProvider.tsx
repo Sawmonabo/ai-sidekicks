@@ -11,6 +11,7 @@ import { type Clock } from "#renderer/lib/clock.js";
 import { type SessionDirectoryFeed } from "../session/directory/state.js";
 import { sessionDirectoryFeeds } from "../session/directory/feeds.js";
 import { useSessionDirectory } from "../session/directory/useSessionDirectory.js";
+import { useRereadFailedDirectoryOnWindowFocus } from "../session/directory/useRereadFailedDirectoryOnWindowFocus.js";
 import { type SessionStoreRegistry } from "../session/registry.js";
 import {
   useAttentionProjection,
@@ -36,6 +37,7 @@ export interface AttentionProviderProps {
  */
 export function AttentionProvider(props: AttentionProviderProps): React.JSX.Element {
   const directory = useSessionDirectory(props.sessionDirectoryFeed);
+  useRereadFailedDirectoryOnWindowFocus(props.sessionDirectoryFeed, props.clock);
   const reading = useAttentionProjection(
     props.readAttention,
     props.sessionStoreRegistry,

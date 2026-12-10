@@ -7,13 +7,16 @@ import type {
   SessionListEntry,
 } from "@ai-sidekicks/contracts/session/directory";
 
+import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+
 import type { Feed } from "../../shared-feed.js";
 
 /**
  * What a view knows about the service's sessions at one moment. A served list carries
  * `chatCount`, the chats the service counts for the Chats header, so no view counts them.
- * `failed` carries no cause: the cause goes to diagnostic capture, and the screen says only that
- * the list could not be read.
+ * `failed` carries its refusal, for diagnostics only, and where its retries stand; the screen says
+ * only that the list could not be read.
  */
 export type SessionDirectoryState =
   | { readonly status: "reading" }
@@ -22,13 +25,17 @@ export type SessionDirectoryState =
       readonly sessions: readonly SessionListEntry[];
       readonly chatCount: number;
     }
-  | { readonly status: "failed" };
+  | {
+      readonly status: "failed";
+      readonly refusal: Refusal;
+      readonly retryStanding: RetryStanding;
+    };
 
 /**
  * One delivery on the service's session list feed: the list as it stands with its chat count,
  * whole once `isComplete` is true and otherwise continued by `page` changes; one change to it,
- * which carries the count after it; or word that the feed lost its place, so the list is not to
- * be trusted until it is restated.
+ * which carries the count after it; or word that the feed lost its place, with why and where its
+ * retries stand, so the list is not to be trusted until it is restated.
  */
 export type SessionDirectoryFrame =
   | {
@@ -38,7 +45,11 @@ export type SessionDirectoryFrame =
       readonly isComplete: boolean;
     }
   | { readonly kind: "change"; readonly change: SessionListChange }
-  | { readonly kind: "lost" };
+  | {
+      readonly kind: "lost";
+      readonly refusal: Refusal;
+      readonly retryStanding: RetryStanding;
+    };
 
 /**
  * Open the service's session list feed, handing each frame on, until the handle releases it. The

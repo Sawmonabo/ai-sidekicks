@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { refuse } from "#renderer/lib/refusal/contract.js";
 import { SessionDirectoryFeeds } from "./feeds.js";
 import type {
   SessionDirectoryFeed,
@@ -127,7 +128,15 @@ describe("the window's session list", () => {
     });
     expect(namesIn(feeds.stateOf(scripted.feed))).toStrictEqual(["site", "docs"]);
 
-    scripted.deliver({ kind: "lost" });
+    scripted.deliver({
+      kind: "lost",
+      refusal: refuse(
+        "subscription-reopen",
+        "subscription-reopen-failed",
+        "Live updates paused · Reconnecting…",
+      ),
+      retryStanding: "retrying",
+    });
     expect(namesIn(feeds.stateOf(scripted.feed))).toBe("failed");
   });
 

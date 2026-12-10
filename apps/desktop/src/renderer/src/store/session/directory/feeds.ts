@@ -63,7 +63,7 @@ function openSessionDirectoryFold(): (
         );
       case "lost":
         incoming = undefined;
-        return { status: "failed" };
+        return { status: "failed", refusal: frame.refusal, retryStanding: frame.retryStanding };
       case "change": {
         const { change } = frame;
         if (change.kind !== "page") {

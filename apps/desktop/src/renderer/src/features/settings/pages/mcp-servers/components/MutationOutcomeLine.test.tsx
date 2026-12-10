@@ -13,6 +13,7 @@ import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { RuntimeBindingId } from "@ai-sidekicks/contracts/provider/driver/runtime-binding";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { ManualClock } from "#renderer/lib/clock.js";
+import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { sessionListEntry } from "#renderer/store/session/directory/state.test-support.js";
 import type { McpMutationOutcome } from "../mutation.js";
@@ -225,7 +226,17 @@ describe("MutationOutcomeLine", () => {
     expect(linesOf(container)).toContain(sessionLine);
 
     // The feed lost its place, then restated the same list: a re-read, not a new outcome.
-    rerender(drawOver({ status: "failed" }));
+    rerender(
+      drawOver({
+        status: "failed",
+        refusal: refuse(
+          "subscription-reopen",
+          "subscription-reopen-failed",
+          "Live updates paused · Reconnecting…",
+        ),
+        retryStanding: "retrying",
+      }),
+    );
     expect(linesOf(container)).not.toContain(sessionLine);
     rerender(drawOver(DIRECTORY));
     expect(linesOf(container)).toContain(sessionLine);
