@@ -64,7 +64,7 @@ use crate::session::history::{
     read_codex_resumed_newest_turn,
 };
 use crate::session::inbound::codex_session_inbound;
-use crate::session::level_fallback::CodexProfileFallback;
+use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
 use crate::session::owed_turn_ends::is_codex_turn_in_progress;
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
@@ -367,11 +367,19 @@ impl CodexSessionEstablishment {
         loop {
             let reply = if is_loaded {
                 // Codex applies no setting to a loaded conversation, so none is sent; its running
-                // turn comes with its items, a wait on its helpers among them.
+                // turn comes with its items, a wait on its helpers among them. The profile it runs
+                // is still read against the one the record asks for, as a resume's is.
                 let thread_id = &record.thread_id;
-                request_bare_thread_resume(connection, thread_id, None, TurnItemsView::Full)
+                match request_bare_thread_resume(connection, thread_id, None, TurnItemsView::Full)
                     .await
-                    .map(|reply| (reply, None))
+                {
+                    Ok(reply) => {
+                        read_codex_profile_fallback(connection, &reply, &record.thread_settings)
+                            .await
+                            .map(|fallback| (reply, fallback))
+                    }
+                    Err(error) => Err(error),
+                }
             } else {
                 // The adoption holds no conversation of the session's before its resume.
                 self.request_resume_with_settings(
