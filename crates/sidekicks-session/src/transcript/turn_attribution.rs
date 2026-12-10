@@ -21,10 +21,10 @@ use sidekicks_contracts::transcript::row::{TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE, Tr
 use sidekicks_contracts::transcript::run_attribution::transcript_run_id_of;
 use sidekicks_contracts::transcript::run_facts::USER_MESSAGE_EVENT_TYPE;
 use sidekicks_contracts::transcript::turn_attribution::{
-    EpochPosition, MESSAGE_MOVED_EVENT_TYPE, RUN_POSITION_EVENT_TYPES, RUN_START_POSITION,
-    SupersededTurns, TOOL_CALL_OPENING_EVENT_TYPE, add_superseding_cut, stamped_source_of,
-    standing_after_message_taken, standing_after_rollback, transcript_run_stamp_at,
-    transcript_tool_call_id_of,
+    EpochPosition, MESSAGE_MOVED_EVENT_TYPE, QUEUE_ITEM_ID_PAYLOAD_KEY, RUN_POSITION_EVENT_TYPES,
+    RUN_START_POSITION, SupersededTurns, TOOL_CALL_OPENING_EVENT_TYPE, add_superseding_cut,
+    stamped_source_of, standing_after_message_taken, standing_after_rollback,
+    transcript_run_stamp_at, transcript_tool_call_id_of,
 };
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_store::database::schema::SESSION_EVENTS_RUN_INDEX;
@@ -84,7 +84,7 @@ static SELECT_MESSAGE_MOVE_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT sequence, run_id FROM session_events AS event
   WHERE session_id = @session_id AND type = '{MESSAGE_MOVED_EVENT_TYPE}'
     AND sequence > @after_sequence AND {}
-    AND json_extract(payload, '$.queueItemId') = @queue_item_id
+    AND json_extract(payload, '$.{QUEUE_ITEM_ID_PAYLOAD_KEY}') = @queue_item_id
   ORDER BY sequence DESC
   LIMIT 1",
         readable_event_sql("event")
@@ -424,7 +424,10 @@ impl SessionTurnAttribution {
         if event.event_type.as_str() != USER_MESSAGE_EVENT_TYPE {
             return Ok(None);
         }
-        let Some(queue_item_id) = event.payload.get("queueItemId").and_then(|id| id.as_str())
+        let Some(queue_item_id) = event
+            .payload
+            .get(QUEUE_ITEM_ID_PAYLOAD_KEY)
+            .and_then(|id| id.as_str())
         else {
             return Ok(None);
         };

@@ -5,7 +5,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::event::envelope::{
     EventCategory, SOURCE_EPOCH_PAYLOAD_KEY, SOURCE_POSITION_PAYLOAD_KEY, SourceEpoch,
@@ -21,12 +21,13 @@ use crate::session::id::SessionId;
 use crate::transcript::child_run_summary::ChildRunSummary;
 use crate::transcript::content::{BlockCutFailure, TranscriptRowContent};
 use crate::transcript::run_attribution::{
-    TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS, TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY, payload_member_at,
-    transcript_run_id_of,
+    TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS, TRANSCRIPT_RUN_PAYLOAD_KEY,
+    TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY, payload_member_at, transcript_run_id_of,
 };
+use crate::transcript::run_facts::USER_MESSAGE_EVENT_TYPE;
 use crate::transcript::turn_attribution::{
-    MESSAGE_MOVED_EVENT_TYPE, RUN_POSITION_EVENT_TYPES, RUN_START_POSITION,
-    TOOL_CALL_OPENING_EVENT_TYPE, TURN_STARTED_EVENT_TYPE,
+    MESSAGE_MOVED_EVENT_TYPE, QUEUE_ITEM_ID_PAYLOAD_KEY, RUN_POSITION_EVENT_TYPES,
+    RUN_START_POSITION, TOOL_CALL_OPENING_EVENT_TYPE, TURN_STARTED_EVENT_TYPE,
 };
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
@@ -61,6 +62,8 @@ ts_constants! {
     /// The event type that moves one of the person's waiting messages to another run; the
     /// message's sent row takes the run this row names and the stamp this row takes.
     MESSAGE_MOVED_EVENT_TYPE = MESSAGE_MOVED_EVENT_TYPE;
+    /// The payload key a person's sent message and its move name the message's queue item by.
+    QUEUE_ITEM_ID_PAYLOAD_KEY = QUEUE_ITEM_ID_PAYLOAD_KEY;
     /// Where every run starts: the first epoch, before the first of the person's messages it
     /// takes.
     RUN_START_POSITION = RUN_START_POSITION;
@@ -104,6 +107,11 @@ const APPROVAL_FLOW_TYPES_WITH_REQUIRED_RUN: [SessionEventType; 4] = [
     SessionEventType::ApprovalReviewerFlagged,
     SessionEventType::PlanProposed,
 ];
+
+/// Where a person's sent message names the run it was sent toward. A move while the message
+/// waited leaves that run behind, so on a sent message's row this path is not held to the row's
+/// own run, the run that took it.
+const SENT_TOWARD_RUN_PAYLOAD_PATH: &[&str] = &[TRANSCRIPT_RUN_PAYLOAD_KEY];
 
 /// Whether every payload of `event_type` names a run, decided from its category so a type added to
 /// a run-scoped category joins on its own. The `general` arm refuses these by type, because a
@@ -152,6 +160,79 @@ fn run_lifecycle_types_without_run_names() -> Vec<&'static str> {
         .copied()
         .map(SessionEventType::as_str)
         .collect()
+}
+
+/// Every payload path that names a run: the own-run paths, then the key an intervention targets a
+/// run by.
+fn run_naming_payload_paths() -> impl Iterator<Item = &'static [&'static str]> {
+    let target_path: &'static [&'static str] = &[TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY];
+    TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS
+        .into_iter()
+        .chain([target_path])
+}
+
+/// A payload's `properties` schema holding the run each path names to `rule_at` of the path, a
+/// path it answers `None` for left open; each top member is typed `unknown`.
+fn run_naming_payload_properties(rule_at: impl Fn(&[&str]) -> Option<Value>) -> Map<String, Value> {
+    let mut properties = Map::new();
+    for path in run_naming_payload_paths() {
+        let Some((top, inner)) = path.split_first() else {
+            continue;
+        };
+        let mut schema = rule_at(path).unwrap_or_else(|| json!({}));
+        for key in inner.iter().rev() {
+            schema = json!({
+                "if": { "type": "object" },
+                "then": { "type": "object", "properties": { *key: schema } }
+            });
+        }
+        schema["tsType"] = json!("unknown");
+        properties.insert((*top).to_owned(), schema);
+    }
+    properties
+}
+
+/// The rule that a run named at `path` is the row's own `runId`, as an Ajv `$data` pointer that
+/// climbs from the member to the row.
+fn same_run_as_row(path: &[&str]) -> Value {
+    json!({ "const": { "$data": format!("{}/runId", path.len() + 1) } })
+}
+
+/// The `general` arm's payload `properties`: no path names a run.
+fn general_payload_properties() -> Map<String, Value> {
+    run_naming_payload_properties(|_| Some(json!({ "not": { "type": "string", "minLength": 1 } })))
+}
+
+/// The run arm's payload `properties`: every path but a sent message's run agrees with the row,
+/// and so do the echoed epoch and position.
+fn run_payload_properties() -> Map<String, Value> {
+    let mut properties = run_naming_payload_properties(|path| {
+        (path != SENT_TOWARD_RUN_PAYLOAD_PATH).then(|| same_run_as_row(path))
+    });
+    properties.insert(
+        SOURCE_EPOCH_PAYLOAD_KEY.to_owned(),
+        json!({ "const": { "$data": "2/epoch" }, "tsType": "unknown" }),
+    );
+    properties.insert(
+        SOURCE_POSITION_PAYLOAD_KEY.to_owned(),
+        json!({ "const": { "$data": "2/position" }, "tsType": "unknown" }),
+    );
+    properties
+}
+
+/// The run arm's rule for a payload's own `runId`, held on every row but a person's sent message.
+fn run_payload_run_id_rule() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "payload": {
+                "type": "object",
+                "properties": {
+                    TRANSCRIPT_RUN_PAYLOAD_KEY: same_run_as_row(SENT_TOWARD_RUN_PAYLOAD_PATH)
+                }
+            }
+        }
+    })
 }
 
 /// The superseded marker: present exactly when the row's run position is superseded.
@@ -302,18 +383,10 @@ transcript_row_arm! {
         pub event_type: FreeFormText<EVENT_FIELD_MAX_LEN>,
         /// The event's payload, an open record that names no run.
         #[serde(deserialize_with = "prototype_free")]
-        #[schemars(extend("propertyNames" = prototype_free_names(), "properties" = {
-            "runId": { "not": { "type": "string", "minLength": 1 }, "tsType": "unknown" },
-            "targetRunId": { "not": { "type": "string", "minLength": 1 }, "tsType": "unknown" },
-            "holder": {
-                "if": { "type": "object" },
-                "then": {
-                    "type": "object",
-                    "properties": { "runId": { "not": { "type": "string", "minLength": 1 } } }
-                },
-                "tsType": "unknown"
-            }
-        }))]
+        #[schemars(extend(
+            "propertyNames" = prototype_free_names(),
+            "properties" = general_payload_properties()
+        ))]
         pub payload: Map<String, Value>,
     }
 }
@@ -350,10 +423,19 @@ transcript_row_arm! {
     /// `kind: "run"`, the arm that requires attribution: `runId`, `position` and `epoch`.
     /// `position` is the originating run position, compared against a rollback's cutoff; `epoch`
     /// is separate because re-execution reuses ordinals. A payload's echoed run, epoch and
-    /// position agree with the row's.
+    /// position agree with the row's, but for the run a person's sent message was sent toward,
+    /// which a move while it waited leaves behind.
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     #[schemars(inline)]
+    #[schemars(extend(
+        "if" = {
+            "type": "object",
+            "properties": { "type": { "const": USER_MESSAGE_EVENT_TYPE } },
+            "required": ["type"]
+        },
+        "else" = run_payload_run_id_rule()
+    ))]
     #[garde(allow_unvalidated)]
     pub struct RunScopedTranscriptEntry {
         /// The event's category.
@@ -391,20 +473,10 @@ transcript_row_arm! {
             self.require_payload_attribution_to_agree(payload)
         }))]
         #[serde(deserialize_with = "prototype_free")]
-        #[schemars(extend("propertyNames" = prototype_free_names(), "properties" = {
-            "runId": { "const": { "$data": "2/runId" }, "tsType": "unknown" },
-            "targetRunId": { "const": { "$data": "2/runId" }, "tsType": "unknown" },
-            "holder": {
-                "if": { "type": "object" },
-                "then": {
-                    "type": "object",
-                    "properties": { "runId": { "const": { "$data": "3/runId" } } }
-                },
-                "tsType": "unknown"
-            },
-            "sourceEpoch": { "const": { "$data": "2/epoch" }, "tsType": "unknown" },
-            "sourcePosition": { "const": { "$data": "2/position" }, "tsType": "unknown" }
-        }))]
+        #[schemars(extend(
+            "propertyNames" = prototype_free_names(),
+            "properties" = run_payload_properties()
+        ))]
         pub payload: Map<String, Value>,
     }
 }
@@ -422,13 +494,15 @@ fn refuse_boundary_type(event_type: &str) -> garde::Result {
 
 impl RunScopedTranscriptEntry {
     /// Refuses a payload that names another run at any path that names one, or another epoch or
-    /// position: a row stating two identities is filed under one and sourced from the other.
+    /// position: a row stating two identities is filed under one and sourced from the other. A
+    /// person's sent message keeps the run it was sent toward, which a move leaves behind.
     fn require_payload_attribution_to_agree(&self, payload: &Map<String, Value>) -> garde::Result {
-        let target_path: &[&str] = &[TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY];
-        for path in TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS
-            .into_iter()
-            .chain([target_path])
-        {
+        for path in run_naming_payload_paths() {
+            if self.event_type.as_str() == USER_MESSAGE_EVENT_TYPE
+                && path == SENT_TOWARD_RUN_PAYLOAD_PATH
+            {
+                continue;
+            }
             if let Some(named) = payload_member_at(payload, path)
                 && named.as_str() != Some(self.run_id.text().as_str())
             {

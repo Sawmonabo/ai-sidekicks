@@ -4,10 +4,10 @@
 //! steer moves the run to its next position, an accepted rollback ends the epoch it rewound and
 //! opens the next at its point, and a row stamped late or belonging to a tool call takes the
 //! position it was made at. A message moved, while it waited, to another run takes that run and
-//! the position that run stood at when it moved. Each accepted rollback cuts the epoch it rewound; a position above its
-//! epoch's cut is superseded, and a later cut below an earlier epoch's point supersedes that
-//! epoch's positions down to it too, because the earlier epoch's surviving prefix is part of the
-//! history the later cut rewound.
+//! the position that run stood at when it moved. Each accepted rollback cuts the epoch it rewound;
+//! a position above its epoch's cut is superseded, and a later cut below an earlier epoch's point
+//! supersedes that epoch's positions down to it too, because the earlier epoch's surviving prefix
+//! is part of the history the later cut rewound.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -46,6 +46,9 @@ pub const TOOL_CALL_OPENING_EVENT_TYPE: &str = SessionEventType::AgentToolCallIn
 /// The event type that moves one of the person's waiting messages to another run; the message's
 /// sent row takes the run this row names and the stamp this row takes.
 pub const MESSAGE_MOVED_EVENT_TYPE: &str = SessionEventType::UserMessageMoved.as_str();
+
+/// The payload key a person's sent message and its move name the message's queue item by.
+pub const QUEUE_ITEM_ID_PAYLOAD_KEY: &str = "queueItemId";
 
 /// An execution epoch and a run position within it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +202,7 @@ pub fn moved_message_id_of<'payload>(
     payload: &'payload Map<String, Value>,
 ) -> Option<&'payload str> {
     if event_type == MESSAGE_MOVED_EVENT_TYPE {
-        payload.get("queueItemId")?.as_str()
+        payload.get(QUEUE_ITEM_ID_PAYLOAD_KEY)?.as_str()
     } else {
         None
     }

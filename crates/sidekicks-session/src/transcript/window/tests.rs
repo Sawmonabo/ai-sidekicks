@@ -111,9 +111,11 @@ fn an_anchored_read_lands_a_standing_row_and_refuses_one_that_left() {
 
 // Killed by an ask's row filed off its holder's run, or a row naming no run refused off the run arm
 // by its type or its category, a workflow wait's ask or a stop of every child: each fails the
-// whole page's contract.
+// whole page's contract. A message moved while it waited files under the run that took it and
+// keeps the run it was sent toward in its payload; killed by refusing that row's contract, by
+// filing it under the run it was sent toward, or by rewriting its payload.
 #[test]
-fn a_page_of_asks_and_a_child_stop_files_each_row_under_its_run_and_keeps_its_contract() {
+fn a_page_of_asks_a_child_stop_and_a_moved_message_files_each_row_under_its_run() {
     let log = TranscriptTestLog::new(schema_parts());
     let session_id = log.session_log.session_id;
     let run_id = log.session_log.run_id;
@@ -155,6 +157,28 @@ fn a_page_of_asks_and_a_child_stop_files_each_row_under_its_run_and_keeps_its_co
         }),
         None,
     );
+    let took_it = mint_uuid_v7().to_string();
+    let queue_item_id = mint_uuid_v7().to_string();
+    for (event_type, payload) in [
+        (
+            "user.message.sent",
+            json!({
+                "sessionId": session_id,
+                "queueItemId": queue_item_id,
+                "runId": run_id,
+                "actor": "device-1",
+                "message": "carry on",
+                "firstWords": "carry on",
+            }),
+        ),
+        (
+            "user.message.moved",
+            json!({ "sessionId": session_id, "queueItemId": queue_item_id, "runId": took_it }),
+        ),
+    ] {
+        log.session_log
+            .write(json!({ "type": event_type, "payload": payload }), None);
+    }
     let request: TranscriptReadRequest = serde_json::from_value(json!({ "sessionId": session_id }))
         .expect("the test's request reads");
 
@@ -169,9 +193,9 @@ fn a_page_of_asks_and_a_child_stop_files_each_row_under_its_run_and_keeps_its_co
 
     response
         .validate()
-        .expect("a page of asks and a child stop keeps its contract");
+        .expect("a page of asks, a child stop and a moved message keeps its contract");
     let page = wire_message(&response).0;
-    let rows: Vec<(&str, &str, Option<&str>)> = page["entries"]
+    let rows: Vec<(&str, &str, Option<&str>, Option<&str>)> = page["entries"]
         .as_array()
         .expect("a page holds entries")
         .iter()
@@ -180,18 +204,23 @@ fn a_page_of_asks_and_a_child_stop_files_each_row_under_its_run_and_keeps_its_co
                 row["type"].as_str().expect("a row has a type"),
                 row["kind"].as_str().expect("a row has a kind"),
                 row["runId"].as_str(),
+                row["payload"]["runId"].as_str(),
             )
         })
         .collect();
-    let run = run_id.to_string();
+    let run = Some(run_id.to_string());
+    let run = run.as_deref();
+    let took_it = Some(took_it.as_str());
     assert_eq!(
         rows,
         [
-            ("approval.requested", "run", Some(run.as_str())),
-            ("approval.approved", "run", Some(run.as_str())),
-            ("approval.requested", "general", None),
-            ("approval.approved", "general", None),
-            ("agent.children.stopped", "general", None),
+            ("approval.requested", "run", run, None),
+            ("approval.approved", "run", run, None),
+            ("approval.requested", "general", None, None),
+            ("approval.approved", "general", None, None),
+            ("agent.children.stopped", "general", None, None),
+            ("user.message.sent", "run", took_it, run),
+            ("user.message.moved", "run", took_it, took_it),
         ]
     );
 }

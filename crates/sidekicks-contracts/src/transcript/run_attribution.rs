@@ -4,9 +4,15 @@
 
 use serde_json::{Map, Value};
 
+/// The payload key an event names its own run by, at its top and inside an ask's holder.
+pub const TRANSCRIPT_RUN_PAYLOAD_KEY: &str = "runId";
+
 /// The payload paths that name the run an event is its own, in the order they are read: `runId`,
 /// and the `runId` of an ask's `holder`, which a workflow wait's holder does not carry.
-pub const TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS: [&[&str]; 2] = [&["runId"], &["holder", "runId"]];
+pub const TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS: [&[&str]; 2] = [
+    &[TRANSCRIPT_RUN_PAYLOAD_KEY],
+    &["holder", TRANSCRIPT_RUN_PAYLOAD_KEY],
+];
 
 /// The payload key an intervention names the run it targets by, read after the own-run paths: it
 /// files the row under that run, so a guard skipping it would let intervention rows through the
