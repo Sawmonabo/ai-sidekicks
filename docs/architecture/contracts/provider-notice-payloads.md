@@ -90,7 +90,8 @@ type SessionNoticeSettingsIgnored = {
 // for 2 minutes · Restart ×`. It carries exactly one of the exit code, the signal, the seconds the
 // service answered nothing and the start's failure the daemon observed, the first three as
 // `agent.run.failed`'s `processExit` does, or `isEndUnread` where no wait could read how its last
-// process ended and no restart failed, so no other cause is known.
+// process ended and no restart failed, so no other cause is known; that one draws the title alone,
+// `<Provider> ended unexpectedly · Restart ×`, with no cause.
 type SessionNoticeProviderCrashLoop = {
   sessionId: SessionId;
   kind: "providerCrashLoop";

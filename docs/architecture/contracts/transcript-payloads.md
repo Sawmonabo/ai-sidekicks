@@ -210,7 +210,11 @@ type RunScopedTranscriptEntry = TranscriptEventRowBase & {
   // passes; only disagreement is refused, because consumers filter and mark superseded on the outer
   // triple while the row's detail and provenance read the payload, so a row stating two
   // attributions is filed under one turn and sourced from another. The run-identity half binds
-  // every arm carrying an outer runId.
+  // every arm carrying an outer runId, with one exception: a user.message.sent row's payload runId
+  // names the run the message was sent toward and is not held to the row's runId. A message moved
+  // while it waited (user.message.moved) is filed under the run that took it, which is its row's
+  // runId, while its payload keeps the run it was sent toward. So a reader takes a row's run from
+  // the row's runId (or the stream's runStamp.runId), never from the payload.
 };
 
 type TranscriptRollbackBoundary = Omit<TranscriptEventRowBase, "category" | "type" | "payload"> & {
