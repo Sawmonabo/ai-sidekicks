@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use jiff::Timestamp;
-use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ProviderAccountFolders;
@@ -46,11 +46,11 @@ enum LimitsRead {
     },
 }
 
-/// Reads `provider_account_id`'s limits in `folders`' Codex home. An API-key account has no
-/// limits to read, so it answers out of scope with no process started and no request sent. The
-/// sign-in reads as gone when the home's account read finds none signed in, or on the second read
-/// in a row that needed a renewal, had the sign-in refused by the usage server and left the home's
-/// `auth.json` unchanged. Fails when the account cannot be read from the registry, the home's
+/// Reads `provider_account_id`'s limits in `folders`' Codex home, whatever its sign-in: Codex
+/// answers a sign-in it reads no limits for, an API key with no usage address among them, with a
+/// refusal that reads out of scope. The sign-in reads as gone when the home's account read finds
+/// none signed in, or on the second read in a row that needed a renewal, had the sign-in refused
+/// by the usage server and left the home's `auth.json` unchanged. Fails when the home's
 /// `auth.json` cannot be read, the service cannot start, the read gets no answer, its reset
 /// credits cannot be kept, or the switching service carrying the account refuses or never answers
 /// the renewed sign-in handed to it.
@@ -59,14 +59,6 @@ pub(super) async fn observe_codex_limits(
     provider_account_id: ProviderAccountId,
     folders: ProviderAccountFolders,
 ) -> Result<ProviderObservation, DriverError> {
-    let account = legs
-        .accounts()?
-        .read(provider_account_id.clone())
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    if account.observed_auth_mode == Some(ProviderAuthMode::ApiKey) {
-        return Ok(ProviderObservation::OutOfScope);
-    }
     let codex_home = folders.configuration_folder;
     let before = read_codex_auth_file(&codex_home)
         .await
@@ -202,10 +194,15 @@ async fn judge_renewal(
 // server carrying no status at all.
 const CODEX_SIGN_IN_REFUSED_STATUS: &str = "failed: 401 Unauthorized;";
 
+// Codex's refusal of a limits read for a sign-in it reads no limits for, an API key among them,
+// where its provider names no usage address.
+const CODEX_NO_LIMITS_SIGN_IN_REFUSAL: &str = "chatgpt authentication required to read rate limits";
+
 // Reads the account's limits on `service`, started, through `rate_limits` and the account that
-// answered them, which names it where that read succeeds, and, on Codex's refusal,
-// reads the home's sign-in without a refresh: none signed in is a lost sign-in, one signed in a
-// refused or throttled read, and an unreadable answer neither.
+// answered them, which names it where that read succeeds. Codex's refusal for a sign-in it reads
+// no limits for is out of scope; on any other refusal it reads the home's sign-in without a
+// refresh: none signed in is a lost sign-in, one signed in a refused or throttled read, and an
+// unreadable answer neither.
 async fn read_limits(
     rate_limits: &CodexRateLimitFiling,
     service: &CodexService,
@@ -215,6 +212,14 @@ async fn read_limits(
             read,
             account: read_naming_account(service).await,
         }),
+        Err(CodexError::ProviderRequest { message, .. })
+            if message.contains(CODEX_NO_LIMITS_SIGN_IN_REFUSAL) =>
+        {
+            Ok(LimitsRead::Refused {
+                observation: ProviderObservation::OutOfScope,
+                is_sign_in_refused: false,
+            })
+        }
         Err(CodexError::ProviderRequest { message, .. }) => {
             let account =
                 read_codex_account(&*service.connection()?, CODEX_AUTH_PROBE_TIMEOUT).await?;
