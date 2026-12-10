@@ -269,7 +269,11 @@ impl ClaudeDeliveryStream {
         // turn the stream opened; any other frame belongs to the run that held the turn as it was
         // read, the reader being ahead of this task. The session's own `/compact`'s turn, known by
         // the uuid Claude Code names it with, is no run's.
-        let is_command_turn = session.read_compaction_command_turn(&kind, &frame.text, &members);
+        let is_command_turn = session.read_compaction_command_turn(
+            &kind,
+            &members,
+            frame.observation.result_input_uuid,
+        );
         let open_turn = is_result
             .then(|| session.lock().turn.clone())
             .flatten()
@@ -296,6 +300,11 @@ impl ClaudeDeliveryStream {
         };
         let is_compaction_summary = self.read_compaction_frame(session, compaction).await;
         let Some(lead) = lead else {
+            // A turn no run leads, the session's own `/compact`'s among them, ends as a run's does
+            // for the messages it settled.
+            if is_result && is_turn_ending {
+                session.lock_prompts().note_turn_end(session.session_id);
+            }
             // A frame of a turn no daemon run holds, such as one Claude Code started itself
             // whose run never opened; the process's own start and a compaction are still read
             // for the context.
@@ -333,7 +342,7 @@ impl ClaudeDeliveryStream {
                 &session.unlisted_result_reports,
                 frame_kind,
                 "a `result` of a subtype the census does not list, or of none, ends its turn as \
-                 a failure naming the subtype or its absence",
+                 a failure with Claude Code's own words",
             );
         }
         self.open_turn(session, &lead).await;
@@ -607,10 +616,10 @@ impl ClaudeDeliveryStream {
     }
 
     /// Releases what the session streamed and buffered, as its process `process` is gone, and
-    /// forgets that process's readings; the exit path ends the run its turn was on, but for a run whose turn did not fit
-    /// the window, which ends here with its kept failure, saying the conversation still holds the
-    /// turn. Answers the tool-server calls the lead and its helpers still hold, an undo's stop
-    /// under way among them, each by its task, which the caller settles.
+    /// forgets that process's readings; the exit path ends the run its turn was on, but for a run
+    /// whose turn did not fit the window, which ends here with its kept failure, saying the
+    /// conversation still holds the turn. Answers the tool-server calls the lead and its helpers
+    /// still hold, an undo's stop under way among them, each by its task, which the caller settles.
     pub(crate) async fn end_session(
         &self,
         session: &ClaudeSessionStream,

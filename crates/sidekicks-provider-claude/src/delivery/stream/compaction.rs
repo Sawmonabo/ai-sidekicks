@@ -2,10 +2,10 @@
 //! frames say the session is compacting and when it is done, each boundary lands one `Context
 //! compacted` row with the counts it states and the summary the frame after it carries, under the
 //! run that leads or with none, and the turn of the session's own `/compact`, known by the uuid it
-//! was written under and closed only by the `result` naming that uuid, ends the command's wait
-//! applied at its own boundary and keeps Claude Code's words for a compaction that did not
-//! compact; a drop of that command before its turn started frees its hold and ends its wait at
-//! once, as no turn of it follows.
+//! was written under and closed by the `result` naming that uuid or else by the command's own
+//! `completed` or `cancelled`, ends the command's wait applied at its own boundary and keeps
+//! Claude Code's words for a compaction that did not compact; a drop of that command before its
+//! turn started frees its hold and ends its wait at once, as no turn of it follows.
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::SessionContextCompactedPayload;
@@ -24,7 +24,6 @@ use crate::compaction::names_compaction_command;
 use crate::compaction::summary::{read_compaction_summary, strip_claude_framing};
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
-use crate::delivery::turn_end::read_claude_result_user_message_uuid;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::declarations::ClaudeCompactionBoundaryObservation;
@@ -200,10 +199,8 @@ impl ClaudeDeliveryStream {
                     }
                     return false;
                 }
-                ClaudeCommandLifecycle::Dropped { .. } if !reading.is_command_turn => {
-                    reading.compact_error = None;
-                    reading.command_answer = None;
-                }
+                // No turn of it ran, so it has no words of its own.
+                ClaudeCommandLifecycle::Dropped { .. } if !reading.is_command_turn => {}
                 // Settled here, since no `result` that ended the turn named the command.
                 ClaudeCommandLifecycle::Completed { .. }
                 | ClaudeCommandLifecycle::Dropped { .. } => {
@@ -326,13 +323,13 @@ impl ClaudeSessionStream {
         reading.command_uuid.is_some() || reading.has_command_turn_ended
     }
 
-    /// Whether the lead `result` in `text` is the session's own `/compact`'s, naming the uuid the
-    /// command was written under as its turn's input.
-    pub(super) fn is_compaction_command_result(&self, text: &str) -> bool {
+    /// Whether a lead `result` naming `result_input_uuid` as its turn's input is the session's own
+    /// `/compact`'s, naming the uuid the command was written under.
+    pub(super) fn is_compaction_command_result(&self, result_input_uuid: Option<Uuid>) -> bool {
         let Some(command_uuid) = lock(&self.compaction).command_uuid else {
             return false;
         };
-        read_claude_result_user_message_uuid(text) == Some(command_uuid)
+        result_input_uuid == Some(command_uuid)
     }
 
     /// Forgets the session's own `/compact`, whose text never reached Claude Code.
@@ -363,27 +360,33 @@ impl ClaudeSessionStream {
         })
     }
 
-    /// Whether a frame of `kind`, read from `text`, belongs to the session's own `/compact`'s
-    /// turn: a `system/init` naming its uuid opens that turn too, and the `result` naming it, by
+    /// Whether a frame of `kind`, with `members` and, for a `result`, `result_input_uuid` as its
+    /// turn's input, belongs to the session's own `/compact`'s turn: a `system/init` naming its
+    /// uuid opens that turn too, dropping words another turn left, and the `result` naming it, by
     /// the rule the reader frees the command's hold by, closes it and marks that the turn settling
     /// next is the command's.
     pub(super) fn read_compaction_command_turn(
         &self,
         kind: &ClaudeWireFrameKind,
-        text: &str,
         members: &Map<String, Value>,
+        result_input_uuid: Option<Uuid>,
     ) -> bool {
         let mut reading = lock(&self.compaction);
         let Some(command_uuid) = reading.command_uuid else {
             return false;
         };
-        if *kind == ClaudeWireFrameKind::SystemInit && is_named_by_init(members, command_uuid) {
+        if *kind == ClaudeWireFrameKind::SystemInit
+            && !reading.is_command_turn
+            && is_named_by_init(members, command_uuid)
+        {
+            reading.compact_error = None;
+            reading.command_answer = None;
             reading.is_command_turn = true;
         }
         if !kind.is_result() {
             return reading.is_command_turn;
         }
-        let is_command_result = read_claude_result_user_message_uuid(text) == Some(command_uuid);
+        let is_command_result = result_input_uuid == Some(command_uuid);
         if is_command_result {
             reading.command_uuid = None;
             reading.is_command_turn = false;
@@ -395,21 +398,25 @@ impl ClaudeSessionStream {
     /// How the session's own `/compact` ended without compacting, where the turn settling now is
     /// that command's, `None` for any other turn: a failed compaction's `compact_error` where the
     /// turn carried one, else Claude Code's answer to the command, its `Error: ` or `API Error: `
-    /// lead-in taken off; nothing to compact where those words say so. Taken at every turn's end,
-    /// so no turn's words reach a later one.
+    /// lead-in taken off; nothing to compact where those words say so. Read at every turn's end:
+    /// the command's turn that a `result` naming no uuid left open keeps its words for the
+    /// `completed` or `cancelled` that closes it, and any other turn's words go, so none reach a
+    /// later turn.
     pub(crate) fn take_compaction_turn_end(&self) -> Option<CompactionTurnEnd> {
-        let (compact_error, command_answer, has_command_turn_ended) = {
+        let stated = {
             let mut reading = lock(&self.compaction);
-            (
-                reading.compact_error.take(),
-                reading.command_answer.take(),
-                std::mem::take(&mut reading.has_command_turn_ended),
-            )
+            if !std::mem::take(&mut reading.has_command_turn_ended) {
+                if !reading.is_command_turn {
+                    reading.compact_error = None;
+                    reading.command_answer = None;
+                }
+                return None;
+            }
+            let compact_error = reading.compact_error.take();
+            let command_answer = reading.command_answer.take();
+            compact_error.or(command_answer)
         };
-        if !has_command_turn_ended {
-            return None;
-        }
-        let Some(stated) = compact_error.or(command_answer) else {
+        let Some(stated) = stated else {
             return Some(CompactionTurnEnd::default());
         };
         let words = CLAUDE_FAILURE_LEAD_INS
