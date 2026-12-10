@@ -63,6 +63,7 @@ use crate::daemon::process::damage_gate::DispatchDamageWatch;
 use crate::daemon::process::database::{DatabaseFileStart, open_database_file};
 use crate::daemon::process::jobs::{IdleMemoryCollect, JobDeps, schedule_jobs};
 use crate::daemon::process::mcp_attribution::McpAttributionFills;
+use crate::daemon::process::method_inputs::error::MethodInputsError;
 use crate::daemon::process::method_inputs::wire_forms::device_id_of;
 use crate::daemon::process::method_inputs::{MethodInputsStart, register_method_inputs};
 use crate::daemon::process::method_tables::gate_chain;
@@ -95,6 +96,8 @@ use crate::observability::diagnostic_buckets::expiry::{
     DiagnosticExpiryDeps, live_diagnostic_files,
 };
 use crate::orchestration::session_directory::SessionDirectory;
+use crate::orchestration::session_messages::SessionMessageService;
+use crate::orchestration::session_messages::states::SendStates;
 
 pub(crate) mod error;
 pub(crate) mod options;
@@ -458,6 +461,17 @@ impl DaemonProcess {
             providers: Arc::clone(&providers.registry),
             read_damaged_from_sequence,
         });
+        // Every driver's readings of a message between sessions reach the one sender of them.
+        let session_messages = Arc::new(SessionMessageService {
+            directory: Arc::clone(&session_directory),
+            staging: Arc::clone(&artifacts.staged_attachments),
+            states: SendStates::default(),
+        });
+        providers
+            .ports
+            .session_message_readings
+            .register(session_messages as _)
+            .map_err(MethodInputsError::from)?;
         let in_flight: Arc<OnceLock<Arc<InFlightMutations>>> = Arc::default();
         let inputs = register_method_inputs(
             &mut builder,
