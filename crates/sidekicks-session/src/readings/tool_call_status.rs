@@ -108,13 +108,9 @@ impl ToolCallStatuses {
                 is_session_ended(reader, &session_id)
             })
             .await?;
-        // An ended session's outlet drops unattached, which ends its stream.
-        let attached = if is_ended {
-            None
-        } else {
-            self.open_sessions
-                .attach_if_open(session_id, || self.held.attach(session_id, outlet))
-        };
+        let attached = self.open_sessions.attach_if_open(session_id, is_ended, || {
+            self.held.attach(session_id, outlet)
+        });
         let held = Arc::downgrade(&self.held);
         Ok(move || {
             if let (Some((stamp, id)), Some(held)) = (attached, held.upgrade()) {

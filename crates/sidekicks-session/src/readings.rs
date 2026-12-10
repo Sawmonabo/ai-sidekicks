@@ -216,13 +216,19 @@ impl OpenSessions {
     }
 
     /// Attaches a subscriber through `attach` while `session_id` is open, answering what it
-    /// attached; for a session not held `attach` is dropped unrun, which drops the outlet it holds
-    /// and ends the stream at once, as a close does for a subscriber attached before it.
+    /// attached; for a session not held, or `is_ended` as its row read, `attach` is dropped unrun,
+    /// which drops the outlet it holds and ends the stream at once, as a close does for a
+    /// subscriber attached before it. The row reads ended before the set lets the session go
+    /// while a purge that marked it still runs.
     fn attach_if_open<Attached>(
         &self,
         session_id: SessionId,
+        is_ended: bool,
         attach: impl FnOnce() -> Attached,
     ) -> Option<Attached> {
+        if is_ended {
+            return None;
+        }
         let mut attached = None;
         self.publish_if_open(session_id, || attached = Some(attach()));
         attached
