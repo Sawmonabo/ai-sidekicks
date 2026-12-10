@@ -8,9 +8,11 @@ use std::path::Path;
 
 use sidekicks_contracts::place::Place;
 
-use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder};
+use crate::git::process::{GitCall, GitRunner, background_read, in_folder, read_git_common_folder};
 use crate::git::worktree::naming::WorktreeName;
-use crate::git::worktree::reads::has_branch;
+use crate::git::worktree::reads::{
+    BRANCH_REF_PREFIX, UpstreamDistanceRead, has_branch, read_ref_heads,
+};
 use crate::git::worktree::rows::AttachedMountRow;
 use crate::git::worktree::tree_records::{has_record_naming, remove_records_naming};
 
@@ -93,6 +95,57 @@ pub(super) async fn delete_new_branch(
         Ok(false) => Vec::new(),
         Err(read_failure) => vec![read_failure.into()],
     }
+}
+
+/// Deletes `branch_name`, which a `worktree add -b` killed before its record may have made, while
+/// it still names the commit `base_ref` names and no tree has it checked out, so a branch with
+/// work on it, or one moved or checked out since, stays; so does one whose base no longer
+/// resolves. Answers each read's or the deletion's failure for the caller to carry.
+pub(super) async fn delete_branch_left_at_base(
+    git: &GitRunner,
+    place: Option<&Place>,
+    repository: &Path,
+    branch_name: &str,
+    base_ref: &str,
+) -> Vec<Box<dyn Error + Send + Sync>> {
+    let ref_name = format!("{BRANCH_REF_PREFIX}{branch_name}");
+    let heads = match read_ref_heads(
+        git,
+        place,
+        repository,
+        &[ref_name.as_str()],
+        UpstreamDistanceRead::Skipped,
+    )
+    .await
+    {
+        Ok(heads) => heads,
+        Err(read_failure) => return vec![read_failure.into()],
+    };
+    let Some(head) = heads.get(&ref_name) else {
+        return Vec::new();
+    };
+    if head.checked_out_at.is_some() {
+        return Vec::new();
+    }
+    let base_commit = format!("{base_ref}^{{commit}}");
+    let base = git
+        .run(
+            place,
+            GitCall::read(background_read(
+                repository,
+                &["rev-parse", "--verify", "--quiet", base_commit.as_str()],
+            )),
+        )
+        .await;
+    let base = match base {
+        Ok(output) => output.stdout,
+        Err(failure) if failure.exit_code().is_some() => return Vec::new(),
+        Err(failure) => return vec![failure.into()],
+    };
+    if base.trim_ascii() != head.commit.as_bytes() {
+        return Vec::new();
+    }
+    delete_new_branch(git, place, repository, branch_name).await
 }
 
 /// Removes what a `worktree add` killed between its record's lock and its `gitdir` left: the
