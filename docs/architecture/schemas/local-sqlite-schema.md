@@ -247,10 +247,10 @@ CREATE TABLE queue_items (
   state           TEXT NOT NULL DEFAULT 'queued'
                   CHECK(state IN ('queued', 'admitted', 'superseded', 'canceled', 'notDelivered', 'handedBack')),
   not_delivered_reason TEXT                    -- why a notDelivered item was not delivered: it waited past the
-                  CHECK(not_delivered_reason IN ('timedOut', 'failed', 'refusedByHook', 'notCompacted')),  -- daemon's own delivery timeout, its delivery failed outright, the person's prompt hook refused it once handed, or a held compaction was refused or failed
-  not_delivered_words TEXT,                   -- the hook's own words, present exactly on a refusedByHook item
-  not_compacted   TEXT,                       -- JSON: the held compaction's own refusal or failure, present
-                                              -- exactly on a notCompacted item
+                  CHECK(not_delivered_reason IN ('timedOut', 'failed', 'refusedByHook', 'notCompacted')),  -- daemon's own delivery timeout (a message only), its delivery failed outright, the person's prompt hook refused it once handed, or a held compaction was refused or failed
+  not_delivered_words TEXT,                   -- the hook's own words on a refusedByHook item, or the provider's own words on a failed one, each where it gave any
+  not_compacted   TEXT,                       -- JSON: the held compaction's own refusal or failure, exactly on a notCompacted item
+  not_delivered_cause TEXT CHECK(not_delivered_cause IN ('startFailed', 'continueFailed', 'handFailed', 'notReturned', 'runStopped', 'compactionCallFailed', 'providerRecordUnreadable')),  -- why a failed item's delivery failed, present exactly on a failed item
   handed_back_reason TEXT CHECK(handed_back_reason IN ('contextWindowExceeded', 'messageTooLarge')),  -- why the provider refused a handedBack item: its turn passed the context window, or the message alone the provider's own limit
   handed_back_length TEXT,                    -- JSON: the provider's limit and the message's length, exactly on a messageTooLarge item
   payload         TEXT NOT NULL DEFAULT '{}', -- JSON: context, metadata, identifiers, and the item's
@@ -280,7 +280,7 @@ CREATE TABLE queue_items (
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
   CHECK((state = 'notDelivered') = (not_delivered_reason IS NOT NULL)),  -- a notDelivered item always says why
-  CHECK((not_delivered_reason IS 'refusedByHook') = (not_delivered_words IS NOT NULL)),  -- only a hook's refusal carries words
+  CHECK(not_delivered_words IS NULL OR not_delivered_reason IN ('refusedByHook', 'failed')),  -- only a hook's refusal or a failed delivery carries words
   CHECK((not_delivered_reason IS 'notCompacted') = (not_compacted IS NOT NULL)),  -- only a compaction's end carries its answer
   CHECK((state = 'handedBack') = (handed_back_reason IS NOT NULL)), CHECK((handed_back_reason IS 'messageTooLarge') = (handed_back_length IS NOT NULL)),  -- a handedBack item always says why; only a too-large one carries the length
   UNIQUE(session_id, client_idempotency_key)  -- SQLite treats each NULL as distinct, so only sends dedupe
@@ -511,7 +511,7 @@ CREATE TABLE compaction_calibrations (
 ) STRICT;
 ```
 
-**Kept schedules.** `session_kept_schedules` holds, for each session, the timed fires its provider keeps as the provider last reported them: a one-shot wake-up or job by the instant it fires, a recurring job by its five-field schedule in local time, its next run where the provider gave one, and when it expires, where the provider named an expiry, so a restart never resumes the session for a job that has passed it; a recurring job with no expiry is kept until it is deleted or the provider stops listing it; and each job's provider id is kept beside it, so the restarted daemon still knows the job by it ([Plan-001](../../plans/001-session-core.md) T6.12). The list is replaced whole whenever the fires the driver keeps change, and read again at each check, before a sleep and at the daemon's stop, just before its drivers shut down, and replaced when it differs; a wake-up comes from its own result, never from the provider's job list, and a job list with an entry that does not read changes no row. The daemon's start reads it, resumes at once a sleeping session with a live recurring job and wakes another for its one-shot fire, and a resume the driver defers, every run in progress waiting on the person, pausing or stopping, is no failure: it is tried once more at once, the deferral having settled each pausing or stopping run, and a second deferral waits for the person's answer, which wakes the session, or for a change in the session's live runs, the person stopping the held run among them, after which the next check resumes it; a session's purge deletes its rows.
+**Kept schedules.** `session_kept_schedules` holds, for each session, the timed fires its provider keeps as the provider last reported them: a one-shot wake-up or job by the instant it fires, a recurring job by its five-field schedule in local time, its next run where the provider gave one, and when it expires, where the provider named an expiry, so a restart never resumes the session for a job that has passed it; a recurring job with no expiry is kept until it is deleted or the provider stops listing it; and each job's provider id is kept beside it, so the restarted daemon still knows the job by it ([Plan-001](../../plans/001-session-core.md) T6.12). The list is replaced whole whenever the fires the driver keeps change, and read again at each check, before a sleep and at the daemon's stop, just before its drivers shut down, and replaced when it differs; a wake-up comes from its own result, never from the provider's job list, and a job list with an entry that does not read changes no row. The daemon's start reads only the rows of sessions neither closed nor being deleted, a row that does not read logged and left out, its session's rows written again; it queues the resume of each sleeping session with a live recurring job, two bringing their processes up at a time, a person's message or a held session taking no place in that queue, and wakes another for its one-shot job, never for a stored wake-up, which carries no job id and which a resume never brings back; a resume for a recurring job that fails is tried again at a later five-minute check, each wait twice the one before, up to an hour, and a resume the driver defers, every run in progress waiting on the person, pausing or stopping, is no failure: it is tried once more at once, the deferral having settled each pausing or stopping run, and a second deferral waits for the person's answer, which wakes the session, or for a change in the session's live runs, the person stopping the held run among them, after which the next check resumes it. A session's close deletes its rows through the idle sleep, and so does its purge; the daemon's start deletes every row whose session is closed, being deleted or gone, so a crash before that delete never resumes a closed session.
 
 ```sql
 -- One row per kept fire; exactly one of fires_at and cron is set.
@@ -684,7 +684,7 @@ CREATE INDEX idx_approval_requests_run ON approval_requests(run_id);
 -- turn) reads the open card back and raises none.
 CREATE UNIQUE INDEX idx_approval_requests_open_wait ON approval_requests(session_id, wait_id)
   WHERE wait_id IS NOT NULL AND state = 'pending';
-CREATE INDEX idx_approval_requests_session ON approval_requests(session_id);
+CREATE INDEX idx_approval_requests_session ON approval_requests(session_id, created_at, id);
 CREATE INDEX idx_approval_requests_state ON approval_requests(state) WHERE state = 'pending';
 CREATE UNIQUE INDEX idx_approval_requests_ask ON approval_requests(run_id, ask_id) WHERE ask_id IS NOT NULL;
 -- UNIQUE (run_id, ask_id): one approval row per ask id. The daemon mints the id once for each

@@ -157,6 +157,16 @@ interface AgentOutputPayload {
   origin?: "voice";
 }
 
+// user.message.moved payload (interactiveRequest), per Spec-005 §User Message Events: a waiting
+// message moved to a run other than the one its user.message.sent names, as a run's end or a
+// continue moved it or another run's turn took it after all. Its sent row takes `runId`, the run
+// that holds it now, at that run's standing when it moved.
+interface UserMessageMovedPayload {
+  sessionId: SessionId;
+  queueItemId: QueueItemId;
+  runId: RunId;
+}
+
 // eventMaintenance payload base — {machineId, operationId, occurredAt}, per
 // Spec-005 §Event Maintenance. occurredAt re-spells the envelope member (the
 // spec's shape; both sit in the RFC 8785 canonical bytes).

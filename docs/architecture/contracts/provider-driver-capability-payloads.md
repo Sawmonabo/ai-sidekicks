@@ -296,17 +296,15 @@ interface DriverCliVersionReport {
   parsedVersion?: string;
 }
 
-// Zero-turn authentication probe result. `deny_unknown_fields` — a result
-// envelope refusing unknown keys, correct for an internal owned contract paired with
-// contract versioning. The probe feeds the account's sign-in reading, never a check before a
-// session starts: a start runs, and a real sign-in failure arrives as the provider's own refusal.
-// `indeterminate` (probe surface unavailable or unparsable) stays distinguishable so the person
-// can tell probe health from credential state, and it never refuses a start (Spec-004 §Required
-// Behavior). Mid-run credential expiry is a different surface: the
-// provider's typed auth-failure signals map to RecoveryCondition 'reauthRequired'.
+// What a provider's limits read of one account's home says of its sign-in, a plain Rust value the
+// account observer stores as the account's health; never a check before a session starts: a start
+// runs, and a real sign-in failure arrives as the provider's own refusal. `indeterminate` (a read
+// that could not answer) stays distinguishable so the person can tell a read's health from the
+// credential's state, and it never refuses a start (Spec-004 §Required Behavior). Mid-run
+// credential expiry is a different surface: the provider's typed auth-failure signals map to
+// RecoveryCondition 'reauthRequired'.
 interface DriverAuthProbeResult {
   status: "authenticated" | "unauthenticated" | "indeterminate";
-  detail?: string; // provider-reported account/plan detail (untrusted free-form, bounded)
 }
 
 // Return type of `ProviderDriver.getCapabilities()`. Spec-004 §Tool Metadata semantically
