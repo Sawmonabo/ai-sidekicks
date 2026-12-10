@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -85,8 +85,9 @@ struct EndpointContextReads {
 
 /// The figures held for one installed Claude Code build.
 pub(crate) struct ClaudeModelFigures {
-    /// The build version these figures describe; `None` before the daemon reads one.
-    pub(crate) build_version: Option<String>,
+    /// The build version these figures describe; unset until the daemon notes one, and then the
+    /// build the figures read before it ran on.
+    pub(crate) build_version: OnceLock<String>,
     rules: PathRules,
     command_choices: HeldReads<ClaudeChoicesKey, ClaudeCommandChoices>,
     reply_reserves: HeldReads<ClaudeModelKey, ClaudeReplyReserve>,
@@ -98,7 +99,7 @@ impl ClaudeModelFigures {
     /// paths and environment names by `rules`.
     pub(crate) fn new(build_version: Option<String>, rules: PathRules) -> Self {
         Self {
-            build_version,
+            build_version: build_version.map_or_default(OnceLock::from),
             rules,
             command_choices: Arc::default(),
             reply_reserves: Arc::default(),

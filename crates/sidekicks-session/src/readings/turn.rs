@@ -68,13 +68,9 @@ impl TurnReadings {
         outlet: LatestValueOutlet<TurnUsageUpdate>,
     ) -> Result<impl FnOnce() + Send + use<>, ReadingFollowError> {
         let is_ended = self.require_run(session_id, run_id).await?;
-        let detach = if is_ended {
-            None
-        } else {
-            self.open_sessions.attach_if_open(session_id, || {
-                self.usage.follow((session_id, run_id), outlet)
-            })
-        };
+        let detach = self.open_sessions.attach_if_open(session_id, is_ended, || {
+            self.usage.follow((session_id, run_id), outlet)
+        });
         Ok(detach_if_attached(detach))
     }
 
@@ -90,13 +86,9 @@ impl TurnReadings {
         outlet: LatestValueOutlet<TurnTasksUpdate>,
     ) -> Result<impl FnOnce() + Send + use<>, ReadingFollowError> {
         let is_ended = self.require_run(session_id, run_id).await?;
-        let detach = if is_ended {
-            None
-        } else {
-            self.open_sessions.attach_if_open(session_id, || {
-                self.tasks.follow((session_id, run_id), outlet)
-            })
-        };
+        let detach = self.open_sessions.attach_if_open(session_id, is_ended, || {
+            self.tasks.follow((session_id, run_id), outlet)
+        });
         Ok(detach_if_attached(detach))
     }
 

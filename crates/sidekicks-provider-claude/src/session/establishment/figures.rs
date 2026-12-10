@@ -2,7 +2,8 @@
 //! the session's folder on its model: the command choices its session holds and the reply reserve
 //! of its model, each read once per key of the installed build and shared, and the reply reserve
 //! read again for a model the session moved to. A failed read is recorded and held as its reason,
-//! and the next session reads it again.
+//! and the next session reads it again. A few such processes run at once, so a burst of session
+//! starts, a daemon start resuming many sleeping sessions among them, reads its figures in turn.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -13,6 +14,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::Semaphore;
 
 use crate::session::answered_commands::{
     ClaudeCommandChoices, read_claude_command_choices, unreadable_claude_command_choices,
@@ -24,6 +26,11 @@ use crate::session::state::ClaudeHeldCommandChoices;
 use crate::session::transport::readings::ClaudeSessionFolderReadRequest;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::installed_build::ClaudeProcessStarts;
+
+/// How many figure-reading processes run at once. Each is a Claude Code process of about the
+/// memory a session's own takes, so two keep a burst of starts to two at a time, and a read that
+/// waited skips the context windows the reads before it found.
+const FIGURE_READ_TURNS: usize = 2;
 
 // What one creation-time process reads for a session, shared by its two figures.
 type CreationRead = Shared<BoxFuture<'static, ClaudeFigureResult<CreationFigures>>>;
@@ -41,6 +48,8 @@ pub(crate) struct ClaudeHeldFigures {
     starts: Arc<dyn ClaudeProcessStarts>,
     rules: PathRules,
     current: Mutex<Arc<ClaudeModelFigures>>,
+    // Held by each figure-reading process from its start to its end.
+    read_turns: Arc<Semaphore>,
 }
 
 impl ClaudeHeldFigures {
@@ -50,6 +59,7 @@ impl ClaudeHeldFigures {
             starts,
             rules,
             current: Mutex::new(Arc::new(ClaudeModelFigures::new(None, rules))),
+            read_turns: Arc::new(Semaphore::new(FIGURE_READ_TURNS)),
         }
     }
 
@@ -58,14 +68,24 @@ impl ClaudeHeldFigures {
         Arc::clone(&self.lock())
     }
 
-    /// Starts an empty store when `version` names another build than the one held.
+    /// Starts an empty store when `version` names another build than the one held. The store held
+    /// before any build was noted takes `version` and keeps its figures: the daemon's first
+    /// processes, whose figures were read beside them, ran on the build they report.
     pub(crate) fn note_build(&self, version: &str) {
         let mut current = self.lock();
-        if current.build_version.as_deref() != Some(version) {
-            *current = Arc::new(ClaudeModelFigures::new(
-                Some(version.to_owned()),
-                self.rules,
-            ));
+        let is_held_build = current.build_version.get().map(|held| held == version);
+        match is_held_build {
+            Some(true) => {}
+            Some(false) => {
+                *current = Arc::new(ClaudeModelFigures::new(
+                    Some(version.to_owned()),
+                    self.rules,
+                ));
+            }
+            // Set under the lock, so no other note sets it first.
+            None => {
+                current.build_version.get_or_init(|| version.to_owned());
+            }
         }
     }
 
@@ -106,15 +126,16 @@ impl ClaudeHeldFigures {
             // A failed read is recorded by the choices' waiter, which shares it.
             figures.reply_reserve(&place, reserve_read).await.is_ok()
         };
-        // Both run now, beside the spawn, whoever reads their answer.
+        // Both start now, beside the spawn, whoever reads their answer; the process waits its turn.
         drop(tokio::spawn(held_choices.clone()));
         drop(tokio::spawn(reserve));
         held_choices
     }
 
     /// The command choices `place` offers, as Settings reads them: the held read's, else one
-    /// process that keeps nothing, shared with every session and Settings read waiting on the same
-    /// folder and config folder. Fails with the read's failure, which is not held.
+    /// process that keeps nothing, started in turn with the other figure reads and shared with
+    /// every session and Settings read waiting on the same folder and config folder. Fails with
+    /// the read's failure, which is not held.
     pub(crate) async fn read_command_choices(
         &self,
         place: &ClaudeSessionFolderReadRequest,
@@ -151,7 +172,9 @@ impl ClaudeHeldFigures {
                 place.clone(),
                 running_model.to_owned(),
             );
+            let read_turns = Arc::clone(&self.read_turns);
             move || async move {
+                let _turn = take_read_turn(&read_turns).await;
                 starts
                     .read_reply_reserve(place)
                     .await
@@ -167,7 +190,7 @@ impl ClaudeHeldFigures {
     }
 
     // The one process that reads both creation figures, started by whichever figure is read
-    // first, which records the context windows it read.
+    // first once a read turn is free, which records the context windows it read.
     fn creation_read(
         &self,
         figures: &Arc<ClaudeModelFigures>,
@@ -176,7 +199,11 @@ impl ClaudeHeldFigures {
         let starts = Arc::clone(&self.starts);
         let figures = Arc::clone(figures);
         let place = place.clone();
+        let read_turns = Arc::clone(&self.read_turns);
         async move {
+            // Taken before the read models are listed, so a read that waited skips what the reads
+            // before it found.
+            let _turn = take_read_turn(&read_turns).await;
             let read_models = figures.context_read_models(&place.spawn_environment);
             let environment = place.spawn_environment.clone();
             let model = place.model.clone();
@@ -197,6 +224,14 @@ impl ClaudeHeldFigures {
     fn lock(&self) -> MutexGuard<'_, Arc<ClaudeModelFigures>> {
         lock(&self.current)
     }
+}
+
+// A turn to run one figure-reading process, held until its process has ended.
+async fn take_read_turn(read_turns: &Semaphore) -> tokio::sync::SemaphorePermit<'_> {
+    read_turns
+        .acquire()
+        .await
+        .expect("the figure reads' turns are never closed")
 }
 
 // Where a control-only process reads a figure of `legs`' session on `model`.

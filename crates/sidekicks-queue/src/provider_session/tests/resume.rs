@@ -195,10 +195,13 @@ async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
             .expect("the test stores a kept schedule");
     }
 
-    let woken = timeout(WAIT, opening.sessions.wake_process(opening.session_id))
-        .await
-        .expect("the wake takes its own lock once")
-        .expect("the conversation resumes");
+    let woken = timeout(
+        WAIT,
+        opening.sessions.wake_process(opening.session_id, None),
+    )
+    .await
+    .expect("the wake takes its own lock once")
+    .expect("the conversation resumes");
     assert_eq!(woken, SessionSleepState::Awake);
     let taken = opening.resumed_runs.taken();
     assert_eq!(taken.len(), 1, "the wake hands its runs over once");
@@ -279,10 +282,13 @@ async fn only_a_relaunch_opens_status_legs_and_a_composed_resume_opens_none() {
     assert!(stored.params.on_mcp_server_status.is_none());
     assert!(side_question.resume.on_mcp_server_status.is_none());
     assert_eq!(lock(&opening.handed_ids).len(), 0, "a compose opened legs");
-    timeout(WAIT, opening.sessions.wake_process(opening.session_id))
-        .await
-        .expect("the wake takes its own lock once")
-        .expect("the conversation resumes");
+    timeout(
+        WAIT,
+        opening.sessions.wake_process(opening.session_id, None),
+    )
+    .await
+    .expect("the wake takes its own lock once")
+    .expect("the conversation resumes");
     assert_eq!(
         lock(&opening.handed_ids).len(),
         1,

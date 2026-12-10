@@ -9,7 +9,9 @@
 //! that records its binding hands the driver the helpers live before it to re-attach.
 
 use std::error::Error;
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -38,10 +40,14 @@ use sidekicks_session::agent_tree::reattach::read_helpers_to_reattach;
 use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::idle_sleep::kept_schedules::read_session_schedules;
-use sidekicks_session::idle_sleep::openings::SessionProcessWaker;
+use sidekicks_session::idle_sleep::openings::{
+    SessionProcessWaker, SessionStartTurn, StartTurnTake,
+};
 use sidekicks_session::run::read::RunStateReader;
+use sidekicks_session::run::start_request::DaemonStopRefusal;
 use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use tokio::time::timeout;
 
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{ClaimedContinue, ContinuedWords};
@@ -627,9 +633,47 @@ impl ProviderSessions {
     }
 
     // Brings `session_id`'s process up for the idle sleep under the session's transition lock, once
-    // no sign-in or reset holds the account it starts on, since a driver's wake may start one too.
-    async fn wake(&self, session_id: SessionId) -> Result<SessionSleepState, ProviderSessionError> {
-        let _account_free = self.hold_start_account_free(session_id, None).await?;
+    // no sign-in or reset holds the account it starts on, since a driver's wake may start one too,
+    // and `start_turn`, where given, is taken while the account is held; a turn the start is no
+    // longer due for answers `Asleep` with nothing done.
+    async fn wake(
+        &self,
+        session_id: SessionId,
+        start_turn: Option<&dyn SessionStartTurn>,
+    ) -> Result<SessionSleepState, ProviderSessionError> {
+        // How long a queued start waits for its account before a free turn goes to the next
+        // start, so a sign-in or reset on one account leaves no turn idle.
+        const START_TURN_ACCOUNT_WAIT: Duration = Duration::from_secs(1);
+        let _account_free = match start_turn {
+            None => self.hold_start_account_free(session_id, None).await?,
+            Some(turn) => loop {
+                let account_free = {
+                    let mut hold = pin!(self.hold_start_account_free(session_id, None));
+                    match timeout(START_TURN_ACCOUNT_WAIT, hold.as_mut()).await {
+                        Ok(held) => held?,
+                        // A sign-in or reset holds the account, so a free turn goes on.
+                        Err(_waiting) => {
+                            turn.pass_on();
+                            hold.await?
+                        }
+                    }
+                };
+                match turn.try_take() {
+                    StartTurnTake::Taken => break account_free,
+                    StartTurnTake::NotDue => return Ok(SessionSleepState::Asleep),
+                    StartTurnTake::Busy => {
+                        // Let go while it waits, so a sign-in never waits behind the turns.
+                        drop(account_free);
+                        if !turn.wait_until_free().await {
+                            return Err(ProviderSessionError::DaemonStopping {
+                                session_id,
+                                refusal: DaemonStopRefusal,
+                            });
+                        }
+                    }
+                }
+            },
+        };
         let _hold = self.deps.transition_lock.acquire(session_id).await;
         // Read under the lock, so a close that took it first refuses the wake.
         self.refuse_ended(session_id).await?;
@@ -654,11 +698,12 @@ impl ProviderSessions {
 }
 
 impl SessionProcessWaker for ProviderSessions {
-    fn wake_process(
-        &self,
+    fn wake_process<'a>(
+        &'a self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
-        async move { self.wake(session_id).await.map_err(Into::into) }.boxed()
+        start_turn: Option<&'a dyn SessionStartTurn>,
+    ) -> BoxFuture<'a, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
+        async move { self.wake(session_id, start_turn).await.map_err(Into::into) }.boxed()
     }
 }
 

@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::error::Error;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, RwLock, Weak};
 
 use rusqlite::Connection;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -20,7 +20,7 @@ use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::mutex_lock::{read, write};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -97,7 +97,10 @@ fn is_open(state: SessionState) -> bool {
 /// The sessions the readings hold readings for: those open now, one set every reading shares, so
 /// nothing is held for a session that closed and the set never outgrows the open sessions.
 pub struct OpenSessions {
-    held: Mutex<OpenSessionsAndReleases>,
+    // Read by every publish, across sessions, so publishes run side by side and only a session's
+    // create, close or purge waits for them; each reading orders its own publishes under its own
+    // lock.
+    held: RwLock<OpenSessionsAndReleases>,
     // Takes a session in at its create and lets it go at its close; dropped with the set.
     _lifetimes: FollowerAttachment,
 }
@@ -140,7 +143,7 @@ impl OpenSessions {
                 Ok(())
             });
             Self {
-                held: Mutex::default(),
+                held: RwLock::default(),
                 _lifetimes: lifetimes,
             }
         })
@@ -175,7 +178,7 @@ impl OpenSessions {
                 },
             )
             .await?;
-        lock(&self.held).open.extend(open);
+        write(&self.held).open.extend(open);
         Ok(())
     }
 
@@ -200,39 +203,45 @@ impl OpenSessions {
     /// Adds `release`, which lets go what one reading holds for a session as it closes; it runs
     /// under the set's lock, on the log writer's pump for a close, so it does only quick work.
     fn register_release(&self, release: impl Fn(SessionId) + Send + Sync + 'static) {
-        lock(&self.held).releases.push(Box::new(release));
+        write(&self.held).releases.push(Box::new(release));
     }
 
     /// Runs `publish` while `session_id` is open; a close meanwhile waits for it, so its release
-    /// drops what it held.
+    /// drops what it held. `publish` takes no other open-sessions lock.
     fn publish_if_open(&self, session_id: SessionId, publish: impl FnOnce()) {
-        let held = lock(&self.held);
+        let held = read(&self.held);
         if held.open.contains(&session_id) {
             publish();
         }
     }
 
     /// Attaches a subscriber through `attach` while `session_id` is open, answering what it
-    /// attached; for a session not held `attach` is dropped unrun, which drops the outlet it holds
-    /// and ends the stream at once, as a close does for a subscriber attached before it.
+    /// attached; for a session not held, or `is_ended` as its row read, `attach` is dropped unrun,
+    /// which drops the outlet it holds and ends the stream at once, as a close does for a
+    /// subscriber attached before it. The row reads ended before the set lets the session go
+    /// while a purge that marked it still runs.
     fn attach_if_open<Attached>(
         &self,
         session_id: SessionId,
+        is_ended: bool,
         attach: impl FnOnce() -> Attached,
     ) -> Option<Attached> {
+        if is_ended {
+            return None;
+        }
         let mut attached = None;
         self.publish_if_open(session_id, || attached = Some(attach()));
         attached
     }
 
     fn take_in(&self, session_id: SessionId) {
-        lock(&self.held).open.insert(session_id);
+        write(&self.held).open.insert(session_id);
     }
 
     // Lets `session_id` go and every reading let go what it holds for it, under the lock every
-    // publish takes, so nothing published for it afterwards is held.
+    // publish shares, so nothing published for it afterwards is held.
     fn close(&self, session_id: SessionId) {
-        let mut held = lock(&self.held);
+        let mut held = write(&self.held);
         held.open.remove(&session_id);
         for release in &held.releases {
             release(session_id);

@@ -199,18 +199,14 @@ impl ContextReadings {
         // The kept reading is held and the subscriber attached under the open sessions' lock, so
         // neither outlives a close or purge heard meanwhile; an ended session's outlet drops
         // unattached.
-        let detach = if is_ended {
-            None
-        } else {
-            self.open_sessions.attach_if_open(session_id, || {
-                if let Some(Ok(mut kept)) = kept {
-                    let compacting = lock(&self.compacting);
-                    kept.is_compacting = compacting.contains(&session_id);
-                    self.readings.publish_unless_held(session_id, kept);
-                }
-                self.readings.follow(session_id, outlet)
-            })
-        };
+        let detach = self.open_sessions.attach_if_open(session_id, is_ended, || {
+            if let Some(Ok(mut kept)) = kept {
+                let compacting = lock(&self.compacting);
+                kept.is_compacting = compacting.contains(&session_id);
+                self.readings.publish_unless_held(session_id, kept);
+            }
+            self.readings.follow(session_id, outlet)
+        });
         Ok(detach_if_attached(detach))
     }
 

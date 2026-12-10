@@ -66,7 +66,7 @@ async fn an_open_or_a_wake_waiting_out_a_close_is_refused_and_starts_no_process(
     });
     let wake = tokio::spawn({
         let sessions = Arc::clone(&opening.sessions);
-        async move { sessions.wake_process(session_id).await }
+        async move { sessions.wake_process(session_id, None).await }
     });
     assert!(
         timeout(CLOSE_HELD, resumed.notified()).await.is_err(),
