@@ -108,7 +108,7 @@ interface AgentQueueItemListResponse {
 // was still refused with nothing sent at its own (`timedOut`, the compaction alone, what waits
 // behind it going on), its delivery failed outright
 // (`failed`), or, handed to the provider, the person's own `UserPromptSubmit` hook refused it
-// (`refusedByHook`, with the hook's own words, which the red `Not delivered · Retry` row shows
+// (`refusedByHook`, with the hook's own words, which the `Not delivered · Retry · Edit` row shows under it
 // under it), or a held compaction was refused or failed when it ran (`notCompacted`, with the
 // compaction's own answer). Either way it can be sent again.
 type QueueItemNotDeliveredReason =
