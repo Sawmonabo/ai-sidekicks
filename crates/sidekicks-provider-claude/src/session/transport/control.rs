@@ -114,6 +114,9 @@ pub(crate) enum ClaudeControlRequest {
     /// Reads the hooks the process loaded as its `/hooks` menu lists them, with the settings files
     /// it skipped and what managed settings do to them.
     GetHooksListing {},
+    /// Reads the rows and switches of the process's `/memory` dialog, its `Auto memory` switch
+    /// among them.
+    GetMemoryDialog {},
     /// Reads the status of each MCP server the process holds, answered by a
     /// [`ClaudeMcpStatusReply`](super::mcp_status::ClaudeMcpStatusReply).
     McpStatus {},
@@ -221,6 +224,8 @@ pub(crate) enum ClaudeControlSubtype {
     GetSettings,
     /// `get_hooks_listing`.
     GetHooksListing,
+    /// `get_memory_dialog`.
+    GetMemoryDialog,
     /// `mcp_status`.
     McpStatus,
     /// `mcp_toggle`.
@@ -699,6 +704,7 @@ impl ClaudeControlRequest {
             Self::McpSetServers { .. } => ClaudeControlSubtype::McpSetServers,
             Self::GetSettings {} => ClaudeControlSubtype::GetSettings,
             Self::GetHooksListing {} => ClaudeControlSubtype::GetHooksListing,
+            Self::GetMemoryDialog {} => ClaudeControlSubtype::GetMemoryDialog,
             Self::McpStatus {} => ClaudeControlSubtype::McpStatus,
             Self::McpToggle { .. } => ClaudeControlSubtype::McpToggle,
             Self::ReloadPlugins {} => ClaudeControlSubtype::ReloadPlugins,
@@ -732,6 +738,7 @@ impl ClaudeControlSubtype {
             Self::McpSetServers => "mcp_set_servers",
             Self::GetSettings => "get_settings",
             Self::GetHooksListing => "get_hooks_listing",
+            Self::GetMemoryDialog => "get_memory_dialog",
             Self::McpStatus => "mcp_status",
             Self::McpToggle => "mcp_toggle",
             Self::ReloadPlugins => "reload_plugins",

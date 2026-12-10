@@ -371,6 +371,7 @@ fn missing_capability(subtype: ClaudeControlSubtype) -> Option<DriverCapabilityF
         | ClaudeControlSubtype::SetMaxThinkingTokens
         | ClaudeControlSubtype::GetSettings
         | ClaudeControlSubtype::GetHooksListing
+        | ClaudeControlSubtype::GetMemoryDialog
         | ClaudeControlSubtype::McpStatus
         | ClaudeControlSubtype::McpToggle
         | ClaudeControlSubtype::ReloadPlugins

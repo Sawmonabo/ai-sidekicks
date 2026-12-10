@@ -740,9 +740,7 @@ impl ClaudeSessionEstablishment {
         {
             channel.follow(pinned);
         }
-        let settings_report = &started.settings_readback.settings_report;
-        self.inspector_reads
-            .keep_spawn(live, settings_report.auto_memory_enabled, &self.sources);
+        self.inspector_reads.keep_spawn(live, &self.sources);
         self.streams.insert(Arc::clone(&stream));
         // A resume reuses its predecessor's conversation id, which a held record would match.
         self.handshakes.forget_handshake(session_id);

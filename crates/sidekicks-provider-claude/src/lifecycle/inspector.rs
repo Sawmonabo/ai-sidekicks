@@ -1,32 +1,26 @@
 //! The Claude Code driver's reads of a session's Memory and Hooks sections, answered from the
 //! session's live process and what its processes showed, never starting one.
 
-use serde_json::Value;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::inspector::{
     SessionHookListResponse, SessionMemoryEntry, SessionMemoryEntryKind, SessionMemoryHomeScope,
     SessionMemoryReadResponse,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::session_inspector::InspectedSession;
 
 use super::{ClaudeDriver, internal};
 use crate::DESCRIPTOR;
 use crate::session::establishment::spawn_sources::claude_account_config_folder;
 use crate::session::inspector_reads::ClaudeKeptHookListing;
-use crate::session::memory::{
-    CLAUDE_AUTO_MEMORY_SETTING, CLAUDE_AUTO_MEMORY_VARIABLE, ClaudeAutoMemorySources,
-    read_claude_auto_memory,
-};
-use crate::session::settings_file::read_claude_setting;
-use crate::spawn::environment::claude_text_variable;
+use crate::session::memory::read_claude_auto_memory;
 
 impl ClaudeDriver {
     /// The session's Memory section: the memory files its last context read named and the store
     /// folders its last process declared, in its account's own config folder, with its `Auto
-    /// memory` switch. A live process's context is read again first, joining a read under way.
-    /// Fails as the account's folders, a settings file or the config folder's path cannot be read.
+    /// memory` switch as Claude Code answered it. A live process's context is read again first,
+    /// joining a read under way. Fails as the account's folders or the config folder's path cannot
+    /// be read.
     #[expect(dead_code, reason = "the driver interface's memory read calls it")]
     pub(crate) async fn read_session_memory(
         &self,
@@ -44,8 +38,16 @@ impl ClaudeDriver {
                 .read_for_opening(&live)
                 .await;
         }
-        let kept =
-            parts.and_then(|parts| parts.establishment.inspector_reads.kept_memory(session_id));
+        let kept = match parts {
+            Some(parts) => {
+                parts
+                    .establishment
+                    .inspector_reads
+                    .kept_memory(session_id)
+                    .await
+            }
+            None => None,
+        };
         let environment = match self.last_conversation(session_id) {
             Some(conversation) => conversation.spawn_environment,
             None => {
@@ -54,28 +56,7 @@ impl ClaudeDriver {
                     .await?
             }
         };
-        let reading = self
-            .sources
-            .read_settings_sources(&environment, &session.working_folder)
-            .await?;
-        let setting = read_claude_setting(
-            &reading.sources(),
-            &[CLAUDE_AUTO_MEMORY_SETTING],
-            Value::as_bool,
-        )
-        .await
-        .map_err(internal)?;
-        let (running, kept_value) = split_process_auto_memory(
-            self.session_process_state(session_id),
-            kept.as_ref().and_then(|kept| kept.auto_memory),
-        );
-        let auto_memory = read_claude_auto_memory(&ClaudeAutoMemorySources {
-            running,
-            stored_switch: session.auto_memory,
-            kept: kept_value,
-            variable: claude_text_variable(&environment, CLAUDE_AUTO_MEMORY_VARIABLE),
-            setting,
-        });
+        let auto_memory = read_claude_auto_memory(kept.as_ref(), session.auto_memory);
         let home = FilesystemPath::new(
             claude_account_config_folder(&environment)
                 .to_string_lossy()
@@ -147,17 +128,5 @@ impl ClaudeDriver {
                 .into(),
             )),
         }
-    }
-}
-
-// The process value `value` as the running one while a process serves the session or a restart
-// brings one back, since that process runs with it, else as the kept one: `(running, kept)`.
-fn split_process_auto_memory(
-    state: SessionProcessState,
-    value: Option<bool>,
-) -> (Option<bool>, Option<bool>) {
-    match state {
-        SessionProcessState::Live | SessionProcessState::Restarting => (value, None),
-        SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop => (None, value),
     }
 }

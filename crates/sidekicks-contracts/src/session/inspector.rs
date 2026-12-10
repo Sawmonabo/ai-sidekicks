@@ -208,13 +208,97 @@ pub struct SessionMemoryEntry {
     pub kind: SessionMemoryEntryKind,
 }
 
-/// The `Auto memory` switch, with the value it takes from the session's next turn while a change
-/// waits for it.
+/// The provider's own answer behind the `Auto memory` switch: `read` with whether it is on,
+/// whether the provider lets it change and the provider's words for its state;
+/// `listedAtNextStart` for a session whose provider has answered nothing since the daemon started;
+/// `unread` where the provider's answer could not be read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SessionAutoMemoryReading {
+    /// The provider's answer.
+    Read {
+        /// Whether it is on.
+        enabled: bool,
+        /// Whether the provider takes a change of it.
+        can_change: bool,
+        /// The provider's words for its state, where it gives any.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ComposedText")]
+        status: Option<ComposedText>,
+    },
+    /// No answer yet: the provider answers at the session's next start, as the response's
+    /// `listedAtNextStart` says of its rows.
+    ListedAtNextStart {
+        /// Never present: no answer carries it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        enabled: Option<Never>,
+        /// Never present: no answer carries it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        can_change: Option<Never>,
+        /// Never present: no answer carries it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        status: Option<Never>,
+    },
+    /// The provider's answer could not be had or read.
+    Unread {
+        /// Never present: no answer carries it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        enabled: Option<Never>,
+        /// Never present: no answer carries it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        can_change: Option<Never>,
+        /// Never present: no answer carries it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        status: Option<Never>,
+    },
+}
+
+/// The `Auto memory` switch: the provider's answer, with the value it takes from the session's
+/// next turn while a change waits for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionAutoMemory {
-    /// Whether it is on now.
-    pub enabled: bool,
+    /// The provider's answer.
+    pub reading: SessionAutoMemoryReading,
     /// The value it takes from the session's next turn, while a change waits for it.
     #[serde(
         default,
@@ -774,6 +858,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionContextReading>(),
         Definition::read::<SessionMemoryEntryKind>(),
         Definition::read::<SessionMemoryEntry>(),
+        Definition::read::<SessionAutoMemoryReading>(),
         Definition::read::<SessionAutoMemory>(),
         Definition::read::<SessionMemoryHomeScope>(),
         Definition::read::<SessionMemoryReadResponse>().checked(),

@@ -24,8 +24,11 @@ use crate::account::credentials::{
     API_KEY_VARIABLE, CONFIG_FOLDER_VARIABLE, OAUTH_REFRESH_TOKEN_VARIABLE, OAUTH_SCOPES_VARIABLE,
     OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
 };
-use crate::session::memory::CLAUDE_AUTO_MEMORY_VARIABLE;
 use crate::spawn::settings::telemetry_switches::CLAUDE_TELEMETRY_VARIABLES;
+
+/// The variable that turns Claude Code's auto memory off or on over every settings file's
+/// `autoMemoryEnabled`, in either direction.
+pub(crate) const CLAUDE_AUTO_MEMORY_VARIABLE: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
 
 // The person's telemetry settings no Claude Code process inherits, so its exports reach only the
 // daemon's receiver: every `OTEL_` name, the undocumented `ANT_OTEL_` aliases and the switches

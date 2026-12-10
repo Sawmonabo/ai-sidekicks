@@ -425,9 +425,9 @@ mod tests {
     use sidekicks_provider::driver::test_registry::new_session_id;
 
     use super::ClaudeSpawnBoundLegs;
-    use crate::session::memory::CLAUDE_AUTO_MEMORY_VARIABLE;
     use crate::session::scripted::channel::ScriptedChannel;
     use crate::session::scripted::scripted_live_session;
+    use crate::spawn::environment::CLAUDE_AUTO_MEMORY_VARIABLE;
 
     // Each row of the switch's table through the one step every start's legs take: a switch never
     // set passes whatever variable the process inherits and leaves the legs' switch unset, and a

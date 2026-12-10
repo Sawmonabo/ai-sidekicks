@@ -1,14 +1,14 @@
 //! What a Claude Code session's processes showed the inspector, kept from each spawn until the
 //! session closes: the memory files its last context read named, the memory store folders its
-//! last `system/init` named, the `Auto memory` value its last process ran with, and the hooks that
-//! process listed.
+//! last `system/init` named, Claude Code's own `Auto memory` answer from its last process, and the
+//! hooks that process listed.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::inspector::SessionHookListResponse;
+use sidekicks_contracts::session::inspector::{SessionAutoMemoryReading, SessionHookListResponse};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_std::mutex_lock::lock;
@@ -17,19 +17,25 @@ use tokio::sync::watch;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::hook_listing::read_claude_hook_listing;
-use crate::session::memory::read_claude_process_auto_memory;
+use crate::session::memory::read_claude_memory_dialog;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::ClaudeControlRequest;
 
 /// The memory a session's last process and its last context read showed.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the driver interface's memory read makes it")
+)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeKeptMemory {
     /// The memory files the last context read named.
     pub(crate) files: Vec<FilesystemPath>,
     /// The memory store folders the last `system/init` named.
     pub(crate) stores: Vec<FilesystemPath>,
-    /// The last process's `Auto memory` value.
-    pub(crate) auto_memory: Option<bool>,
+    /// Claude Code's own `Auto memory` answer from the last process; never `listedAtNextStart`.
+    pub(crate) auto_memory: SessionAutoMemoryReading,
+    /// The session's switch the last process started with; `None` where it was never set.
+    pub(crate) started_with_switch: Option<bool>,
 }
 
 /// The hooks a session's last process listed.
@@ -47,7 +53,12 @@ pub(crate) enum ClaudeKeptHookListing {
 // What one session's last process showed.
 struct ClaudeKeptInspection {
     process: ProviderProcessIdentity,
-    memory: ClaudeKeptMemory,
+    files: Vec<FilesystemPath>,
+    stores: Vec<FilesystemPath>,
+    #[expect(dead_code, reason = "the driver interface's memory read reads it")]
+    started_with_switch: Option<bool>,
+    /// The last process's `Auto memory` answer, `None` while it is under way.
+    auto_memory: watch::Sender<Option<SessionAutoMemoryReading>>,
     /// The last process's listing, `None` while it is under way; never `NoProcess`.
     hook_listing: watch::Sender<Option<ClaudeKeptHookListing>>,
 }
@@ -61,32 +72,27 @@ pub(crate) struct ClaudeInspectorReads {
 
 impl ClaudeInspectorReads {
     /// Keeps what `live`'s start showed in place of its predecessor's, the memory files kept until
-    /// its first context read and the store folders until its first `system/init`, and lists its
-    /// hooks; returns at once.
+    /// its first context read and the store folders until its first `system/init`, and asks it for
+    /// its `Auto memory` answer and its hooks; returns at once.
     pub(crate) fn keep_spawn(
         self: &Arc<Self>,
         live: &Arc<LiveClaudeSession>,
-        effective_auto_memory: Option<bool>,
         sources: &Arc<ClaudeSpawnSources>,
     ) {
         {
             let mut sessions = lock(&self.sessions);
             let (files, stores) = sessions
                 .get(&live.session_id)
-                .map_or_default(|kept| (kept.memory.files.clone(), kept.memory.stores.clone()));
-            // The replaced entry's sender drops here, which ends a read waiting on its listing.
+                .map_or_default(|kept| (kept.files.clone(), kept.stores.clone()));
+            // The replaced entry's senders drop here, which ends a read waiting on its answers.
             sessions.insert(
                 live.session_id,
                 ClaudeKeptInspection {
                     process: live.process_identity,
-                    memory: ClaudeKeptMemory {
-                        files,
-                        stores,
-                        auto_memory: read_claude_process_auto_memory(
-                            &live.spawn_bound_legs.spawn_environment,
-                            effective_auto_memory,
-                        ),
-                    },
+                    files,
+                    stores,
+                    started_with_switch: live.spawn_bound_legs.auto_memory,
+                    auto_memory: watch::Sender::new(None),
                     hook_listing: watch::Sender::new(None),
                 },
             );
@@ -94,7 +100,48 @@ impl ClaudeInspectorReads {
         let reads = Arc::clone(self);
         let live = Arc::clone(live);
         let sources = Arc::clone(sources);
-        tokio::spawn(async move { reads.list_hooks(&live, &sources).await });
+        // The memory request is written first, so a start's requests are all written once its
+        // hooks listing is.
+        tokio::spawn(async move {
+            tokio::join!(
+                biased;
+                reads.ask_auto_memory(&live),
+                reads.list_hooks(&live, &sources)
+            );
+        });
+    }
+
+    // The one `Auto memory` answer of a process, asked after its start; it always settles the
+    // entry's answer, an answer the daemon cannot read settling as unread. The control request's
+    // own deadline bounds the send.
+    async fn ask_auto_memory(&self, live: &LiveClaudeSession) {
+        let answer = match live
+            .channel
+            .send_control_request(ClaudeControlRequest::GetMemoryDialog {})
+            .await
+        {
+            Ok(answer) => read_claude_memory_dialog(answer.response.as_deref()),
+            Err(error) => {
+                record_unheard_claude_failure(
+                    DriverDiagnosticKind::ProcessReportFailed,
+                    live.session_id,
+                    "the memory dialog read",
+                    &error,
+                );
+                SessionAutoMemoryReading::Unread {
+                    enabled: None,
+                    can_change: None,
+                    status: None,
+                }
+            }
+        };
+        // A later process's entry keeps its own answer.
+        if let Some(kept) = lock(&self.sessions)
+            .get(&live.session_id)
+            .filter(|kept| kept.process == live.process_identity)
+        {
+            kept.auto_memory.send_replace(Some(answer));
+        }
     }
 
     // The one listing of a process, sent after its start; it always settles the entry's listing.
@@ -167,7 +214,7 @@ impl ClaudeInspectorReads {
     /// closed or no process was adopted, it keeps nothing.
     pub(crate) fn keep_memory_files(&self, session_id: SessionId, files: Vec<FilesystemPath>) {
         if let Some(kept) = lock(&self.sessions).get_mut(&session_id) {
-            kept.memory.files = files;
+            kept.files = files;
         }
     }
 
@@ -175,17 +222,41 @@ impl ClaudeInspectorReads {
     /// session closed or no process was adopted, it keeps nothing.
     pub(crate) fn keep_memory_stores(&self, session_id: SessionId, stores: Vec<FilesystemPath>) {
         if let Some(kept) = lock(&self.sessions).get_mut(&session_id) {
-            kept.memory.stores = stores;
+            kept.stores = stores;
         }
     }
 
     /// The memory `session_id`'s last process and context read showed; `None` with no process
-    /// since the daemon started.
+    /// since the daemon started. It waits only while that process's `Auto memory` answer is under
+    /// way, which the control request's deadline bounds; it never asks for one.
     #[expect(dead_code, reason = "the driver interface's memory read calls it")]
-    pub(crate) fn kept_memory(&self, session_id: SessionId) -> Option<ClaudeKeptMemory> {
-        lock(&self.sessions)
-            .get(&session_id)
-            .map(|kept| kept.memory.clone())
+    pub(crate) async fn kept_memory(&self, session_id: SessionId) -> Option<ClaudeKeptMemory> {
+        loop {
+            let (process, mut answer) = lock(&self.sessions)
+                .get(&session_id)
+                .map(|kept| (kept.process, kept.auto_memory.subscribe()))?;
+            // A closed sender means the session was forgotten or a later process took its place,
+            // so the entry is looked up again.
+            let Ok(settled) = answer.wait_for(Option::is_some).await else {
+                continue;
+            };
+            let auto_memory = settled
+                .clone()
+                .expect("the wait answers only a settled answer");
+            drop(settled);
+            let sessions = lock(&self.sessions);
+            let kept = sessions.get(&session_id)?;
+            // A later process settles its own answer, read on the next look.
+            if kept.process != process {
+                continue;
+            }
+            return Some(ClaudeKeptMemory {
+                files: kept.files.clone(),
+                stores: kept.stores.clone(),
+                auto_memory,
+                started_with_switch: kept.started_with_switch,
+            });
+        }
     }
 
     /// The hooks `session_id`'s last process listed. It waits only while that listing is under
