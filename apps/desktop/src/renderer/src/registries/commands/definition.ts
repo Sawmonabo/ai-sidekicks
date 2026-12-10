@@ -16,6 +16,13 @@ export interface CommandDefinition {
   readonly name?: string;
   /** The palette category this row sits under. Also a secondary match field. */
   readonly group: string;
+  /** The one line Settings › Keyboard draws under this row, saying what the act does. */
+  readonly description?: string;
+  /**
+   * What the act does, as the verb phrase a taken-chord refusal reads after `already`
+   * (`moves to the background`); absent, the refusal reads `opens <title>`.
+   */
+  readonly actPhrase?: string;
   /** A `when-clause/semantics.ts` expression. Absent means unconditional. */
   readonly when?: string;
   /** Extra words a person might type for this command. Matched below the title. */

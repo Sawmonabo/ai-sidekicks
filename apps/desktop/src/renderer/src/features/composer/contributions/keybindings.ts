@@ -1,5 +1,5 @@
 // The composer's keybindings: the chord that asks for the composer from anywhere in the window, and
-// Ctrl+B, which moves what the lead waits on to the background.
+// the one that moves what the lead waits on to the background, Ctrl+B unless rebound.
 
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import type { Keybinding } from "#renderer/registries/commands/keybinding.js";
@@ -22,16 +22,18 @@ export const COMPOSER_FOCUS_KEYBINDING: Keybinding = {
 };
 
 /**
- * Ctrl+B, the key the provider's own terminal moves a command or a helper with, written as Control
- * so it is never the platform's command key. Bound only while a running command or a foreground
- * helper can move, and live in the message line, where it is pressed while a turn runs; otherwise
- * the press stays the line's own.
+ * Ctrl+B by default, the key the provider's own terminal moves a command or a helper with, written
+ * as Control so it is never the platform's command key; a rebinding on Settings › Keyboard replaces
+ * it. Bound only while a running command or a foreground helper can move, and live in the message
+ * line, where it is pressed while a turn runs; otherwise the press stays the line's own. It has no
+ * key inside the terminal, where the press is the program's.
  */
 const MOVE_TO_BACKGROUND_KEYBINDING: Keybinding = {
   chord: "Control+KeyB",
   commandId: MOVE_TO_BACKGROUND_COMMAND_ID,
   when: "sessionActive && commandCanMoveToBackground",
   allowInTextInput: true,
+  answersInTerminal: false,
 };
 
 const COMPOSER_KEYBINDING_OWNER = "composer-keybindings";

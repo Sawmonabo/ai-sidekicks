@@ -2,7 +2,8 @@
 // the command asks the mounted composer, and the ask sends one background request for each command
 // the provider offers to move and each foreground helper of the lead, naming the session and that
 // one target. The chord is bound only while something can move; otherwise the press stays the
-// message line's.
+// message line's. The chord is the Keyboard row's: a rebinding moves the act, and recording another
+// act onto Ctrl+B is refused in the row's own words.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -14,8 +15,13 @@ import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { RunState } from "@ai-sidekicks/contracts/run/state";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
+import { MAC_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/mac.js";
 import { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import { CommandRegistry } from "#renderer/registries/commands/registry.js";
+import {
+  composeEffectiveBindings,
+  refuseCandidateChord,
+} from "#renderer/registries/keybindings/overrides/effective-bindings.js";
 import { KeybindingTable } from "#renderer/registries/keybindings/table.js";
 import {
   moveToBackground,
@@ -24,7 +30,11 @@ import {
   subscribeToBackgroundRequests,
   type LeadForeground,
 } from "./background-requests.js";
-import { registerComposerCommands } from "./contributions/commands.js";
+import {
+  COMPOSER_FOCUS_COMMAND_ID,
+  MOVE_TO_BACKGROUND_COMMAND_ID,
+  registerComposerCommands,
+} from "./contributions/commands.js";
 import { registerComposerKeybindings } from "./contributions/keybindings.js";
 
 const SESSION_ID = "8f1c2c3e-5c6a-4a19-9f5f-1d2b3c4d5e6f" as SessionId;
@@ -118,15 +128,37 @@ afterEach(() => {
   publishCanMoveToBackground(false);
 });
 
-/** Ctrl+B pressed in the message line, through a binding table over the composer's chords. */
-function pressControlBInLine(
-  foreground: LeadForeground,
-  send: (request: unknown) => void,
-): KeyboardEvent {
+/** A window's command registry holding the composer's commands and shipped chords. */
+function composerRegistries(): {
+  readonly commandRegistry: CommandRegistry;
+  readonly contributions: CommandContributionRegistry;
+} {
   const commandRegistry = new CommandRegistry();
   const contributions = new CommandContributionRegistry(commandRegistry);
   registerComposerCommands(contributions);
   registerComposerKeybindings(contributions);
+  return { commandRegistry, contributions };
+}
+
+/** A press of `key` with Ctrl held, as the message line receives it. */
+interface ControlPress {
+  readonly key: string;
+  readonly code: string;
+}
+
+const CONTROL_B: ControlPress = { key: "b", code: "KeyB" };
+
+/**
+ * A Ctrl press in the message line, Ctrl+B unless named, through a binding table over the
+ * composer's chords with `rebinding` put on `Move to background` the way a Keyboard row puts it.
+ */
+function pressInLine(
+  foreground: LeadForeground,
+  send: (request: unknown) => void,
+  controlPress: ControlPress = CONTROL_B,
+  rebinding?: string,
+): KeyboardEvent {
+  const { commandRegistry, contributions } = composerRegistries();
   const table = new KeybindingTable({
     registry: commandRegistry,
     readContext: () => ({
@@ -134,7 +166,12 @@ function pressControlBInLine(
       commandCanMoveToBackground: readCanMoveToBackground(),
     }),
   });
-  table.setBindings(contributions.keyBindings());
+  table.setBindings(
+    composeEffectiveBindings(
+      contributions.keyBindings(),
+      rebinding === undefined ? {} : { [MOVE_TO_BACKGROUND_COMMAND_ID]: rebinding },
+    ),
+  );
   stopListening.push(
     subscribeToBackgroundRequests(() => {
       moveToBackground(SESSION_ID, foreground, send);
@@ -143,8 +180,8 @@ function pressControlBInLine(
   const line = document.createElement("textarea");
   document.body.append(line);
   const press = new KeyboardEvent("keydown", {
-    key: "b",
-    code: "KeyB",
+    key: controlPress.key,
+    code: controlPress.code,
     ctrlKey: true,
     bubbles: true,
     cancelable: true,
@@ -171,7 +208,7 @@ describe("Ctrl+B — move to background", () => {
     publishCanMoveToBackground(true);
     const send = vi.fn();
 
-    const press = pressControlBInLine(COMMANDS_ONLY, send);
+    const press = pressInLine(COMMANDS_ONLY, send);
 
     expect(press.defaultPrevented).toBe(true);
     expect(send).toHaveBeenCalledTimes(1);
@@ -188,7 +225,7 @@ describe("Ctrl+B — move to background", () => {
     publishCanMoveToBackground(true);
     const send = vi.fn();
 
-    const press = pressControlBInLine(
+    const press = pressInLine(
       {
         commands: [commandRunning("cmd-build", false)],
         children: [helper(LEAD_RUN_ID, "toolu_explore", "running", false), ...LINKS_NOT_WAITED_ON],
@@ -205,12 +242,51 @@ describe("Ctrl+B — move to background", () => {
     });
   });
 
+  it("answers a rebound chord in the composer and leaves Ctrl+B to the line", () => {
+    // Mutation: a second hard-coded Ctrl+B beside the row's binding still takes Ctrl+B after the
+    // rebinding; a binding that ignores the row's chord never answers Ctrl+J.
+    publishCanMoveToBackground(true);
+    const send = vi.fn();
+
+    const reboundPress = pressInLine(
+      COMMANDS_ONLY,
+      send,
+      { key: "j", code: "KeyJ" },
+      "Control+KeyJ",
+    );
+    expect(reboundPress.defaultPrevented).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    const controlB = pressInLine(COMMANDS_ONLY, send, CONTROL_B, "Control+KeyJ");
+    expect(controlB.defaultPrevented).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses recording another act onto Ctrl+B in the row's own words", () => {
+    // Mutation: a refusal built from the holder's title alone reads `opens Move to background`.
+    const { commandRegistry, contributions } = composerRegistries();
+
+    const refusal = refuseCandidateChord({
+      defaults: contributions.keyBindings(),
+      overrides: {},
+      commandId: COMPOSER_FOCUS_COMMAND_ID,
+      chord: "Control+KeyB",
+      readCommand: (commandId) => commandRegistry.get(commandId),
+      convention: MAC_KEYBOARD_CONVENTION,
+    });
+
+    expect(refusal).toMatchObject({
+      code: "chord-taken",
+      detail: "⌃B already moves to the background",
+    });
+  });
+
   it("leaves Ctrl+B to the line while nothing can move", () => {
     // Mutation: dropping `commandCanMoveToBackground` from the binding's `when` takes the press
     // from the line (the caret's Ctrl+B) even though nothing can move.
     const send = vi.fn();
 
-    const press = pressControlBInLine(COMMANDS_ONLY, send);
+    const press = pressInLine(COMMANDS_ONLY, send);
 
     expect(press.defaultPrevented).toBe(false);
     expect(send).not.toHaveBeenCalled();

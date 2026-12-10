@@ -11,10 +11,14 @@
 // let two bindings on one chord both fire. Conflicts are decided before install, in
 // `conflicts.ts`. The listener uses the capture phase so a focused widget cannot
 // `stopPropagation` a press first; the text-entry guard runs first, so the table declines
-// a press rather than stealing it.
+// a press rather than stealing it. Inside the terminal a binding answers only on the key
+// `terminal.ts` derives for it, and every other press reaches the program.
 
+import type { KeybindingPress } from "tinykeys";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
-import { isTextEntryTarget } from "#renderer/lib/editable-target.js";
+import { isTerminalTarget, isTextEntryTarget } from "#renderer/lib/editable-target.js";
+import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import type { CommandRegistry } from "../commands/registry.js";
 import { reportCommandFailure } from "../commands/refusal.js";
 import type { Keybinding } from "../commands/keybinding.js";
@@ -27,6 +31,7 @@ import {
   type PreparedBinding,
 } from "./conflicts.js";
 import { evaluateWhenClause, type WhenClauseContext } from "../commands/when-clause/semantics.js";
+import { deriveTerminalPresses } from "./terminal.js";
 
 /** Why the table refused a binding set. Rendered verbatim; never swallowed. */
 export const KEYBINDING_REFUSAL_CODES = ["chord-conflict"] as const;
@@ -60,6 +65,8 @@ export interface KeybindingTableOptions {
   readonly registry: CommandRegistry;
   /** Reads the live context at dispatch time, never a snapshot taken at install. */
   readonly readContext: () => WhenClauseContext;
+  /** Whose keyboard decides each binding's key inside the terminal; defaults to the host's. */
+  readonly convention?: KeyboardConvention;
 }
 
 /**
@@ -90,13 +97,17 @@ export class KeybindingConflictError extends RefusalError {
 export class KeybindingTable {
   readonly #registry: CommandRegistry;
   readonly #readContext: () => WhenClauseContext;
+  readonly #convention: KeyboardConvention;
   #preparedBindings: readonly PreparedBinding[] = [];
+  /** Each binding's key inside the terminal, keyed by the objects `#preparedBindings` holds. */
+  #terminalPresses: ReadonlyMap<PreparedBinding, KeybindingPress> = new Map();
   #diagnostics: readonly KeybindingDiagnostic[] = [];
   #detachListener: (() => void) | undefined;
 
   public constructor(options: KeybindingTableOptions) {
     this.#registry = options.registry;
     this.#readContext = options.readContext;
+    this.#convention = options.convention ?? HOST_KEYBOARD_CONVENTION;
   }
 
   /**
@@ -117,6 +128,7 @@ export class KeybindingTable {
     this.#preparedBindings = [...prepared].sort(
       (left, right) => right.specificity - left.specificity || left.ordinal - right.ordinal,
     );
+    this.#terminalPresses = deriveTerminalPresses(this.#preparedBindings, this.#convention);
     this.#diagnostics = diagnostics;
   }
 
@@ -184,14 +196,17 @@ export class KeybindingTable {
       return false;
     }
 
-    const inTextEntry = isTextEntryTarget(event.target);
+    // The terminal's keys come from a hidden text field, so it is asked about before text entry.
+    const inTerminal = isTerminalTarget(event.target);
+    const inTextEntry = !inTerminal && isTextEntryTarget(event.target);
     const context = this.#readContext();
 
     for (const prepared of this.#preparedBindings) {
       if (inTextEntry && prepared.binding.allowInTextInput !== true) {
         continue;
       }
-      if (!chordMatchesEvent(prepared.press, event)) {
+      const press = inTerminal ? this.#terminalPresses.get(prepared) : prepared.press;
+      if (press === undefined || !chordMatchesEvent(press, event)) {
         continue;
       }
       if (!this.#isLive(prepared, context)) {

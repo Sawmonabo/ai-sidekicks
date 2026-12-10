@@ -13,6 +13,7 @@
 import { reservedChordReason } from "#renderer/registries/keybindings/audit.js";
 import { type Keybinding } from "#renderer/registries/commands/keybinding.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
+import { GROUP_ROW_ORDER } from "#renderer/registries/commands/groups.js";
 import type { KeyboardMap } from "#shared/preload-api.js";
 import { appFuzzyMatcher } from "#renderer/lib/fuzzy-matcher.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
@@ -28,6 +29,8 @@ export interface KeybindingRow {
   readonly commandId: string;
   readonly title: string;
   readonly group: string;
+  /** The one line under the title saying what the act does, or `undefined` where none is written. */
+  readonly description: string | undefined;
   /** The chord bound to this command, or `undefined` when it has none. */
   readonly chord: string | undefined;
   /** Present when the host takes this chord before the app can. */
@@ -83,8 +86,8 @@ export type AppliedChordRecording = Exclude<
 >;
 
 /**
- * Compose the rows a person reads, ordered by group then title as the palette orders the same
- * commands; a command no chord may claim has no row. Pure over its inputs.
+ * Compose the rows a person reads, ordered by group, then within a group by its declared row order,
+ * then by title; a command no chord may claim has no row. Pure over its inputs.
  */
 export function composeKeybindingRows(options: {
   readonly commands: readonly CommandDefinition[];
@@ -103,7 +106,9 @@ export function composeKeybindingRows(options: {
     .filter((command) => command.takesChord !== false)
     .sort(
       (left, right) =>
-        left.group.localeCompare(right.group) || left.title.localeCompare(right.title),
+        left.group.localeCompare(right.group) ||
+        rankInGroup(left) - rankInGroup(right) ||
+        left.title.localeCompare(right.title),
     )
     .map((command): KeybindingRow => {
       const bound = options.bindings.find((binding) => binding.commandId === command.id);
@@ -111,6 +116,7 @@ export function composeKeybindingRows(options: {
         commandId: command.id,
         title: command.title,
         group: command.group,
+        description: command.description,
         chord: bound?.chord,
         unavailableReason:
           bound === undefined ? undefined : reservedChordReason(bound.chord, convention),
@@ -157,6 +163,12 @@ export function matchKeybindingRows(
     }
   }
   return [...matched];
+}
+
+/** A command's place in its group's declared order; a command the group does not list goes last. */
+function rankInGroup(command: CommandDefinition): number {
+  const rank = GROUP_ROW_ORDER[command.group]?.indexOf(command.title) ?? -1;
+  return rank === -1 ? Number.MAX_SAFE_INTEGER : rank;
 }
 
 /** The strings one row offers the scorer; the chord is dropped where the row has none. */

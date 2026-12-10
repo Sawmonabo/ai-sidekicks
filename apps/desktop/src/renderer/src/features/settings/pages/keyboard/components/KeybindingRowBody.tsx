@@ -1,4 +1,5 @@
-// One row of the keyboard map: what runs, on what keys, and the two controls that change it.
+// One row of the keyboard map: what runs, the line saying what it does, on what keys, and the two
+// controls that change it.
 // The page composes rows, announces and owns the acts; this draws one row and reads one
 // keystroke, and `readChordFromEvent` decides the recorder's grammar as a pure function.
 
@@ -61,6 +62,9 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
           <ChordHint chord={row.chord} />
         )}
       </div>
+      {row.description === undefined ? null : (
+        <p className="meridian-keymap__description">{row.description}</p>
+      )}
       <div className="meridian-keymap__controls">
         <button
           type="button"

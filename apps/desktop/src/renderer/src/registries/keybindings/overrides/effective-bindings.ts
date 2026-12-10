@@ -10,6 +10,7 @@
 import type { KeyboardMap } from "#shared/preload-api.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { Keybinding } from "../../commands/keybinding.js";
+import type { CommandDefinition } from "../../commands/definition.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
@@ -39,6 +40,9 @@ export interface KeybindingOverrideRefusal extends Refusal {
   readonly code: KeybindingOverrideRefusalCode;
 }
 
+/** What a refusal reads of the act that holds a chord: its title, and what it does. */
+export type ChordHolder = Pick<CommandDefinition, "title" | "actPhrase">;
+
 /** What deciding a candidate chord needs beyond the chord and the command. */
 export interface CandidateChordInput {
   /** The chords the app ships; overrides are composed onto this table. */
@@ -47,8 +51,8 @@ export interface CandidateChordInput {
   readonly overrides: KeyboardMap;
   readonly commandId: string;
   readonly chord: string;
-  /** The act's on-screen title for a command id, or `undefined` for an act this window lacks. */
-  readonly commandTitle: (commandId: string) => string | undefined;
+  /** The act a command id names, or `undefined` for an act this window lacks. */
+  readonly readCommand: (commandId: string) => ChordHolder | undefined;
   /** Whose reserved chords to refuse; defaults to the host being run on. */
   readonly convention?: KeyboardConvention;
 }
@@ -106,13 +110,20 @@ export function refuseCandidateChord(
   const conflict = audit.conflicts.find((entry) => entry.commandIds.includes(commandId));
   if (conflict !== undefined) {
     const holder = conflict.commandIds.find((id) => id !== commandId) ?? commandId;
-    const holderTitle = input.commandTitle(holder) ?? "another command";
     return refuseOverride(
       "chord-taken",
-      `${formatChordForPlatform(chord, convention)} already opens ${holderTitle}.`,
+      `${formatChordForPlatform(chord, convention)} already ${describeHeldAct(input.readCommand(holder))}`,
     );
   }
   return undefined;
+}
+
+/** What the holder does, in its own verb phrase, or as opening it by its title. */
+function describeHeldAct(holder: ChordHolder | undefined): string {
+  if (holder === undefined) {
+    return "opens another command";
+  }
+  return holder.actPhrase ?? `opens ${holder.title}`;
 }
 
 function refuseOverride(

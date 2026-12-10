@@ -8,6 +8,7 @@ import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selecti
 import { RAIL_DESTINATIONS, type RailDestination } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
+import { SESSIONS_COMMAND_GROUP } from "#renderer/registries/commands/groups.js";
 import type {
   FrameCommand,
   FrameKeybinding,
@@ -66,7 +67,8 @@ export const RAIL_NAVIGATION_DETAILS: Readonly<Record<RailDestination, RailNavig
 
 /**
  * The Sessions button's act: it shows or hides the sessions list beside the rail. Its chord is
- * `⌘B` on macOS and Ctrl+Alt+B on Windows and Linux, where Ctrl+B is the background act.
+ * `⌘B` on macOS and Ctrl+Alt+B on Windows and Linux, where Ctrl+B is the background act; inside
+ * the terminal there it answers Ctrl+Alt+Shift+B, which the keybinding table derives.
  */
 export const SESSIONS_LIST_COMMAND: {
   readonly commandId: "frame.toggleSessionsList";
@@ -181,6 +183,3 @@ const NAVIGATION_COMMAND_OWNER = "navigation";
 
 /** The palette group every rail row but the sessions list's sits in. */
 const CONSOLE_COMMAND_GROUP = "Console";
-
-/** The palette and Keyboard group the sessions list's act sits in. */
-const SESSIONS_COMMAND_GROUP = "Sessions";

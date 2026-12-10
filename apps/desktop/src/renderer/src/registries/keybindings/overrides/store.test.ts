@@ -11,6 +11,7 @@ import { WINDOWS_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/wind
 import { CommandRegistry } from "../../commands/registry.js";
 import { type Keybinding } from "../../commands/keybinding.js";
 import { KeybindingTable } from "../table.js";
+import type { ChordHolder } from "./effective-bindings.js";
 import { KeybindingOverrideStore } from "./store.js";
 
 /**
@@ -22,16 +23,16 @@ const DEFAULTS: readonly Keybinding[] = [
   { chord: "Alt+Digit2", commandId: "frame.goToWorkflows" },
 ];
 
-/** The acts this window has, by title: the two the shipped table binds. */
-const COMMAND_TITLES: ReadonlyMap<string, string> = new Map([
-  ["frame.goToSessions", "Sessions"],
-  ["frame.goToWorkflows", "Workflows"],
+/** The acts this window has: the two the shipped table binds. */
+const COMMANDS: ReadonlyMap<string, ChordHolder> = new Map([
+  ["frame.goToSessions", { title: "Sessions" }],
+  ["frame.goToWorkflows", { title: "Workflows" }],
 ]);
 
 function overrideStore(): KeybindingOverrideStore {
   return new KeybindingOverrideStore({
     defaults: () => DEFAULTS,
-    commandTitle: (commandId) => COMMAND_TITLES.get(commandId),
+    readCommand: (commandId) => COMMANDS.get(commandId),
     convention: MAC_KEYBOARD_CONVENTION,
   });
 }
@@ -173,7 +174,7 @@ describe("a chord is held in one spelling", () => {
   it("refuses a stored chord the host takes, read in its one spelling", async () => {
     const overrides = new KeybindingOverrideStore({
       defaults: () => DEFAULTS,
-      commandTitle: (commandId) => COMMAND_TITLES.get(commandId),
+      readCommand: (commandId) => COMMANDS.get(commandId),
       convention: WINDOWS_KEYBOARD_CONVENTION,
     });
     await overrides.hydrateFrom(new MemoryKeyboardMap({ "frame.goToSessions": "Ctrl+Escape" }));
@@ -193,7 +194,7 @@ describe("what the store refuses", () => {
     expect(result.outcome).toBe("refused");
     if (result.outcome === "refused") {
       expect(result.refusal.code).toBe("chord-taken");
-      expect(result.refusal.detail).toBe("⌥2 already opens Workflows.");
+      expect(result.refusal.detail).toBe("⌥2 already opens Workflows");
     }
     // Refused before anything moved.
     expect(overrides.snapshot.bindings).toStrictEqual(DEFAULTS);
@@ -324,7 +325,7 @@ describe("the shipped table is read, not captured", () => {
     readonly options: {
       readonly defaults: () => readonly Keybinding[];
       readonly subscribeToDefaults: (onDefaultsChange: () => void) => () => void;
-      readonly commandTitle: (commandId: string) => string | undefined;
+      readonly readCommand: (commandId: string) => ChordHolder | undefined;
       readonly convention: KeyboardConvention;
     };
     readonly contribute: (binding: Keybinding) => void;
@@ -338,8 +339,10 @@ describe("the shipped table is read, not captured", () => {
           listeners.add(onDefaultsChange);
           return () => listeners.delete(onDefaultsChange);
         },
-        commandTitle: (commandId) =>
-          base.some((binding) => binding.commandId === commandId) ? commandId : undefined,
+        readCommand: (commandId) =>
+          base.some((binding) => binding.commandId === commandId)
+            ? { title: commandId }
+            : undefined,
         convention: MAC_KEYBOARD_CONVENTION,
       },
       contribute: (binding) => {

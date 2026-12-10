@@ -40,6 +40,7 @@ import {
   KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
   composeEffectiveBindings,
   refuseCandidateChord,
+  type ChordHolder,
   type KeybindingOverride,
   type KeybindingOverrideRefusal,
 } from "./effective-bindings.js";
@@ -92,10 +93,10 @@ export interface KeybindingOverrideStoreOptions {
    */
   readonly subscribeToDefaults?: (onDefaultsChange: () => void) => Unsubscribe;
   /**
-   * The on-screen title of the act a command id names, or `undefined` for an act this window
-   * lacks. A stored override for a missing act is skipped silently and dropped from the next write.
+   * The act a command id names, or `undefined` for an act this window lacks. A stored override for
+   * a missing act is skipped silently and dropped from the next write.
    */
-  readonly commandTitle: (commandId: string) => string | undefined;
+  readonly readCommand: (commandId: string) => ChordHolder | undefined;
   /** Whose reserved chords to refuse; defaults to the host being run on. */
   readonly convention?: KeyboardConvention;
 }
@@ -110,7 +111,7 @@ const HYDRATION_KEY = "hydrate";
  */
 export class KeybindingOverrideStore {
   readonly #readDefaults: () => readonly Keybinding[];
-  readonly #commandTitle: (commandId: string) => string | undefined;
+  readonly #readCommand: (commandId: string) => ChordHolder | undefined;
   readonly #convention: KeyboardConvention;
   readonly #changes = new Emitter<void>("keybinding override change");
   #overrides: KeyboardMap = {};
@@ -131,7 +132,7 @@ export class KeybindingOverrideStore {
 
   public constructor(options: KeybindingOverrideStoreOptions) {
     this.#readDefaults = options.defaults;
-    this.#commandTitle = options.commandTitle;
+    this.#readCommand = options.readCommand;
     this.#convention = options.convention ?? HOST_KEYBOARD_CONVENTION;
     // Never released: the store and the signal are both window-scoped.
     options.subscribeToDefaults?.(() => {
@@ -223,7 +224,7 @@ export class KeybindingOverrideStore {
     const admitted: Record<string, KeybindingOverride> = {};
     const refusals: KeybindingHydrationRefusal[] = [];
     for (const commandId of Object.keys(stored).sort()) {
-      if (this.#commandTitle(commandId) === undefined) {
+      if (this.#readCommand(commandId) === undefined) {
         continue;
       }
       const override = stored[commandId];
@@ -360,7 +361,7 @@ export class KeybindingOverrideStore {
       overrides,
       commandId,
       chord,
-      commandTitle: this.#commandTitle,
+      readCommand: this.#readCommand,
       convention: this.#convention,
     });
   }
@@ -378,7 +379,7 @@ export class KeybindingOverrideStore {
 export const keybindingOverrides: KeybindingOverrideStore = new KeybindingOverrideStore({
   defaults: contributedKeybindings,
   subscribeToDefaults: subscribeToCommandContributions,
-  commandTitle: (commandId) => commandRegistry.get(commandId)?.title,
+  readCommand: (commandId) => commandRegistry.get(commandId),
 });
 
 /** Why the keyboard map itself, rather than one chord, was refused. */

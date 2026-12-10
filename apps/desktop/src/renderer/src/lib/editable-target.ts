@@ -1,8 +1,10 @@
-// Whose keystroke is it, the widget's or the app's? Callers ask three versions:
+// Whose keystroke is it, the widget's or the app's? Callers ask four versions:
 //
 //   - The keybinding table asks the narrow one, per binding: is text being typed? "Open the
 //     palette" must work while composing a message and "delete the selected row" must not
 //     (`isTextEntryTarget`).
+//   - It asks first whether the press comes out of a terminal, where the program reads every key
+//     the app does not derive a terminal key for (`isTerminalTarget`).
 //   - The pane layout asks the wide one: does the focused widget own its arrow keys? On macOS
 //     Option+Arrow moves the caret by word, so a pane chord firing inside a find field would
 //     rearrange the pane. Comboboxes and listboxes own their arrows too (`isEditableTarget`).
@@ -59,6 +61,14 @@ export function isTextEntryTarget(target: EventTarget | null): boolean {
   }
   const inputType = target.getAttribute("type")?.toLowerCase() ?? "text";
   return !NON_TEXT_INPUT_TYPES.includes(inputType);
+}
+
+/**
+ * Is this event coming out of a terminal? The terminal emulator's root carries the `xterm` class,
+ * and its keys come from a hidden text field inside it, which is no text entry of the app's.
+ */
+export function isTerminalTarget(target: EventTarget | null): boolean {
+  return isElement(target) && target.closest(".xterm") !== null;
 }
 
 /**

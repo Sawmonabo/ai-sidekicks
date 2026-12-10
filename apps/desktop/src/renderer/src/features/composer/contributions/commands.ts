@@ -8,6 +8,7 @@
 
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
+import { SESSIONS_COMMAND_GROUP } from "#renderer/registries/commands/groups.js";
 import { requestMoveToBackground } from "../background-requests.js";
 import { requestComposerFocus } from "../focus-requests.js";
 
@@ -27,8 +28,9 @@ const COMPOSER_COMMAND_OWNER = "composer-commands";
 
 const FOCUS_COMPOSER_COMMAND: CommandDefinition = {
   id: COMPOSER_FOCUS_COMMAND_ID,
-  title: "Focus the composer",
+  title: "Focus message box",
   group: COMPOSE_COMMAND_GROUP,
+  description: "Puts the caret in the message box.",
   keywords: ["message", "type", "prompt", "input"],
   run: () => {
     requestComposerFocus();
@@ -38,7 +40,9 @@ const FOCUS_COMPOSER_COMMAND: CommandDefinition = {
 const MOVE_TO_BACKGROUND_COMMAND: CommandDefinition = {
   id: MOVE_TO_BACKGROUND_COMMAND_ID,
   title: "Move to background",
-  group: COMPOSE_COMMAND_GROUP,
+  group: SESSIONS_COMMAND_GROUP,
+  description: "Moves the running command or sidekick to the background, in a Claude Code session.",
+  actPhrase: "moves to the background",
   keywords: ["command", "helper", "background", "running"],
   run: () => {
     requestMoveToBackground();

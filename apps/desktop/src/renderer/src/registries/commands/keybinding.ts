@@ -14,4 +14,10 @@ export interface Keybinding {
    * while typing destroys text, while one that wrongly declines only sends a person to a menu.
    */
   readonly allowInTextInput?: boolean;
+  /**
+   * `false` for an act that cannot act while the terminal has focus: it has no key there, and the
+   * press goes to the program. Absent, the chord answers inside the terminal on the key the table
+   * derives for it.
+   */
+  readonly answersInTerminal?: false;
 }

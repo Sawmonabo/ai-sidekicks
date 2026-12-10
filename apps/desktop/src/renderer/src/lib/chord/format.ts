@@ -79,6 +79,24 @@ export function foldChordKeyToken(key: string): string {
 }
 
 /**
+ * A key token as the physical key's `KeyboardEvent.code` (`,` is `Comma`, `k` is `KeyK`, `1` is
+ * `Digit1`), so a press with Shift added still matches where Shift changes the typed character. A
+ * token that is already a code or a named key (`PageUp`) is returned as written.
+ */
+export function encodeChordKeyCode(key: string): string {
+  if (/^[a-z]$/i.test(key)) {
+    return `Key${key.toUpperCase()}`;
+  }
+  if (/^[0-9]$/.test(key)) {
+    return `Digit${key}`;
+  }
+  const punctuationCode = Object.entries(PUNCTUATION_CODES).find(
+    ([, rendering]) => rendering.glyph === key,
+  )?.[0];
+  return punctuationCode ?? key;
+}
+
+/**
  * A chord decomposed into the keys a person presses, printed and spoken; the source `ChordHint`
  * draws its keycaps from.
  *

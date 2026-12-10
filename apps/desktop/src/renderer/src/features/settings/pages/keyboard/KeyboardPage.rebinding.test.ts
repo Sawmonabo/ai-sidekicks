@@ -47,7 +47,7 @@ describe("keyboard page — what it changes", () => {
 
     await waitFor(() => {
       expect(rowOf(container, "Sessions list").textContent ?? "").toContain(
-        "already opens Check for updates.",
+        "already opens Check for updates",
       );
     });
     // Refused before anything moved.
