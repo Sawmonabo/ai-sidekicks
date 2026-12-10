@@ -4,7 +4,9 @@
 // with its switch, and `Manage in Settings` last. Where the switch is the project's, an off row
 // reads `Off in <project>` and a switch that fails reads `Couldn't switch off` or `Couldn't switch
 // on` on its row, with ` · <cause>` where the provider gave its own words, until the list closes
-// or shows the row switched; where it is the session's own, a refusal shows under the list.
+// or shows the row switched; where it is the session's own, a refusal shows under the list. A list
+// that could not be read says so in the quiet look while the app reads it again by itself, and
+// `Try again` joins it once those retries are spent.
 
 import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
@@ -15,7 +17,6 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
@@ -40,7 +41,9 @@ export interface ToolServersChipProps {
 /** The tool-servers chip, always drawn. */
 export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element {
   const clock = useClock();
-  const { frame, readAgain } = useSessionMcpServers(props.bridge, props.sessionId);
+  const { frame, readAgain } = useSessionMcpServers(props.bridge, props.sessionId, clock);
+  // A read's `Try again` can end in the same words; the press count says them again.
+  const [readAgainCount, setReadAgainCount] = useState(0);
   const [isOpen, setIsOpen] = useState(false);
   const [refusal, setRefusal] = useState<ExtendedRefusal | undefined>(undefined);
   const [failedSwitch, setFailedSwitch] = useState<FailedSwitch | undefined>(undefined);
@@ -99,7 +102,7 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
         }}
       />
       {server.pendingUntilNextTurn ? (
-        <span className="meridian-composer-tool-server__pending">Applies at the next turn.</span>
+        <span className="meridian-composer-tool-server__pending">Applies at the next turn</span>
       ) : null}
       {isProjectSwitch && !server.enabled && project !== undefined ? (
         <span className="meridian-composer-tool-server__scope">Off in {project.name}</span>
@@ -127,11 +130,24 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
         {frame === undefined ? (
           <LoadingNotice title="Loading…" placement="block" clock={clock} />
         ) : frame.kind === "lost" ? (
-          <p className="meridian-composer-tool-servers__empty">
-            Couldn't load tool servers <TryAgainButton onPress={readAgain} />
-          </p>
+          <div className="meridian-composer-tool-servers__failed-read">
+            <InlineRefusal
+              code={frame.refusal.code}
+              detail="Couldn't load tool servers"
+              isQuiet
+              onTryAgain={
+                frame.retryStanding === "spent"
+                  ? () => {
+                      setReadAgainCount((count) => count + 1);
+                      readAgain();
+                    }
+                  : undefined
+              }
+              attempt={readAgainCount}
+            />
+          </div>
         ) : chip.working.length === 0 && chip.notWorking.length === 0 ? (
-          <p className="meridian-composer-tool-servers__empty">No tool servers on this session.</p>
+          <p className="meridian-composer-tool-servers__empty">No tool servers on this session</p>
         ) : (
           <ul className="meridian-composer-tool-servers__list">
             {chip.working.map((server) => row(server, true))}

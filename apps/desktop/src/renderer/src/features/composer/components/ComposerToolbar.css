@@ -82,6 +82,13 @@
   margin: 0;
 }
 
+/* A list that could not be read stands where its rows would, at the list's size, with no margin
+   above it. */
+.meridian-composer-tool-servers__failed-read {
+  --meridian-refusal-inline-margin-block-start: 0;
+  --meridian-refusal-quiet-font-size: var(--meridian-text-xs);
+}
+
 .meridian-composer-tool-server {
   display: flex;
   flex-wrap: wrap;
