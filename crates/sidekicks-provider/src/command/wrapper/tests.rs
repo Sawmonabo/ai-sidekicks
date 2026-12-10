@@ -831,3 +831,21 @@ fn an_agent_line_runs_with_the_shell_the_provider_named() {
     assert!(is_success, "{errors}");
     assert!(output.lines().any(|line| line == "carried"), "{output}");
 }
+
+// Fails when an orphan of a running command stays a zombie under the wrapper until the command
+// ends, or when that reap takes the command's own exit, which the wrapper then loses. Mutation:
+// drop the reap in `pass_signals_to_group`.
+#[test]
+fn a_command_s_ended_orphan_is_reaped_while_it_runs_and_its_own_exit_is_kept() {
+    // A system with no child subreaper hands the wrapper no orphan.
+    if !CAN_TAKE_IN_ORPHANS {
+        return;
+    }
+    // The inner shell ends at once, so its `sleep` is handed to the wrapper, the command's parent.
+    let line = agent_line(
+        "sh -c 'sleep 0.1 &'; sleep 1; echo \"zombies $(ps -o stat= --ppid $PPID | grep -c '^Z')\"",
+    );
+    let (is_success, output, errors) = run_to_end(line_wrapper(&line));
+    assert!(is_success, "{errors}");
+    assert!(output.lines().any(|line| line == "zombies 0"), "{output}");
+}

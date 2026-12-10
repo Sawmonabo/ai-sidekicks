@@ -281,7 +281,7 @@ impl CodexDriver {
                 }
                 read => read?,
             };
-            let windows = self.model_windows.refresh(&service).await;
+            let windows = self.model_windows.refresh(&service, Some(&models)).await;
             Ok::<_, DriverError>((models, windows))
         };
         let (models, windows) = Box::pin(

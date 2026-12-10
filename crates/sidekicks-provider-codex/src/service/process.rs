@@ -19,8 +19,8 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_platforms::{
     CAN_SIGNAL_A_STOP, ChildEnd, LastingChild, LastingCommand, PinnedProcess, ProcessRecord,
-    Spawner, ask_child_to_stop, connect_unix_domain_socket, lasting_child_asked_end,
-    leave_daemon_scope, read_child_exit, spawn_lasting_child,
+    Spawner, ask_child_tree_to_stop, connect_unix_domain_socket, end_child_tree,
+    lasting_child_asked_end, leave_daemon_scope, read_child_exit, spawn_lasting_child,
 };
 use sidekicks_provider::child_ending::ChildEnds;
 use sidekicks_provider::driver::child_records::{
@@ -481,9 +481,9 @@ fn share_service_exit(answer: oneshot::Receiver<io::Result<ProcessExit>>) -> Cod
     .shared()
 }
 
-// Owns a managed service's child: ends it as asked, a dropped handle as a kill, retires its record
-// once its reap saw it end, and answers its exit once it has exited and both its outputs have
-// ended.
+// Owns a managed service's child: ends it as asked, with everything it started, since it leads a
+// group of its own, a dropped handle as a kill; retires its record once its reap saw it end, and
+// answers its exit once it has exited and both its outputs have ended.
 async fn own_managed_child(
     mut child: Box<dyn ChildWrapper>,
     record: ChildRecord,
@@ -520,8 +520,8 @@ async fn own_managed_child(
                         continue;
                     }
                     let asked = match end {
-                        ChildEnd::Stop => ask_child_to_stop(&mut *child),
-                        ChildEnd::Kill => child.start_kill(),
+                        ChildEnd::Stop => ask_child_tree_to_stop(&mut *child).await,
+                        ChildEnd::Kill => end_child_tree(&mut *child).await,
                     };
                     if let Err(error) = asked {
                         tracing::warn!(

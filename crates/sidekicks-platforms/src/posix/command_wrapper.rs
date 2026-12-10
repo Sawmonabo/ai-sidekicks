@@ -19,6 +19,8 @@ use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcgetsid, tcsetat
 use nix::unistd::{Pid, isatty, tcgetpgrp, tcsetpgrp};
 use polling::{Event, Events, PollMode, Poller};
 use secrecy::{ExposeSecret as _, SecretBox};
+#[cfg(target_os = "linux")]
+use signal_hook::consts::SIGCHLD;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
@@ -140,17 +142,35 @@ pub fn name_program(command: &mut Command, name: &OsStr) -> io::Result<()> {
 }
 
 /// Hands each `SIGINT`, `SIGTERM` and `SIGHUP` this process receives to `pass_on` on a thread of
-/// its own, in place of the signal's own action, for the process's whole life. Fails when the
-/// handlers or the thread cannot be made.
-pub fn pass_on_stop_signals(
+/// its own, in place of the signal's own action, for the process's whole life; on Linux, where the
+/// wrapper takes in its command's orphans, that thread also runs `reap_orphans` at each `SIGCHLD`.
+/// Fails when the handlers or the thread cannot be made.
+pub fn handle_wrapper_signals(
     mut pass_on: impl FnMut(TerminalSignal) + Send + 'static,
+    reap_orphans: impl FnMut() + Send + 'static,
 ) -> io::Result<()> {
-    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    #[cfg(target_os = "linux")]
+    let mut reap_orphans = reap_orphans;
+    // macOS hands no orphan to the wrapper, so nothing is reaped.
+    #[cfg(target_os = "macos")]
+    drop(reap_orphans);
+    let mut signals = Signals::new([
+        SIGINT,
+        SIGTERM,
+        SIGHUP,
+        #[cfg(target_os = "linux")]
+        SIGCHLD,
+    ])?;
     std::thread::Builder::new()
         .name("stop signals".to_owned())
         .spawn(move || {
             for signal in signals.forever() {
                 let signal = match signal {
+                    #[cfg(target_os = "linux")]
+                    SIGCHLD => {
+                        reap_orphans();
+                        continue;
+                    }
                     SIGINT => TerminalSignal::Interrupt,
                     SIGTERM => TerminalSignal::Terminate,
                     _ => TerminalSignal::Hangup,

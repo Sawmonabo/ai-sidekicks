@@ -128,7 +128,8 @@ impl CodexModelWindow {
 }
 
 impl CodexModelWindowCache {
-    /// No windows kept yet; each catalog read is handed to `compaction_limits` to calibrate.
+    /// No windows kept yet; each read of the picker's catalog is handed to `compaction_limits` to
+    /// calibrate.
     pub(crate) fn new(compaction_limits: Arc<CodexCompactionLimits>) -> Self {
         Self {
             readings: Mutex::default(),
@@ -145,19 +146,25 @@ impl CodexModelWindowCache {
             .map(|cached| Arc::clone(&cached.windows))
     }
 
-    /// The windows kept for `service`, else read from its catalog now and kept. Never fails, as
+    /// The windows kept for `service`, else read from its catalog now and kept, a catalog the
+    /// calibration is not handed, since no picker's list came with it. Never fails, as
     /// [`read_codex_service_model_windows`].
     pub(crate) async fn read(&self, service: &Arc<CodexService>) -> Arc<CodexModelWindows> {
         match self.cached(service) {
             Some(windows) => windows,
-            None => self.refresh(service).await,
+            None => self.refresh(service, None).await,
         }
     }
 
     /// The windows `service`'s catalog gives now, kept in place of an earlier read for a running
-    /// build, and the catalog handed to the calibration. A read that gave none is not kept, so the
-    /// next asks again. Never fails, as [`read_codex_service_model_windows`].
-    pub(crate) async fn refresh(&self, service: &Arc<CodexService>) -> Arc<CodexModelWindows> {
+    /// build, and the catalog handed to the calibration with `offered`, the picker's list, where
+    /// the read came with one. A read that gave none is not kept, so the next asks again. Never
+    /// fails, as [`read_codex_service_model_windows`].
+    pub(crate) async fn refresh(
+        &self,
+        service: &Arc<CodexService>,
+        offered: Option<&[ProviderModel]>,
+    ) -> Arc<CodexModelWindows> {
         let dump = read_codex_model_catalog_dump(service).await;
         let windows = Arc::new(read_codex_service_model_windows(
             dump.as_deref()
@@ -178,14 +185,17 @@ impl CodexModelWindowCache {
                 windows: Arc::clone(&windows),
             },
         );
-        self.compaction_limits.calibrate_catalog(
-            service,
-            &provider_version,
-            &CodexCatalogReading {
-                dump: Arc::from(dump),
-                windows: Arc::clone(&windows),
-            },
-        );
+        if let Some(offered) = offered {
+            self.compaction_limits.calibrate_catalog(
+                service,
+                &provider_version,
+                &CodexCatalogReading {
+                    dump: Arc::from(dump),
+                    windows: Arc::clone(&windows),
+                },
+                offered,
+            );
+        }
         windows
     }
 }

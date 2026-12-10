@@ -113,8 +113,14 @@ impl DaemonProcess {
             is_isolated,
             service_log_files,
             provider_registrations,
+            taken_in_orphans,
         } = options;
         self.data_folder_lock = Some(data_folder_lock);
+        if let Some(taken_in_orphans) = taken_in_orphans {
+            taken_in_orphans
+                .reap(self.spawner.clone())
+                .map_err(DaemonStartError::OrphanReap)?;
+        }
         let (home_folder, run_folder, daemon_program) =
             (home_folder.as_path(), &run_folder, daemon_program.as_path());
         let monitor_socket_path =

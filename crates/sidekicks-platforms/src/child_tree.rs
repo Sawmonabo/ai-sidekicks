@@ -7,14 +7,15 @@ use std::error::Error;
 use std::io;
 use std::process::ExitStatus;
 
+#[cfg(unix)]
+use nix::sys::signal::Signal;
 use process_wrap::tokio::ChildWrapper;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 
 #[cfg(unix)]
 use crate::posix::child_tree::{
-    ask_child_tree_to_stop, end_child_tree, end_dropped_child_tree, read_ready_output,
-    spawn_child_tree_process,
+    end_dropped_child_tree, read_ready_output, signal_child_group, spawn_child_tree_process,
 };
 #[cfg(windows)]
 use crate::windows::child_tree::{
@@ -157,24 +158,10 @@ impl ChildTree {
         self.process().stderr().take()
     }
 
-    /// Asks the child's whole tree to stop: on macOS and Linux `SIGTERM` to its group, sent on a
-    /// blocking thread, so each process may clean up; on Windows, where no process can be asked
-    /// ([`CAN_SIGNAL_A_STOP`](crate::CAN_SIGNAL_A_STOP) is false), the job's end at once. A tree
-    /// already gone is no failure. Fails with the system's error.
-    #[cfg_attr(
-        windows,
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "only the macOS and Linux ask awaits, its signal on a blocking thread"
-        )
-    )]
+    /// Asks the child's whole tree to stop, as [`ask_child_tree_to_stop`] asks. Fails with the
+    /// system's error.
     pub async fn ask_tree_to_stop(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
-        ask_child_tree_to_stop(self.process()).await?;
-        #[cfg(windows)]
-        end_child_tree_now(self.process())?;
-        Ok(())
+        ask_child_tree_to_stop(self.process()).await
     }
 
     /// Waits for the child alone to exit and reaps it, so the drop no longer ends its tree; a
@@ -223,10 +210,7 @@ impl ChildTree {
     /// that took the id is reached; a child already reaped has nothing ended on macOS and Linux.
     /// Fails with the system's error from the end or the wait.
     pub async fn end_tree(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
         end_child_tree(self.process()).await?;
-        #[cfg(windows)]
-        end_child_tree_now(self.process())?;
         self.process().inner_mut().wait().await?;
         self.is_reaped = true;
         Ok(())
@@ -237,6 +221,44 @@ impl ChildTree {
             .as_deref_mut()
             .expect("a child tree holds its process until it drops")
     }
+}
+
+/// Asks `child`, which leads a tree of its own as [`start_child_tree`] or
+/// [`wrap_leading_child_command`](crate::wrap_leading_child_command) starts it, to stop with its
+/// whole tree: on macOS and Linux `SIGTERM` to its group, sent on a blocking thread, so each process
+/// may clean up; on Windows, where no process can be asked
+/// ([`CAN_SIGNAL_A_STOP`](crate::CAN_SIGNAL_A_STOP) is false), the job's end at once. A tree
+/// already gone, or a child already reaped, is no failure. Fails with the system's error.
+#[cfg_attr(
+    windows,
+    expect(
+        clippy::unused_async,
+        reason = "only the macOS and Linux ask awaits, its signal on a blocking thread"
+    )
+)]
+pub async fn ask_child_tree_to_stop(child: &mut dyn ChildWrapper) -> io::Result<()> {
+    #[cfg(unix)]
+    return signal_child_group(child, Signal::SIGTERM).await;
+    #[cfg(windows)]
+    return end_child_tree_now(child);
+}
+
+/// Kills every process of `child`'s tree, as [`ask_child_tree_to_stop`] reaches it, without reaping
+/// `child`: on macOS and Linux `SIGKILL` to its group on a blocking thread, an unreaped child
+/// keeping the group's id so the kill reaches no other group; on Windows the job's end. A child
+/// already reaped has nothing killed on macOS and Linux. Fails with the system's error.
+#[cfg_attr(
+    windows,
+    expect(
+        clippy::unused_async,
+        reason = "only the macOS and Linux kill awaits, its signal on a blocking thread"
+    )
+)]
+pub async fn end_child_tree(child: &mut dyn ChildWrapper) -> io::Result<()> {
+    #[cfg(unix)]
+    return signal_child_group(child, Signal::SIGKILL).await;
+    #[cfg(windows)]
+    return end_child_tree_now(child);
 }
 
 /// Reads into `into` what `stderr`, a child's standard error taken with

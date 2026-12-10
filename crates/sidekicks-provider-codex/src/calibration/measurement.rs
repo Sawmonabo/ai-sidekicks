@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sidekicks_platforms::{create_private_folder, wrap_child_command};
+use sidekicks_platforms::{ChildTree, create_private_folder, start_child_tree};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -47,6 +47,9 @@ const SCRATCH_FOLDER_NAME: &str = "run";
 /// How long one run may take, from Codex's start to its limit line: a start, a handshake and one
 /// turn against a loopback endpoint.
 const CALIBRATION_RUN_DEADLINE: Duration = Duration::from_secs(60);
+
+/// How long the run's Codex has to stop once its limit is read before its tree is killed.
+const CALIBRATION_STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// The model provider entry the run's Codex talks to, which names the stand-in.
 const STAND_IN_PROVIDER_ID: &str = "sidekicks_calibration";
@@ -285,6 +288,10 @@ async fn run_calibration_turn(
     });
     let provider_entry = format!("model_providers.{STAND_IN_PROVIDER_ID}");
     arguments.extend(write_exec_overrides(vec![
+        // The throwaway home syncs no plugin catalog and snapshots no shell: neither sets the
+        // limit, and each would start processes, the plugin sync a fetch over the network.
+        ("features.plugins".to_owned(), Value::from(false)),
+        ("features.shell_snapshot".to_owned(), Value::from(false)),
         (
             "model_provider".to_owned(),
             Value::from(STAND_IN_PROVIDER_ID),
@@ -320,15 +327,15 @@ async fn run_calibration_turn(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let daemon_pid = std::process::id();
+    // A tree of its own, so its end, and its drop on an early return, reach what Codex started.
     let mut child = dependencies
         .spawner
-        .run(move || wrap_child_command(command, daemon_pid).spawn())
+        .run(move || start_child_tree(command, daemon_pid))
         .await
         .and_then(|spawned| spawned)
         .map_err(CodexCalibrationError::Process)?;
     let standard_error = child
-        .stderr()
-        .take()
+        .take_stderr()
         .expect("the calibration process's standard error is piped");
     let (limit_logged, logged_limit) = oneshot::channel();
     // Read to the end, so Codex never blocks on a full pipe; the first limit line is handed on.
@@ -356,8 +363,9 @@ async fn run_calibration_turn(
         },
         Err(error) => Err(error),
     };
-    child.start_kill().map_err(CodexCalibrationError::Process)?;
-    child.wait().await.map_err(CodexCalibrationError::Process)?;
+    stop_run_tree(&mut child)
+        .await
+        .map_err(CodexCalibrationError::Process)?;
     reading
         .await
         .map_err(io::Error::other)
@@ -368,6 +376,21 @@ async fn run_calibration_turn(
         .await
         .map_err(CodexCalibrationError::StandIn)?;
     measured
+}
+
+// Asks the run's Codex and everything it started to stop, waits up to the grace for Codex's exit,
+// then kills what is left of its tree and reaps Codex. Fails with the ask's, the wait's or the
+// end's error; the tree is ended whatever the ask or the wait did.
+async fn stop_run_tree(child: &mut ChildTree) -> io::Result<()> {
+    let asked = child.ask_tree_to_stop().await;
+    let waited = match asked {
+        Ok(()) => tokio::time::timeout(CALIBRATION_STOP_GRACE, child.wait_for_exit())
+            .await
+            .unwrap_or(Ok(())),
+        Err(error) => Err(error),
+    };
+    let ended = child.end_tree().await;
+    waited.and(ended)
 }
 
 // Dials the run's Codex once it listens on its home's socket, starts an ephemeral conversation on

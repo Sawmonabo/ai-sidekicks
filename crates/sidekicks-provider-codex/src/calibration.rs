@@ -1,14 +1,15 @@
 //! Where Codex compacts each model on each window, which no request reports: measured by a
-//! calibration run for every model a service's catalog lists, at each catalog read, stored by
-//! build, model, window and the catalog's digest, and answered from memory. A limit is settled
-//! once per catalog: one that failed is tried again only once its build prints another catalog,
-//! or in the next daemon run, and a settle whose catalog was replaced meanwhile is done again on
-//! the newer one. A limit a session asks for that no read settled is settled on its first ask. A
-//! reading made meanwhile falls back to Codex's default point.
+//! calibration run for every model the picker offers from a service's catalog, at each read of
+//! the picker's list, stored by build, model, window and the catalog's digest, and answered from
+//! memory. A limit is settled once per catalog: one that failed is tried again only once its build
+//! prints another catalog, or in the next daemon run, and a settle whose catalog was replaced
+//! meanwhile is done again on the newer one. A limit a session asks for that no read settled is
+//! settled on its first ask. A reading made meanwhile falls back to Codex's default point.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -111,25 +112,32 @@ impl CodexCompactionLimits {
         None
     }
 
-    /// Measures where `service`'s build compacts every model `catalog` lists, on its default
-    /// window and on its larger one, in the background: each limit not settled yet, and each one
-    /// settled on another catalog, the one a settle under way runs aside.
+    /// Measures where `service`'s build compacts each model of `offered`, the picker's list, that
+    /// `catalog` lists, and each model a limit is already kept for, on its default window and on
+    /// its larger one, in the background: each limit not settled yet, and each one settled on
+    /// another catalog, the one a settle under way runs aside.
     pub(crate) fn calibrate_catalog(
         self: &Arc<Self>,
         service: &Arc<CodexService>,
         provider_version: &str,
         catalog: &CodexCatalogReading,
+        offered: &[ProviderModel],
     ) {
         let digest = blake3::hash(catalog.dump.as_bytes());
         // `limits` is taken before `catalogs` wherever both are held, so a settle reads the
         // catalog and stores its limit with no newer catalog put in between.
         let mut limits = lock(&self.limits);
         lock(&self.catalogs).insert(provider_version.to_owned(), (digest, catalog.clone()));
-        let due = select_due_limits(
-            &limits,
-            list_catalog_keys(provider_version, catalog),
-            digest,
-        );
+        let keys = list_catalog_keys(provider_version, catalog)
+            .into_iter()
+            .filter(|key| {
+                limits.contains_key(key)
+                    || offered
+                        .iter()
+                        .any(|model| model.id.as_str() == key.request.model_id)
+            })
+            .collect();
+        let due = select_due_limits(&limits, keys, digest);
         for key in &due {
             limits.insert(key.clone(), CodexLimitState::Pending);
         }

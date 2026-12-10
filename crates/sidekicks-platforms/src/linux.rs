@@ -16,6 +16,7 @@ use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use sidekicks_contracts::workflow::run::failures::WorkflowStepValueMeasure;
 
@@ -75,6 +76,9 @@ const FIRST_FIELD_AFTER_NAME: usize = 3;
 
 // The pages one argument string, its NUL included, may fill (`MAX_ARG_STRLEN`, execve(2)).
 const ARGUMENT_PAGES: usize = 32;
+
+// Whether the kernel lists a thread's children (`CONFIG_PROC_CHILDREN`), read once.
+static IS_CHILDREN_LISTED: OnceLock<bool> = OnceLock::new();
 
 /// Whether a reader that keeps a file open reads it through a memory map rather than by reads at
 /// an offset: no, since only macOS's footprint measures a mapped file smaller.
@@ -210,6 +214,34 @@ pub(crate) fn read_process_file(process_id: u32, file: &str) -> io::Result<Optio
 /// before the open, or the process ending during the read (`ESRCH`).
 pub(crate) fn is_gone(error: &io::Error) -> bool {
     error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Whether the kernel lists a thread's children (`CONFIG_PROC_CHILDREN`), read from this thread's
+/// own listing once; until it is known to, a missing listing could not tell an ended thread from
+/// an unbuilt file. Fails with the system's error from the look.
+pub(crate) fn is_children_listed() -> io::Result<bool> {
+    if let Some(is_listed) = IS_CHILDREN_LISTED.get() {
+        return Ok(*is_listed);
+    }
+    let own_listing = format!("/proc/self/task/{}/children", nix::unistd::gettid());
+    let is_listed = std::path::Path::new(&own_listing).try_exists()?;
+    Ok(*IS_CHILDREN_LISTED.get_or_init(|| is_listed))
+}
+
+/// The children thread `thread_id` of process `process_id` forked or was handed, from its
+/// `children` file; `None` when the thread ended. Fails with the read's error otherwise.
+pub(crate) fn read_thread_children(
+    process_id: u32,
+    thread_id: u32,
+) -> io::Result<Option<Vec<u32>>> {
+    Ok(
+        read_process_file(process_id, &format!("task/{thread_id}/children"))?.map(|listed| {
+            String::from_utf8_lossy(&listed)
+                .split_whitespace()
+                .filter_map(|child| child.parse().ok())
+                .collect()
+        }),
+    )
 }
 
 // The value of the first `PRETTY_HOSTNAME=` line in an environment-style file: `KEY=VALUE` lines,

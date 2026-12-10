@@ -187,8 +187,8 @@ pub use child_command::{
     ChildEnd, ChildExit, exit_code_from_status, prepare_windowless_command, read_child_exit,
 };
 pub use child_tree::{
-    ChildTree, ChildTreeOutput, ChildTreeOutputError, read_bounded_to_end,
-    read_stderr_left_at_exit, start_child_tree,
+    ChildTree, ChildTreeOutput, ChildTreeOutputError, ask_child_tree_to_stop, end_child_tree,
+    read_bounded_to_end, read_stderr_left_at_exit, start_child_tree,
 };
 pub use clone_refusal::{CAN_CLONE_INTO_OPEN_FILE, CloneRefusal};
 #[cfg(not(target_os = "macos"))]
@@ -367,7 +367,7 @@ pub use posix::clone_refusal::read_clone_refusal;
 pub use posix::command_wrapper::{
     COMMAND_TERMINAL_END_OF_INPUT, EXECUTOR_STOPS_RELAYED_COMMAND_TREE, RUNS_COMMAND_WRAPPER,
     WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, blocking_terminal_master, command_party_monitor,
-    end_as_child_ended, end_by_stop_signal, exec_command, name_program, pass_on_stop_signals,
+    end_as_child_ended, end_by_stop_signal, exec_command, handle_wrapper_signals, name_program,
     protect_command_party, restart_with_secret, run_command_console_helper, run_foreground_job,
     signal_command_group, start_in_own_group, stop_signal_number, take_inherited_secret,
     wraps_relayed_command,
@@ -508,8 +508,8 @@ pub use powershell_literal::quote_powershell_literal;
 #[cfg(any(test, feature = "test-support"))]
 pub use process_containment::CAN_TAKE_IN_ORPHANS;
 pub use process_containment::{
-    ShellContainment, contain_daemon_descendants, end_leftover_shell_containments,
-    stable_working_folder, take_in_orphans,
+    ShellContainment, TakenInOrphans, contain_daemon_descendants, end_leftover_shell_containments,
+    reap_taken_in_orphans_except, stable_working_folder, take_in_orphans,
 };
 pub use process_identity::{pin_identified_process, process_identity};
 pub use process_start::{ProcessStart, VerifiedHelperArguments, read_verified_helper_arguments};
@@ -629,9 +629,9 @@ pub use windows::command_wait::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::command_wrapper::{
-    blocking_terminal_master, end_as_child_ended, end_by_stop_signal, exec_command, name_program,
-    pass_on_stop_signals, run_foreground_job, signal_command_group, start_in_own_group,
-    stop_signal_number, wait_for_exit,
+    blocking_terminal_master, end_as_child_ended, end_by_stop_signal, exec_command,
+    handle_wrapper_signals, name_program, run_foreground_job, signal_command_group,
+    start_in_own_group, stop_signal_number, wait_for_exit,
 };
 #[cfg(target_os = "windows")]
 pub use windows::ctrl_c::{CtrlCListener, ctrl_c, end_as_ctrl_c, wait_through_ctrl_c};
