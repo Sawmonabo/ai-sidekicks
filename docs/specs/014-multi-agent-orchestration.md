@@ -50,7 +50,7 @@ This spec covers parent-child run linkage, cross-agent collaboration, and backgr
 
 A session reaches the person's other sessions through **the session tools, twelve tools the daemon serves to every provider**, each one action on sessions:
 
-- `session_list` names the person's sessions on any provider and on any of their computers — a Claude Code or Codex session the person typed in a terminal included, while its terminal is open — each with its name (an unnamed session typed in a terminal shows the start of its first message, which no reference reaches; its id does), its id, its provider and model, its project (for a session typed in a terminal, the name of the folder it runs in), its computer, whether it is working, idle, waiting on the person or not reachable, and its last message, the calling session marked `this session`; it filters by group and project, and lists archived sessions on request.
+- `session_list` names the person's sessions on any provider and on any of their computers — a Claude Code or Codex session the person typed in a terminal included, while its terminal is open — each with its name (an unnamed session typed in a terminal shows the start of its first message, which no reference reaches; its id does), its id, its provider and model, its project (for a session typed in a terminal, the name of the folder it runs in), its computer, whether it is working, idle, waiting on the person or not reachable (a Claude Code session typed in a terminal waiting on the person names what it waits on in Claude Code's words, and a status word the runtime does not read shows as `status: <word>`, or `status not reported` where Claude Code gives none), and its last message, the calling session marked `this session`; it filters by group and project, and lists archived sessions on request.
 - `session_search` searches every session's messages, tool calls, titles, groups and tags through the same index as the person's own search box, and finds the sessions related to one, by relevance ([Spec-001 §Groups, Links And Tags](001-session-core.md#groups-links-and-tags)).
 - `session_options` lists what a new session can use: the person's projects with their branches and groups, the providers with their models and efforts, the permission levels and the computers.
 - `session_read` reads another session: its last answer, its latest turns or the turns around a search hit, with its tool calls, their output and its file changes when asked, and one large output alone, by line range or by search inside it.
@@ -220,7 +220,7 @@ These tools reach the person's other sessions: Claude Code and Codex conversatio
 #### `session_list`
 
 ```
-List the person's sessions: each one's name, id, provider, model, project, computer, whether it is working, idle, waiting on the person or not reachable, and its last message. The session you are in is marked "this session".
+List the person's sessions: each one's name, id, provider, model, project, computer, whether it is working, idle, waiting on the person or not reachable, or the status its provider reports, and its last message. The session you are in is marked "this session".
 
 {"group": "auth work"}
 

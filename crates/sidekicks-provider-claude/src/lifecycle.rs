@@ -121,6 +121,8 @@ pub(crate) struct ClaudeDriver {
     pub(crate) account_legs: Arc<ClaudeAccountLegs>,
     // One capability read at a time, since each makes and removes the same folder.
     capability_read: tokio::sync::Mutex<()>,
+    /// One read of the sessions typed in a terminal at a time, so at most one list process runs.
+    pub(crate) standalone_list: tokio::sync::Mutex<()>,
     /// Each session process's telemetry export, read for price, and the live pricing every
     /// request is priced through.
     pub(crate) exports: Arc<ClaudeExports>,
@@ -326,6 +328,7 @@ impl ClaudeDriver {
             )),
             launcher,
             capability_read: tokio::sync::Mutex::default(),
+            standalone_list: tokio::sync::Mutex::default(),
             exports: Arc::new(ClaudeExports::new(
                 Arc::clone(&services.scheduler),
                 Arc::clone(&services.ports.usage),

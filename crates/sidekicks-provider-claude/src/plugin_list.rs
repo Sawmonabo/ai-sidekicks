@@ -32,7 +32,9 @@ use crate::mcp::config::InstalledPluginRoot;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::{ClaudeProcessHome, compose_claude_scratch_folder};
 use crate::spawn::launch::installed_build::resolve_claude_build;
-use crate::spawn::one_shot_command::{ClaudeOneShotError, ClaudeOneShotExit, run_claude_one_shot};
+use crate::spawn::one_shot_command::{
+    ClaudeOneShotError, ClaudeOneShotExit, run_claude_one_shot_reply,
+};
 
 // The longest one run of the list may take, its build's resolution included, before it is ended:
 // it takes about a quarter second.
@@ -219,30 +221,16 @@ async fn run_claude_plugin_list(
     tokio::fs::create_dir_all(&scratch_folder)
         .await
         .map_err(ClaudePluginListError::ScratchFolder)?;
-    let mut reply: Option<Vec<u8>> = Some(Vec::new());
-    let mut take_reply = |chunk: &[u8]| {
-        let is_past_bound = reply
-            .as_ref()
-            .is_some_and(|bytes| bytes.len() + chunk.len() > CLAUDE_PLUGIN_LIST_MAX_BYTES);
-        if is_past_bound {
-            reply = None;
-        }
-        if let Some(bytes) = &mut reply {
-            bytes.extend_from_slice(chunk);
-        }
-    };
-    let ended = run_claude_one_shot(
+    run_claude_one_shot_reply(
         &sources.spawner,
         &executable,
         &CLAUDE_PLUGIN_LIST_ARGUMENTS,
         None,
         plugin_home,
-        Some(&mut take_reply),
-        true,
+        CLAUDE_PLUGIN_LIST_MAX_BYTES,
     )
     .await
-    .map_err(ClaudePluginListError::Run)?;
-    Ok((ended, reply))
+    .map_err(ClaudePluginListError::Run)
 }
 
 // Each id a clean exit's whole reply lists, with Claude Code's verdict on it from the first row

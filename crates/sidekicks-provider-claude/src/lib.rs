@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
+use futures::{FutureExt, TryFutureExt};
 use secrecy::SecretString;
 use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
@@ -93,7 +93,7 @@ use crate::delivery::turn_readings::read_claude_task_list_change;
 use crate::inbox::deliver::deliver_claude_session_message;
 use crate::inbox::held_wait::compose_claude_wait_end_text;
 use crate::lifecycle::ClaudeDriver;
-use crate::live_sessions::{read_registry_folders, read_standalone_sessions};
+use crate::live_sessions::{config_folders, read_driver_registry_homes};
 use crate::mcp::config::compose_claude_mcp_entry;
 use crate::mcp::{read_claude_mcp_servers, reread_claude_live_mcp_statuses};
 use crate::session::establishment::context::{CLAUDE_ADVISOR_ROW_ID, read_claude_row_choice};
@@ -102,6 +102,7 @@ use crate::session::ultracode::claude_session_options;
 use crate::spawn::settings::private_file::{
     compose_claude_private_files_folder, remove_left_claude_private_files,
 };
+use crate::standalone_sessions::read_standalone_sessions;
 
 mod account;
 mod agent_sdk;
@@ -134,6 +135,7 @@ mod session;
 mod settings_rows;
 mod spawn;
 mod spent_retries_signal;
+mod standalone_sessions;
 mod switch_variable;
 mod telemetry;
 mod tools;
@@ -762,7 +764,9 @@ impl ProviderDriver for ClaudeDriver {
         async move {
             let parts = self.parts()?;
             let inboxes = &parts.establishment.task_services.inboxes;
-            let folders = read_registry_folders(self).boxed();
+            let folders = read_driver_registry_homes(&self.sources)
+                .map_ok(|homes| config_folders(&homes))
+                .boxed();
             deliver_claude_session_message(inboxes, &parts.restarts, folders, &delivery).await
         }
         .boxed()
@@ -871,8 +875,9 @@ impl ProviderDriver for ClaudeDriver {
         &self,
     ) -> BoxFuture<'_, Result<Vec<StandaloneTerminalSession>, DriverError>> {
         async move {
-            let folders = read_registry_folders(self).await?;
-            Ok(read_standalone_sessions(&folders, &self.launcher).await)
+            let homes = read_driver_registry_homes(&self.sources).await?;
+            let _one_read = self.standalone_list.lock().await;
+            read_standalone_sessions(&self.sources, &homes, &self.launcher).await
         }
         .boxed()
     }

@@ -148,6 +148,43 @@ pub(crate) async fn run_claude_one_shot(
         error_output,
     })
 }
+
+/// Runs `executable` as [`run_claude_one_shot`] does, its error output kept, and answers how it
+/// ended with its output's bytes as written, none where they ran past `max_bytes`, which are never
+/// held. Fails as [`run_claude_one_shot`] does.
+pub(crate) async fn run_claude_one_shot_reply(
+    spawner: &Spawner,
+    executable: &ResolvedProviderExecutable,
+    arguments: &[&str],
+    account_home: Option<&Path>,
+    working_folder: &Path,
+    max_bytes: usize,
+) -> Result<(ClaudeOneShotExit, Option<Vec<u8>>), ClaudeOneShotError> {
+    let mut reply: Option<Vec<u8>> = Some(Vec::new());
+    let mut take_reply = |chunk: &[u8]| {
+        let is_past_bound = reply
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() + chunk.len() > max_bytes);
+        if is_past_bound {
+            reply = None;
+        }
+        if let Some(bytes) = &mut reply {
+            bytes.extend_from_slice(chunk);
+        }
+    };
+    let ended = run_claude_one_shot(
+        spawner,
+        executable,
+        arguments,
+        account_home,
+        working_folder,
+        Some(&mut take_reply),
+        true,
+    )
+    .await?;
+    Ok((ended, reply))
+}
+
 impl ClaudeOneShotExit {
     /// Whether it exited with code 0, which an end by a signal never is.
     pub(crate) fn is_success(&self) -> bool {

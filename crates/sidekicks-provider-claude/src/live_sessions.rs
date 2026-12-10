@@ -1,8 +1,12 @@
 //! Claude Code's live-session registry: the `sessions/<pid>.json` file each running Claude Code
-//! session keeps in its config folder, naming the session and how to reach it. The registry is
-//! Claude Code's, written while the daemon reads it and shaped by its version, so it is read at
-//! each call, never cached or watched, every field is optional, and a file that cannot be read
-//! still says a session is running there.
+//! session keeps in its config folder, read only where a session's inbox socket is needed, which no
+//! supported answer gives: delivery to a session typed in a terminal finds its socket by its
+//! `sessionId`, and the send hook judges a target by the `name`, socket and `hostSessionId` each
+//! running session's entry holds. The list of those sessions is Claude Code's own
+//! `claude agents --json`. The
+//! registry is Claude Code's, written while the daemon reads it and shaped by its version, so it
+//! is read at each call, never cached or watched, every field is optional, and a file that cannot
+//! be read still says a session is running there.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -15,19 +19,16 @@ use serde::Deserialize;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
+use sidekicks_provider::account::resolver::credential_home_folders;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::{
-    StandaloneTerminalActivity, StandaloneTerminalSession,
-};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::DESCRIPTOR;
-use crate::inbox::address::is_inbox_socket_name;
-use crate::lifecycle::ClaudeDriver;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::claude_config_folder;
-use crate::spawn::launch::ClaudeProcessLauncher;
 
 /// The registry's folder inside a Claude Code config folder.
 const REGISTRY_FOLDER: &str = "sessions";
@@ -48,12 +49,8 @@ pub(crate) struct ClaudeLiveSession {
     pub(crate) session_id: Option<String>,
     /// The name other sessions address it by.
     pub(crate) name: Option<String>,
-    /// Whether the session is working or idle, in Claude Code's words.
-    pub(crate) status: Option<String>,
     /// The session's inbox socket, `messagingSocketPath`.
     pub(crate) socket: Option<PathBuf>,
-    /// The folder the session runs in, `cwd`.
-    pub(crate) working_folder: Option<PathBuf>,
     /// The id a host app gave the session, `hostSessionId`, kept only in [`HOST_SESSION_ID`]'s
     /// form, as Claude Code keeps it.
     pub(crate) host_session_id: Option<String>,
@@ -72,49 +69,84 @@ struct RegistryFile {
     #[serde(default, deserialize_with = "read_lenient")]
     name: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
-    status: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
     messaging_socket_path: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    cwd: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     host_session_id: Option<String>,
 }
 
-/// Every folder Claude Code's live-session registry is kept in, as
-/// [`read_claude_registry_folders`] reads them for `driver`. Fails while the account registry is
-/// unregistered and as the read fails.
-pub(crate) async fn read_registry_folders(
-    driver: &ClaudeDriver,
-) -> Result<Vec<PathBuf>, DriverError> {
-    let accounts = driver
-        .sources
-        .ports
-        .provider_account_registry
-        .require_port()
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    read_claude_registry_folders(&driver.sources.base_environment, accounts)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))
+/// A config folder whose registry names the Claude Code sessions on this machine.
+pub(crate) enum ClaudeRegistryHome {
+    /// The person's own, as the daemon's environment names it.
+    Person(PathBuf),
+    /// A Claude account's home, with its credential store.
+    Account(ProviderAccountFolders),
 }
 
-/// The config folders whose registries name the Claude Code sessions on this machine: the
-/// person's own, from `base_environment`, then each Claude account's home, a folder already listed
+impl ClaudeRegistryHome {
+    /// The config folder the registry sits in.
+    pub(crate) fn config_folder(&self) -> &Path {
+        match self {
+            Self::Person(folder) => folder,
+            Self::Account(folders) => &folders.configuration_folder,
+        }
+    }
+}
+
+/// The homes whose registries name the Claude Code sessions on this machine: the person's own,
+/// from `base_environment`, then each Claude account's home, a config folder already listed
 /// skipped. Fails when the accounts cannot be read.
+pub(crate) async fn read_claude_registry_homes(
+    base_environment: &[(String, String)],
+    accounts: &ProviderAccountRegistry,
+) -> Result<Vec<ClaudeRegistryHome>, ProviderAccountRegistryError> {
+    let mut homes: Vec<ClaudeRegistryHome> =
+        claude_config_folder(base_environment, PathRules::NATIVE)
+            .map(ClaudeRegistryHome::Person)
+            .into_iter()
+            .collect();
+    for account in accounts.list(Some(DESCRIPTOR.provider_id())).await? {
+        let folders = credential_home_folders(Some(&DESCRIPTOR), &account.credential_home);
+        if !homes
+            .iter()
+            .any(|home| home.config_folder() == folders.configuration_folder.as_path())
+        {
+            homes.push(ClaudeRegistryHome::Account(folders));
+        }
+    }
+    Ok(homes)
+}
+
+/// The config folders of [`read_claude_registry_homes`], in its order. Fails as it does.
 pub(crate) async fn read_claude_registry_folders(
     base_environment: &[(String, String)],
     accounts: &ProviderAccountRegistry,
 ) -> Result<Vec<PathBuf>, ProviderAccountRegistryError> {
-    let mut folders: Vec<PathBuf> = claude_config_folder(base_environment, PathRules::NATIVE)
-        .into_iter()
-        .collect();
-    for account in accounts.list(Some(DESCRIPTOR.provider_id())).await? {
-        let folder = account.credential_home.path().to_path_buf();
-        if !folders.contains(&folder) {
-            folders.push(folder);
-        }
-    }
-    Ok(folders)
+    Ok(config_folders(
+        &read_claude_registry_homes(base_environment, accounts).await?,
+    ))
+}
+
+/// [`read_claude_registry_homes`] over the environment and the account registry `sources` hold.
+/// Fails while the account registry is unregistered and as the accounts cannot be read.
+pub(crate) async fn read_driver_registry_homes(
+    sources: &ClaudeSpawnSources,
+) -> Result<Vec<ClaudeRegistryHome>, DriverError> {
+    let accounts = sources
+        .ports
+        .provider_account_registry
+        .require_port()
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    read_claude_registry_homes(&sources.base_environment, accounts)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))
+}
+
+/// The config folder of each of `homes`, in their order.
+pub(crate) fn config_folders(homes: &[ClaudeRegistryHome]) -> Vec<PathBuf> {
+    homes
+        .iter()
+        .map(|home| home.config_folder().to_path_buf())
+        .collect()
 }
 
 /// Every session the registries under `config_folders` name, each folder in the order given and
@@ -144,52 +176,6 @@ pub(crate) async fn read_live_sessions(config_folders: &[PathBuf]) -> Vec<Claude
         }
     }
     sessions
-}
-
-/// The sessions the registries under `config_folders` name that a person runs on their own, in
-/// [`read_live_sessions`]' order. Every process `launcher` started and is still running is left
-/// out, a session's own and each short process beside it, as is one listening on a socket the
-/// daemon named, so a session's process an earlier start of the daemon left stays out too, and
-/// one whose file names no id, which nothing could address.
-pub(crate) async fn read_standalone_sessions(
-    config_folders: &[PathBuf],
-    launcher: &ClaudeProcessLauncher,
-) -> Vec<StandaloneTerminalSession> {
-    let sessions = read_live_sessions(config_folders).await;
-    // Read after the files, so a process started before its file was written is among them.
-    let started = launcher.live_process_ids();
-    sessions
-        .into_iter()
-        .filter(|session| !started.contains(&session.process_id) && !is_hosted(session))
-        .filter_map(|session| {
-            Some(StandaloneTerminalSession {
-                id: session.session_id?,
-                name: session.name,
-                folder: session.working_folder,
-                activity: read_activity(session.status.as_deref()),
-            })
-        })
-        .collect()
-}
-
-// What a session whose registry file reads `status` is doing: Claude Code writes `busy` while a
-// turn runs and `waiting` while it waits on the person; anything else reads idle.
-fn read_activity(status: Option<&str>) -> StandaloneTerminalActivity {
-    match status {
-        Some("busy") => StandaloneTerminalActivity::Working,
-        Some("waiting") => StandaloneTerminalActivity::WaitingOnPerson,
-        _ => StandaloneTerminalActivity::Idle,
-    }
-}
-
-// Whether `session` listens on a socket the daemon named, which only a process it started does.
-fn is_hosted(session: &ClaudeLiveSession) -> bool {
-    session
-        .socket
-        .as_deref()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .is_some_and(is_inbox_socket_name)
 }
 
 /// The sessions in `sessions` named `name`, in their order there; a name several sessions share
@@ -299,9 +285,7 @@ async fn read_registry_file(process_id: u32, registry_file: PathBuf) -> ClaudeLi
         return ClaudeLiveSession {
             session_id: None,
             name: None,
-            status: None,
             socket: None,
-            working_folder: None,
             host_session_id: None,
             registry_file,
             process_id,
@@ -310,9 +294,7 @@ async fn read_registry_file(process_id: u32, registry_file: PathBuf) -> ClaudeLi
     ClaudeLiveSession {
         session_id: fields.session_id,
         name: fields.name,
-        status: fields.status,
         socket: fields.messaging_socket_path.map(PathBuf::from),
-        working_folder: fields.cwd.map(PathBuf::from),
         host_session_id: fields
             .host_session_id
             .filter(|id| HOST_SESSION_ID.is_match(id)),

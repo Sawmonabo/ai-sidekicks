@@ -296,14 +296,23 @@ pub struct StandaloneTerminalSession {
 }
 
 /// What a session that runs on its own is doing, as its provider's record of it says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StandaloneTerminalActivity {
     /// A turn is running.
     Working,
-    /// It waits on the person's answer.
-    WaitingOnPerson,
-    /// No turn is running, or the record does not say.
+    /// It waits on the person.
+    WaitingOnPerson {
+        /// What it waits on, in the provider's words, where the record says.
+        waiting_for: Option<String>,
+    },
+    /// No turn is running.
     Idle,
+    /// A status word the driver does not know, carried as the provider wrote it, or none where
+    /// the record gives none; never read as idle.
+    Reported {
+        /// The provider's word.
+        status: Option<String>,
+    },
 }
 
 impl ProviderCommandsSubscription {

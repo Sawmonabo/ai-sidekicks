@@ -73,7 +73,7 @@ pub(crate) struct SessionDirectory {
 }
 
 /// How a session came to be in the directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SessionOrigin {
     /// This daemon hosts it.
     Hosted,
@@ -480,7 +480,7 @@ fn folder_project_name(folder: &Path) -> String {
 
 impl SessionOrigin {
     /// Whether a person typed the session in a terminal.
-    pub(crate) fn is_typed_in_terminal(self) -> bool {
+    pub(crate) fn is_typed_in_terminal(&self) -> bool {
         !matches!(self, Self::Hosted)
     }
 }
@@ -756,7 +756,7 @@ mod tests {
                     entry.folder.as_deref().and_then(|folder| folder.to_str()),
                     &*entry.computer,
                     entry.is_archived,
-                    entry.origin,
+                    entry.origin.clone(),
                 )
             })
             .collect();

@@ -265,7 +265,7 @@ fn line_of(
     facts: Option<HostedFacts>,
 ) -> SessionListLine {
     let (state, last_message, preview) = match facts {
-        None => (terminal_state_of(entry.origin), None, None),
+        None => (terminal_state_of(&entry.origin), None, None),
         Some(facts) => (
             state_of(facts.doing, facts.waiting_on),
             facts
@@ -295,9 +295,10 @@ fn line_of(
 }
 
 // What a session typed in a terminal is doing, as the provider's shared service reports it or, for
-// one that runs on its own, its provider's record says; one the service has been away from past
-// its reconnect window reads not reachable.
-fn terminal_state_of(origin: SessionOrigin) -> SessionListState {
+// one that runs on its own, its provider's record says, what it waits on and a word the driver
+// does not read in the provider's own words; one the service has been away from past its
+// reconnect window reads not reachable.
+fn terminal_state_of(origin: &SessionOrigin) -> SessionListState {
     let in_its_terminal = || SessionListState::Working {
         doing: "a turn in its terminal".to_owned(),
     };
@@ -307,9 +308,16 @@ fn terminal_state_of(origin: SessionOrigin) -> SessionListState {
         SessionOrigin::SharedService(TerminalProviderSessionState::Unreachable) => {
             SessionListState::NotReachable
         }
-        SessionOrigin::OnItsOwn(StandaloneTerminalActivity::WaitingOnPerson) => {
+        SessionOrigin::OnItsOwn(StandaloneTerminalActivity::WaitingOnPerson { waiting_for }) => {
             SessionListState::WaitingOnPerson {
-                what: "an answer in its terminal".to_owned(),
+                what: waiting_for
+                    .clone()
+                    .unwrap_or_else(|| "an answer in its terminal".to_owned()),
+            }
+        }
+        SessionOrigin::OnItsOwn(StandaloneTerminalActivity::Reported { status }) => {
+            SessionListState::Reported {
+                status: status.clone(),
             }
         }
         SessionOrigin::Hosted

@@ -18,8 +18,9 @@ pub const GATE: CallbackToolGate = CallbackToolGate::Read;
 pub const DESCRIPTION: ToolDescription = ToolDescription {
     name: "session_list",
     summary: "List the person's sessions: each one's name, id, provider, model, project, \
-              computer, whether it is working, idle, waiting on the person or not reachable, and \
-              its last message. The session you are in is marked \"this session\".",
+              computer, whether it is working, idle, waiting on the person or not reachable, or \
+              the status its provider reports, and its last message. The session you are in is \
+              marked \"this session\".",
     body: "{\"group\": \"auth work\"}\n\nUse it to find a session before you read, message or \
            wait on it. A session started on another computer shows that computer's name.",
 };
@@ -85,6 +86,12 @@ pub enum SessionListState {
     /// A session typed in a terminal whose provider's service has been away past its reconnect
     /// window.
     NotReachable,
+    /// A session typed in a terminal whose provider reports a status word the daemon does not
+    /// read, as the provider wrote it, or none at all.
+    Reported {
+        /// The provider's word; `None` where it gave none.
+        status: Option<String>,
+    },
 }
 
 impl fmt::Display for SessionListState {
@@ -94,6 +101,10 @@ impl fmt::Display for SessionListState {
             Self::Idle => formatter.write_str("idle"),
             Self::WaitingOnPerson { what } => write!(formatter, "needs the person: {what}"),
             Self::NotReachable => formatter.write_str("not reachable"),
+            Self::Reported {
+                status: Some(status),
+            } => write!(formatter, "status: {status}"),
+            Self::Reported { status: None } => formatter.write_str("status not reported"),
         }
     }
 }

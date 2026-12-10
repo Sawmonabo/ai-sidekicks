@@ -11,6 +11,7 @@
 //!   readable when no driver answers it. Reads take a connection; writes go through the writer.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -52,8 +53,8 @@ use crate::output_validation::{
 pub mod reported_tool_servers;
 
 /// The statements the binding reads prepare on a read connection: one binding, many runs', the
-/// newest resumable one of many runs, and every resumable one.
-pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 4;
+/// newest resumable one of many runs, every resumable one, and one provider's conversations.
+pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 5;
 
 // The stored spawn record's member naming the build that ran: written from the spawned build's
 // reading, kept apart from the legs a resume reads.
@@ -91,6 +92,11 @@ const SELECT_NEWEST_RESUMABLE_BINDING_OF_RUNS_SQL: &str = select_bindings!(
 
 const SELECT_RESUMABLE_BINDINGS_SQL: &str =
     select_bindings!("WHERE resume_handle IS NOT NULL ORDER BY created_at, id");
+
+const SELECT_RESUME_HANDLES_OF_PROVIDER_SQL: &str = "
+  SELECT DISTINCT resume_handle FROM runtime_bindings
+   WHERE provider_name = @provider_name
+     AND resume_handle IN (SELECT value FROM json_each(@resume_handles))";
 
 const INSERT_BINDING_SQL: &str = "
   INSERT INTO runtime_bindings
@@ -653,6 +659,22 @@ pub(crate) fn read_resumable_bindings(
 ) -> rusqlite::Result<Vec<RuntimeBinding>> {
     let mut statement = reader.prepare_cached(SELECT_RESUMABLE_BINDINGS_SQL)?;
     let rows = statement.query_map([], binding_from_row)?;
+    rows.collect()
+}
+
+/// Each of `resume_handles` a binding on `provider` names: the provider's conversations among
+/// them this daemon hosts or has hosted, by the provider's own id. Fails on a database error.
+pub fn read_resume_handles_of_provider(
+    reader: &Connection,
+    provider: &ProviderId,
+    resume_handles: &[String],
+) -> rusqlite::Result<HashSet<String>> {
+    let mut statement = reader.prepare_cached(SELECT_RESUME_HANDLES_OF_PROVIDER_SQL)?;
+    let listed = [
+        text_binding("@provider_name", provider.as_str()),
+        json_list_binding("@resume_handles", &resume_handles),
+    ];
+    let rows = statement.query_map(named_bindings(&listed).as_slice(), |row| row.get(0))?;
     rows.collect()
 }
 

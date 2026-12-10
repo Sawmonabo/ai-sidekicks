@@ -4,7 +4,7 @@
 //! record. The case runs only where the system's watches report arrivals and appends.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,19 +44,12 @@ fn recording_replies() -> (Arc<ClaudePeerReplies>, Arc<RecordingPorts>) {
     (Arc::new(ClaudePeerReplies::new(readings)), recording)
 }
 
-// A terminal session `session_id` started in `working_folder`, as its registry file under
-// `config_folder` names it.
-fn terminal_session(
-    config_folder: &Path,
-    session_id: &str,
-    working_folder: &str,
-) -> ClaudeLiveSession {
+// A terminal session `session_id`, as its registry file under `config_folder` names it.
+fn terminal_session(config_folder: &Path, session_id: &str) -> ClaudeLiveSession {
     ClaudeLiveSession {
         session_id: Some(session_id.to_owned()),
         name: None,
-        status: None,
         socket: None,
-        working_folder: Some(PathBuf::from(working_folder)),
         host_session_id: None,
         registry_file: config_folder.join("sessions").join("4101.json"),
         process_id: 4101,
@@ -131,7 +124,7 @@ async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other
         ],
     );
     let (replies, recording) = recording_replies();
-    let receiver = terminal_session(&config_folder, session_id, "/work/app");
+    let receiver = terminal_session(&config_folder, session_id);
     let mut waits = Vec::new();
     for (message_id, notice_id) in [(MESSAGE_M, "n-m"), (MESSAGE_B, "n-b"), (MESSAGE_C, "n-c")] {
         waits.push(
