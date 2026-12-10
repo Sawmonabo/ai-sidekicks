@@ -15,10 +15,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use vte::ansi::Processor;
 
 use crate::exit::TerminalExit;
-use crate::input::queue::{QueuedWrite, WriteQueue};
+use crate::input::queue::{PasteCut, QueuedWrite, WriteQueue};
 use crate::osc_limit::OscPayloadLimit;
 use crate::pty::{OpenedPty, ShellHold};
-use crate::read_loop::control::{ResizeCommand, SignalKey, TerminalControl};
+use crate::read_loop::control::{PasteCutCommand, ResizeCommand, SignalKey, TerminalControl};
 use crate::read_loop::output::{OutputChunk, OutputFilter};
 use crate::read_loop::pause::PausedRead;
 use crate::read_loop::{PtySlot, release_off_runtime};
@@ -48,6 +48,7 @@ pub(super) struct ReadLoop<L: ScreenListener, F> {
     pub(super) filter: F,
     pub(super) writes: mpsc::UnboundedReceiver<QueuedWrite>,
     pub(super) signal_keys: mpsc::UnboundedReceiver<SignalKey>,
+    pub(super) paste_cuts: mpsc::UnboundedReceiver<PasteCutCommand>,
     /// The keys handed over alone and neither written nor sent as their signals yet.
     pub(super) waiting_keys: Vec<SignalKey>,
     /// Set while the terminal refuses a waiting write, so a waiting key may go as its signal.
@@ -253,7 +254,9 @@ where
 
     /// Carries out every waiting resize, sends each waiting key as its signal while the terminal
     /// refuses input, then takes waiting writes and answers while the queue has room, so a resize
-    /// never waits behind writes and a signal key never waits behind refused input.
+    /// never waits behind writes and a signal key never waits behind refused input. An interrupt
+    /// key's cut comes before the signal keys and the writes, so a paste's writes waiting in either
+    /// queue are dropped ahead of the key.
     fn take_commands(&mut self, watch: &mut TerminalWatch) {
         while let Ok(ResizeCommand {
             rows,
@@ -266,7 +269,20 @@ where
                 tracing::debug!("a terminal resize's caller stopped waiting for its answer");
             }
         }
+        while let Ok(PasteCutCommand { key, answer }) = self.paste_cuts.try_recv() {
+            let cut = watch.is_signal_key(key).map(|is_signal_key| {
+                if is_signal_key {
+                    self.queue.cut_paste(&mut self.writes)
+                } else {
+                    PasteCut::Kept
+                }
+            });
+            if answer.send(cut).is_err() {
+                tracing::debug!("an interrupt key's caller stopped waiting for its paste's cut");
+            }
+        }
         while let Ok(key) = self.signal_keys.try_recv() {
+            self.cut_paste_ahead_of(watch, &key);
             self.waiting_keys.push(key);
         }
         if self.input_refusal.is_refused() {
@@ -277,6 +293,23 @@ where
         }
         self.waiting_keys.retain(|key| !key.claim.is_settled());
         self.queue.take_from(&mut self.writes);
+    }
+
+    /// Cuts the paste writes waiting ahead of `key` when the terminal's settings turn it into a
+    /// signal, so nothing pasted is written after it; settings that cannot be read keep them.
+    fn cut_paste_ahead_of(&mut self, watch: &TerminalWatch, key: &SignalKey) {
+        self.queue.take_through(&key.claim, &mut self.writes);
+        if !self.queue.has_paste_write_before(&key.claim) {
+            return;
+        }
+        match watch.is_signal_key(key.key) {
+            Ok(true) => self.queue.cut_paste_before(&key.claim),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "a terminal's settings could not be read, so a paste ahead of a key is kept"
+            ),
+        }
     }
 
     fn resize(&self, watch: &mut TerminalWatch, rows: u16, columns: u16) -> io::Result<()> {

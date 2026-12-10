@@ -1,13 +1,14 @@
 //! The writes to a shell over one client, in one queue per shell that every pane typing into it
 //! shares. At most `TERMINAL_WRITES_WAITING_PER_SHELL` of them wait for an answer; a pane's keys
 //! typed past that are joined into later writes of at most `TERMINAL_WRITE_MAX_BYTES`, never with
-//! another pane's, and every pane's writes leave in the order they were typed. An interrupt, quit
-//! or suspend key goes at once, with every write queued before it, while fewer than
-//! `TERMINAL_WRITES_WAITING_LIMIT` wait, so order holds and the daemon decides whether the key is
-//! a signal. A paste waits as its one text and goes in parts of at most the byte cap, each cut as
-//! the one before leaves, whole and never joined with keys; once the daemon refuses a part as
-//! `terminal.paste.ended`, that paste having ended there, its unsent rest is dropped. What the
-//! daemon answers a write is told to the pane that typed it. A pane's handle closed hands back,
+//! another pane's, and every pane's writes leave in the order they were typed, but an interrupt,
+//! quit or suspend key: it goes at once and alone, ahead of the unsent parts of a paste on its
+//! way, while fewer than `TERMINAL_WRITES_WAITING_LIMIT` wait, so the daemon decides whether the
+//! key is a signal and whether it cuts that paste. A paste waits as its one text and goes in parts
+//! of at most the byte cap, each cut as the one before leaves, whole and never joined with keys;
+//! once the daemon refuses a part as `terminal.paste.ended` or `terminal.paste.interrupted`, that
+//! paste having ended or been cut there, its unsent rest is dropped. What the daemon answers a
+//! write is told to the pane that typed it. A pane's handle closed hands back,
 //! once each write it sent is answered, those the daemon refused because the pane's subscription
 //! had ended and then what it had not sent, for the pane to send again on its next handle; a
 //! handle finished sends it all, and is done once each write it sent is answered.
@@ -324,9 +325,12 @@ impl ShellQueue {
     /// Sends queued writes in order while the window has room: through the last run of keys
     /// carrying a signal key while fewer than the daemon's limit wait, the rest while fewer than
     /// the client's own figure wait. Each write is cut off the front of what waits: keys and a
-    /// paste's next part at most `TERMINAL_WRITE_MAX_BYTES`, at a character boundary.
+    /// paste's next part at most `TERMINAL_WRITE_MAX_BYTES`, at a character boundary, and each
+    /// signal key alone. A run of keys carrying a signal key moves ahead of every paste's unsent
+    /// parts queued before it, so a paste on its way never holds an interrupt back.
     fn send_what_fits(self: &Arc<Self>, state: &mut QueueState) {
         loop {
+            state.move_signal_keys_ahead_of_pastes();
             let urgent = state
                 .queued
                 .iter()
@@ -343,7 +347,8 @@ impl ShellQueue {
                 return;
             };
             let pane = Arc::clone(&next.pane);
-            let (write, is_done) = next.text.cut_next(urgent == Some(0));
+            let is_urgent = next.carries_signal_key();
+            let (write, is_done) = next.text.cut_next(is_urgent);
             if is_done {
                 state.queued.pop_front();
             }
@@ -409,12 +414,13 @@ impl ShellQueue {
             let is_kept = {
                 let mut state = queue.lock();
                 state.waiting -= 1;
-                // The paste ended on the daemon, so its unsent rest goes.
+                // The paste ended or was cut on the daemon, so its unsent rest goes.
                 if let Some(paste_id) = &paste_id
                     && matches!(
                         &failure,
                         Some(ClientError::Remote(refusal))
                             if refusal.is_refusal(RefusalCode::TerminalPasteEnded)
+                                || refusal.is_refusal(RefusalCode::TerminalPasteInterrupted)
                     )
                 {
                     state
@@ -486,7 +492,46 @@ impl Drop for ShellQueue {
     }
 }
 
+impl QueueState {
+    /// Moves each run of keys carrying a signal key, with the keys queued between, ahead of the
+    /// unsent rest of the first paste begun before it and of every paste after that, keeping the
+    /// order among the keys and among the pastes. A paste not yet begun ahead of that rest keeps
+    /// its place, so its first part opens it on the daemon before the key can cut it.
+    fn move_signal_keys_ahead_of_pastes(&mut self) {
+        let Some(first_paste) = self.queued.iter().position(QueuedWrite::is_begun_paste) else {
+            return;
+        };
+        let Some(last_signal) = self
+            .queued
+            .iter()
+            .rposition(QueuedWrite::carries_signal_key)
+            .filter(|last_signal| *last_signal > first_paste)
+        else {
+            return;
+        };
+        let after = self.queued.split_off(last_signal + 1);
+        let (keys, pastes): (VecDeque<_>, VecDeque<_>) = self
+            .queued
+            .split_off(first_paste)
+            .into_iter()
+            .partition(|queued| !queued.is_paste());
+        self.queued.extend(keys);
+        self.queued.extend(pastes);
+        self.queued.extend(after);
+    }
+}
+
 impl QueuedWrite {
+    /// Whether this is a paste's unsent text.
+    fn is_paste(&self) -> bool {
+        matches!(&self.text, QueuedText::Paste { .. })
+    }
+
+    /// Whether this is the unsent rest of a paste whose first part was sent.
+    fn is_begun_paste(&self) -> bool {
+        matches!(&self.text, QueuedText::Paste { sent, .. } if *sent > 0)
+    }
+
     /// The keys of a run `pane` typed, which its next keys join.
     fn keys_of(&mut self, pane: &Arc<Pane>) -> Option<&mut String> {
         match &mut self.text {
@@ -513,17 +558,19 @@ impl QueuedText {
         }
     }
 
-    /// Cuts the next write off the front, at most the byte cap at a character boundary: keys up
-    /// to and through their last signal key when `is_urgent`, otherwise as many as fit, or a
-    /// paste's next part. Answers the write and whether nothing is left.
+    /// Cuts the next write off the front, at most the byte cap at a character boundary: when
+    /// `is_urgent`, a signal key alone or the keys up to the first one, otherwise as many keys as
+    /// fit, or a paste's next part. Answers the write and whether nothing is left.
     fn cut_next(&mut self, is_urgent: bool) -> (PaneWrite, bool) {
         match self {
             Self::Keys(typed) => {
-                // Every signal key is one byte, so the byte after the last ends the urgent keys.
+                // Every signal key is one byte and goes alone, so the daemon reads it as one key.
                 let end = if is_urgent {
-                    typed
-                        .rfind(SIGNAL_KEYS)
-                        .map_or(typed.len(), |index| index + 1)
+                    match typed.find(SIGNAL_KEYS) {
+                        Some(0) => 1,
+                        Some(index) => index,
+                        None => typed.len(),
+                    }
                 } else {
                     typed.len()
                 };

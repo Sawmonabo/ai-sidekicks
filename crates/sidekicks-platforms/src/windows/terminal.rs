@@ -459,6 +459,12 @@ impl TerminalWatch {
         Ok(false)
     }
 
+    /// Turns no key into a signal as it is read on Windows, whose console reads Ctrl+C typed as
+    /// `0x03` in order, answering `false`. Never fails.
+    pub fn is_signal_key(&self, _key: u8) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// The program's status once it has exited; the PTY stays, since `ConPTY`'s output is still
     /// read through it, and its handle keeps the program's id its own until it is dropped.
     pub fn take_child_exit(&mut self) -> Option<Option<ExitStatus>> {

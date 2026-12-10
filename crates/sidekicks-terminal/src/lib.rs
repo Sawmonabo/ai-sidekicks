@@ -40,7 +40,7 @@ pub mod test_support;
 
 pub use exit::TerminalExit;
 pub use input::answers::{ANSWER_BYTES_LIMIT, TerminalAnswers};
-pub use input::queue::TerminalWriteError;
+pub use input::queue::{PASTE_END_MARK, PasteCut, PastePart, TerminalWriteError};
 pub use kill::KillError;
 pub use pty::{CommandLine, ShellCommand, SpawnRequest};
 pub use read_loop::control::WriteTaken;
@@ -80,6 +80,9 @@ pub enum TerminalError {
     /// The terminal could not be resized.
     #[error("the terminal could not be resized")]
     Resize(#[source] io::Error),
+    /// The terminal's settings could not be read for an interrupt key's cut of a paste.
+    #[error("the terminal's settings could not be read to cut a paste")]
+    PasteCut(#[source] io::Error),
     /// The input did not reach the terminal.
     #[error(transparent)]
     Write(#[from] TerminalWriteError),
@@ -269,6 +272,36 @@ impl Terminals {
         bytes: Bytes,
     ) -> Result<WriteTaken, TerminalError> {
         Ok(self.entry(handle)?.control.queue_write(bytes)?)
+    }
+
+    /// Hands `bytes`, carrying `part` of a paste, to the terminal's input as
+    /// [`Self::queue_write`] hands a write of more than one byte; an interrupt key's cut answers it
+    /// [`TerminalWriteError::PasteCut`] while it waits for its take. Fails at once for an unknown
+    /// handle and a terminal closing or ended.
+    pub fn queue_paste_part(
+        &self,
+        handle: TerminalHandle,
+        bytes: Bytes,
+        part: PastePart,
+    ) -> Result<WriteTaken, TerminalError> {
+        Ok(self.entry(handle)?.control.queue_paste_part(bytes, part)?)
+    }
+
+    /// Cuts the paste whose writes wait on the terminal when its settings turn `key` into a
+    /// signal as it is read, ahead of those writes, answering what the key did to the paste; the
+    /// key itself is not written. Fails for an unknown handle, settings the system cannot read and
+    /// a read loop that has ended.
+    pub async fn cut_paste(
+        &self,
+        handle: TerminalHandle,
+        key: u8,
+    ) -> Result<PasteCut, TerminalError> {
+        let entry = self.entry(handle)?;
+        entry
+            .control
+            .cut_paste(key)
+            .await
+            .map_err(TerminalError::PasteCut)
     }
 
     /// Stops reading the terminal, so its output waits in the system's buffer and the program

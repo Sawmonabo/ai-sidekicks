@@ -89,10 +89,12 @@ where
     let (writes, write_receiver) = mpsc::unbounded_channel();
     let answers = TerminalAnswers::new(writes.clone(), console_read, runtime);
     let (signal_keys, signal_key_receiver) = mpsc::unbounded_channel();
+    let (paste_cuts, paste_cut_receiver) = mpsc::unbounded_channel();
     let (resizes, resize_receiver) = mpsc::channel(RESIZE_CAPACITY);
     let control = Arc::new(TerminalControl {
         writes,
         signal_keys,
+        paste_cuts,
         resizes,
         waker,
         is_paused: AtomicBool::new(false),
@@ -113,6 +115,7 @@ where
         filter,
         writes: write_receiver,
         signal_keys: signal_key_receiver,
+        paste_cuts: paste_cut_receiver,
         waiting_keys: Vec::new(),
         input_refusal: TerminalInputRefusal::new(),
         resizes: resize_receiver,

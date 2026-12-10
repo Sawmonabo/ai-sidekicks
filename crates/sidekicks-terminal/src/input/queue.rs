@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::error::Error;
 use std::io;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
@@ -28,6 +29,33 @@ pub enum TerminalWriteError {
     /// The system refused the write.
     #[error("the write to the terminal failed")]
     Failed(#[source] Arc<io::Error>),
+    /// The write carried part of a paste an interrupt key cut before the write was made.
+    #[error("an interrupt key cut the paste this write carried")]
+    PasteCut,
+}
+
+/// The mark that ends a bracketed paste, which a paste an interrupt key cut still owes once any of
+/// it went in.
+pub const PASTE_END_MARK: &[u8] = b"\x1b[201~";
+
+/// Where a write that carries a paste's text stands in its paste, so an interrupt key can cut the
+/// paste's unwritten rest and write the end mark it then owes.
+#[derive(Clone, Copy)]
+pub struct PastePart {
+    /// Whether this is the paste's first write, which carries its start mark when it is marked.
+    pub is_first: bool,
+    /// Whether the paste is marked as pasted, so a cut after any of it went in owes its end mark.
+    pub is_bracketed: bool,
+}
+
+/// What an interrupt key did to the paste whose writes wait in a terminal's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteCut {
+    /// The terminal's settings do not turn the key into a signal, so the paste is kept whole.
+    Kept,
+    /// Every paste write not yet begun was dropped; `is_begun` says whether any of the oldest
+    /// paste among them reached the program, so its end mark is owed.
+    Cut { is_begun: bool },
 }
 
 /// The answer a write is waiting for: taken or written, or the error that left it unwritten.
@@ -40,13 +68,15 @@ pub(crate) type WriteIntake = mpsc::UnboundedSender<QueuedWrite>;
 
 /// One write in a terminal's intake, in the order it was handed over: its bytes, who waits for
 /// its take into the queue or for its last byte, the answer bytes it holds against the answers'
-/// bound while it is not written, and for a key that may go as a signal, its claim.
+/// bound while it is not written, for a key that may go as a signal, its claim, and for a paste's
+/// text, its place in the paste.
 pub(crate) struct QueuedWrite {
     bytes: Bytes,
     taken: Option<WriteAnswer>,
     written: Option<WriteAnswer>,
     answer_bytes: Option<AnswerBytes>,
     signal_key: Option<Arc<SignalKeyClaim>>,
+    paste_part: Option<PastePart>,
 }
 
 /// Where a key that may go as a signal stands.
@@ -88,6 +118,10 @@ struct PendingWrite {
     /// Held until the write leaves the queue; dropped with it.
     answer_bytes: Option<AnswerBytes>,
     signal_key: Option<Arc<SignalKeyClaim>>,
+    paste_part: Option<PastePart>,
+    /// For the end mark a cut paste owes, the key that cut it: dropped unwritten when that key
+    /// goes as its signal first, so no stray mark reaches the program after it.
+    cut_by: Option<Arc<SignalKeyClaim>>,
 }
 
 /// Why a queue takes no more writes.
@@ -140,6 +174,7 @@ impl WriteQueue {
             written,
             answer_bytes,
             signal_key,
+            paste_part,
         } = write;
         if let Some(claim) = &signal_key {
             let KeyInLine::Waiting(waiting) = claim.take_in_line() else {
@@ -175,6 +210,8 @@ impl WriteQueue {
             answer: written,
             answer_bytes,
             signal_key,
+            paste_part,
+            cut_by: None,
         });
     }
 
@@ -209,20 +246,155 @@ impl WriteQueue {
         }
     }
 
-    /// Drops the keys that went as their signals while they waited, unwritten, in the queue.
+    /// Drops the keys that went as their signals while they waited, unwritten, in the queue, and
+    /// the end marks those keys owed and that are not begun.
     pub(crate) fn drop_signaled_keys(&mut self) {
         let mut dropped = 0;
         self.pending.retain(|write| {
             let is_signaled = write
                 .signal_key
                 .as_ref()
-                .is_some_and(|claim| claim.is_signaled());
+                .is_some_and(|claim| claim.is_signaled())
+                || (write.written == 0
+                    && write
+                        .cut_by
+                        .as_ref()
+                        .is_some_and(|claim| claim.is_signaled()));
             if is_signaled {
                 dropped += write.bytes.len() - write.written;
             }
             !is_signaled
         });
         self.pending_byte_count -= dropped;
+    }
+
+    /// Cuts the paste whose writes wait, for an interrupt key the terminal turns into a signal:
+    /// drops every write of it not yet begun, here and in `intake`, answering each one still
+    /// waiting for its take [`TerminalWriteError::PasteCut`], and takes every other write in
+    /// `intake` in order whatever the room, since none of them may pass the cut. A write partly
+    /// written stays whole, so the bytes on their way end where they stand.
+    pub(crate) fn cut_paste(
+        &mut self,
+        intake: &mut mpsc::UnboundedReceiver<QueuedWrite>,
+    ) -> PasteCut {
+        let mut oldest_dropped: Option<PastePart> = None;
+        let mut dropped = 0;
+        let mut is_head = true;
+        self.pending.retain_mut(|write| {
+            let is_in_flight = mem::take(&mut is_head) && write.written > 0;
+            let Some(part) = write.paste_part.filter(|_| !is_in_flight) else {
+                return true;
+            };
+            oldest_dropped = oldest_dropped.or(Some(part));
+            dropped += write.bytes.len() - write.written;
+            if let Some(answer) = write.answer.take() {
+                answer_write(answer, Err(TerminalWriteError::PasteCut));
+            }
+            false
+        });
+        self.pending_byte_count -= dropped;
+        while let Ok(write) = intake.try_recv() {
+            match write.paste_part {
+                Some(part) => {
+                    oldest_dropped = oldest_dropped.or(Some(part));
+                    for answer in [write.taken, write.written].into_iter().flatten() {
+                        answer_write(answer, Err(TerminalWriteError::PasteCut));
+                    }
+                }
+                None => self.push(write),
+            }
+        }
+        PasteCut::Cut {
+            is_begun: oldest_dropped.is_none_or(|part| !part.is_first),
+        }
+    }
+
+    /// Takes writes from `intake` in order through the key `claim` answers, whatever the room, so
+    /// that key's cut sees every write ahead of it; nothing when the key is settled or queued.
+    pub(crate) fn take_through(
+        &mut self,
+        claim: &Arc<SignalKeyClaim>,
+        intake: &mut mpsc::UnboundedReceiver<QueuedWrite>,
+    ) {
+        if claim.is_settled() || self.position_of(claim).is_some() {
+            return;
+        }
+        while let Ok(write) = intake.try_recv() {
+            let is_key = write
+                .signal_key
+                .as_ref()
+                .is_some_and(|queued| Arc::ptr_eq(queued, claim));
+            self.push(write);
+            if is_key {
+                return;
+            }
+        }
+    }
+
+    /// Whether a paste write not yet begun waits ahead of the key `claim` answers.
+    pub(crate) fn has_paste_write_before(&self, claim: &Arc<SignalKeyClaim>) -> bool {
+        self.position_of(claim).is_some_and(|key_at| {
+            self.pending
+                .iter()
+                .take(key_at)
+                .enumerate()
+                .any(|(at, write)| write.paste_part.is_some() && !(at == 0 && write.written > 0))
+        })
+    }
+
+    /// Cuts the paste writes not yet begun ahead of the key `claim` answers, a key the terminal
+    /// turns into a signal, answering each one still waiting [`TerminalWriteError::PasteCut`], and
+    /// puts the end mark the oldest of them owes just before the key, so nothing pasted and no
+    /// open paste is left after it. A write partly written stays whole.
+    pub(crate) fn cut_paste_before(&mut self, claim: &Arc<SignalKeyClaim>) {
+        let Some(key_at) = self.position_of(claim) else {
+            return;
+        };
+        let mut oldest_dropped: Option<PastePart> = None;
+        let mut dropped = 0;
+        let mut at = 0;
+        self.pending.retain_mut(|write| {
+            let is_cut =
+                at < key_at && !(at == 0 && write.written > 0) && write.paste_part.is_some();
+            at += 1;
+            if !is_cut {
+                return true;
+            }
+            oldest_dropped = oldest_dropped.or(write.paste_part);
+            dropped += write.bytes.len() - write.written;
+            if let Some(answer) = write.answer.take() {
+                answer_write(answer, Err(TerminalWriteError::PasteCut));
+            }
+            false
+        });
+        self.pending_byte_count -= dropped;
+        if oldest_dropped.is_some_and(|part| !part.is_first && part.is_bracketed) {
+            let key_at = self
+                .position_of(claim)
+                .expect("the key stays in line through its cut");
+            self.pending_byte_count += PASTE_END_MARK.len();
+            self.pending.insert(
+                key_at,
+                PendingWrite {
+                    bytes: Bytes::from_static(PASTE_END_MARK),
+                    written: 0,
+                    answer: None,
+                    answer_bytes: None,
+                    signal_key: None,
+                    paste_part: None,
+                    cut_by: Some(Arc::clone(claim)),
+                },
+            );
+        }
+    }
+
+    fn position_of(&self, claim: &Arc<SignalKeyClaim>) -> Option<usize> {
+        self.pending.iter().position(|write| {
+            write
+                .signal_key
+                .as_ref()
+                .is_some_and(|queued| Arc::ptr_eq(queued, claim))
+        })
     }
 
     /// Answers every waiting write, a partly written one included, as closed, and every later one.
@@ -271,6 +443,7 @@ impl QueuedWrite {
             written: None,
             answer_bytes: None,
             signal_key: None,
+            paste_part: None,
         }
     }
 
@@ -282,6 +455,7 @@ impl QueuedWrite {
             written: Some(written),
             answer_bytes: None,
             signal_key: None,
+            paste_part: None,
         }
     }
 
@@ -293,6 +467,7 @@ impl QueuedWrite {
             written: None,
             answer_bytes: Some(answer_bytes),
             signal_key: None,
+            paste_part: None,
         }
     }
 
@@ -305,6 +480,20 @@ impl QueuedWrite {
             written: None,
             answer_bytes: None,
             signal_key: Some(claim),
+            paste_part: None,
+        }
+    }
+
+    /// A write carrying `part` of a paste, whose caller waits until the queue takes it, answered
+    /// through `taken`; an interrupt key may cut it while it waits.
+    pub(crate) fn paste_part(bytes: Bytes, part: PastePart, taken: WriteAnswer) -> Self {
+        Self {
+            bytes,
+            taken: Some(taken),
+            written: None,
+            answer_bytes: None,
+            signal_key: None,
+            paste_part: Some(part),
         }
     }
 }
@@ -413,7 +602,8 @@ pub(crate) mod tests {
     use tokio::sync::oneshot::{self, error::TryRecvError};
 
     use super::{
-        QueuedWrite, SignalKeyClaim, TerminalWriteError, WRITE_QUEUE_BYTES, WriteIntake, WriteQueue,
+        PastePart, QueuedWrite, SignalKeyClaim, TerminalWriteError, WRITE_QUEUE_BYTES, WriteIntake,
+        WriteQueue,
     };
 
     /// What a write's caller receives.
@@ -438,6 +628,43 @@ pub(crate) mod tests {
             "the intake is open"
         );
         receiver
+    }
+
+    #[test]
+    fn a_signal_key_cuts_the_paste_ahead_of_it_and_writes_its_end_mark_first() {
+        let mut queue = WriteQueue::new();
+        let (intake, mut receiver) = mpsc::unbounded_channel();
+        let (taken, _first_taken) = oneshot::channel();
+        queue.push(QueuedWrite::paste_part(
+            Bytes::from_static(b"\x1b[200~ab"),
+            PastePart {
+                is_first: true,
+                is_bracketed: true,
+            },
+            taken,
+        ));
+        // The paste's first write is in flight, one byte of it left.
+        queue.advance(7);
+        let (taken, _rest_taken) = oneshot::channel();
+        let rest = QueuedWrite::paste_part(
+            Bytes::from_static(b"rm -rf ~\n\x1b[201~"),
+            PastePart {
+                is_first: false,
+                is_bracketed: true,
+            },
+            taken,
+        );
+        assert!(intake.send(rest).is_ok(), "the intake is open");
+        let (taken, _key_taken) = oneshot::channel();
+        let claim = SignalKeyClaim::new(taken);
+        let key = QueuedWrite::signal_key(0x03, Arc::clone(&claim));
+        assert!(intake.send(key).is_ok(), "the intake is open");
+
+        queue.take_through(&claim, &mut receiver);
+        assert!(queue.has_paste_write_before(&claim));
+        queue.cut_paste_before(&claim);
+
+        assert_eq!(write_all(&mut queue), b"b\x1b[201~\x03");
     }
 
     /// Writes every byte the queue holds, in order, as the terminal would.

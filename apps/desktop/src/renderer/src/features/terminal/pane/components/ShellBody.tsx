@@ -152,7 +152,7 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
           {processEndLine({ kind: "exitCode", exitCode: status.exitCode })}
         </p>
       ) : null}
-      {!isShown || output.refusal === undefined || pasteEndedLine.isPasteEnded ? null : (
+      {!isShown || output.refusal === undefined || pasteEndedLine.isPasteDropped ? null : (
         <InlineRefusal
           code={output.refusal.code}
           detail={refusalCause(output.refusal.code, undefined, output.refusal.detail)}

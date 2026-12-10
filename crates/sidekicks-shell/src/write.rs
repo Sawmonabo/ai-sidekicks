@@ -3,7 +3,9 @@
 //! and it is not that paste's next part, when it waits behind the paste and goes in after its end
 //! mark; the screen copy's answers held behind an open marked paste; and each connection's writes
 //! counted while they wait, so a connection's write past [`TERMINAL_WRITES_WAITING_LIMIT`] of them
-//! is refused. An agent's run writes its command through the same line.
+//! is refused. A lone key that comes while a paste is open is checked by the terminal, which cuts
+//! the paste when the key is an interrupt it turns into a signal. An agent's run writes its command
+//! through the same line.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -22,7 +24,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
-use sidekicks_terminal::TerminalWriteError;
+use sidekicks_terminal::{PasteCut, PastePart, TerminalError, TerminalWriteError};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -37,17 +39,28 @@ use crate::refusals::terminal_not_found;
 pub mod run_command;
 
 /// Hands bytes to a shell's terminal at once, behind every write before them, answering a future
-/// that resolves once the terminal's write queue takes them; the shell table passes
-/// `Terminals::queue_write` for its shell, a terminal no longer tracked answering `Closed`. It runs
-/// under the shell's lease lock, so it never blocks.
-pub type QueueTerminalWrite =
-    Box<dyn Fn(Bytes) -> BoxFuture<'static, Result<(), TerminalWriteError>> + Send + Sync>;
+/// that resolves once the terminal's write queue takes them; bytes carrying a paste's text say
+/// where they stand in it. The shell table passes `Terminals::queue_write`, or
+/// `Terminals::queue_paste_part` for a paste's text, for its shell, a terminal no longer tracked
+/// answering `Closed`. It runs under the shell's lease lock, so it never blocks.
+pub type QueueTerminalWrite = Box<
+    dyn Fn(Bytes, Option<PastePart>) -> BoxFuture<'static, Result<(), TerminalWriteError>>
+        + Send
+        + Sync,
+>;
+
+/// Asks a shell's terminal whether a key cuts the paste waiting on it, as `Terminals::cut_paste`
+/// does for the shell table; a terminal no longer tracked answers `PasteCut::Kept`.
+pub type CutTerminalPaste =
+    Box<dyn Fn(u8) -> BoxFuture<'static, Result<PasteCut, TerminalError>> + Send + Sync>;
 
 /// What a shell's input calls out to. Each runs under the shell's lease lock or its pastes' lock,
 /// so none may block or take either.
 pub struct ShellInputHooks {
     /// Hands a write to the terminal.
     pub queue_write: QueueTerminalWrite,
+    /// Asks the terminal whether a lone key typed during a paste cuts it.
+    pub cut_paste: CutTerminalPaste,
     /// Hands an answer to the program to the terminal, as `TerminalAnswers::queue` does.
     pub queue_answer: Box<dyn Fn(Bytes) + Send + Sync>,
     /// Whether the program asked for pasted text to be marked as pasted, read from the screen copy.
@@ -126,7 +139,8 @@ impl ShellInput {
     /// order of the calls and refuses it as `ShellControlLease::admit_write` does. A part of a
     /// paste that ended before its last part is refused `terminal.paste.ended`, and so is a part
     /// the lease refuses `terminal.control.notHeld` while its paste is open, which ends that
-    /// paste. A lone key goes to the terminal here too, where it may go as its signal.
+    /// paste; a part of a paste an interrupt key cut is refused `terminal.paste.interrupted`. A
+    /// lone key goes to the terminal here too, where it may go as its signal.
     pub fn admit_write(
         self: &Arc<Self>,
         caller: ShellLeaseCaller,
@@ -136,11 +150,14 @@ impl ShellInput {
             ShellWriteInput::Paste(part) => Some(part.paste_id.clone()),
             ShellWriteInput::Keys(_) => None,
         };
-        if paste_id
-            .as_ref()
-            .is_some_and(|paste_id| self.lock_pastes().has_ended(paste_id))
-        {
-            return Err(self.paste_ended());
+        if let Some(paste_id) = &paste_id {
+            let pastes = self.lock_pastes();
+            if pastes.has_ended(paste_id) {
+                return Err(self.paste_ended());
+            }
+            if pastes.is_cut(paste_id) {
+                return Err(self.paste_interrupted());
+            }
         }
         let waiting = self.count_waiting(caller.connection.transport_id)?;
         let shell = Arc::clone(self);
@@ -216,6 +233,28 @@ impl ShellInput {
             RefusalCode::TerminalPasteEnded,
         )
         .with_detail(json!({ "terminalId": self.terminal_id }))
+    }
+
+    /// The refusal of a part of a paste an interrupt key cut.
+    fn paste_interrupted(&self) -> DomainError {
+        DomainError::new(
+            format!(
+                "an interrupt key cut a paste on shell {} before this part",
+                self.terminal_id.as_str()
+            ),
+            RefusalCode::TerminalPasteInterrupted,
+        )
+        .with_detail(json!({ "terminalId": self.terminal_id }))
+    }
+
+    /// The refusal of a part the terminal or a held write's answer dropped as cut: ended when a
+    /// change of holder or a refused part ended its paste, interrupted otherwise.
+    fn paste_dropped(&self, paste_id: &ClientUuid) -> DomainError {
+        if self.lock_pastes().has_ended(paste_id) {
+            self.paste_ended()
+        } else {
+            self.paste_interrupted()
+        }
     }
 
     /// Hands an answer to the program on to the terminal, held until the end mark of an open
@@ -301,7 +340,7 @@ impl ShellInput {
     /// Puts one input's bytes on the terminal's input, then the answers that waited for them;
     /// answers the take of the bytes.
     fn queue_input(&self, input: PasteInput) -> BoxFuture<'static, Result<(), TerminalWriteError>> {
-        let taken = (self.hooks.queue_write)(input.bytes);
+        let taken = (self.hooks.queue_write)(input.bytes, input.paste_part);
         for answer in input.held_answers {
             (self.hooks.queue_answer)(answer);
         }
@@ -311,9 +350,10 @@ impl ShellInput {
     /// Puts one admitted write on the terminal's input, under the pastes' lock so no answer lands
     /// between it and the answers that waited for it, and answers the take of its bytes. While a
     /// paste is open, a write that is not its next part waits behind it and is answered once it
-    /// goes in after the paste's end mark; a paste's last part lets the writes behind it go.
+    /// goes in after the paste's end mark; a paste's last part lets the writes behind it go. A
+    /// lone key held so starts the terminal's check of whether it cuts the paste.
     fn hand_over(
-        &self,
+        self: &Arc<Self>,
         input: ShellWriteInput,
         writer: Option<ShellConnection>,
         waiting: Option<WaitingWrite>,
@@ -326,13 +366,16 @@ impl ShellInput {
         let mut pastes = self.lock_pastes();
         if !pastes.goes_now(&input) {
             let (taken, held_take) = oneshot::channel();
-            pastes.hold(HeldWrite {
+            let key = pastes.hold(HeldWrite {
                 input,
                 is_bracketed,
                 writer,
                 waiting,
                 taken,
             });
+            if let Some(key) = key {
+                self.check_paste_cut(key);
+            }
             return async move {
                 match held_take.await {
                     Ok(taken) => taken.await,
@@ -354,6 +397,31 @@ impl ShellInput {
             answer
         }
         .boxed()
+    }
+
+    /// Asks the terminal whether `key`, held behind the open paste, cuts it, then settles the paste
+    /// and the held writes under the lease's lock, so no write lands between the cut and its end
+    /// mark. Settings the terminal cannot read keep the paste, the key waiting behind it.
+    fn check_paste_cut(self: &Arc<Self>, key: u8) {
+        let checked = (self.hooks.cut_paste)(key);
+        let shell = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let cut = checked.await.unwrap_or_else(|error| {
+                tracing::warn!(
+                    terminal = shell.terminal_id.as_str(),
+                    error = &error as &(dyn Error + 'static),
+                    "a shell could not check an interrupt key typed during a paste, so the key \
+                     waits behind the paste"
+                );
+                PasteCut::Kept
+            });
+            shell.lease.run_between_writes(|| {
+                let mut pastes = shell.lock_pastes();
+                let (closing, released) = pastes.finish_cut(cut);
+                shell.queue_unawaited(closing, "a paste an interrupt key cut");
+                shell.queue_released(released);
+            });
+        });
     }
 
     /// Counts one more write of the connection `transport_id` as waiting, refusing it once
@@ -400,7 +468,8 @@ impl ShellInput {
 
 impl AdmittedShellWrite {
     /// Answers once the terminal's write queue takes the write. Fails with a refusal the write met
-    /// in line (`terminal.paste.ended` for a part of a paste that ended before it),
+    /// in line (`terminal.paste.ended` for a part of a paste that ended before it,
+    /// `terminal.paste.interrupted` for one of a paste an interrupt key cut),
     /// `terminal.notFound` once the shell closed, and as a fault when the system refused
     /// the write; a write to a shell whose program has exited goes nowhere and is answered.
     pub async fn answered(self) -> Result<NullPayload, HandlerError> {
@@ -427,6 +496,13 @@ impl AdmittedShellWrite {
             Err(error @ TerminalWriteError::Failed(_)) => Err(HandlerError::Internal(
                 Box::new(error) as Box<dyn Error + Send + Sync>,
             )),
+            Err(TerminalWriteError::PasteCut) => {
+                let (shell, paste_id) = self
+                    .paste_part
+                    .as_ref()
+                    .expect("only a write carrying a paste's text is cut");
+                Err(shell.paste_dropped(paste_id).into())
+            }
         }
     }
 }

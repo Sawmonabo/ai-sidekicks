@@ -25,6 +25,7 @@ use sidekicks_shell::refusals::terminal_not_found;
 use sidekicks_shell::test_table::table_fixture;
 use sidekicks_shell::write::{QueueTerminalWrite, ShellInput, ShellInputHooks};
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_terminal::PasteCut;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -49,12 +50,12 @@ async fn a_connection_s_write_past_the_waiting_limit_on_a_shell_is_refused_and_o
     let (full, full_lease) = shell(
         "terminal-1",
         false,
-        Box::new(|_bytes| futures::future::pending().boxed()),
+        Box::new(|_bytes, _part| futures::future::pending().boxed()),
     );
     let (free, _free_lease) = shell(
         "terminal-2",
         false,
-        Box::new(|_bytes| async { Ok(()) }.boxed()),
+        Box::new(|_bytes, _part| async { Ok(()) }.boxed()),
     );
     // Two connections of the device hold the first shell, each through its own pane.
     hold(&full_lease, &[1, 2]).await;
@@ -126,7 +127,7 @@ async fn a_paste_s_parts_reach_the_shell_whole_before_another_connection_s_write
         true,
         Box::new({
             let written = Arc::clone(&written);
-            move |bytes| {
+            move |bytes, _part| {
                 lock(&written).extend_from_slice(&bytes);
                 async { Ok(()) }.boxed()
             }
@@ -228,6 +229,7 @@ fn shell(
         Arc::clone(&lease),
         ShellInputHooks {
             queue_write,
+            cut_paste: Box::new(|_key| async { Ok(PasteCut::Kept) }.boxed()),
             queue_answer: Box::new(|_answer| {}),
             is_bracketed_paste_requested: Box::new(move || is_bracketed),
         },

@@ -331,7 +331,7 @@ mod tests {
         CaptureCall, CommandCapture, CommandWindowEnd, held_capture, next_call, no_call,
     };
     use sidekicks_std::port_registration::PortRegistration;
-    use sidekicks_terminal::{OutputFilter as _, TerminalWriteError};
+    use sidekicks_terminal::{OutputFilter as _, PasteCut, TerminalWriteError};
     use tokio::runtime::Handle;
     use tokio::sync::watch;
 
@@ -373,7 +373,7 @@ mod tests {
                 TerminalId::new("terminal-1".to_owned()).expect("a terminal id"),
                 Arc::clone(&lease.lease),
                 ShellInputHooks {
-                    queue_write: Box::new(move |bytes: Bytes| {
+                    queue_write: Box::new(move |bytes: Bytes, _part| {
                         noted.note_input();
                         recorded
                             .lock()
@@ -390,6 +390,7 @@ mod tests {
                         }
                         .boxed()
                     }),
+                    cut_paste: Box::new(|_key| async { Ok(PasteCut::Kept) }.boxed()),
                     queue_answer: Box::new(|_answer| {}),
                     is_bracketed_paste_requested: Box::new(|| false),
                 },

@@ -411,21 +411,7 @@ impl TerminalWatch {
     /// input. Fails with the system's error when the settings cannot be read or the signal cannot
     /// be sent.
     pub fn send_signal_key(&self, key: u8) -> io::Result<bool> {
-        let settings = tcgetattr(self.master.as_fd()).map_err(io::Error::from)?;
-        if !settings.local_flags.contains(LocalFlags::ISIG) {
-            return Ok(false);
-        }
-        let bound = [
-            (SpecialCharacterIndices::VINTR, libc::SIGINT),
-            (SpecialCharacterIndices::VQUIT, libc::SIGQUIT),
-            (SpecialCharacterIndices::VSUSP, libc::SIGTSTP),
-        ]
-        .into_iter()
-        .find(|(character, _signal)| {
-            let bound_key = settings.control_chars[*character as usize];
-            bound_key != libc::_POSIX_VDISABLE && bound_key == key
-        });
-        let Some((_character, signal)) = bound else {
+        let Some(signal) = self.bound_signal(key)? else {
             return Ok(false);
         };
         let descriptor = self.master.as_raw_fd();
@@ -435,6 +421,32 @@ impl TerminalWatch {
             return Err(io::Error::last_os_error());
         }
         Ok(true)
+    }
+
+    /// Whether the terminal's settings turn `key` into a signal as it is read: `ISIG` is on and
+    /// `key` is their interrupt, quit or suspend character. Fails with the system's error when the
+    /// settings cannot be read.
+    pub fn is_signal_key(&self, key: u8) -> io::Result<bool> {
+        Ok(self.bound_signal(key)?.is_some())
+    }
+
+    /// The signal the terminal's settings bind `key` to, none with `ISIG` off or `key` unbound.
+    fn bound_signal(&self, key: u8) -> io::Result<Option<libc::c_int>> {
+        let settings = tcgetattr(self.master.as_fd()).map_err(io::Error::from)?;
+        if !settings.local_flags.contains(LocalFlags::ISIG) {
+            return Ok(None);
+        }
+        Ok([
+            (SpecialCharacterIndices::VINTR, libc::SIGINT),
+            (SpecialCharacterIndices::VQUIT, libc::SIGQUIT),
+            (SpecialCharacterIndices::VSUSP, libc::SIGTSTP),
+        ]
+        .into_iter()
+        .find(|(character, _signal)| {
+            let bound_key = settings.control_chars[*character as usize];
+            bound_key != libc::_POSIX_VDISABLE && bound_key == key
+        })
+        .map(|(_character, signal)| signal))
     }
 
     /// Reaps the program once its exit event came, answering its status, which is absent when the

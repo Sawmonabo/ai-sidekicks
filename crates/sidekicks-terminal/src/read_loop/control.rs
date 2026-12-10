@@ -9,7 +9,9 @@ use sidekicks_platforms::{TerminalSignal, TerminalWaker, TerminalWatch};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::exit::TerminalExit;
-use crate::input::queue::{QueuedWrite, SignalKeyClaim, TerminalWriteError, WriteIntake};
+use crate::input::queue::{
+    PasteCut, PastePart, QueuedWrite, SignalKeyClaim, TerminalWriteError, WriteIntake,
+};
 use crate::read_loop::run::LoopEnd;
 
 /// A caller's resize the loop carries out on the terminal and its screen copy.
@@ -17,6 +19,13 @@ pub(super) struct ResizeCommand {
     pub(super) rows: u16,
     pub(super) columns: u16,
     pub(super) answer: oneshot::Sender<io::Result<()>>,
+}
+
+/// A caller's interrupt key, which the loop checks against the terminal's settings and, when they
+/// turn it into a signal, cuts the waiting paste for.
+pub(super) struct PasteCutCommand {
+    pub(super) key: u8,
+    pub(super) answer: oneshot::Sender<io::Result<PasteCut>>,
 }
 
 /// A key handed over alone, sent to the read loop beside its place in line, so the loop may send
@@ -42,6 +51,8 @@ pub(crate) struct TerminalControl {
     pub(super) writes: WriteIntake,
     /// The keys handed over alone, each also in line in the intake.
     pub(super) signal_keys: mpsc::UnboundedSender<SignalKey>,
+    /// The interrupt keys that may cut a waiting paste, served ahead of the waiting writes.
+    pub(super) paste_cuts: mpsc::UnboundedSender<PasteCutCommand>,
     pub(super) resizes: mpsc::Sender<ResizeCommand>,
     pub(super) waker: TerminalWaker,
     pub(super) is_paused: AtomicBool,
@@ -116,6 +127,43 @@ impl TerminalControl {
         // Publish it there before waking the loop.
         self.waker.wake();
         Ok(write_taken)
+    }
+
+    /// Hands `bytes`, carrying `part` of a paste, to the terminal's input as [`Self::queue_write`]
+    /// hands a write that is not a lone key; an interrupt key's cut answers it
+    /// [`TerminalWriteError::PasteCut`] while it waits for its take.
+    pub(crate) fn queue_paste_part(
+        self: &Arc<Self>,
+        bytes: Bytes,
+        part: PastePart,
+    ) -> Result<WriteTaken, TerminalWriteError> {
+        let (taken, answer) = oneshot::channel();
+        self.hand_over(QueuedWrite::paste_part(bytes, part, taken))?;
+        self.waker.wake();
+        Ok(WriteTaken {
+            answer,
+            control: Arc::clone(self),
+        })
+    }
+
+    /// Asks whether the terminal's settings turn `key` into a signal as it is read and, when they
+    /// do, cuts the paste whose writes wait, ahead of them: [`PasteCut::Cut`] once every write of
+    /// it not yet begun is dropped, [`PasteCut::Kept`] otherwise. The key itself is not written;
+    /// the caller writes the paste's end mark and then the key. Fails when the settings cannot be
+    /// read or the read loop is gone.
+    pub(crate) async fn cut_paste(&self, key: u8) -> io::Result<PasteCut> {
+        let (answer, answered) = oneshot::channel();
+        if self
+            .paste_cuts
+            .send(PasteCutCommand { key, answer })
+            .is_err()
+        {
+            return Err(loop_ended_error());
+        }
+        self.waker.wake();
+        answered
+            .await
+            .unwrap_or_else(|_loop_ended| Err(loop_ended_error()))
     }
 
     /// Puts `write` in the intake. The caller wakes the loop after publishing the whole write.

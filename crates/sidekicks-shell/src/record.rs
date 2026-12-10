@@ -27,8 +27,8 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::registry::TransportId;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_terminal::{
-    OutputFilter, ScrollbackRead, TerminalAnswers, TerminalError, TerminalHandle, TerminalScreen,
-    TerminalWriteError, Terminals,
+    OutputFilter, PasteCut, PastePart, ScrollbackRead, TerminalAnswers, TerminalError,
+    TerminalHandle, TerminalScreen, TerminalWriteError, Terminals,
 };
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -635,8 +635,8 @@ fn broadcast_change(record: Weak<ShellRecord>, append: LeaseBroadcast) -> LeaseB
     })
 }
 
-// Who holds the shell after `change`, as an open paste reads it.
-fn holder_after(change: &TerminalControlChangedPayload) -> HolderAfterChange<'_> {
+/// Who holds the shell after `change`, as an open paste reads it.
+pub(crate) fn holder_after(change: &TerminalControlChangedPayload) -> HolderAfterChange<'_> {
     match change {
         TerminalControlChangedPayload::Taken {
             holder_device_id,
@@ -691,14 +691,16 @@ fn refuse_ended_caller(record: Weak<ShellRecord>, terminal_id: TerminalId) -> En
 // The input's way to the terminal while the shell runs; a write after its end goes nowhere.
 fn input_hooks(record: Weak<ShellRecord>) -> ShellInputHooks {
     let writer = record.clone();
+    let cutter = record.clone();
     let answerer = record.clone();
     ShellInputHooks {
-        queue_write: Box::new(move |bytes: Bytes| {
+        queue_write: Box::new(move |bytes: Bytes, part: Option<PastePart>| {
             let queued = writer.upgrade().map(|record| {
                 record.marks.note_input();
-                record
-                    .handle()
-                    .map(|handle| record.deps.terminals.queue_write(handle, bytes))
+                record.handle().map(|handle| match part {
+                    Some(part) => record.deps.terminals.queue_paste_part(handle, bytes, part),
+                    None => record.deps.terminals.queue_write(handle, bytes),
+                })
             });
             async move {
                 match queued {
@@ -708,6 +710,19 @@ fn input_hooks(record: Weak<ShellRecord>) -> ShellInputHooks {
                     Some(None) => Err(TerminalWriteError::Ended),
                     None => Err(TerminalWriteError::Closed),
                 }
+            }
+            .boxed()
+        }),
+        cut_paste: Box::new(move |key: u8| {
+            let record = cutter.upgrade();
+            async move {
+                // A shell gone or not yet started has no paste waiting on its terminal.
+                let Some((record, handle)) =
+                    record.and_then(|record| record.handle().map(|handle| (record, handle)))
+                else {
+                    return Ok(PasteCut::Kept);
+                };
+                record.deps.terminals.cut_paste(handle, key).await
             }
             .boxed()
         }),

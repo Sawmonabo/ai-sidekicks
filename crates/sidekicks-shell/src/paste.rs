@@ -5,22 +5,29 @@
 //! behind it in the order it came and goes in after its end mark, so the program reads one start
 //! mark, the whole text and one end mark. A paste ends at its last part or at an event: its
 //! connection's end, a change of holder to another device or a run, a part of it refused because
-//! its connection no longer holds the shell, or the shell's end. A paste whose subscription ends
-//! before its last part stays open, and its next part, sent again through the pane's next
-//! subscription, continues it. An answer to the program that comes while a marked paste is open
-//! waits for its end mark, so it never lands inside the pasted text. Once the shell has ended, no
-//! paste opens and no answer waits.
+//! its connection no longer holds the shell, an interrupt key the terminal turns into a signal, or
+//! the shell's end. An interrupt key typed while a paste is open cuts it: the terminal drops the
+//! paste's writes not yet begun, the paste's later parts are refused, and its end mark goes in
+//! before the key, which the terminal turns into its signal as it reads it, so nothing pasted
+//! reaches the program after the key; where the key is no signal it waits behind the whole
+//! paste like any other write. A paste whose subscription ends before its last part stays open,
+//! and its next part, sent again through the pane's next subscription, continues it. An answer to
+//! the program that comes while a marked paste is open waits for its end mark, so it never lands
+//! inside the pasted text. Once the shell has ended, no paste opens and no answer waits.
 
 use std::collections::VecDeque;
 use std::mem;
 
 use bytes::Bytes;
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use memchr::{memchr, memrchr};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::TransportId;
-use sidekicks_terminal::{ANSWER_BYTES_LIMIT, TerminalWriteError};
+use sidekicks_terminal::{
+    ANSWER_BYTES_LIMIT, PASTE_END_MARK, PasteCut, PastePart, TerminalWriteError,
+};
 use tokio::sync::oneshot;
 
 use crate::control_lease::ShellConnection;
@@ -28,8 +35,6 @@ use crate::write::{ShellWriteInput, WaitingWrite};
 
 /// The mark before a bracketed paste.
 const PASTE_START: &[u8] = b"\x1b[200~";
-/// The mark after a bracketed paste.
-const PASTE_END: &[u8] = b"\x1b[201~";
 /// The last byte of the end mark, the only byte that can complete one.
 const PASTE_END_LAST_BYTE: u8 = b'~';
 
@@ -41,6 +46,9 @@ pub(crate) struct PasteInput {
     pub(crate) bytes: Bytes,
     /// The answers held while the paste was open, oldest first.
     pub(crate) held_answers: Vec<Bytes>,
+    /// Where the bytes stand in their paste when they carry its text, so an interrupt key can cut
+    /// them while they wait; none for typed keys and a paste's close.
+    pub(crate) paste_part: Option<PastePart>,
 }
 
 /// One part of a paste, as a write frame carries it.
@@ -123,6 +131,11 @@ pub(crate) struct ShellPastes {
     /// The newest paste ended without its last part by a change of holder or a refused part,
     /// whose later parts are refused as ended.
     ended_paste: Option<ClientUuid>,
+    /// The newest paste an interrupt key cut, whose later parts are refused as cut.
+    cut_paste: Option<ClientUuid>,
+    /// Set while the terminal checks an interrupt key typed during the open paste, when every
+    /// write, that paste's own parts included, waits.
+    is_cut_pending: bool,
     /// Set once the shell takes no more input, after which no paste is kept open.
     is_shell_ended: bool,
 }
@@ -133,14 +146,43 @@ impl ShellPastes {
     pub(crate) fn goes_now(&self, input: &ShellWriteInput) -> bool {
         match (&self.open, input) {
             (None, _) => true,
-            (Some(open), ShellWriteInput::Paste(part)) => open.paste_id == part.paste_id,
+            (Some(open), ShellWriteInput::Paste(part)) => {
+                !self.is_cut_pending && open.paste_id == part.paste_id
+            }
             (Some(_), ShellWriteInput::Keys(_)) => false,
         }
     }
 
-    /// Keeps `write` behind the open paste, after every write already waiting there.
-    pub(crate) fn hold(&mut self, write: HeldWrite) {
+    /// Keeps `write` behind the open paste, after every write already waiting there. Answers the
+    /// key the terminal is to check when `write` is a lone key and no check is under way, after
+    /// which every write waits until [`Self::finish_cut`].
+    pub(crate) fn hold(&mut self, write: HeldWrite) -> Option<u8> {
+        let key = match &write.input {
+            ShellWriteInput::Keys(text) if !self.is_cut_pending => match text.as_bytes() {
+                [key] => Some(*key),
+                _ => None,
+            },
+            ShellWriteInput::Keys(_) | ShellWriteInput::Paste(_) => None,
+        };
+        self.is_cut_pending |= key.is_some();
         self.held.push_back(write);
+        key
+    }
+
+    /// Ends the check of an interrupt key with what the terminal did, then the held writes that go
+    /// in now: a kept paste goes on, its held parts first; a cut one closes with its end mark when
+    /// any of it reached the program, its held parts are answered as cut, and the key goes in
+    /// after the mark with the writes held beside it.
+    pub(crate) fn finish_cut(&mut self, cut: PasteCut) -> (Option<PasteInput>, Vec<ReleasedWrite>) {
+        self.is_cut_pending = false;
+        let PasteCut::Cut { is_begun } = cut else {
+            return (None, self.release_held());
+        };
+        let Some(open) = self.open.take() else {
+            return (None, self.release_held());
+        };
+        self.cut_paste = Some(open.paste_id);
+        (open.paste.cut(is_begun), self.release_held())
     }
 
     /// What one write that goes now puts on the shell's input. `is_bracketed`, whether the program
@@ -158,6 +200,7 @@ impl ShellPastes {
             ShellWriteInput::Keys(text) => PasteInput {
                 bytes: Bytes::from(text),
                 held_answers: Vec::new(),
+                paste_part: None,
             },
             ShellWriteInput::Paste(part) => self.encode_part(part, is_bracketed, writer),
         }
@@ -166,6 +209,7 @@ impl ShellPastes {
     /// The held writes that go in now, in order: once the open paste has ended, each in the order
     /// it came, until one opens a paste of its own, after which only that paste's own parts go.
     pub(crate) fn release_held(&mut self) -> Vec<ReleasedWrite> {
+        self.answer_held_parts_of_ended();
         let mut released = Vec::new();
         while let Some(index) = self.held.iter().position(|held| self.goes_now(&held.input)) {
             let held = self
@@ -247,6 +291,35 @@ impl ShellPastes {
         self.ended_paste.as_ref() == Some(paste_id)
     }
 
+    /// Whether an interrupt key cut the paste `paste_id`, so any later part of it is refused as
+    /// cut.
+    pub(crate) fn is_cut(&self, paste_id: &ClientUuid) -> bool {
+        self.cut_paste.as_ref() == Some(paste_id)
+    }
+
+    // Answers each held part of a paste that ended or was cut as cut, so none of it goes in or
+    // opens a paste of its own.
+    fn answer_held_parts_of_ended(&mut self) {
+        for write in mem::take(&mut self.held) {
+            let is_of_ended = matches!(
+                &write.input,
+                ShellWriteInput::Paste(part)
+                    if self.has_ended(&part.paste_id) || self.is_cut(&part.paste_id)
+            );
+            if !is_of_ended {
+                self.held.push_back(write);
+                continue;
+            }
+            if write
+                .taken
+                .send(async { Err(TerminalWriteError::PasteCut) }.boxed())
+                .is_err()
+            {
+                tracing::debug!("a held part's caller stopped waiting for its take");
+            }
+        }
+    }
+
     // Ends the open paste before its last part, so its later parts are refused as ended.
     fn end_open(&mut self) -> (Option<PasteInput>, Vec<ReleasedWrite>) {
         if let Some(open) = &self.open {
@@ -263,11 +336,15 @@ impl ShellPastes {
         is_bracketed: bool,
         writer: Option<ShellConnection>,
     ) -> PasteInput {
-        let (mut paste, owner) = match self.open.take() {
-            Some(open) => (open.paste, open.owner),
-            None => (ShellPaste::new(is_bracketed), writer),
+        let (mut paste, owner, is_first) = match self.open.take() {
+            Some(open) => (open.paste, open.owner, false),
+            None => (ShellPaste::new(is_bracketed), writer, true),
         };
-        let input = paste.encode_part(part.data, part.is_last_part);
+        let mut input = paste.encode_part(part.data, part.is_last_part);
+        input.paste_part = Some(PastePart {
+            is_first,
+            is_bracketed: paste.is_bracketed,
+        });
         if !part.is_last_part && !self.is_shell_ended {
             self.open = Some(OpenPaste {
                 paste_id: part.paste_id,
@@ -324,10 +401,11 @@ impl ShellPaste {
             return PasteInput {
                 bytes: Bytes::from(data),
                 held_answers: Vec::new(),
+                paste_part: None,
             };
         }
         let mut input = Vec::with_capacity(
-            PASTE_START.len() + self.held_text.len() + data.len() + PASTE_END.len(),
+            PASTE_START.len() + self.held_text.len() + data.len() + PASTE_END_MARK.len(),
         );
         if !self.has_started {
             input.extend_from_slice(PASTE_START);
@@ -337,10 +415,11 @@ impl ShellPaste {
         input.append(&mut self.held_text);
         append_without_end_marks(&mut input, pasted_from, data.as_bytes());
         if is_last_part {
-            input.extend_from_slice(PASTE_END);
+            input.extend_from_slice(PASTE_END_MARK);
             return PasteInput {
                 bytes: Bytes::from(input),
                 held_answers: self.take_held_answers(),
+                paste_part: None,
             };
         }
         let held_length = pending_end_marks_length(&input[pasted_from..]);
@@ -348,6 +427,7 @@ impl ShellPaste {
         PasteInput {
             bytes: Bytes::from(input),
             held_answers: Vec::new(),
+            paste_part: None,
         }
     }
 
@@ -358,10 +438,28 @@ impl ShellPaste {
             return None;
         }
         let mut closing = mem::take(&mut self.held_text);
-        closing.extend_from_slice(PASTE_END);
+        closing.extend_from_slice(PASTE_END_MARK);
         Some(PasteInput {
             bytes: Bytes::from(closing),
             held_answers: self.take_held_answers(),
+            paste_part: None,
+        })
+    }
+
+    /// The bytes that close a paste an interrupt key cut: its end mark when it is marked and
+    /// `is_begun`, any of it having reached the program, then the answers that waited for it;
+    /// what it held is dropped with the rest of its text.
+    fn cut(mut self, is_begun: bool) -> Option<PasteInput> {
+        let bytes = if self.is_bracketed && is_begun {
+            Bytes::from_static(PASTE_END_MARK)
+        } else {
+            Bytes::new()
+        };
+        let held_answers = self.take_held_answers();
+        (!bytes.is_empty() || !held_answers.is_empty()).then_some(PasteInput {
+            bytes,
+            held_answers,
+            paste_part: None,
         })
     }
 
@@ -400,8 +498,8 @@ fn append_without_end_marks(input: &mut Vec<u8>, pasted_from: usize, text: &[u8]
     let mut rest = text;
     while let Some(at) = memchr(PASTE_END_LAST_BYTE, rest) {
         input.extend_from_slice(&rest[..=at]);
-        if input.len() - pasted_from >= PASTE_END.len() && input.ends_with(PASTE_END) {
-            input.truncate(input.len() - PASTE_END.len());
+        if input.len() - pasted_from >= PASTE_END_MARK.len() && input.ends_with(PASTE_END_MARK) {
+            input.truncate(input.len() - PASTE_END_MARK.len());
         }
         rest = &rest[at + 1..];
     }
@@ -413,9 +511,9 @@ fn append_without_end_marks(input: &mut Vec<u8>, pasted_from: usize, text: &[u8]
 /// finishes the innermost removes it and joins the one before it to what follows.
 fn pending_end_marks_length(pasted: &[u8]) -> usize {
     let mut held_from = pasted.len();
-    while let Some(start) = memrchr(PASTE_END[0], &pasted[..held_from]) {
+    while let Some(start) = memrchr(PASTE_END_MARK[0], &pasted[..held_from]) {
         let unfinished = &pasted[start..held_from];
-        if unfinished.len() < PASTE_END.len() && PASTE_END.starts_with(unfinished) {
+        if unfinished.len() < PASTE_END_MARK.len() && PASTE_END_MARK.starts_with(unfinished) {
             held_from = start;
         } else {
             break;
