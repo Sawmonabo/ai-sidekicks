@@ -63,7 +63,7 @@ use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
-use sidekicks_session::run::start_request::RunStartRequest;
+use sidekicks_session::run::start_request::{DaemonStopRefusal, RunStartRequest};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
@@ -609,6 +609,16 @@ impl QueueAdmission {
             }
         };
         if state == Some(RunState::Interrupted) {
+            return;
+        }
+        // A start the daemon's stop refused is no failure: its run stays `starting` for the stop's
+        // settle or the next start's.
+        if DaemonStopRefusal::is_among_causes(&error) {
+            tracing::info!(
+                session_id = %session_id,
+                run_id = %run_id,
+                "a queued run's start was refused by the daemon's stop"
+            );
             return;
         }
         log_failure(session_id, run_id, &error, "starting a queued run failed");

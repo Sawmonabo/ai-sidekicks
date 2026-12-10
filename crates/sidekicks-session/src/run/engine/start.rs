@@ -196,7 +196,7 @@ impl RunEngine {
         if let Err(source) = start_driver(resolved_posture.clone()).await {
             // The stop is no failure of the run, so no end is written; the run stays `starting`
             // for the stop's settle of the runs it finds live, or the next start's.
-            if is_daemon_stop_refusal(&*source as &(dyn Error + 'static)) {
+            if DaemonStopRefusal::is_among_causes(&*source as &(dyn Error + 'static)) {
                 return Err(RunEngineError::Driver { run_id, source });
             }
             let driver_error = self
@@ -773,12 +773,6 @@ fn failure_words(error: &RunEngineError) -> String {
         error
     };
     describe_error(own)
-}
-
-// Whether the daemon's stop refused a driver step, wherever in the failure's causes it sits.
-fn is_daemon_stop_refusal(error: &(dyn Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |&cause| cause.source())
-        .any(<dyn Error>::is::<DaemonStopRefusal>)
 }
 
 // The refusal a driver's failed start carries, wherever in the failure's causes it sits.
