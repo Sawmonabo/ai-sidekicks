@@ -31,10 +31,10 @@ impl<S: SharedAccountStore, V, L> SignedInCheck for AccountRoutes<S, V, L> {
         let store = self.store.clone();
         async move {
             let (claims, proof, now) = checked?;
-            let jti = claims.jti.clone();
+            let user_id = claims.user_id.clone();
             let fault = store
                 .run_step(move |store| {
-                    if is_revoked(store, &jti)? {
+                    if is_revoked(store, &claims)? {
                         return Ok(Some(AuthenticationFault::TokenInvalid));
                     }
                     if !record_proof_jti(store, &proof, now)? {
@@ -48,9 +48,7 @@ impl<S: SharedAccountStore, V, L> SignedInCheck for AccountRoutes<S, V, L> {
                 })?;
             match fault {
                 Some(fault) => Err(ControlPlaneRefusal::Unauthenticated(fault)),
-                None => Ok(SignedInUser {
-                    user_id: claims.user_id,
-                }),
+                None => Ok(SignedInUser { user_id }),
             }
         }
     }
@@ -99,13 +97,26 @@ fn read_dpop_token(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case(DPOP_AUTHORIZATION_SCHEME) && !token.is_empty()).then_some(token)
 }
 
-fn is_revoked<S: AccountStore>(store: &S, jti: &str) -> Result<bool, AccountStoreError> {
+// The token's `jti` or its sign-in's family was revoked, or its account is gone. An account's
+// deletion takes its revoked families with it, so the `users` row keeps its tokens out.
+fn is_revoked<S: AccountStore>(
+    store: &S,
+    claims: &AccessClaims,
+) -> Result<bool, AccountStoreError> {
     #[derive(Deserialize)]
-    struct Revoked {}
+    struct Revocation {
+        revoked: i64,
+    }
 
-    let revoked: Vec<Revoked> = store.query(
-        "SELECT 1 AS revoked FROM revoked_jtis WHERE jti = ?1",
-        &[SqlValue::Text(jti.to_owned())],
+    let revocation: Vec<Revocation> = store.query(
+        "SELECT EXISTS (SELECT 1 FROM revoked_jtis WHERE jti = ?1) \
+         OR EXISTS (SELECT 1 FROM revoked_token_families WHERE family_id = ?2) \
+         OR NOT EXISTS (SELECT 1 FROM users WHERE id = ?3) AS revoked",
+        &[
+            SqlValue::Text(claims.jti.clone()),
+            SqlValue::Text(claims.family_id.clone()),
+            SqlValue::Text(claims.user_id.clone()),
+        ],
     )?;
-    Ok(!revoked.is_empty())
+    Ok(revocation.iter().any(|row| row.revoked != 0))
 }

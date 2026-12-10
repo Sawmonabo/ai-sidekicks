@@ -1,12 +1,13 @@
 //! A signed-in route through the router: the access token passes only with a resource-request
-//! proof under the key it is bound to, every refusal carries the `DPoP` challenge, and a revoke
-//! touches only the caller's own passkey.
+//! proof under the key it is bound to, every refusal carries the `DPoP` challenge, a revoked
+//! sign-in's token is refused at once, and a revoke touches only the caller's own passkey.
 
 use axum::http::StatusCode;
 use axum::http::header::WWW_AUTHENTICATE;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
+use rstest::rstest;
 use serde_json::json;
 
 use crate::helpers::{DpopKey, Relay, call, post, sign_in, start_relay};
@@ -15,6 +16,9 @@ const REVOKE_PATH: &str = "/webauthn.credential.revoke";
 const USER: &str = "0190a000-0000-7000-8000-000000000001";
 const HANDLE: &str = "dXNlci1vbmU";
 const PASSKEY: &str = "cGFzc2tleS1vbmU";
+
+// Ends a signed-in user's sign-in, given its access token's claims.
+type Revocation = fn(&Relay, &serde_json::Value);
 
 #[tokio::test]
 async fn a_token_passes_only_with_a_proof_under_its_own_key() {
@@ -123,15 +127,23 @@ async fn a_token_passes_only_with_a_proof_under_its_own_key() {
         ),
         "a replayed proof"
     );
+}
 
-    let jti = read_token_claims(&access)["jti"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    relay.execute(&format!(
-        "INSERT INTO revoked_jtis (jti, user_id, family_id, reason, expires_at) VALUES \
-         ('{jti}', '{USER}', 'family', 'signOut', 4102444800)"
-    ));
+#[rstest]
+#[case::revoked_token(revoke_token)]
+#[case::revoked_family(revoke_family)]
+#[case::deleted_account(delete_account)]
+#[tokio::test]
+async fn a_revoked_sign_in_is_refused_at_once(#[case] revocation: Revocation) {
+    let relay = start_relay();
+    let key = DpopKey::generate();
+    let access = sign_in_user(&relay, &key).await;
+    let authorization = format!("DPoP {access}");
+    let proof = key.prove(REVOKE_PATH, Some(&access));
+    let (status, _, passed) = revoke(&relay, "bm9uZQ", Some(&authorization), Some(&proof)).await;
+    assert_eq!(status, StatusCode::OK, "{passed}");
+
+    revocation(&relay, &read_token_claims(&access));
     let proof = key.prove(REVOKE_PATH, Some(&access));
     let (status, headers, refusal) =
         revoke(&relay, "bm9uZQ", Some(&authorization), Some(&proof)).await;
@@ -145,8 +157,7 @@ async fn a_token_passes_only_with_a_proof_under_its_own_key() {
             StatusCode::UNAUTHORIZED,
             json!("auth.token.invalid"),
             r#"DPoP algs="ES256", error="invalid_token""#
-        ),
-        "a revoked token"
+        )
     );
 }
 
@@ -206,6 +217,34 @@ async fn sign_in_user(relay: &Relay, key: &DpopKey) -> String {
         .as_str()
         .expect("a token")
         .to_owned()
+}
+
+fn revoke_token(relay: &Relay, claims: &serde_json::Value) {
+    let (jti, family) = (
+        claims["jti"].as_str().unwrap(),
+        claims["family"].as_str().unwrap(),
+    );
+    relay.execute(&format!(
+        "INSERT INTO revoked_jtis (jti, user_id, family_id, reason, expires_at) VALUES \
+         ('{jti}', '{USER}', '{family}', 'signOut', 4102444800)"
+    ));
+}
+
+fn revoke_family(relay: &Relay, claims: &serde_json::Value) {
+    let family = claims["family"].as_str().unwrap();
+    relay.execute(&format!(
+        "INSERT INTO revoked_token_families (family_id, user_id, reason) VALUES \
+         ('{family}', '{USER}', 'deviceRevoked')"
+    ));
+}
+
+// The passkey goes first, since its row references the account; the sign-in's family row goes
+// with the account by its cascade.
+fn delete_account(relay: &Relay, _claims: &serde_json::Value) {
+    relay.execute(&format!(
+        "DELETE FROM webauthn_credentials WHERE user_id = '{USER}'"
+    ));
+    relay.execute(&format!("DELETE FROM users WHERE id = '{USER}'"));
 }
 
 // A v4.public token's claims, which it carries in the clear before its 64-byte signature.

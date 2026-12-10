@@ -81,6 +81,8 @@ pub(crate) struct AccessClaims {
     pub(crate) jti: String,
     /// The thumbprint of the key the token is bound to.
     pub(crate) jkt: String,
+    /// The family of the sign-in that issued the token, which a revocation of the sign-in names.
+    pub(crate) family_id: String,
 }
 
 /// What an opened refresh token says.
@@ -145,14 +147,14 @@ pub(crate) fn issue_token_pair<S: AccountStore>(
     let refresh_jti = mint_uuid_v7().to_string();
     let issued_at = write_instant(now);
 
-    let mut access = build_claims(user_id, jkt, &mint_uuid_v7().to_string(), &issued_at)?;
+    let access_jti = mint_uuid_v7().to_string();
+    let mut access = build_claims(user_id, jkt, &access_jti, &family_id, &issued_at)?;
     access.audience(TOKEN_AUDIENCE)?;
     access.expiration(&write_instant(now.checked_add(ACCESS_TOKEN_LIFETIME)?))?;
     access.add_additional("scope", ACCESS_TOKEN_SCOPE)?;
     let access_token = public::sign(&keys.signing, &access, None, None)?;
 
-    let mut refresh = build_claims(user_id, jkt, &refresh_jti, &issued_at)?;
-    refresh.add_additional("family", family_id.as_str())?;
+    let refresh = build_claims(user_id, jkt, &refresh_jti, &family_id, &issued_at)?;
     let refresh_token = local::encrypt(&keys.encryption, &refresh, None, None)?;
 
     store.execute(
@@ -173,7 +175,8 @@ pub(crate) fn issue_token_pair<S: AccountStore>(
 }
 
 /// Verifies `token` as an access token this control plane signed: its signature, issuer,
-/// audience and `exp`, which `pasetors` reads against the system clock.
+/// audience and `exp`, which `pasetors` reads against the system clock. A token without its
+/// sign-in's `family` is refused as invalid.
 pub(crate) fn verify_access_token(
     keys: &TokenKeys,
     token: &str,
@@ -189,6 +192,7 @@ pub(crate) fn verify_access_token(
         user_id: read_text_claim(claims, "sub")?,
         jti: read_text_claim(claims, "jti")?,
         jkt: read_jkt(claims)?,
+        family_id: read_text_claim(claims, "family")?,
     })
 }
 
@@ -221,10 +225,12 @@ pub(crate) fn open_refresh_token(
 }
 
 // Claims start empty: `Claims::new()` reads the system clock and adds `nbf` and an hour's `exp`.
+// Both tokens of a pair carry its `family`, so revoking the sign-in reaches its access tokens too.
 fn build_claims(
     user_id: &str,
     jkt: &str,
     jti: &str,
+    family_id: &str,
     issued_at: &str,
 ) -> Result<Claims, PasetoError> {
     let mut claims = Claims::from_string("{}")?;
@@ -233,6 +239,7 @@ fn build_claims(
     claims.token_identifier(jti)?;
     claims.issued_at(issued_at)?;
     claims.add_additional("cnf", json!({ "jkt": jkt }))?;
+    claims.add_additional("family", family_id)?;
     Ok(claims)
 }
 
