@@ -64,5 +64,85 @@
     },
     "runId": null,
     "ownRunId": null
+  },
+  {
+    "note": "an ask an agent run holds names that run as its own",
+    "payload": {
+      "sessionId": "s1",
+      "holder": {
+        "kind": "run",
+        "runId": "r1"
+      },
+      "approvalRequestId": "a1"
+    },
+    "runId": "r1",
+    "ownRunId": "r1"
+  },
+  {
+    "note": "an ask a workflow wait holds names no run",
+    "payload": {
+      "sessionId": "s1",
+      "holder": {
+        "kind": "wait",
+        "workflowRunId": "w1",
+        "waitId": "t1"
+      },
+      "approvalRequestId": "a1"
+    },
+    "runId": null,
+    "ownRunId": null
+  },
+  {
+    "note": "runId comes before a holder's runId",
+    "payload": {
+      "runId": "r1",
+      "holder": {
+        "kind": "run",
+        "runId": "r2"
+      }
+    },
+    "runId": "r1",
+    "ownRunId": "r1"
+  },
+  {
+    "note": "a holder's runId comes before targetRunId",
+    "payload": {
+      "holder": {
+        "kind": "run",
+        "runId": "r1"
+      },
+      "targetRunId": "r2"
+    },
+    "runId": "r1",
+    "ownRunId": "r1"
+  },
+  {
+    "note": "an empty holder runId names no run",
+    "payload": {
+      "holder": {
+        "runId": ""
+      },
+      "targetRunId": "r2"
+    },
+    "runId": "r2",
+    "ownRunId": null
+  },
+  {
+    "note": "a holder that is no object names no run",
+    "payload": {
+      "holder": ["r1"]
+    },
+    "runId": null,
+    "ownRunId": null
+  },
+  {
+    "note": "a run id that is not a string under a holder names no run",
+    "payload": {
+      "holder": {
+        "runId": 7
+      }
+    },
+    "runId": null,
+    "ownRunId": null
   }
 ]

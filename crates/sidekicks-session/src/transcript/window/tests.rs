@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use garde::Validate as _;
 use rstest::rstest;
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -105,6 +106,93 @@ fn an_anchored_read_lands_a_standing_row_and_refuses_one_that_left() {
             MARKDOWN_PARSE,
         )),
         RefusalCode::SessionNotFound
+    );
+}
+
+// Killed by an ask's row filed off its holder's run, or a row naming no run refused off the run arm
+// by its type or its category, a workflow wait's ask or a stop of every child: each fails the
+// whole page's contract.
+#[test]
+fn a_page_of_asks_and_a_child_stop_files_each_row_under_its_run_and_keeps_its_contract() {
+    let log = TranscriptTestLog::new(schema_parts());
+    let session_id = log.session_log.session_id;
+    let run_id = log.session_log.run_id;
+    let wait = json!({
+        "kind": "wait",
+        "workflowRunId": mint_uuid_v7().to_string(),
+        "waitId": mint_uuid_v7().to_string(),
+    });
+    for holder in [json!({ "kind": "run", "runId": run_id }), wait] {
+        let ask = json!({
+            "sessionId": session_id,
+            "holder": holder,
+            "approvalRequestId": mint_uuid_v7().to_string(),
+            "category": "toolExecution",
+            "scope": session_id,
+        });
+        let mut requested = ask.clone();
+        requested["requestedBy"] = json!("Bash");
+        requested["resourceDescriptor"] = json!({
+            "subject": "git push", "standingAllowOffered": false,
+            "projectScopeOffered": false, "editable": false,
+        });
+        let mut approved = ask;
+        approved["effectiveScope"] = json!(session_id);
+        approved["deviceId"] = json!("device-1");
+        approved["clientResolutionId"] = json!(mint_uuid_v7().to_string());
+        for (event_type, payload) in [
+            ("approval.requested", requested),
+            ("approval.approved", approved),
+        ] {
+            log.session_log
+                .write(json!({ "type": event_type, "payload": payload }), None);
+        }
+    }
+    log.session_log.write(
+        json!({
+            "type": "agent.children.stopped",
+            "payload": { "word": "stopped", "reached": [] },
+        }),
+        None,
+    );
+    let request: TranscriptReadRequest = serde_json::from_value(json!({ "sessionId": session_id }))
+        .expect("the test's request reads");
+
+    let response = read_transcript_window(
+        &log.session_log.reader(),
+        &|_: &SessionId| None,
+        &|_| None,
+        &request,
+        MARKDOWN_PARSE,
+    )
+    .expect("the window reads");
+
+    response
+        .validate()
+        .expect("a page of asks and a child stop keeps its contract");
+    let page = wire_message(&response).0;
+    let rows: Vec<(&str, &str, Option<&str>)> = page["entries"]
+        .as_array()
+        .expect("a page holds entries")
+        .iter()
+        .map(|row| {
+            (
+                row["type"].as_str().expect("a row has a type"),
+                row["kind"].as_str().expect("a row has a kind"),
+                row["runId"].as_str(),
+            )
+        })
+        .collect();
+    let run = run_id.to_string();
+    assert_eq!(
+        rows,
+        [
+            ("approval.requested", "run", Some(run.as_str())),
+            ("approval.approved", "run", Some(run.as_str())),
+            ("approval.requested", "general", None),
+            ("approval.approved", "general", None),
+            ("agent.children.stopped", "general", None),
+        ]
     );
 }
 

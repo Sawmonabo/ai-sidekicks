@@ -20,12 +20,19 @@ export const TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE = "agent.run.rolledBack" as const
 
 /**
  * The category every `runLifecycle` event belongs to, and the one the boundary arm pins.
- * Every type in it is run-scoped, which is why the `general` arm refuses the category.
+ * Every type in it but a stop of every agent the session dispatched is run-scoped, so the
+ * `general` arm takes the category only on that type.
  */
 export const TRANSCRIPT_RUN_LIFECYCLE_CATEGORY = "runLifecycle" as const;
 
-/** The payload keys that name a run: `runId` everywhere, and `targetRunId` on interventions. */
-export const TRANSCRIPT_RUN_ATTRIBUTION_PAYLOAD_KEYS = ["runId", "targetRunId"] as const;
+/**
+ * The payload paths that name the run an event is its own: `runId`, and an ask holder's
+ * `runId`.
+ */
+export const TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS = [["runId"], ["holder", "runId"]] as const;
+
+/** The payload key an intervention names the run it targets by. */
+export const TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY = "targetRunId" as const;
 
 /**
  * The event type of a turn boundary, which moves its run to the position its opening message
@@ -245,6 +252,7 @@ export type TranscriptReadRow =
       payload: {
         runId?: unknown;
         targetRunId?: unknown;
+        holder?: unknown;
         sourceEpoch?: unknown;
         sourcePosition?: unknown;
         [k: string]: unknown | undefined;
@@ -293,7 +301,7 @@ export type TranscriptReadRow =
        */
       content: TranscriptRowContent;
       /**
-       * The event's category; never `runLifecycle`, whose every event is run-scoped.
+       * The event's category; `runLifecycle` only on a type of it that names no run.
        */
       category: EventCategory;
       /**
@@ -306,6 +314,7 @@ export type TranscriptReadRow =
       payload: {
         runId?: unknown;
         targetRunId?: unknown;
+        holder?: unknown;
         [k: string]: unknown | undefined;
       };
     };

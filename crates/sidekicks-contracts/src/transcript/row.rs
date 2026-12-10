@@ -21,7 +21,8 @@ use crate::session::id::SessionId;
 use crate::transcript::child_run_summary::ChildRunSummary;
 use crate::transcript::content::{BlockCutFailure, TranscriptRowContent};
 use crate::transcript::run_attribution::{
-    TRANSCRIPT_RUN_ATTRIBUTION_PAYLOAD_KEYS, transcript_run_id_of,
+    TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS, TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY, payload_member_at,
+    transcript_run_id_of,
 };
 use crate::transcript::turn_attribution::{
     RUN_POSITION_EVENT_TYPES, RUN_START_POSITION, TOOL_CALL_OPENING_EVENT_TYPE,
@@ -40,10 +41,14 @@ ts_constants! {
     pub const TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE: &str =
         SessionEventType::AgentRunRolledBack.as_str();
     /// The category every `runLifecycle` event belongs to, and the one the boundary arm pins.
-    /// Every type in it is run-scoped, which is why the `general` arm refuses the category.
+    /// Every type in it but a stop of every agent the session dispatched is run-scoped, so the
+    /// `general` arm takes the category only on that type.
     pub const TRANSCRIPT_RUN_LIFECYCLE_CATEGORY: EventCategory = EventCategory::RunLifecycle;
-    /// The payload keys that name a run: `runId` everywhere, and `targetRunId` on interventions.
-    TRANSCRIPT_RUN_ATTRIBUTION_PAYLOAD_KEYS = TRANSCRIPT_RUN_ATTRIBUTION_PAYLOAD_KEYS;
+    /// The payload paths that name the run an event is its own: `runId`, and an ask holder's
+    /// `runId`.
+    TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS = TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS;
+    /// The payload key an intervention names the run it targets by.
+    TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY = TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY;
     /// The event type of a turn boundary, which moves its run to the position its opening message
     /// takes.
     TURN_STARTED_EVENT_TYPE = TURN_STARTED_EVENT_TYPE;
@@ -57,6 +62,12 @@ ts_constants! {
     /// takes.
     RUN_START_POSITION = RUN_START_POSITION;
 }
+
+/// The `runLifecycle` types whose payload names no run: one stop of every agent the session
+/// dispatched, whose flow row is the session's. The rest of the category is run-scoped, so a newly
+/// added type defaults to run-scoped.
+const RUN_LIFECYCLE_TYPES_WITHOUT_RUN: [SessionEventType; 1] =
+    [SessionEventType::AgentChildrenStopped];
 
 /// The `interactiveRequest` types whose payload does not always name a run: queue events, a
 /// person's message (accepted before any run exists), a question a workflow step asks, a
@@ -81,13 +92,10 @@ const INTERACTIVE_REQUEST_TYPES_WITHOUT_REQUIRED_RUN: [SessionEventType; 11] = [
 const USAGE_TELEMETRY_TYPES_WITH_REQUIRED_RUN: [SessionEventType; 1] =
     [SessionEventType::AgentTurnRerouted];
 
-/// The `approvalFlow` types whose payload requires `runId`: an ask, its answer and its end belong
-/// to the run that raised it. `approval.rule.revoked` is decided per row by its payload.
-const APPROVAL_FLOW_TYPES_WITH_REQUIRED_RUN: [SessionEventType; 8] = [
-    SessionEventType::ApprovalRequested,
-    SessionEventType::ApprovalApproved,
-    SessionEventType::ApprovalRejected,
-    SessionEventType::ApprovalCanceled,
+/// The `approvalFlow` types whose payload requires `runId`. An ask, its answer and its end, and
+/// `approval.rule.revoked`, are decided per row by their payload: an ask a workflow wait holds
+/// names no run.
+const APPROVAL_FLOW_TYPES_WITH_REQUIRED_RUN: [SessionEventType; 4] = [
     SessionEventType::ApprovalRuleRemembered,
     SessionEventType::ApprovalReviewerDenied,
     SessionEventType::ApprovalReviewerFlagged,
@@ -99,7 +107,8 @@ const APPROVAL_FLOW_TYPES_WITH_REQUIRED_RUN: [SessionEventType; 8] = [
 /// projected payload is a summary that may omit `runId`.
 pub fn is_transcript_run_scoped_event_type(event_type: SessionEventType) -> bool {
     match event_type.category() {
-        EventCategory::RunLifecycle | EventCategory::ToolActivity => true,
+        EventCategory::RunLifecycle => !RUN_LIFECYCLE_TYPES_WITHOUT_RUN.contains(&event_type),
+        EventCategory::ToolActivity => true,
         EventCategory::InteractiveRequest => {
             !INTERACTIVE_REQUEST_TYPES_WITHOUT_REQUIRED_RUN.contains(&event_type)
         }
@@ -128,6 +137,16 @@ fn transcript_run_scoped_event_type_names() -> Vec<&'static str> {
         .iter()
         .copied()
         .filter(|event_type| is_transcript_run_scoped_event_type(*event_type))
+        .map(SessionEventType::as_str)
+        .collect()
+}
+
+/// The wire names of the `runLifecycle` types that name no run, the only ones the `general` arm
+/// takes under that category.
+fn run_lifecycle_types_without_run_names() -> Vec<&'static str> {
+    RUN_LIFECYCLE_TYPES_WITHOUT_RUN
+        .iter()
+        .copied()
         .map(SessionEventType::as_str)
         .collect()
 }
@@ -256,10 +275,20 @@ transcript_row_arm! {
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     #[schemars(inline)]
+    #[schemars(extend(
+        "if" = {
+            "type": "object",
+            "properties": { "category": { "const": TRANSCRIPT_RUN_LIFECYCLE_CATEGORY } },
+            "required": ["category"]
+        },
+        "then" = {
+            "type": "object",
+            "properties": { "type": { "enum": run_lifecycle_types_without_run_names() } }
+        }
+    ))]
     #[garde(allow_unvalidated)]
     pub struct TranscriptEntry {
-        /// The event's category; never `runLifecycle`, whose every event is run-scoped.
-        #[schemars(extend("not" = { "const": "runLifecycle" }))]
+        /// The event's category; `runLifecycle` only on a type of it that names no run.
         pub category: EventCategory,
         /// The event's type, free-form by contract: narrow on `kind`, never on this.
         #[serde(rename = "type")]
@@ -272,7 +301,15 @@ transcript_row_arm! {
         #[serde(deserialize_with = "prototype_free")]
         #[schemars(extend("propertyNames" = prototype_free_names(), "properties" = {
             "runId": { "not": { "type": "string", "minLength": 1 }, "tsType": "unknown" },
-            "targetRunId": { "not": { "type": "string", "minLength": 1 }, "tsType": "unknown" }
+            "targetRunId": { "not": { "type": "string", "minLength": 1 }, "tsType": "unknown" },
+            "holder": {
+                "if": { "type": "object" },
+                "then": {
+                    "type": "object",
+                    "properties": { "runId": { "not": { "type": "string", "minLength": 1 } } }
+                },
+                "tsType": "unknown"
+            }
         }))]
         pub payload: Map<String, Value>,
     }
@@ -281,9 +318,12 @@ transcript_row_arm! {
 impl TranscriptEntry {
     /// Refuses a row that belongs to a run by its category, its type or a payload naming a run.
     fn refuse_run_scoped_row(&self, event_type: &str) -> garde::Result {
-        if self.category == EventCategory::RunLifecycle {
+        if self.category == EventCategory::RunLifecycle
+            && !SessionEventType::from_wire_name(event_type)
+                .is_some_and(|known| RUN_LIFECYCLE_TYPES_WITHOUT_RUN.contains(&known))
+        {
             return Err(garde::Error::new(
-                "every runLifecycle event is run-scoped, so it belongs to the run arm",
+                "a runLifecycle event of this type is run-scoped, so it belongs to the run arm",
             ));
         }
         if SessionEventType::from_wire_name(event_type)
@@ -351,6 +391,14 @@ transcript_row_arm! {
         #[schemars(extend("propertyNames" = prototype_free_names(), "properties" = {
             "runId": { "const": { "$data": "2/runId" }, "tsType": "unknown" },
             "targetRunId": { "const": { "$data": "2/runId" }, "tsType": "unknown" },
+            "holder": {
+                "if": { "type": "object" },
+                "then": {
+                    "type": "object",
+                    "properties": { "runId": { "const": { "$data": "3/runId" } } }
+                },
+                "tsType": "unknown"
+            },
             "sourceEpoch": { "const": { "$data": "2/epoch" }, "tsType": "unknown" },
             "sourcePosition": { "const": { "$data": "2/position" }, "tsType": "unknown" }
         }))]
@@ -370,15 +418,20 @@ fn refuse_boundary_type(event_type: &str) -> garde::Result {
 }
 
 impl RunScopedTranscriptEntry {
-    /// Refuses a payload that names another run under either spelling, or another epoch or
+    /// Refuses a payload that names another run at any path that names one, or another epoch or
     /// position: a row stating two identities is filed under one and sourced from the other.
     fn require_payload_attribution_to_agree(&self, payload: &Map<String, Value>) -> garde::Result {
-        for attribution_key in TRANSCRIPT_RUN_ATTRIBUTION_PAYLOAD_KEYS {
-            if let Some(named) = payload.get(attribution_key)
+        let target_path: &[&str] = &[TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY];
+        for path in TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS
+            .into_iter()
+            .chain([target_path])
+        {
+            if let Some(named) = payload_member_at(payload, path)
                 && named.as_str() != Some(self.run_id.text().as_str())
             {
                 return Err(garde::Error::new(format!(
-                    "payload {attribution_key} disagrees with the row's own runId"
+                    "payload {} disagrees with the row's own runId",
+                    path.join(".")
                 )));
             }
         }
