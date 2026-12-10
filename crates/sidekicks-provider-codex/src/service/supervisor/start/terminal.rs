@@ -3,10 +3,11 @@
 //! record a former daemon left, joining the running service that holds the home's link or one it
 //! points the link back at and draining the rest, while a later start reads only its own records.
 //! With a draining service holding the home's own socket, it launches beside it on a socket of its
-//! own and moves the home's link there. It otherwise joins Codex's own managed daemon while a
-//! conversation is loaded on it and stops it once none is, joins a listener no pid file names as
-//! it is, and otherwise starts the lasting service under Codex's start lock, with the daemon's two
-//! hooks, trusted before any conversation, while the daemon's program dispatches its hook mode. A
+//! own and moves the home's link there. It otherwise joins a service listening on the folder while
+//! a conversation is loaded on it and stops it with Codex's own stop once none is, a stop Codex
+//! refuses leaving it joined as it is with Codex's words reported, and then starts the lasting
+//! service under Codex's start lock, taken after that stop, with the daemon's two hooks, trusted
+//! before any conversation, while the daemon's program dispatches its hook mode. A
 //! planned restart's second service ends what its own ended process left before it starts again,
 //! and points the home's link back at itself before it lets go of Codex's start lock.
 
@@ -27,6 +28,7 @@ use crate::service::socket_link::{clear_blocking_socket_link, is_listening, rest
 use crate::service::start_lock::CodexStartLock;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::socket_record_file;
+use crate::service::supervisor::runner::report_stop_failed;
 use crate::service::supervisor::start::kept_records::{
     KeptRecordsOutcome, lock_record, reconcile_kept_records, retire_kept_record, settle_own_records,
 };
@@ -45,8 +47,8 @@ use crate::transport::diagnostics::CodexTransportDiagnostic;
 use crate::transport::socket::CodexSocketWait;
 
 /// Starts the terminal service on the person's own Codex folder under the start ticket `launch`;
-/// `cancel` stands the start down, and `start_lock` is Codex's start lock, held from the stop of
-/// the managed daemon this start takes the place of.
+/// `cancel` stands the start down, and `start_lock` is Codex's start lock, taken once Codex's own
+/// stop ended the managed daemon this start takes the place of.
 pub(super) async fn start_terminal_service(
     service: &Arc<CodexService>,
     launch: u64,
@@ -60,7 +62,7 @@ pub(super) async fn start_terminal_service(
     let record_file = socket_record_file(service)
         .map_err(|error| start_failed("The Codex service's record could not be named.", error))?;
     let locked = lock_record(record_file).await?;
-    let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
+    let mut deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
     // A planned restart's second service, on a socket of its own and a record of its own: the
     // first may still run beside it. Its crash restart first ends what its ended process left.
     if !service.socket.is_home_socket() {
@@ -71,7 +73,7 @@ pub(super) async fn start_terminal_service(
         )
         .await;
     }
-    // Codex's managed daemon was stopped under the lock this start still holds.
+    // Codex's managed daemon was stopped, and this start holds the lock taken after its stop.
     if let Some(start_lock) = start_lock {
         return launch_terminal_service(
             service, launch, cancel, executable, start_lock, &locked, &socket,
@@ -136,8 +138,8 @@ pub(super) async fn start_terminal_service(
             }));
         }
         if is_listening(&socket).await.map_err(socket_unreached)? {
-            // Something answers that is not the daemon's: Codex's own managed daemon, or a
-            // service no pid file names.
+            // Something answers that is not the daemon's: Codex's own managed daemon or another
+            // service on the folder.
             let (connection, reply) = connect(
                 service,
                 &socket,
@@ -150,21 +152,30 @@ pub(super) async fn start_terminal_service(
             if !read_codex_loaded_threads(&connection).await?.is_empty() {
                 return join_listener(connection, &reply, executable, &socket).await;
             }
-            let start_lock = take_start_lock(&codex_home, remaining).await?;
-            let is_stopped = stop_codex_managed_daemon(&codex_home, &socket, &start_lock)
-                .await
-                .map_err(|error| {
-                    start_failed(
-                        "Codex's managed daemon on the folder could not be stopped.",
-                        error,
-                    )
-                })?;
-            // No pid file names the listener, so nothing the daemon may stop holds the socket.
-            if !is_stopped {
+            // Codex's own stop takes Codex's start lock itself, so it runs before this start
+            // takes that lock. A stop Codex refuses, as for a listener it does not manage,
+            // leaves the listener joined as it is, Codex's words reported.
+            let stopped = tokio::select! {
+                () = cancel.cancelled() => {
+                    return Err(StartFailure::from(CodexError::Transport {
+                        detail: "The Codex service's start was stood down.".to_owned(),
+                        cause: None,
+                    }));
+                }
+                stopped = stop_codex_managed_daemon(
+                    &dependencies.spawner,
+                    &dependencies.data_folder,
+                    executable,
+                ) => stopped,
+            };
+            if let Err(error) = stopped {
+                report_stop_failed(io::Error::other(error));
                 return join_listener(connection, &reply, executable, &socket).await;
             }
             close_quietly(&connection).await;
-            break start_lock;
+            // The stop may take Codex's whole grace, so the start's wait counts from its end.
+            deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
+            continue;
         }
         let start_lock = take_start_lock(&codex_home, remaining).await?;
         // Codex's updater holds the lock across a restart of its own, so a service may listen

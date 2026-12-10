@@ -61,10 +61,10 @@ pub(super) async fn sign_out_codex_home(
 
 /// Runs `codex logout` in `folders`' Codex home with the account home's own switches, its sign-in
 /// kept in the home's `auth.json` among them, the build `program` resolves for that home, started
-/// on `spawner` in the daemon's empty working folder under `data_folder`; its output is
+/// on `spawner` in the daemon's empty working folder under `data_folder`; its standard output is
 /// never read. Fails with the resolve's error, as the launch cannot be composed, and with
-/// `DriverError::Internal` naming the exit code or signal when the command cannot start or ends
-/// in a failure.
+/// `DriverError::Internal` naming the exit code or signal, in Codex's words where it printed any,
+/// when the command cannot start or ends in a failure.
 pub(super) async fn run_codex_sign_out(
     program: &CodexInstalledProgram,
     spawner: &Spawner,

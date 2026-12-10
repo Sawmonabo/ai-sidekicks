@@ -172,8 +172,8 @@ impl CodexServiceProcess {
 }
 
 /// Starts or joins `service` under the start ticket `launch`; `cancel` stands the start down.
-/// `start_lock` is Codex's start lock, held from the stop of the managed daemon this start takes
-/// the place of, so no terminal starts another in between. The service keeps the native program
+/// `start_lock` is Codex's start lock, taken once Codex's own stop ended the managed daemon this
+/// start takes the place of, so no terminal starts another in between. The service keeps the native program
 /// its launch ran, or for a service only joined the one resolved once here.
 pub(super) async fn start_codex_service(
     service: Arc<CodexService>,

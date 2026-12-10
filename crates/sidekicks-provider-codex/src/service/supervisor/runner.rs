@@ -623,10 +623,11 @@ impl ServiceRunner {
     }
 }
 
-// Codex's own managed daemon, joined while it had conversations of its own, is stopped once it
-// has none, under its start lock, which the daemon's own terminal service's start keeps, so it
-// takes the managed daemon's place with no terminal starting another in between. A listener no
-// pid file names is left joined.
+// Codex's own managed daemon, joined while it had conversations of its own, is stopped with
+// Codex's own stop once it has none. Codex's start lock is taken after that stop, which takes the
+// lock itself, and kept for the daemon's own terminal service's start, so it takes the managed
+// daemon's place with no terminal starting another in between; a service answering on the socket
+// by then keeps the folder, and the start lock is let go. A stop Codex refuses is reported.
 fn check_joined_service_free(service: &Arc<CodexService>, dial: u64) {
     let Ok(connection) = service.connection() else {
         return;
@@ -644,13 +645,25 @@ fn check_joined_service_free(service: &Arc<CodexService>, dial: u64) {
                 return;
             }
         }
-        let codex_home = checking.home.codex_home.clone();
+        let dependencies = &checking.dependencies;
         let stopped = async {
+            let executable = dependencies
+                .program
+                .resolve(&checking.home)
+                .await
+                .map_err(io::Error::other)?;
+            stop_codex_managed_daemon(
+                &dependencies.spawner,
+                &dependencies.data_folder,
+                &executable,
+            )
+            .await
+            .map_err(io::Error::other)?;
             let lock =
-                take_codex_start_lock(&codex_home, checking.dependencies.startup_timeout).await?;
-            let is_stopped =
-                stop_codex_managed_daemon(&codex_home, checking.socket_path(), &lock).await?;
-            Ok::<_, io::Error>(is_stopped.then_some(lock))
+                take_codex_start_lock(&checking.home.codex_home, dependencies.startup_timeout)
+                    .await?;
+            let is_free = !is_listening(checking.socket_path()).await?;
+            Ok::<_, io::Error>(is_free.then_some(lock))
         };
         match stopped.await {
             Ok(Some(lock)) => checking.send_input(RunnerInput {

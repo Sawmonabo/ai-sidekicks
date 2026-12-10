@@ -1,11 +1,14 @@
-//! A short Codex command the daemon runs to its end, for what it prints or for its exit alone.
+//! A short Codex command the daemon runs to its end, for what it prints or for its exit and, when
+//! it fails, Codex's words for why.
 
 use std::io;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use process_wrap::tokio::ChildWrapper;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_platforms::{Spawner, read_child_exit, wrap_child_command};
+use sidekicks_std::output_tail::{NO_OUTPUT, OutputTail, read_output_chunks};
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStdout, Command};
 
@@ -67,6 +70,15 @@ pub(crate) enum CodexCommandError {
     /// What it printed is not UTF-8 text.
     #[error("the Codex command's output is not UTF-8 text")]
     NotText(#[source] std::string::FromUtf8Error),
+    /// It ended in a failure and said why on its error output.
+    #[error("{words}")]
+    Refused {
+        /// Codex's error output, its last stretch as a terminal shows it.
+        words: String,
+        /// The exit code or signal that ended it.
+        #[source]
+        exit: Box<CodexCommandError>,
+    },
 }
 
 /// Runs a short Codex command to its end on `spawner`'s thread, prepared as every child of the
@@ -103,9 +115,10 @@ pub(crate) async fn run_codex_command(
 }
 
 /// Runs a short Codex command to its end on `spawner`'s thread, prepared as every child of the
-/// daemon is, with all three of its streams closed, so nothing it prints is read; killed when the
-/// caller drops the wait, since it has no deadline of its own. Fails with [`CodexCommandError`]
-/// when it cannot start or exits with a failure code or a signal.
+/// daemon is, with its input and standard output closed and its error output read only for why it
+/// failed; killed when the caller drops the wait, since it has no deadline of its own. Fails with
+/// [`CodexCommandError`] when it cannot start or exits with a failure code or a signal, as
+/// `Refused` in Codex's words where its error output shows any.
 pub(crate) async fn run_codex_command_to_exit(
     spawner: &Spawner,
     launch: CodexProcessLaunch,
@@ -114,10 +127,29 @@ pub(crate) async fn run_codex_command_to_exit(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = start_command(spawner, command).await?;
+    let error_output = child
+        .stderr()
+        .take()
+        .expect("the command's error output is piped");
+    let mut tail = OutputTail::<PROVIDER_FAILURE_DETAIL_MAX_LEN>::new();
+    read_output_chunks(error_output, "the Codex command's error output", |chunk| {
+        tail.push(chunk);
+    })
+    .await;
     let status = child.wait().await.map_err(CodexCommandError::Wait)?;
-    read_command_exit(status)
+    read_command_exit(status).map_err(|exit| {
+        let words = tail.into_text();
+        if words == NO_OUTPUT {
+            exit
+        } else {
+            CodexCommandError::Refused {
+                words,
+                exit: Box::new(exit),
+            }
+        }
+    })
 }
 
 /// The model catalog of `service`'s home as `codex debug models` prints it, run by the Codex

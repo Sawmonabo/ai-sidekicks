@@ -13,7 +13,7 @@ use std::time::Duration;
 const START_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The folder under a Codex home where Codex keeps its managed daemon's lock, pid files and logs.
-pub(crate) const CODEX_DAEMON_STATE_FOLDER: &str = "app-server-daemon";
+const CODEX_DAEMON_STATE_FOLDER: &str = "app-server-daemon";
 
 /// The lock file's name in that folder.
 const START_LOCK_FILE_NAME: &str = "daemon.lock";
@@ -26,7 +26,7 @@ pub(crate) struct CodexStartLock {
 }
 
 /// The folder Codex keeps its managed daemon's state in on `codex_home`.
-pub(crate) fn codex_daemon_state_folder(codex_home: &Path) -> PathBuf {
+fn codex_daemon_state_folder(codex_home: &Path) -> PathBuf {
     codex_home.join(CODEX_DAEMON_STATE_FOLDER)
 }
 
