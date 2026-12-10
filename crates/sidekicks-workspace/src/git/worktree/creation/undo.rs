@@ -3,6 +3,7 @@
 
 use std::error::Error;
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
 
 use sidekicks_contracts::place::Place;
@@ -54,8 +55,8 @@ pub(super) async fn remove_unrecorded_tree(
             arguments.push(OsString::from(folder.as_os_str()));
             if let Err(remove_failure) = git.run(place, GitCall::write(arguments)).await {
                 // A tree git left without its `.git` names no record git can find, so its folder
-                // goes and the records naming it are found by their `gitdir`. git writes the record
-                // before the folder, so a folder no record names is not this call's.
+                // goes and the records naming it are found by their `gitdir`. A failed add removes
+                // what it made itself, so a folder no record names is not this call's.
                 match remove_tree_without_git(git, place, repository, folder).await {
                     Ok(true) => {}
                     Ok(false) => failures.push(remove_failure.into()),
@@ -91,6 +92,29 @@ pub(super) async fn delete_new_branch(
         }
         Ok(false) => Vec::new(),
         Err(read_failure) => vec![read_failure.into()],
+    }
+}
+
+/// Removes what a `worktree add` killed between its record's lock and its `gitdir` left: the
+/// tree's folder while it is empty, as git leaves it there, then the record at `record_folder`. A
+/// folder holding anything is not git's alone, so it stays. Answers each step's failure for the
+/// caller to carry.
+pub(super) async fn remove_tree_being_added(
+    folder: &Path,
+    record_folder: &Path,
+) -> Vec<Box<dyn Error + Send + Sync>> {
+    match tokio::fs::remove_dir(folder).await {
+        Ok(()) => {}
+        Err(failure)
+            if matches!(
+                failure.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) => {}
+        Err(failure) => return vec![failure.into()],
+    }
+    match sidekicks_std::file::remove_tree_awaited(record_folder).await {
+        Ok(()) => Vec::new(),
+        Err(failure) => vec![failure.into()],
     }
 }
 

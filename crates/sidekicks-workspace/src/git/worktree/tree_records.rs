@@ -1,9 +1,10 @@
 //! Git's records of a tree the daemon made, found by the `.git` their `gitdir` names rather than
 //! from inside the tree, so a tree git left without its `.git` file, or one already removed, still
-//! has its records found. A record naming any other tree is never touched. The daemon's own adds,
-//! its put-backs' records and the cleanup's reads and removals of records and their refs take one
-//! hold per repository, so none reads a record another is between writing. git's id for a tree is
-//! its record's name, read from inside the tree.
+//! has its records found; one an add left before naming its tree is found by its name instead. A
+//! record naming any other tree is never touched. The daemon's own adds, its put-backs' records
+//! and the cleanup's reads and removals of records and their refs take one hold per repository, so
+//! none reads a record another is between writing. git's id for a tree is its record's name, read
+//! from inside the tree.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,8 +19,8 @@ use tokio::io::AsyncReadExt as _;
 use crate::git::process::GitRunner;
 use crate::git::worktree::folder_names::read_folder_names;
 use crate::git::worktree::reads::{
-    LINKED_RECORDS_FOLDER_NAME, LinkedTreeRecordError, read_linked_tree_record,
-    read_record_git_file,
+    INITIALIZING_LOCK, LINKED_RECORDS_FOLDER_NAME, LinkedTreeRecordError, RECORD_LOCK_FILE_NAME,
+    read_linked_tree_record, read_record_git_file,
 };
 use crate::trust_envelope::is_contained_within;
 
@@ -184,6 +185,46 @@ pub(crate) async fn has_record_naming(
         }
     }
     Ok(false)
+}
+
+/// The record a `worktree add` of `tree_folder` left in `common_git_folder` before it named the
+/// tree: named for the folder's last part, with git's counter after it where that name was taken,
+/// holding git's `initializing` lock and no `gitdir`. git makes the tree's folder after that lock
+/// and before the `gitdir`, so an add killed between leaves a folder no record names but this one.
+/// `None` where there is none. Fails with a listing's or a record's read.
+pub(crate) async fn find_record_being_added(
+    common_git_folder: &Path,
+    tree_folder: &Path,
+) -> io::Result<Option<PathBuf>> {
+    let Some(folder_name) = tree_folder.file_name() else {
+        return Ok(None);
+    };
+    let records_folder = common_git_folder.join(LINKED_RECORDS_FOLDER_NAME);
+    for name in read_folder_names(&records_folder).await? {
+        let is_named_for_folder = name
+            .as_encoded_bytes()
+            .strip_prefix(folder_name.as_encoded_bytes())
+            .is_some_and(|counter| counter.iter().all(u8::is_ascii_digit));
+        if !is_named_for_folder {
+            continue;
+        }
+        let record_folder = records_folder.join(name);
+        match read_record_git_file(&record_folder).await {
+            Ok(None) => {}
+            Ok(Some(_)) => continue,
+            Err(source) if source.kind() == io::ErrorKind::InvalidData => continue,
+            Err(source) => return Err(source),
+        }
+        match tokio::fs::read(record_folder.join(RECORD_LOCK_FILE_NAME)).await {
+            Ok(lock) if lock.trim_ascii() == INITIALIZING_LOCK.trim_ascii() => {
+                return Ok(Some(record_folder));
+            }
+            Ok(_) => {}
+            Err(source) if is_missing_entry(&source) => {}
+            Err(source) => return Err(source),
+        }
+    }
+    Ok(None)
 }
 
 // A record whose `gitdir` cannot be resolved names no tree the daemon made, since the daemon's

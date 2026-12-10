@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 
 use sidekicks_std::keyed_lock::KeyHold;
 
-use super::INITIALIZING_LOCK;
-use crate::git::worktree::reads::RECORD_LOCK_FILE_NAME;
+use crate::git::worktree::reads::{INITIALIZING_LOCK, RECORD_LOCK_FILE_NAME};
 use crate::git::worktree::stale_record::{StaleRecordError, StaleRecordTools, at};
 
 /// Removes the folder at `original_path` while it is empty, and every record in `records_folder`
