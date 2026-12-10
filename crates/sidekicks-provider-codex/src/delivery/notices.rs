@@ -187,7 +187,7 @@ fn provider_warning(
     SessionNoticePostedPayload::Notice(SessionNotice::ProviderWarning {
         session_id,
         source,
-        text,
+        text: Some(text),
         details: read_non_empty_string(params, "details").and_then(read_provider_words),
     })
 }

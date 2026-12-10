@@ -1,7 +1,7 @@
-//! The notice a held lead's continue posts when its provider refused it in words of its own: the
-//! session's provider warning, a refusal, in those words, so every client reads why the person's
-//! answers did not go on; and the category a failed continue halts its run under. A failure the
-//! provider gave no words for posts no notice. The failure itself stands.
+//! The notice a held lead's continue posts when its provider refused it: the session's provider
+//! warning, a refusal, in the provider's own words where it gave any, so every client reads that
+//! the person's answers did not go on; and the category a failed continue halts its run under.
+//! The failure itself stands.
 
 use std::error::Error;
 
@@ -16,21 +16,21 @@ use super::errors::ProviderSessionError;
 
 impl ProviderSessions {
     /// Answers `failed`, why the continue of `session_id`'s held lead failed, once the session's
-    /// provider warning carrying the provider's words is posted where `failed` is its refusal in
-    /// words of its own, its answers given back or not; any other failure posts nothing, and a
-    /// notice that could not be written is logged.
+    /// provider warning is posted where `failed` is the provider's refusal, its answers given back
+    /// or not, carrying the provider's words where it gave any; any other failure posts nothing,
+    /// and a notice that could not be written is logged.
     pub(super) async fn answer_failed_continue(
         &self,
         session_id: SessionId,
         failed: ProviderSessionError,
     ) -> ProviderSessionError {
-        let Some(text) = failed.provider_refusal().cloned() else {
+        if failed.resume_refusal().is_none() {
             return failed;
-        };
+        }
         let notice = SessionNotice::ProviderWarning {
             session_id,
             source: ProviderWarningSource::Refusal,
-            text,
+            text: failed.provider_refusal().cloned(),
             details: None,
         };
         if let Err(error) = self
@@ -68,9 +68,9 @@ impl ProviderSessionError {
     }
 
     /// The category a held lead's continue that failed with this halts its run under: none for the
-    /// provider's refusal, which gives the answers back to the next continue, `providerFailure`
-    /// where the provider failed to continue it, and `localPersistenceFailure` where a write of the
-    /// daemon's own failed.
+    /// provider's refusal, which the session's notice carries, `providerFailure` where the
+    /// provider failed to continue it, and `localPersistenceFailure` where a write of the daemon's
+    /// own failed.
     pub fn continue_halt_category(&self) -> Option<RunFailureCategory> {
         if self.resume_refusal().is_some() {
             None

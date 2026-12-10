@@ -251,14 +251,20 @@ pub enum SessionNotice {
         agent_id: AgentId,
     },
     /// A warning, a deprecation notice or a refusal to continue the conversation from the
-    /// provider, in its own words.
+    /// provider, in its own words where it gave any.
     ProviderWarning {
         /// The session.
         session_id: SessionId,
         /// Which kind of notice it came from.
         source: ProviderWarningSource,
-        /// The provider's words.
-        text: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// The provider's words, absent only on a refusal it gave none for.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+        text: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
         /// The provider's details, where it sent any.
         #[serde(
             default,

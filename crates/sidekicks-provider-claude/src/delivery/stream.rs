@@ -452,7 +452,7 @@ impl ClaudeDeliveryStream {
                         SessionNoticePostedPayload::Notice(SessionNotice::ProviderWarning {
                             session_id: session.session_id,
                             source: ProviderWarningSource::Warning,
-                            text,
+                            text: Some(text),
                             details: None,
                         });
                     self.send(

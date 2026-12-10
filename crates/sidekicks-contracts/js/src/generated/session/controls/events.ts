@@ -148,9 +148,9 @@ export type SessionNoticePostedPayload =
            */
           source: ProviderWarningSource;
           /**
-           * The provider's words.
+           * The provider's words, absent only on a refusal it gave none for.
            */
-          text: string;
+          text?: string;
           /**
            * The provider's details, where it sent any.
            */
