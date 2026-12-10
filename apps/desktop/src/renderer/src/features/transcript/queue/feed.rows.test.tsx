@@ -446,12 +446,14 @@ describe("a held compaction waits as the person's own row", () => {
       heldCompaction(QUEUE_ITEM_A, "2026-09-02T09:00:01.000Z", {
         kind: "failed",
         cause: "compactionCallFailed",
+        providerFailureDetail: "stream disconnected before completion",
       }),
     );
     expect(heldRowOf(feed)).toStrictEqual({
       ...waiting,
       isUndelivered: true,
-      lines: ["Not delivered · Retry"],
+      lines: ["Not delivered · Retry", "stream disconnected before completion"],
+      reasonHoverLabel: "stream disconnected before completion",
       acts: ["Retry", "Copy"],
     });
     await settle(() => {
