@@ -292,7 +292,7 @@ impl ClaudeDeliveryStream {
                 pauses.reported_lead_pause(&session.session_id).copied(),
             )
         };
-        let has_untaken_steer = session.lock_prompts().has_untaken_steer(lead.run_id);
+        let has_untaken_message = session.lock_prompts().has_untaken_message(lead.run_id);
         let (mut end, reader_carried, marked, holds_too_long_end, intended_close) = {
             let mut readings = session.lock();
             let reader_carried = readings.reader_carried_run.take() == Some(lead.run_id);
@@ -417,12 +417,13 @@ impl ClaudeDeliveryStream {
                 .await;
             return None;
         };
-        // Claude Code starts its next turn at once with a steer this turn did not take, so a run
-        // that completed cleanly with one waiting goes on into that turn, whose end ends the run.
+        // Claude Code starts its next turn at once with a message of the run this turn did not
+        // take, a steer or a resume's message, so a run that completed cleanly with one waiting
+        // goes on into that turn, whose end ends the run.
         if matches!(change.entry, RunStateEntry::Completed { .. })
             && !intended_close
             && marked.is_none()
-            && has_untaken_steer
+            && has_untaken_message
         {
             self.release_reader_carry(lead.run_id, reader_carried, true);
             self.record_turn_end_alone(session, lead.run_id, &delivery)
@@ -443,7 +444,7 @@ impl ClaudeDeliveryStream {
         let is_carried = !is_confirmed_end
             && (end.is_daemon_interrupt_end
                 || marked.is_some_and(|(is_for_interrupt, _)| is_for_interrupt))
-            && has_untaken_steer;
+            && has_untaken_message;
         // A turn too long for the window under an interrupt not yet answered, this one or one
         // held before it, keeps the session's turn, since that answer leaves it to be cut; a
         // release or a landed cut lets it go.
@@ -665,10 +666,10 @@ impl ClaudeDeliveryStream {
         }
     }
 
-    /// A steer a run carried its turn over for was taken back or never written: with none left for
-    /// Claude Code to start that turn with, the run ends as its last turn did.
+    /// A message a run carried its turn over for was taken back or never written: with none left
+    /// for Claude Code to start that turn with, the run ends as its last turn did.
     pub(crate) async fn release_carried_turn(&self, session: &ClaudeSessionStream, run_id: RunId) {
-        if session.lock_prompts().has_untaken_steer(run_id) {
+        if session.lock_prompts().has_untaken_message(run_id) {
             return;
         }
         let Some(carried) = session.lock().carried_ends.remove(&run_id) else {

@@ -2,8 +2,8 @@
 //! reported taken, the newest one per session and those that wait to open its next turn: a
 //! conversation cut names the newest as the last one Claude Code saw.
 //! The earliest signal that Claude Code took a message reports it once, under the run it was
-//! written for and saying whether this process wrote it; a steer not yet taken keeps its run going
-//! into Claude Code's next turn.
+//! written for and saying whether this process wrote it; a message not yet taken keeps its run
+//! going into Claude Code's next turn.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,7 +14,15 @@ use sidekicks_contracts::session::id::SessionId;
 struct UnreportedPrompt {
     session_id: SessionId,
     run_id: RunId,
-    is_steer: bool,
+}
+
+// One session's messages its process settled, taken or dropped, by the turn whose `result` came
+// after: Claude Code ends a message's command after that `result`, so a message stays settled
+// through the turn after its own and is forgotten at that turn's `result`.
+#[derive(Default)]
+struct SettledMessages {
+    since_last_turn_end: HashSet<String>,
+    before_last_turn_end: HashSet<String>,
 }
 
 /// A message Claude Code took, reported once: the run to report it under, and whether this process
@@ -32,8 +40,8 @@ pub(crate) struct ClaudeTakenPrompt {
 #[derive(Default)]
 pub(crate) struct ClaudeSentPrompts {
     unreported: HashMap<String, UnreportedPrompt>,
-    // Reported or dropped while this process lives, so a later signal for one reports nothing.
-    settled_by_session: HashMap<SessionId, HashSet<String>>,
+    // Reported or dropped, so a later signal for one reports nothing.
+    settled_by_session: HashMap<SessionId, SettledMessages>,
     // Each session's messages, oldest first, from the newest one taken to the newest written, so
     // the one before a dropped newest is still known.
     written_by_session: HashMap<SessionId, Vec<String>>,
@@ -68,12 +76,18 @@ impl ClaudeSentPrompts {
         }
         self.unreported.insert(
             message_uuid.to_owned(),
-            UnreportedPrompt {
-                session_id,
-                run_id,
-                is_steer,
-            },
+            UnreportedPrompt { session_id, run_id },
         );
+    }
+
+    /// Records a command the session's own process runs as a turn of its own, such as its
+    /// `/compact`, as its newest message: Claude Code counts it among the messages a cut must name
+    /// as seen, and it is written for no run.
+    pub(crate) fn record_written_command(&mut self, session_id: SessionId, command_uuid: &str) {
+        self.written_by_session
+            .entry(session_id)
+            .or_default()
+            .push(command_uuid.to_owned());
     }
 
     /// Records that `message_uuid`, an opening the session's process was written, opens a turn the
@@ -107,8 +121,7 @@ impl ClaudeSentPrompts {
         message_uuid: &str,
         lead_run: Option<RunId>,
     ) -> Option<ClaudeTakenPrompt> {
-        let settled = self.settled_by_session.entry(session_id).or_default();
-        if !settled.insert(message_uuid.to_owned()) {
+        if !self.settle(session_id, message_uuid) {
             return None;
         }
         // A taken message is never dropped, so none written before it can be newest again.
@@ -130,17 +143,25 @@ impl ClaudeSentPrompts {
     }
 
     /// Claude Code dropped `message_uuid` before taking it (`discarded`, `refused`, `cancelled`,
-    /// an interrupt receipt's `cancelled` list): it is settled with no report. A message it already
+    /// an interrupt receipt's `cancelled` list), or it was taken back or never left: it is settled
+    /// with no report, answering the run it was written for, if any. A message Claude Code already
     /// took stays in its conversation when its command ends `cancelled`, so it is kept as written.
-    pub(crate) fn record_dropped(&mut self, session_id: SessionId, message_uuid: &str) {
-        self.settle_untaken(session_id, message_uuid);
+    pub(crate) fn record_dropped(
+        &mut self,
+        session_id: SessionId,
+        message_uuid: &str,
+    ) -> Option<RunId> {
+        self.settle_untaken(session_id, message_uuid)
+            .map(|prompt| prompt.run_id)
     }
 
-    /// Takes back a message Claude Code had not taken, settled with no report; answers the run it
-    /// was a steer into, if any.
-    pub(crate) fn withdraw(&mut self, session_id: SessionId, message_uuid: &str) -> Option<RunId> {
-        self.settle_untaken(session_id, message_uuid)
-            .and_then(|prompt| prompt.is_steer.then_some(prompt.run_id))
+    /// The session's turn ended, its `result` read: the messages settled before the turn before
+    /// it are forgotten, since Claude Code sends nothing more of them, so a long-lived process
+    /// keeps the messages of two turns at most.
+    pub(crate) fn note_turn_end(&mut self, session_id: SessionId) {
+        if let Some(settled) = self.settled_by_session.get_mut(&session_id) {
+            settled.before_last_turn_end = std::mem::take(&mut settled.since_last_turn_end);
+        }
     }
 
     // Settles a message Claude Code never took, so no later signal reports it, no turn opens on it
@@ -152,11 +173,7 @@ impl ClaudeSentPrompts {
     ) -> Option<UnreportedPrompt> {
         // A message settled already was taken, a drop having left the list before, and a taken
         // message stays in Claude Code's conversation, so it can still be newest.
-        let is_settled = !self
-            .settled_by_session
-            .entry(session_id)
-            .or_default()
-            .insert(message_uuid.to_owned());
+        let is_settled = !self.settle(session_id, message_uuid);
         if !is_settled && let Some(written) = self.written_by_session.get_mut(&session_id) {
             written.retain(|uuid| uuid != message_uuid);
         }
@@ -169,11 +186,12 @@ impl ClaudeSentPrompts {
         self.unreported.remove(message_uuid)
     }
 
-    /// Whether a steer written into `run_id`'s turn waits in Claude Code's input, not yet taken.
-    pub(crate) fn has_untaken_steer(&self, run_id: RunId) -> bool {
+    /// Whether a message written for `run_id`, a steer into its turn or one that opens its next,
+    /// waits in Claude Code's input, not yet taken: Claude Code starts its next turn with it.
+    pub(crate) fn has_untaken_message(&self, run_id: RunId) -> bool {
         self.unreported
             .values()
-            .any(|prompt| prompt.is_steer && prompt.run_id == run_id)
+            .any(|prompt| prompt.run_id == run_id)
     }
 
     /// The uuids of the messages written to the session's process for `run_id`, steers included,
@@ -202,6 +220,17 @@ impl ClaudeSentPrompts {
             .next()
     }
 
+    /// Whether the daemon wrote `message_uuid` to the session's process, as far as Claude Code can
+    /// still start it: a message not yet reported taken, or one written since the newest taken, a
+    /// command the process runs as its own turn among them.
+    pub(crate) fn was_written(&self, session_id: SessionId, message_uuid: &str) -> bool {
+        self.unreported.contains_key(message_uuid)
+            || self
+                .written_by_session
+                .get(&session_id)
+                .is_some_and(|written| written.iter().any(|uuid| uuid == message_uuid))
+    }
+
     /// The newest message sent to the session's process, if one is known.
     pub(crate) fn newest_for(&self, session_id: SessionId) -> Option<&str> {
         self.written_by_session
@@ -219,6 +248,13 @@ impl ClaudeSentPrompts {
         self.settled_by_session.remove(&session_id);
         self.unreported
             .retain(|_uuid, prompt| prompt.session_id != session_id);
+    }
+
+    // Settles `message_uuid` on the session, answering `false` where it was settled already.
+    fn settle(&mut self, session_id: SessionId, message_uuid: &str) -> bool {
+        let settled = self.settled_by_session.entry(session_id).or_default();
+        !settled.before_last_turn_end.contains(message_uuid)
+            && settled.since_last_turn_end.insert(message_uuid.to_owned())
     }
 }
 
@@ -246,7 +282,7 @@ mod tests {
         let (steered_run, lead_run) = (run(), run());
         let mut prompts = ClaudeSentPrompts::default();
         prompts.record_written(session_id, steered_run, "steer", true);
-        assert!(prompts.has_untaken_steer(steered_run));
+        assert!(prompts.has_untaken_message(steered_run));
 
         assert_eq!(
             prompts.record_taken(session_id, "steer", Some(lead_run)),
@@ -255,7 +291,7 @@ mod tests {
                 is_written: true,
             })
         );
-        assert!(!prompts.has_untaken_steer(steered_run));
+        assert!(!prompts.has_untaken_message(steered_run));
         assert_eq!(
             prompts.record_taken(session_id, "steer", Some(lead_run)),
             None

@@ -54,6 +54,11 @@ pub(crate) enum ClaudeCommandLifecycle<'frame> {
         /// The message's uuid.
         command_uuid: &'frame str,
     },
+    /// Claude Code finished the message's command, after its turn's `result`.
+    Completed {
+        /// The message's uuid.
+        command_uuid: &'frame str,
+    },
     /// Claude Code dropped the message.
     Dropped {
         /// The message's uuid.
@@ -196,13 +201,14 @@ pub(crate) fn read_claude_worker_shutdown_reason(
 }
 
 /// Reads a `command_lifecycle` frame; `None` for one that names no message, or a state that is
-/// neither a start nor a drop.
+/// neither a start, a completion nor a drop.
 pub(crate) fn read_claude_command_lifecycle(
     frame: &Map<String, Value>,
 ) -> Option<ClaudeCommandLifecycle<'_>> {
     let command_uuid = read_non_empty_string(frame, "command_uuid")?;
     let state = match read_non_empty_string(frame, "state")? {
         "started" => return Some(ClaudeCommandLifecycle::Started { command_uuid }),
+        "completed" => return Some(ClaudeCommandLifecycle::Completed { command_uuid }),
         "discarded" => ClaudeCommandDrop::Discarded,
         "refused" => ClaudeCommandDrop::Refused,
         "cancelled" => ClaudeCommandDrop::Cancelled,

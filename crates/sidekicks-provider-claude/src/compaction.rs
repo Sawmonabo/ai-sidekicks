@@ -18,6 +18,7 @@ use sidekicks_provider::driver::diagnostics::{
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::mutex_lock::lock;
 use uuid::Uuid;
 
 use crate::DESCRIPTOR;
@@ -87,6 +88,9 @@ pub(crate) async fn compact_claude_context(
     // Armed before the write so a fast compaction is not lost; dropped, it is withdrawn.
     let wait = pending_compactions.arm(&session_id.to_string());
     stream.expect_compaction_command(command_uuid);
+    // Newest before the write, since Claude Code may take it first and refuses a cut naming an
+    // older message as the last one seen.
+    lock(&start.prompts).record_written_command(session_id, &command_uuid.to_string());
     let frame = compose_claude_user_frame(
         &OutboundText {
             text: format!("/{CLAUDE_COMPACTION_COMMAND_NAME}"),
@@ -102,6 +106,7 @@ pub(crate) async fn compact_claude_context(
         } => {
             // Text that never left starts no turn, so its hold goes at once.
             routes.release_command_turn(session_id, command_uuid);
+            lock(&start.prompts).record_dropped(session_id, &command_uuid.to_string());
             stream.forget_compaction_command();
             restarts.start_moves_waiting_for_turn(live);
             drop(wait);

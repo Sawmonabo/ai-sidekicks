@@ -95,7 +95,7 @@ pub(crate) enum ClaudeOwnDelivery {
         /// Answered once the settlement ran.
         settled: oneshot::Sender<()>,
     },
-    /// A steer a run carried its turn over for was withdrawn or never written.
+    /// A message a run carried its turn over for was withdrawn or never written.
     CarriedRelease {
         /// The run.
         run_id: RunId,

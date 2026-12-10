@@ -341,8 +341,10 @@ impl ClaudeRunControls {
     /// turn, and `answers`, the person's answers, go as its next message; a turn Claude Code
     /// started by itself whose run is opening is waited out, within the request deadline. Fails
     /// `NoLiveSession`, `SessionTurnInFlight` while another run or a command holds the turn, and
-    /// as the write fails, the lead then let go of the turn, the stream reading the turn it read
-    /// before and the answers recorded dropped, so no later turn waits on them.
+    /// as the write fails: answers that never left let the lead go of the turn, the stream reading
+    /// the turn it read before and the answers recorded dropped, so no later turn waits on them;
+    /// answers that may have left keep the lead's hold and its continued turn, since Claude Code
+    /// may still take them, and that turn's end lets the hold go.
     pub(crate) async fn continue_held_lead(
         &self,
         session_id: SessionId,
@@ -375,7 +377,6 @@ impl ClaudeRunControls {
         // Continued before the write, so the process's first frames for the answers, which can
         // arrive before the write returns, read as the lead's turn.
         let before = stream.continue_turn(&turn.run, turn.turn_number, turn.provider_turn_id);
-        let message_uuid = mint_uuid_v7().to_string();
         let written = self
             .write_message(
                 &live,
@@ -384,23 +385,25 @@ impl ClaudeRunControls {
                     text: answers,
                     origin: OutboundTextOrigin::SystemNarration,
                 },
-                message_uuid.clone(),
+                mint_uuid_v7().to_string(),
                 Vec::new(),
                 true,
             )
             .await;
         match &written {
             Ok(()) => stream.confirm_continued_turn(before),
-            Err(failure) => {
-                self.start.routes.unbind_run(run_id);
-                // Only answers that never left free the turn for a move parked for it; ones that
-                // may have left can still start Claude Code's turn.
-                if failure.delivery == ClaudeWriteDelivery::Unsent {
+            Err(failure) => match failure.delivery {
+                // Answers that never left free the turn for a move parked for it; the write
+                // already recorded them dropped.
+                ClaudeWriteDelivery::Unsent => {
+                    self.start.routes.unbind_run(run_id);
                     self.start.restarts.start_moves_waiting_for_turn(&live);
+                    stream.restore_turn(before);
                 }
-                stream.restore_turn(before);
-                lock(&self.start.prompts).record_dropped(session_id, &message_uuid);
-            }
+                // Answers that may have left can still start Claude Code's turn, which the lead
+                // continues.
+                ClaudeWriteDelivery::Indeterminate => stream.confirm_continued_turn(before),
+            },
         }
         written.map_err(DriverError::from)
     }
@@ -424,9 +427,10 @@ impl ClaudeRunControls {
         if !cancel_written_message(&live, &message_uuid).await? {
             return Ok(WithdrawQueuedMessageResult::AlreadyDelivered {});
         }
-        let steered_run_id = lock(&self.start.prompts).withdraw(params.session_id, &message_uuid);
+        let written_run_id =
+            lock(&self.start.prompts).record_dropped(params.session_id, &message_uuid);
         if let (Some(run_id), Some(stream)) =
-            (steered_run_id, self.start.streams.get(params.session_id))
+            (written_run_id, self.start.streams.get(params.session_id))
         {
             stream.release_carried_turn(run_id);
         }
@@ -688,9 +692,9 @@ impl ClaudeRunControls {
     }
 
     /// Writes one message for `run_id`, a steer into its running turn or not, recorded before the
-    /// write since Claude Code may report it taken first; a write that never left is dropped again
-    /// and fails `provider.unavailable`, and one that may have left fails `Internal`, each failure
-    /// saying how far the write got.
+    /// write since Claude Code may report it taken first; a write that never left is dropped again,
+    /// a run carried over for it let go, and fails `provider.unavailable`, and one that may have
+    /// left fails `Internal`, each failure saying how far the write got.
     pub(super) async fn write_message(
         &self,
         live: &LiveClaudeSession,
@@ -709,7 +713,14 @@ impl ClaudeRunControls {
         };
         let error = match delivery {
             ClaudeWriteDelivery::Unsent => {
-                lock(&self.start.prompts).record_dropped(session_id, &message_uuid);
+                // A turn end read while the write ran may have carried the run over for it alone.
+                if lock(&self.start.prompts)
+                    .record_dropped(session_id, &message_uuid)
+                    .is_some()
+                    && let Some(stream) = self.start.streams.get(session_id)
+                {
+                    stream.release_carried_turn(run_id);
+                }
                 ClaudeSessionError::InputUnwritable(cause).into()
             }
             ClaudeWriteDelivery::Indeterminate => DriverError::Internal(Box::new(cause)),

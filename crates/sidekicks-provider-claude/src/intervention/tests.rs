@@ -159,7 +159,7 @@ async fn a_steer_taken_before_its_write_returns_is_reported_under_its_run() {
             .prompts
             .lock()
             .expect("the prompts' lock holds")
-            .has_untaken_steer(run_id)
+            .has_untaken_message(run_id)
     );
 }
 

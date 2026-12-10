@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use rstest::rstest;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
@@ -48,17 +47,13 @@ fn open_turn(turn_number: u64) -> OpenTurnResume {
     }
 }
 
-// A held lead's continue whose message the live process never took leaves the stream reading the
-// turn it read before and the lead with no steer waiting, whether the write surely failed or may
-// have reached the process. Killed by the continued turn left open on the failed write, and by the
-// answers not recorded dropped after a write that may have reached the process (the lead would
-// read as owed a turn for them).
-#[rstest]
-#[case::indeterminate(ClaudeWriteDelivery::Indeterminate)]
+// A held lead's continue whose answers may have reached the live process keeps the lead holding
+// the session's turn, the stream reading the continued turn and the answers waiting to be taken,
+// since Claude Code may still start the lead's turn with them. Killed by the lead's hold dropped,
+// the stream's turn put back or the answers recorded dropped on that write: Claude Code's turn for
+// them would then open a fresh run instead of continuing the lead.
 #[tokio::test(start_paused = true)]
-async fn a_failed_continue_write_leaves_the_stream_s_turn_as_it_was(
-    #[case] delivery: ClaudeWriteDelivery,
-) {
+async fn an_uncertain_continue_write_keeps_the_lead_s_turn_and_its_answers() {
     let fixture = ScriptedDriver::new();
     let channel = Arc::new(ScriptedChannel::default());
     let session_id = fixture
@@ -79,9 +74,8 @@ async fn a_failed_continue_write_leaves_the_stream_s_turn_as_it_was(
         .streams
         .get(session_id)
         .expect("the live session has a stream");
-    let before = stream.open_turn();
     let lead = new_run_id();
-    channel.fail_next_user_write(delivery);
+    channel.fail_next_user_write(ClaudeWriteDelivery::Indeterminate);
 
     fixture
         .driver
@@ -106,17 +100,27 @@ async fn a_failed_continue_write_leaves_the_stream_s_turn_as_it_was(
         .await
         .expect_err("the continue's write fails");
 
-    assert_eq!(stream.open_turn(), before);
+    let (turn, has_turn_message) = stream.open_turn();
+    assert_eq!(turn.map(|turn| turn.run_id), Some(lead));
+    assert!(has_turn_message);
     let parts = fixture
         .driver
         .composed_parts()
         .expect("the pieces are composed");
+    assert_eq!(
+        parts
+            .run_start
+            .routes
+            .lead_run_on(session_id)
+            .map(|held| held.run_id),
+        Some(lead)
+    );
     assert!(
-        !parts
+        parts
             .run_start
             .prompts
             .lock()
             .expect("the prompts' lock holds")
-            .has_untaken_steer(lead)
+            .has_untaken_message(lead)
     );
 }

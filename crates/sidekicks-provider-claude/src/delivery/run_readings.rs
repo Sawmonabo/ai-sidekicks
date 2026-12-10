@@ -265,7 +265,7 @@ pub(crate) struct ClaudeStreamSession {
     pub(crate) reader_carried_run: Option<RunId>,
     /// The runs whose end the daemon writes itself.
     pub(crate) daemon_ended: HashMap<RunId, ClaudeDaemonEndedRun>,
-    /// The end of each run that completed with a steer waiting and went on into the next turn.
+    /// The end of each run that completed with a message waiting and went on into the next turn.
     pub(crate) carried_ends: HashMap<RunId, ClaudeTurnEndDelivery>,
     /// The newest run whose turn did not fit the window even after compaction, with its failure
     /// until the cut of that turn has it delivered.

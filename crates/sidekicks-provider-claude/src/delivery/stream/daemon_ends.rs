@@ -398,7 +398,7 @@ impl ClaudeSessionStream {
         drop(self.settle_on_task(run_id, ClaudeDaemonEndSettlement::Confirmed));
     }
 
-    /// A steer the run carried its turn over for was taken back or never written; settled on the
+    /// A message the run carried its turn over for was taken back or never written; settled on the
     /// session's task.
     pub(crate) fn release_carried_turn(&self, run_id: RunId) {
         self.arrivals().push(ClaudeSessionArrival::Deliver(

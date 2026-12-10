@@ -57,7 +57,7 @@ pub(crate) struct ClaudeCompactionReading {
     // Claude Code's own answer to the compaction's command, in that command's turn.
     command_answer: Option<String>,
     // The uuid the session's own `/compact` was written under, until the `result` naming it, its
-    // drop before its turn started, a write of it that never left or the process's end.
+    // completion or drop, a write of it that never left or the process's end.
     command_uuid: Option<Uuid>,
     // Whether Claude Code runs that command's turn now.
     is_command_turn: bool,
@@ -160,32 +160,56 @@ impl ClaudeDeliveryStream {
     /// uuid opens the command's turn, ahead of any status frame of that turn, dropping words
     /// another turn left; a drop naming it (`cancelled`, `discarded`, `refused`) before its turn
     /// started, after which no turn and no `result` come, forgets the command, frees its hold and
-    /// ends its wait uncompacted, with no words, as Claude Code gives none. A drop once the turn
-    /// is open changes nothing: the `result` naming the command ends it, with its words. Answers
-    /// whether it let the command's hold go, which no turn's settlement follows.
+    /// ends its wait uncompacted, with no words, as Claude Code gives none. Its `completed`, which
+    /// Claude Code sends after the turn's `result`, or its `cancelled` once its turn is open, ends
+    /// the command where no `result` named it: the command is forgotten, its hold freed and its
+    /// wait ended with the turn's words. Answers whether it let the command's hold go, which no
+    /// turn's settlement follows.
     pub(super) fn read_compaction_command_lifecycle(
         &self,
         session: &ClaudeSessionStream,
         members: &Map<String, Value>,
     ) -> bool {
-        let (named, is_started) = match read_claude_command_lifecycle(members) {
-            Some(ClaudeCommandLifecycle::Started { command_uuid }) => (command_uuid, true),
-            Some(ClaudeCommandLifecycle::Dropped { command_uuid, .. }) => (command_uuid, false),
-            None => return false,
+        let Some(lifecycle) = read_claude_command_lifecycle(members) else {
+            return false;
         };
+        let (ClaudeCommandLifecycle::Started {
+            command_uuid: named,
+        }
+        | ClaudeCommandLifecycle::Completed {
+            command_uuid: named,
+        }
+        | ClaudeCommandLifecycle::Dropped {
+            command_uuid: named,
+            ..
+        }) = lifecycle;
         let command_uuid = {
             let mut reading = lock(&session.compaction);
             let Some(command_uuid) = reading.command_uuid else {
                 return false;
             };
-            if !names_compaction_command(named, command_uuid) || reading.is_command_turn {
+            if !names_compaction_command(named, command_uuid) {
                 return false;
             }
-            reading.compact_error = None;
-            reading.command_answer = None;
-            if is_started {
-                reading.is_command_turn = true;
-                return false;
+            match lifecycle {
+                ClaudeCommandLifecycle::Started { .. } => {
+                    if !reading.is_command_turn {
+                        reading.compact_error = None;
+                        reading.command_answer = None;
+                        reading.is_command_turn = true;
+                    }
+                    return false;
+                }
+                ClaudeCommandLifecycle::Dropped { .. } if !reading.is_command_turn => {
+                    reading.compact_error = None;
+                    reading.command_answer = None;
+                }
+                // Settled here, since no `result` that ended the turn named the command.
+                ClaudeCommandLifecycle::Completed { .. }
+                | ClaudeCommandLifecycle::Dropped { .. } => {
+                    reading.is_command_turn = false;
+                    reading.has_command_turn_ended = true;
+                }
             }
             reading.command_uuid = None;
             command_uuid
@@ -194,9 +218,11 @@ impl ClaudeDeliveryStream {
         self.dependencies
             .routes
             .release_command_turn(session_id, command_uuid);
+        // The words of a turn that ran; a drop before its turn started has none.
+        let turn_end = session.take_compaction_turn_end().unwrap_or_default();
         self.dependencies
             .pending_compactions
-            .observe_turn_end(&session_id.to_string(), CompactionTurnEnd::default());
+            .observe_turn_end(&session_id.to_string(), turn_end);
         true
     }
 

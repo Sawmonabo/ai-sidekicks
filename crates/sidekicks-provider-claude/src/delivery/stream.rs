@@ -386,6 +386,7 @@ impl ClaudeDeliveryStream {
                         is_reviewed,
                     )
                     .await;
+                session.lock_prompts().note_turn_end(session.session_id);
                 session.note_lead_turn_end();
             }
             return after;

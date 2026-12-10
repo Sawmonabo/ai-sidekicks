@@ -8,7 +8,7 @@
 //! run holds it or fails to open, so no turn of the daemon's takes it while that run opens; a
 //! command keeps its hold under it as under a run. A run's binding outlives its turn's hold, since
 //! a paused run takes its next turn on the same binding, and goes when the run ends; a run whose
-//! turn ended with a steer Claude Code has yet to take carries its hold through that turn's
+//! turn ended with a message Claude Code has yet to take carries its hold through that turn's
 //! settlement, into the turn Claude Code starts with it. A helper Claude Code started is a child
 //! run, routed by the provider's own agent id, which its frames and hook callbacks carry. A run
 //! apart from the session's process, such as a review of the staged changes, holds no turn there
@@ -474,8 +474,8 @@ impl ClaudeRunRoutes {
             });
     }
 
-    /// Releases the hold of the command written under `command_uuid`, whose turn will never come:
-    /// its text never reached Claude Code, or Claude Code dropped it before its turn started. A
+    /// Releases the hold of the command written under `command_uuid` that no `result` will end:
+    /// its text never reached Claude Code, Claude Code dropped it, or its turn ended unnamed. A
     /// run, or the opening of one, holding the turn over it keeps the turn without it; any other
     /// holder keeps the turn.
     pub(crate) fn release_command_turn(&self, session_id: SessionId, command_uuid: Uuid) {

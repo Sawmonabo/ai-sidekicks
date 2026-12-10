@@ -351,7 +351,7 @@ impl ClaudeGoalCommands {
         let (command_uuid, is_started) = match read_claude_command_lifecycle(&frame) {
             Some(ClaudeCommandLifecycle::Started { command_uuid }) => (command_uuid, true),
             Some(ClaudeCommandLifecycle::Dropped { command_uuid, .. }) => (command_uuid, false),
-            None => return,
+            Some(ClaudeCommandLifecycle::Completed { .. }) | None => return,
         };
         let mut waiting_by_session = self.lock();
         let Some(waiting) = waiting_by_session

@@ -39,7 +39,7 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
 use tempfile::TempDir;
-use tokio::sync::SetOnce;
+use tokio::sync::{Notify, SetOnce};
 use tokio_util::sync::CancellationToken;
 
 use self::channel::ScriptedChannel;
@@ -450,6 +450,25 @@ pub(crate) fn exit_scripted_process(listener: &dyn ClaudeProcessListener) {
 /// nothing can run, so a short sleep returns after the session's task drained its queue.
 pub(crate) async fn settle() {
     tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// Awaits `wait` for at most `bound` of real time, `None` once that passes first. A paused clock
+/// is no bound on work outside the runtime: it jumps to its next timer while a thread outside the
+/// runtime works, the spawner's among them, where a session's start checks its command sandbox.
+pub(crate) async fn await_within_wall_clock<Answer>(
+    bound: Duration,
+    wait: impl Future<Output = Answer>,
+) -> Option<Answer> {
+    let expired = Arc::new(Notify::new());
+    let notifier = Arc::clone(&expired);
+    std::thread::spawn(move || {
+        std::thread::sleep(bound);
+        notifier.notify_one();
+    });
+    tokio::select! {
+        answer = wait => Some(answer),
+        () = expired.notified() => None,
+    }
 }
 
 // Opus 5.5's rates and `us` multiplier, beside the two models the list fixture keeps.
