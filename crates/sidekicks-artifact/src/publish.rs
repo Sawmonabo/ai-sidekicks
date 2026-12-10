@@ -118,6 +118,11 @@ impl ArtifactPublishService {
         }
     }
 
+    /// The store the service keeps payloads in, for a read of one stored payload's bytes.
+    pub(crate) fn payload_store(&self) -> &PayloadStore {
+        &self.payloads
+    }
+
     /// Publishes `request`'s payload as a new artifact and answers its manifest, attributed to the
     /// requesting device or to none for the daemon's own; a client's resend under the same key
     /// answers the first manifest. Fails with `session.notFound`, with `agent.run.notFound` for a

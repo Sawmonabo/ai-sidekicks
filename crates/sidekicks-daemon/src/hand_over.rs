@@ -81,14 +81,6 @@ pub(crate) enum TranscriptRenderError {
 }
 
 /// Writes a session's transcript as a file into a session's storage folder.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan verdict's hand-off and the provider switch's hand-over brief write \
-                  session transcripts"
-    )
-)]
 pub(crate) struct TranscriptFileWriter {
     reads: Arc<DatabaseReadPool>,
     read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
@@ -134,14 +126,6 @@ struct TranscriptFileSink<'reader> {
     turn_role: Option<CanonicalTranscriptRole>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan verdict's hand-off and the provider switch's hand-over brief write \
-                  session transcripts"
-    )
-)]
 impl TranscriptFileWriter {
     /// A writer reading through `reads`, stopping a damaged session's reads where
     /// `read_damaged_from_sequence` answers, and writing under `data_folder`.
@@ -189,8 +173,7 @@ impl TranscriptFileWriter {
         file_name: &str,
         after_sequence: Option<i64>,
     ) -> Result<PathBuf, TranscriptFileError> {
-        let storage_folder = session_storage_folder(&self.data_folder, &storage_session_id);
-        let file_path = storage_folder.join(file_name);
+        let file_path = self.file_path(&storage_session_id, file_name);
         let temporary_stem = Path::new(file_name)
             .file_stem()
             .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
@@ -219,6 +202,17 @@ impl TranscriptFileWriter {
             .await
             .map_err(TranscriptFileError::Publish)?;
         Ok(file_path)
+    }
+
+    /// Where [`Self::write_planning_transcript`] writes the planning transcript into
+    /// `fresh_session_id`'s storage folder, whether or not the file is there yet.
+    pub(crate) fn planning_transcript_path(&self, fresh_session_id: SessionId) -> PathBuf {
+        self.file_path(&fresh_session_id, PLANNING_TRANSCRIPT_FILE_NAME)
+    }
+
+    // The file `file_name` in `storage_session_id`'s storage folder.
+    fn file_path(&self, storage_session_id: &SessionId, file_name: &str) -> PathBuf {
+        session_storage_folder(&self.data_folder, storage_session_id).join(file_name)
     }
 }
 

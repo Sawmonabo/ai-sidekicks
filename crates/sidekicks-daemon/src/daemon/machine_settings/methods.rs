@@ -19,6 +19,7 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_workspace::project::refusals::{refuse_branch_pattern, refuse_environment_rows};
+use sidekicks_workspace::project::service::ProjectService;
 use sidekicks_workspace::repo::errors::{refuse_distribution, refuse_relative_clone_folder};
 
 use crate::daemon::machine_settings::file::{MachineSettingsFile, MachineSettingsFileError};
@@ -122,6 +123,21 @@ pub(crate) fn register_machine_settings_methods(
             .boxed()
         },
     )
+}
+
+/// The machine settings' check of a new `Branch names` pattern against every project that keeps
+/// none of its own, through `projects`; fails when git could not run.
+pub(crate) fn machine_pattern_refusal(projects: Arc<ProjectService>) -> FindBranchPatternRefusal {
+    Arc::new(move |pattern| {
+        let projects = Arc::clone(&projects);
+        async move {
+            projects
+                .find_machine_branch_pattern_refusal(&pattern)
+                .await
+                .map_err(HandlerError::from)
+        }
+        .boxed()
+    })
 }
 
 impl From<MachineSettingsFileError> for HandlerError {

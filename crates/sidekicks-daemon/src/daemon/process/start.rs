@@ -527,6 +527,7 @@ impl DaemonProcess {
         self.project_list_feed = Some(inputs.project_list_feed);
         self.clones = inputs.clones;
         self.worktree_setup = Some(inputs.worktree_setup);
+        self.plan_hand_off = Some(inputs.plan_hand_off);
         // Before the recovery pass and the socket, whose runs capture.
         self.workspace_work
             .insert(inputs.workspace_work)

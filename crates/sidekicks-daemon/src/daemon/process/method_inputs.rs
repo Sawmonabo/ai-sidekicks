@@ -9,7 +9,6 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use futures::FutureExt as _;
 use jiff::Timestamp;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::id::MachineId;
@@ -20,7 +19,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_ipc::presence::PresenceRegister;
-use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder};
+use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_mcp::client::{McpClient, dispatch::McpToolDispatch};
 use sidekicks_mcp::inventory_service::McpInventoryService;
 use sidekicks_mcp::mutation::service::McpMutationService;
@@ -87,7 +86,7 @@ use crate::daemon::config_methods::ConfigMethodsDeps;
 use crate::daemon::configuration::ConfigurationStore;
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::daemon::machine_settings::methods::{
-    FindBranchPatternRefusal, MachineSettingsMethodsDeps,
+    MachineSettingsMethodsDeps, machine_pattern_refusal,
 };
 use crate::daemon::process::database::DatabaseFile;
 use crate::daemon::process::method_inputs::data::{DataMethodsStart, build_data_methods};
@@ -95,6 +94,7 @@ use crate::daemon::process::method_inputs::error::MethodInputsError;
 use crate::daemon::process::method_inputs::mcp::{
     McpGovernanceStart, McpSignInStart, build_sign_ins, open_mcp_status,
 };
+use crate::daemon::process::method_inputs::plan_hand_off::build_plan_hand_off;
 use crate::daemon::process::method_inputs::recovery::{
     RecoveryServiceStart, RecoveryServices, build_recovery_services,
 };
@@ -140,10 +140,12 @@ use crate::observability::diagnostic_buckets::recorders::{
 };
 use crate::orchestration::goal_service::SessionGoals;
 use crate::orchestration::session_directory::SessionDirectory;
+use crate::plan_verdict::hand_off::PlanHandOff;
 
 mod data;
 pub(crate) mod error;
 pub(crate) mod mcp;
+mod plan_hand_off;
 mod recovery;
 mod worktree;
 
@@ -255,6 +257,9 @@ pub(crate) struct MethodInputs {
     pub(crate) web_address_sender: Arc<WebAddressSender>,
     /// The workspace services' work, which the start begins once the recovery pass has ended.
     pub(crate) workspace_work: WorkspaceWork,
+    /// The plan's hand-off, which the create reaches only through a weak handle, so it is held
+    /// for the daemon's life.
+    pub(crate) plan_hand_off: Arc<PlanHandOff>,
     /// The MCP server inventory, whose fills of the attribution table the start begins.
     pub(crate) mcp_inventory: Arc<McpInventoryService>,
     /// The MCP binding edits' service, whose pass over the edits a stop left unfinished the start
@@ -611,6 +616,14 @@ pub(crate) async fn register_method_inputs(
         .changes
         .unarchived_creates()
         .register(Arc::clone(&workspace.creation) as Arc<dyn UnarchivedCreateListener>)?;
+    let plan_hand_off = build_plan_hand_off(
+        &session,
+        &workspace.creation,
+        &reads,
+        &read_damaged_from_sequence,
+        providers,
+        data_folder,
+    );
     let clones = match repo
         .askpass
         .take()
@@ -854,6 +867,7 @@ pub(crate) async fn register_method_inputs(
         attention,
         web_address_sender,
         workspace_work: workspace.work,
+        plan_hand_off,
         mcp_inventory,
         mcp_mutations: mcp_sign_ins.mutations,
         mcp_sign_ins: mcp_sign_ins.service,
@@ -882,19 +896,5 @@ fn filesystem_path(path: &Path) -> Result<FilesystemPath, MethodInputsError> {
             path: path.to_path_buf(),
             source,
         }
-    })
-}
-
-// Checks a new machine `Branch names` pattern against every project that keeps none of its own.
-fn machine_pattern_refusal(projects: Arc<ProjectService>) -> FindBranchPatternRefusal {
-    Arc::new(move |pattern| {
-        let projects = Arc::clone(&projects);
-        async move {
-            projects
-                .find_machine_branch_pattern_refusal(&pattern)
-                .await
-                .map_err(HandlerError::from)
-        }
-        .boxed()
     })
 }

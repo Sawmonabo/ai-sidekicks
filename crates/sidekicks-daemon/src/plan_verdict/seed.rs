@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-mod writer_vocabulary;
+pub(crate) mod writer_vocabulary;
 
 /// The line every seed opens with, on every provider.
 const SEED_OPENING: &str = "Implement the following plan:";
@@ -92,13 +92,6 @@ struct IndexedName<'a> {
 /// then the pointer naming `transcript_file`, an absolute path. `crossing` holds the writer's
 /// vocabulary when the fresh session runs on another provider, and is `None` on the same one,
 /// where the plan goes as written.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan verdict's hand-off composes the fresh session's opening message with it"
-    )
-)]
 pub(crate) fn compose_seed(
     plan_markdown: &str,
     transcript_file: &Path,

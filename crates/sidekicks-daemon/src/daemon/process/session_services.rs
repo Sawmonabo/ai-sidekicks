@@ -14,6 +14,7 @@ use sidekicks_artifact::attachment_resolver::ArtifactAttachmentResolver;
 use sidekicks_artifact::chat_file_versions::ChatFileVersions;
 use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_artifact::plans::service::PlansService;
+use sidekicks_artifact::plans::verdict::PlanVerdicts;
 use sidekicks_artifact::publish::ArtifactPublishService;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
@@ -286,6 +287,8 @@ pub(crate) struct SessionServices {
     pub(crate) questions: Arc<QuestionsService>,
     /// The plans an agent hands over.
     pub(crate) plans: Arc<PlansService>,
+    /// The plans' verdicts: their lock, settles and seed copies.
+    pub(crate) plan_verdicts: Arc<PlanVerdicts>,
     /// Each run's latest turn readings, released as the run ends.
     pub(crate) turn_readings: Arc<TurnReadings>,
     /// The status line under each running tool call, cleared as the call closes.
@@ -693,6 +696,11 @@ pub(crate) fn build_session_services(
         checkpoint_sweep,
         changes,
         questions,
+        plan_verdicts: Arc::new(PlanVerdicts::new(
+            Arc::clone(&publisher),
+            Arc::clone(&appender),
+            Arc::clone(&reads),
+        )),
         plans: Arc::new(PlansService::new(publisher, Arc::clone(&appender), reads)),
         appender,
         engine,

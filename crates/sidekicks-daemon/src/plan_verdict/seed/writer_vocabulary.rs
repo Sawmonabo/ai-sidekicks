@@ -43,10 +43,6 @@ pub(crate) enum WriterVocabularyError {
 
 impl WriterVocabularyReader {
     /// A reader over the registry of `providers` and the accounts `provider_accounts` reads.
-    #[expect(
-        dead_code,
-        reason = "the plan's hand-off gathers the planning session's names before a crossing seed"
-    )]
     pub(crate) fn new(
         providers: Arc<ProviderRegistry>,
         provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
@@ -62,10 +58,6 @@ impl WriterVocabularyReader {
     /// reports it knows, offered the helpers its spawn offers, with the provider's permission
     /// identifiers. Fails `Refused` where the provider lists no commands, and `Driver` as the
     /// account or the names cannot be read.
-    #[expect(
-        dead_code,
-        reason = "the plan's hand-off gathers the planning session's names before a crossing seed"
-    )]
     pub(crate) async fn read(
         &self,
         planning_session_id: SessionId,

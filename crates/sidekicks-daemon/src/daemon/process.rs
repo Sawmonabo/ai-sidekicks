@@ -53,6 +53,7 @@ use crate::daemon::process::tool_server::ToolServerServing;
 use crate::daemon::process::workspace_services::WorkspaceWork;
 use crate::daemon::service_status::{StopRecord, record_start_failure};
 use crate::ipc::local_gateway::LocalGateway;
+use crate::plan_verdict::hand_off::PlanHandOff;
 
 mod approvals;
 mod crash_monitor;
@@ -194,6 +195,9 @@ pub(crate) struct DaemonProcess {
     /// The workspace services' work: the stop ends the cleanup's requests and waits for the
     /// start's tasks, and lets the kept worktrees' reads settle last.
     pub(crate) workspace_work: Option<WorkspaceWork>,
+    /// The plan's hand-off, set on the create as its seeding port before the start pass; the
+    /// create holds it only weakly, so the daemon keeps it here.
+    pub(crate) plan_hand_off: Option<Arc<PlanHandOff>>,
 }
 
 // What a failed start's release is called in its error.
@@ -274,6 +278,7 @@ impl DaemonProcess {
             worktree_setup: None,
             worktree_creator: None,
             workspace_work: None,
+            plan_hand_off: None,
         };
         let started = process.run_start(options).await;
         match started {

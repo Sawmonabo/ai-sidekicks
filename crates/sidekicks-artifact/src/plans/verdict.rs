@@ -10,6 +10,7 @@
 //! accepted.
 
 use std::borrow::Cow;
+use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes as ByteBuffer;
@@ -34,9 +35,11 @@ use sidekicks_store::events::session::appender::{
 use crate::manifest_write::{
     PublishedManifestWrite, manifest_write_failure, published_manifest_write,
 };
+use crate::payload_store::ContentHash;
 use crate::plans::service::{PLAN_MEDIA_TYPE, PlanError};
 use crate::plans::store::settle_verdict_statement;
 use crate::publish::{ArtifactPublishService, DaemonPayload};
+use crate::refusals::ArtifactError;
 
 /// The index of a settle's write at which the caller's own statements begin, after the settle's
 /// guarded update; a refusal at or past it is the caller's statement's.
@@ -45,6 +48,12 @@ pub const FIRST_CALLER_STATEMENT_INDEX: usize = 1;
 // One plan's row, by its id.
 const PLAN_BY_ID_SQL: &str = "SELECT session_id, state, holds_request, fresh_session_id, title
   FROM plans WHERE id = @planId";
+
+// The stored bytes' hash of a plan's own artifact, by the plan's id; never by the manifests'
+// `plan_id`, which the seed copies carry too.
+const PLAN_TEXT_HASH_SQL: &str = "SELECT artifact_manifests.content_hash
+  FROM plans JOIN artifact_manifests ON artifact_manifests.id = plans.artifact_id
+  WHERE plans.id = @planId";
 
 // Holds a seed copy's write to one manifest of its plan in its fresh session: the one the write
 // itself inserts, so a second copy refuses here and leaves the first.
@@ -92,7 +101,8 @@ pub enum PlanSettleOutcome {
     Gone,
 }
 
-/// Settles plans' verdicts under each plan's lock and writes a hand-off's seed copy.
+/// Settles plans' verdicts under each plan's lock, reads a plan's text and writes a hand-off's
+/// seed copy.
 pub struct PlanVerdicts {
     publisher: Arc<ArtifactPublishService>,
     appender: Arc<SessionEventAppender>,
@@ -147,6 +157,37 @@ impl PlanVerdicts {
                 Ok::<_, PlanError>(stored)
             })
             .await
+    }
+
+    /// The Markdown of `plan_id`'s own artifact, or `None` when no plan has the id. Fails as the
+    /// row read fails, and with [`PlanError::Artifact`] as the payload file's read fails or its
+    /// bytes are not UTF-8.
+    pub async fn read_plan_text(&self, plan_id: PlanId) -> Result<Option<String>, PlanError> {
+        let content_hash = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let content_hash = reader
+                    .prepare_cached(PLAN_TEXT_HASH_SQL)?
+                    .query_row(
+                        named_params! { "@planId": plan_id.text().as_str() },
+                        |row| text_column(row, 0, ContentHash::from_stored),
+                    )
+                    .optional()?;
+                Ok::<_, PlanError>(content_hash)
+            })
+            .await?;
+        let Some(content_hash) = content_hash else {
+            return Ok(None);
+        };
+        let payload_path = self.publisher.payload_store().object_path_of(&content_hash);
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(payload_path))
+            .await
+            .map_err(ArtifactError::from)?
+            .map_err(ArtifactError::from)?;
+        let text = String::from_utf8(bytes).map_err(|error| {
+            ArtifactError::from(io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
+        Ok(Some(text))
     }
 
     /// Settles the plan `hold` holds, of the planning session `session_id`, with `verdict` from

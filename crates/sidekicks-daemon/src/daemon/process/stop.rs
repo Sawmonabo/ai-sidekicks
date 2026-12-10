@@ -629,6 +629,8 @@ pub(crate) async fn stop_work(
             failures.push(failure);
         }
     }
+    // After the workspace work, whose start pass hands a stop's hand-offs to the create's port.
+    drop(process.plan_hand_off.take());
     // After the drain, so every child it ended is still retired.
     drop(process.orphan_guard.take());
     process.has_stop_failed |= !failures.is_empty();
