@@ -635,7 +635,6 @@ fn canceled_event(item: &QueueItemRecord) -> SessionEvent {
     })
 }
 
-// The `agent.queueItem.admitted` event of `item` taken by `run_id`.
 // The `user.message.moved` of each message among `items` that waited for another run than
 // `run_id`, whose sent row goes with `run_id` from now on. A review or a compaction has no row.
 fn moved_message_drafts(
@@ -661,6 +660,7 @@ fn moved_message_drafts(
         .collect()
 }
 
+// The `agent.queueItem.admitted` event of `item` taken by `run_id`.
 fn admitted_event(item: &QueueItemRecord, run_id: RunId) -> SessionEvent {
     SessionEvent::AgentQueueItemAdmitted(AgentQueueItemAdmittedPayload {
         session_id: item.session_id,
