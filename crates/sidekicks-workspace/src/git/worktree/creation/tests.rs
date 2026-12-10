@@ -207,15 +207,16 @@ BEGIN
   INSERT INTO clash VALUES ('taken');
 END;";
 
-// Kills a primary-code check that reads another constraint's refusal as a collision, a unique
-// refusal outside the write's statements read as a collision, and an undo that leaves the folder or
-// the branch the creation made.
+// The row is written before git runs, so a refused record leaves no tree. Kills a primary-code
+// check that reads another constraint's refusal as a collision, a unique refusal outside the
+// write's statements read as a collision, and a record written after git, which leaves the folder
+// or the branch git made.
 #[rstest]
 #[case::active_branch_index(ACTIVE_BRANCH_TRIGGER, true)]
 #[case::other_constraint(OTHER_CONSTRAINT_TRIGGER, false)]
 #[case::event_row_unique(EVENT_UNIQUE_TRIGGER, false)]
 #[tokio::test]
-async fn a_record_the_active_branch_index_refuses_is_a_collision_and_its_tree_is_undone(
+async fn a_record_the_active_branch_index_refuses_is_a_collision_and_no_tree_is_made(
     #[case] trigger: &str,
     #[case] is_collision: bool,
 ) {
@@ -351,7 +352,7 @@ async fn a_carry_while_another_session_runs_in_the_checkout_is_refused_and_leave
     );
 }
 
-// A stop between the row and `ready` leaves a `creating` row holding its branch. Kills the
+// A stop between git's tree and `ready` leaves a `creating` row holding its branch. Kills the
 // `creating` rows skipped, a tree on disk retired instead of undone (its folder and branch left),
 // and a tree gone left `creating`.
 #[rstest]

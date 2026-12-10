@@ -1,9 +1,9 @@
 //! The first name a new tree can take, and the tree made at it. Git's branch-name rule judges each
 //! candidate first. A name the daemon derived then moves to its next ordinal while a live tree, a
-//! branch or a folder holds it, and a name the caller supplied is refused instead. `worktree add
-//! -b` makes the tree; its taken-branch or taken-folder line moves a derived name on and refuses a
-//! supplied one, and a tree git made before its checkout hook failed is kept, the hook's words
-//! beside it.
+//! branch or a folder holds it, and a name the caller supplied is refused instead. The creation's
+//! row then names the candidate before git runs there. `worktree add -b` makes the tree; its
+//! taken-branch or taken-folder line moves a derived name on and refuses a supplied one, and a tree
+//! git made before its checkout hook failed is kept, the hook's words beside it.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -15,6 +15,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
+use super::creating_row::{CreatingRow, NameHold};
 use super::undo::{delete_new_branch, undo_unrecorded_tree};
 use super::{
     MadeTree, NameCollision, WorktreeCreationError, create_failed, refused, with_undo_failures,
@@ -76,8 +77,9 @@ enum AddOutcome {
 
 impl NameWalk<'_> {
     /// Makes the tree from `base_ref` at the first name git and the index accept: ordinal 1 only
-    /// under `Refuse`, each ordinal in turn under `Suffix`. Git's own check decides; the index,
-    /// branch and folder reads only spare `Suffix` a refused git call. Fails with
+    /// under `Refuse`, each ordinal in turn under `Suffix`, `row` naming each before git runs
+    /// there. Git's own check decides; the index, branch and folder reads only spare `Suffix` a
+    /// refused git call. Fails with
     /// `worktree.createFailed` (`branchNameInvalid`, `branchNameTaken`, `worktreeFolderTaken`,
     /// `executionRootUnavailable`, `gitInvocationFailed`), `worktree.branchCollision` for a
     /// supplied name a live tree holds, or a read's failure; a tree git left behind is undone
@@ -87,6 +89,7 @@ impl NameWalk<'_> {
         plan: &WorktreeNamePlan,
         collision: NameCollision,
         base_ref: &GitRefName,
+        row: &mut CreatingRow<'_>,
     ) -> Result<MadeTree, WorktreeCreationError> {
         let taken = match collision {
             NameCollision::Suffix => Some(self.read_taken_names().await?),
@@ -110,6 +113,24 @@ impl NameWalk<'_> {
                     }
                 }
                 None => self.refuse_taken_name(&name).await?,
+            }
+            // The row names the tree before git makes any of it, so a stop leaves no tree unnamed.
+            match row.hold(&name).await? {
+                NameHold::Held => {}
+                NameHold::BranchTaken => match collision {
+                    NameCollision::Refuse => {
+                        return Err(WorktreeRefusal::BranchCollision {
+                            repo_mount_id: self.mount.id,
+                            branch_name: GitRefName::new(name.branch_name.clone())
+                                .expect("a branch name git's rule took is text"),
+                        }
+                        .into());
+                    }
+                    NameCollision::Suffix => {
+                        ordinal += 1;
+                        continue;
+                    }
+                },
             }
             match self.add_worktree(name, base_ref, &common_folder).await? {
                 AddOutcome::Made(tree) => return Ok(tree),

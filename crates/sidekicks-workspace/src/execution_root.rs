@@ -780,6 +780,7 @@ impl From<WorktreeCreationError> for ExecutionRootError {
             | WorktreeCreationError::TreeFolder(_)
             | WorktreeCreationError::FolderText(_)
             | WorktreeCreationError::Record(_)
+            | WorktreeCreationError::RowWrite(_)
             | WorktreeCreationError::RowMoved(_)
             | WorktreeCreationError::Ready(_)
             | WorktreeCreationError::Setup(_)
