@@ -8,8 +8,8 @@ use serde_json::Value;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{
-    SessionAutoMemory, SessionMemoryEntry, SessionMemoryEntryKind, SessionMemoryHomeScope,
-    SessionMemoryReadResponse,
+    SessionAutoMemory, SessionAutoMemoryReading, SessionMemoryEntry, SessionMemoryEntryKind,
+    SessionMemoryHomeScope, SessionMemoryReadResponse,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_inspector::InspectedSession;
@@ -186,7 +186,12 @@ async fn compose_codex_memory_read(
             .map_err(internal)?,
         home_scope,
         auto_memory: SessionAutoMemory {
-            enabled: is_enabled,
+            // Codex takes a change of the switch at every press; it gives no words for its state.
+            reading: SessionAutoMemoryReading::Read {
+                enabled: is_enabled,
+                can_change: true,
+                status: None,
+            },
             enabled_at_next_turn: None,
         },
         entries,
@@ -202,8 +207,8 @@ mod tests {
     use serde_json::json;
     use sidekicks_contracts::provider::account::record::ProviderAccountId;
     use sidekicks_contracts::session::inspector::{
-        SessionMemoryEntry, SessionMemoryEntryKind, SessionMemoryHomeScope,
-        SessionMemoryReadResponse,
+        SessionAutoMemoryReading, SessionMemoryEntry, SessionMemoryEntryKind,
+        SessionMemoryHomeScope, SessionMemoryReadResponse,
     };
     use sidekicks_provider::driver::session_control::SessionAccountPin;
     use sidekicks_provider::driver::session_inspector::InspectedSession;
@@ -296,7 +301,10 @@ mod tests {
             response.entries,
             vec![folder_row(&home.codex_home.join("memories_v2"))]
         );
-        assert!(response.auto_memory.enabled);
+        assert!(matches!(
+            response.auto_memory.reading,
+            SessionAutoMemoryReading::Read { enabled: true, .. }
+        ));
 
         std::fs::create_dir_all(home.codex_home.join("memories")).expect("the test makes a folder");
         let response = read(&home, true, None).await;
