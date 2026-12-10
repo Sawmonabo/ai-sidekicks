@@ -20,6 +20,7 @@ use crate::app_server_protocol::{
     CONFIG_BATCH_WRITE_METHOD, CONFIG_MCP_SERVER_RELOAD_METHOD, ConfigBatchWriteParams, ConfigEdit,
     MergeStrategy,
 };
+use crate::config_read::{CONFIG_VALIDATION_ERROR_CODE, CONFIG_WRITE_ERROR_CODE_MEMBER};
 use crate::lifecycle::CodexDriver;
 use crate::mcp::config::compose::before_members;
 use crate::mcp::config::observe::{codex_binding_folder, observe_codex_mcp_server};
@@ -31,14 +32,8 @@ use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
-/// The member of a refused write's `data` that names why Codex refused it.
-const CONFIG_WRITE_ERROR_CODE_MEMBER: &str = "config_write_error_code";
-
 /// Codex's code for a write whose expected version is no longer the config's.
 const CONFIG_VERSION_CONFLICT_CODE: &str = "configVersionConflict";
-
-/// Codex's code for a write after which the config no longer validates.
-const CONFIG_VALIDATION_ERROR_CODE: &str = "configValidationError";
 
 /// The JSON-RPC code Codex answers an internal failure with, which may follow a write that landed.
 const CODEX_INTERNAL_ERROR_CODE: i64 = -32603;

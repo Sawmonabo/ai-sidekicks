@@ -24,6 +24,15 @@ pub(crate) mod permission_profiles;
 /// The file each of Codex's config layers keeps its settings in, in the layer's folder.
 pub(crate) const CODEX_CONFIG_FILE_NAME: &str = "config.toml";
 
+/// The member of a refused config write's `data` that names why Codex refused it.
+pub(crate) const CONFIG_WRITE_ERROR_CODE_MEMBER: &str = "config_write_error_code";
+
+/// Codex's code for a config write after which the config no longer validates.
+pub(crate) const CONFIG_VALIDATION_ERROR_CODE: &str = "configValidationError";
+
+/// Codex's code for a config write to a key a requirement holds read-only.
+pub(crate) const CONFIG_REQUIREMENT_READONLY_CODE: &str = "configRequirementReadonly";
+
 /// The API's own host, which processes requests with no regional processing.
 const OPENAI_API_HOST: &str = "api.openai.com";
 

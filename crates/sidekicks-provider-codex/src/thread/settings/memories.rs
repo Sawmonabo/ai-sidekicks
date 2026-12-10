@@ -24,7 +24,7 @@ pub(crate) const CODEX_MEMORIES_FEATURE_KEY: &str = concat!("features.", codex_m
 pub(crate) const CODEX_USE_MEMORIES_KEY: &str = "memories.use_memories";
 
 /// Codex's config path of whether a conversation feeds the memories Codex generates.
-const CODEX_GENERATE_MEMORIES_KEY: &str = "memories.generate_memories";
+pub(crate) const CODEX_GENERATE_MEMORIES_KEY: &str = "memories.generate_memories";
 
 /// The memory keys a conversation's `config` carries for the switch `auto_memory`: both false for
 /// Off; both true for On, with the memories feature turned on for that conversation alone; none

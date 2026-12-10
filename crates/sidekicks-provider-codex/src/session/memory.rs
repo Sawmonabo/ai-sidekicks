@@ -26,6 +26,8 @@ use crate::thread::settings::memories::{
 };
 use crate::thread::view::CodexThreadPaths;
 
+mod home_flag;
+
 // What Codex's effective config sets of `memories.use_memories`; an absent or `null` key is
 // unset, and every other key is left unread.
 #[derive(Deserialize)]
