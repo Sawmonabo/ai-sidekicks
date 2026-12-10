@@ -335,14 +335,13 @@ impl EngineTick {
                 }
                 turn.last_readying_event = Some((readying_event, at));
             }
-            SettlementAnswer::Park => self.stop_run(live, turn, step, &at, RunStop::Park).await,
+            SettlementAnswer::Park => {
+                let settled = (WorkflowStepStatus::Failed, RunStop::Park);
+                self.stop_run(live, turn, step, &at, settled).await;
+            }
             SettlementAnswer::Stopped => {
-                live.move_step(
-                    step.execution_index.get(),
-                    WorkflowStepStatus::Stopped,
-                    None,
-                );
-                stop_steps(&self.dispatch, live, turn, Some(step), &at, RunStop::Park).await;
+                let settled = (WorkflowStepStatus::Stopped, RunStop::Park);
+                self.stop_run(live, turn, step, &at, settled).await;
             }
             SettlementAnswer::End { error } => {
                 let ending = RunEnding::Failed {
@@ -350,7 +349,8 @@ impl EngineTick {
                     error,
                 };
                 live.decide_ending(ending, &mut turn.commit, &at);
-                self.stop_run(live, turn, step, &at, RunStop::End).await;
+                let settled = (WorkflowStepStatus::Failed, RunStop::End);
+                self.stop_run(live, turn, step, &at, settled).await;
             }
             SettlementAnswer::PersonWait {
                 opened,
@@ -530,17 +530,17 @@ impl EngineTick {
         live.pausing.push(turn_ask);
     }
 
-    /// Fails `step` of `live`, whose failure stops its run as `stop` at `at`: every other step
-    /// stops as [`stop_steps`] says, the wave's event on `step`.
+    /// Settles `step` of `live` as `status`, failed or stopped, which stops its run as `stop` at
+    /// `at`: every other step stops as [`stop_steps`] says, the wave's event on `step`.
     pub(super) async fn stop_run(
         &self,
         live: &mut LiveRun,
         turn: &mut RunTurn,
         step: &WorkflowStepKey,
         at: &WireInstant,
-        stop: RunStop,
+        (status, stop): (WorkflowStepStatus, RunStop),
     ) {
-        live.move_step(step.execution_index.get(), WorkflowStepStatus::Failed, None);
+        live.move_step(step.execution_index.get(), status, None);
         stop_steps(&self.dispatch, live, turn, Some(step), at, stop).await;
     }
 }
@@ -571,7 +571,7 @@ pub(super) fn lift_account_wait(
     turn.resumes.push((step, parked));
 }
 
-/// Readies the next attempt of `step`, a step of `live` a failed park stopped, on its earlier
+/// Readies the next attempt of `step`, a step of `live` a park stopped, on its earlier
 /// attempt's `(inputs, input_ref)`, its `pending` row riding the turn's event at `readying_event`,
 /// to dispatch once the turn's write commits.
 pub(super) fn run_again(

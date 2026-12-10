@@ -33,8 +33,8 @@ use crate::workflow::run::step::record::{WorkflowCost, WorkflowStep};
 use crate::workflow::run::trigger::{WorkflowRunMode, WorkflowStartedBy, WorkflowTriggerKind};
 
 ts_constants! {
-    /// `Delete run` on a new, running or waiting run or a run parked on a failed or stopped step, or
-    /// on a chain's first run while a later run of its chain is one of those; nothing is deleted
+    /// `Delete run` on a new, running or waiting run or a run parked on a failed or stopped step,
+    /// or on a chain's first run while a later run of its chain is one of those; nothing is deleted
     /// (`Cancel it first.`).
     WORKFLOW_RUN_NOT_DELETABLE_CODE = RefusalCode::WorkflowRunNotDeletable;
 }
@@ -368,12 +368,53 @@ workflow_run_shapes! {
         pub error: Option<Never>,
     }
 
+    /// A run parked on a step the daemon's stop cut, with no failed step beside it: it has not
+    /// ended, carries no end and no error, and `Cancel` and `Resume` act on it.
+    pub struct WorkflowStoppedRun;
+    /// A stopped run's read: no live step, and no review, since it has not ended.
+    pub struct WorkflowStoppedRunReadResponse {
+        /// Never present: only a going run has a live step.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub live_step: Option<Never>,
+        /// Never present: only a finished run is reviewed.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub review: Option<Never>,
+    }
+    ends {
+        /// Never present: a stopped run has not ended.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub finished_at: Option<Never>,
+        /// Never present: nothing failed.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub error: Option<Never>,
+    }
+
     /// A run that was canceled or crashed: its end and, where one is kept, why; a cancel carries
     /// the person's reason as its message.
-    pub struct WorkflowStoppedRun;
+    pub struct WorkflowEndedRun;
     /// A canceled or crashed run's read: no live step, and its review where its checkout was
     /// captured.
-    pub struct WorkflowStoppedRunReadResponse {
+    pub struct WorkflowEndedRunReadResponse {
         /// Never present: only a going run has a live step.
         #[serde(
             default,
@@ -425,12 +466,12 @@ pub enum WorkflowRun {
     /// Failed, ended or parked on its failed step.
     Failed(#[garde(dive)] WorkflowFailedRun),
     /// Parked on a step the daemon's stop cut, with no end and no error.
-    Stopped(#[garde(dive)] WorkflowFailedRun),
+    Stopped(#[garde(dive)] WorkflowStoppedRun),
     /// Ended by a cancel.
-    Canceled(#[garde(dive)] WorkflowStoppedRun),
+    Canceled(#[garde(dive)] WorkflowEndedRun),
     /// Ended at the restart after the daemon stopped with no step of it left to run, or with a
     /// version or log that no longer reads.
-    Crashed(#[garde(dive)] WorkflowStoppedRun),
+    Crashed(#[garde(dive)] WorkflowEndedRun),
 }
 
 /// The `workflow.run.read` input.
@@ -504,12 +545,12 @@ pub enum WorkflowRunReadResponse {
     /// Failed, ended or parked on its failed step.
     Failed(#[garde(dive)] WorkflowFailedRunReadResponse),
     /// Parked on a step the daemon's stop cut, with no end, no error and no review.
-    Stopped(#[garde(dive)] WorkflowFailedRunReadResponse),
+    Stopped(#[garde(dive)] WorkflowStoppedRunReadResponse),
     /// Ended by a cancel.
-    Canceled(#[garde(dive)] WorkflowStoppedRunReadResponse),
+    Canceled(#[garde(dive)] WorkflowEndedRunReadResponse),
     /// Ended at the restart after the daemon stopped with no step of it left to run, or with a
     /// version or log that no longer reads.
-    Crashed(#[garde(dive)] WorkflowStoppedRunReadResponse),
+    Crashed(#[garde(dive)] WorkflowEndedRunReadResponse),
 }
 
 impl WorkflowRunReadResponse {
@@ -525,7 +566,14 @@ impl WorkflowRunReadResponse {
                 &run.steps,
                 true,
             ),
-            Self::Failed(run) | Self::Stopped(run) => (
+            Self::Stopped(run) => (
+                &run.workflow_run_id,
+                &run.chain_root,
+                run.chain_question.is_some(),
+                &run.steps,
+                true,
+            ),
+            Self::Failed(run) => (
                 &run.workflow_run_id,
                 &run.chain_root,
                 run.chain_question.is_some(),

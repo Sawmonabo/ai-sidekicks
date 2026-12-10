@@ -127,7 +127,7 @@ type WorkflowRunSummary = {
   triggerKind: WorkflowTriggerKind; // the trigger column reads it
   startedBy: WorkflowStartedBy;
   startedAt: string;
-  durationMs?: number; // present once the run has ended; absent while it is `new`, `running` or `waiting` and on a `failed` run parked on its failed step
+  durationMs?: number; // present once the run has ended; absent while it is `new`, `running` or `waiting` and on a `failed` or `stopped` run parked on its step
   stepCount: number;
   // Where the run is and what it is doing, present only while the run is going: the live step's place in
   // the run (1-based, never past `total`) and its name. It goes back to the finished step count when the
@@ -588,7 +588,7 @@ interface WorkflowVersionDiffReadResponse {
 
 // WorkflowRunDelete — workflow.run.delete. Deletes one run's record, its steps and their data, and
 // its capture folder, which holds the run's snapshot points; it is not undoable. A run
-// that is `new`, `running` or `waiting`, a failed run parked on its failed step, and a chain's
+// that is `new`, `running` or `waiting`, a run parked on a failed or stopped step, and a chain's
 // first run while a later run of its chain is one of those, is refused with
 // `workflow.run.notDeletable`, which reads "Cancel it first.", and nothing is deleted. The write
 // that deletes the run's rows appends `workflow.run.deleted`, so a rebuild of the runs from the

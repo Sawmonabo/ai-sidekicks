@@ -74,6 +74,7 @@ Allowed transitions:
 - `waiting -> failed` (the wait's deadline passes)
 - `running -> canceled`, `waiting -> canceled` (the run ends failed or canceled, or a `First to arrive` merge cancels the branch)
 - `running -> stopped` (the daemon stopped while the step ran; the restart settles it with no error and parks its run, whose `Resume` runs it again as its next attempt)
+- `waiting -> stopped` (the restart could not take the step's wait back; it settles and parks as a cut running step does)
 
 `succeeded`, `failed`, `stopped`, `skipped` and `canceled` are terminal. A retry never moves a terminal step: it writes a new step record with the next attempt number.
 

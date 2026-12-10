@@ -755,7 +755,7 @@ pub enum WorkflowStep {
     Stopped(#[garde(dive)] WorkflowSettledStep),
     /// Passed over by its branch.
     Skipped(#[garde(dive)] WorkflowSettledStep),
-    /// Stopped by its run's end or by a first-to-arrive merge.
+    /// Ended by its run's end or by a first-to-arrive merge.
     Canceled(#[garde(dive)] WorkflowSettledStep),
 }
 

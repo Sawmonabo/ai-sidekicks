@@ -165,6 +165,7 @@ type WorkflowRunStatus =
   | "waiting"
   | "succeeded"
   | "failed"
+  | "stopped" // parked on a step the daemon's stop cut, with no failed step beside it
   | "canceled"
   | "crashed";
 // What a `waiting` step waits on: an approval, a form or a chat reply when it waits on a person,
@@ -245,6 +246,7 @@ interface WorkflowStep {
     | "waitingMemory"
     | "succeeded"
     | "failed"
+    | "stopped" // cut by the daemon's stop; its run's Resume runs it again
     | "skipped"
     | "canceled";
   // Present exactly on a `waiting` step: what it waits on. The status list is not widened for a wait: a

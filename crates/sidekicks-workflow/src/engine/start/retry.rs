@@ -295,7 +295,8 @@ fn read_first_step_input(
 }
 
 // The source run, unless a retry of node `node_id` from run `run_id` is refused: no such run,
-// a run still going, no step of the node, or a node whose latest step did not fail, in that order.
+// a run still going, no step of the node, or a node whose latest step neither failed nor
+// stopped, in that order.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the workflow.run.retry handler")
@@ -327,9 +328,9 @@ fn refuse_unretriable(
             RefusalCode::WorkflowStepNotFound,
         )
         .with_detail(json!({ "workflowRunId": run_id, "nodeId": node_id }))),
-        Some(WorkflowStepStatus::Failed) => Ok(source),
+        Some(WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped) => Ok(source),
         Some(_) => Err(DomainError::new(
-            format!("The latest step of node {node} in workflow run {run_id} did not fail."),
+            format!("Node {node}'s latest step in workflow run {run_id} did not fail or stop."),
             RefusalCode::WorkflowInvalidTransition,
         )
         .with_detail(json!({ "workflowRunId": run_id, "nodeId": node_id }))),

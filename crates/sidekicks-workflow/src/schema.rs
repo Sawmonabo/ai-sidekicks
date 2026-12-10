@@ -253,7 +253,7 @@ CREATE INDEX idx_workflow_runs_chain ON workflow_runs(chain_root_run_id);
 CREATE INDEX idx_workflow_runs_version ON workflow_runs(workflow_version_id);
 -- The runs list pages newest first by start, ties broken by id.
 CREATE INDEX idx_workflow_runs_started ON workflow_runs(started_at, id);
--- The engine's deadline clock reads every unfinished run's cap, a failed park among them.
+-- The engine's deadline clock reads every unfinished run's cap, a park among them.
 CREATE INDEX idx_workflow_runs_unfinished ON workflow_runs(started_at)
   WHERE finished_at IS NULL;
 -- The restart reads a session's unfinished runs alone, oldest first.

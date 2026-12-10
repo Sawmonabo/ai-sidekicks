@@ -75,7 +75,7 @@ pub(crate) struct LiveRun {
     /// The ending a stop decided, written once none of the run's steps runs, is held, pending or
     /// waiting.
     pub(crate) ending: Option<RunEnding>,
-    /// The steps a failed park canceled before they settled, in the order they were canceled,
+    /// The steps a park canceled before they settled, in the order they were canceled,
     /// each kept in the walk for the Resume that runs it again.
     pub(crate) park_canceled: Vec<ParkCanceledStep>,
     /// The replies to the person's cancels of the run, sent once the write of its ending commits.
@@ -125,7 +125,7 @@ pub(crate) struct HeldTurn {
     pub(crate) resumes: Vec<RunResumeIntake>,
 }
 
-/// A step a failed park of its run canceled before it settled: what its next attempt reads.
+/// A step a park of its run canceled before it settled: what its next attempt reads.
 pub(crate) struct ParkCanceledStep {
     /// The step canceled.
     pub(crate) step: WorkflowStepKey,
@@ -182,7 +182,7 @@ pub(crate) struct LiveStep {
     pub(crate) cancel: Option<CancellationToken>,
     /// Whether it was asked to stop and is winding down, or the restart's sweep queued its cancel.
     pub(crate) is_winding_down: bool,
-    /// Whether a failed park of its run canceled it, so a Resume runs it again.
+    /// Whether a park of its run canceled it, so a Resume runs it again.
     pub(crate) is_park_canceled: bool,
     /// The agent run it waits on while its account is spent, kept for the account's resume and
     /// stopped when the step is canceled.
@@ -241,10 +241,21 @@ impl LiveRun {
     }
 
     /// Why the run's stop cancels its other steps: the person's cancel where the run's ending is
-    /// one, else a sibling's failure.
+    /// one, a sibling the daemon's stop cut where only stopped steps park the run, else a
+    /// sibling's failure.
     pub(crate) fn stop_cancellation_reason(&self) -> WorkflowPhaseCancellationReason {
+        let has_status = |status| {
+            self.steps
+                .values()
+                .any(|live_step| live_step.status == status)
+        };
         if matches!(self.ending, Some(RunEnding::Canceled { .. })) {
             WorkflowPhaseCancellationReason::RunCanceled
+        } else if self.ending.is_none()
+            && has_status(WorkflowStepStatus::Stopped)
+            && !has_status(WorkflowStepStatus::Failed)
+        {
+            WorkflowPhaseCancellationReason::SiblingStopped
         } else {
             WorkflowPhaseCancellationReason::SiblingFailure
         }

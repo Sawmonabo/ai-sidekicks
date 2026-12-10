@@ -81,11 +81,12 @@ pub enum WorkflowStepStatus {
     Succeeded,
     /// Failed.
     Failed,
-    /// Cut by the daemon's stop while it ran; its run's Resume runs it again.
+    /// Cut by the daemon's stop while it ran, or waiting on a wait the restart could not take
+    /// back; its run's Resume runs it again.
     Stopped,
     /// Passed over by its branch.
     Skipped,
-    /// Stopped by its run's end or by a first-to-arrive merge.
+    /// Ended by its run's end or by a first-to-arrive merge.
     Canceled,
 }
 

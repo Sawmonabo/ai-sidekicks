@@ -659,7 +659,7 @@ impl RunTurnCommit {
         self.add_pending(ready, input_ref, readying_event);
     }
 
-    /// Writes the `pending` row of `ready`, the next attempt of a step a failed park stopped, on
+    /// Writes the `pending` row of `ready`, the next attempt of a step a park stopped, on
     /// `input_ref`, the earlier attempt's own input, in the readied steps of the event at
     /// `readying_event`; that input's committed row already names it, so a failed turn keeps it.
     pub(crate) fn rerun(

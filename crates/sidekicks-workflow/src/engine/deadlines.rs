@@ -89,7 +89,7 @@ fn cap_instant(
         .ok()
 }
 
-// Every run not finished, a failed park among them, through the partial index on its start; a
+// Every run not finished, a park among them, through the partial index on its start; a
 // run waiting on a person has no cap until the wait ends.
 #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 const UNFINISHED_RUNS_SQL: &str = "SELECT id, started_at, person_wait_ms FROM workflow_runs \

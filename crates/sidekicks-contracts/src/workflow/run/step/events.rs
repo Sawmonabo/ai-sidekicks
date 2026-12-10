@@ -72,8 +72,9 @@ workflow_step_event! {
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     #[garde(allow_unvalidated)]
     pub struct WorkflowStepCanceledPayload {
-        /// Why it was canceled: `siblingFailure`, `runCanceled` or `mergeFirstToArrive`; `null`
-        /// where no cause is recorded, as for a retry's attempt a stopping run never started.
+        /// Why it was canceled: `siblingFailure`, `siblingStopped`, `runCanceled` or
+        /// `mergeFirstToArrive`; `null` where no cause is recorded, as for a retry's attempt a
+        /// stopping run never started.
         #[serde(deserialize_with = "crate::wire::nullable")]
         #[schemars(with = "crate::wire::NullableSchema<WorkflowPhaseCancellationReason>")]
         pub cancellation_reason: Option<WorkflowPhaseCancellationReason>,
@@ -85,8 +86,9 @@ workflow_step_event! {
 }
 
 workflow_step_event! {
-    /// `workflow.step.stopped`: a step that was running when the daemon stopped, settled by the
-    /// next start's sweep with no error and no log; its run parks and its Resume runs it again.
+    /// `workflow.step.stopped`: a step that was running when the daemon stopped, or waiting on a
+    /// wait the restart could not take back, settled by the next start's sweep with no error and
+    /// no log; its run parks and its Resume runs it again.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct WorkflowStepStoppedPayload {}
@@ -247,6 +249,9 @@ workflow_step_event! {
 pub enum WorkflowPhaseCancellationReason {
     /// A sibling branch failed and ended the run.
     SiblingFailure,
+    /// A sibling step the daemon's stop cut parked the run; nothing failed, and the run's Resume
+    /// runs the step again.
+    SiblingStopped,
     /// A person canceled the run.
     RunCanceled,
     /// A `firstToArrive` merge took another branch's input first; the run goes on, and the step's

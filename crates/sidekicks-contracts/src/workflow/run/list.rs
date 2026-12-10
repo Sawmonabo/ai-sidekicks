@@ -309,6 +309,43 @@ workflow_run_summary! {
         pub resume_at: Option<Never>,
     }
 
+    /// A row of a run parked on a step the daemon's stop cut: no duration, since it has not
+    /// ended, and no live step.
+    pub struct WorkflowStoppedRunSummary {
+        /// Never present: a stopped run has not ended.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub duration_ms: Option<Never>,
+        /// Never present: only a going run has a live step.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub live_step: Option<Never>,
+        /// Never present: only a waiting run names a cause.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub wait_cause: Option<Never>,
+        /// Never present: only an account wait resumes itself.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub resume_at: Option<Never>,
+    }
+
     /// A row of a run that succeeded, was canceled or crashed: its duration, and no live step,
     /// which goes back to the finished step count when the run ends.
     pub struct WorkflowEndedRunSummary {
@@ -375,8 +412,8 @@ pub enum WorkflowRunSummary {
     Succeeded(#[garde(dive)] WorkflowEndedRunSummary),
     /// Failed, ended or parked on its failed step.
     Failed(#[garde(dive)] WorkflowFailedRunSummary),
-    /// Parked on a step the daemon's stop cut: like a failed park, no duration and no live step.
-    Stopped(#[garde(dive)] WorkflowFailedRunSummary),
+    /// Parked on a step the daemon's stop cut, with no duration and no live step.
+    Stopped(#[garde(dive)] WorkflowStoppedRunSummary),
     /// Ended by a cancel.
     Canceled(#[garde(dive)] WorkflowEndedRunSummary),
     /// Ended at the restart after the daemon stopped with no step of it left to run, or with a

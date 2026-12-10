@@ -575,7 +575,8 @@ session_events! {
     /// when a first-to-arrive merge cancels a branch once another branch arrived.
     WorkflowStepCanceled(#[garde(dive)] WorkflowStepCanceledPayload) =
         "workflow.step.canceled" in workflow_run,
-    /// Emitted when the next start's sweep settles a step the daemon's stop cut while it ran.
+    /// Emitted when the next start's sweep settles a step the daemon's stop cut while it ran, or
+    /// one waiting on a wait the restart could not take back.
     WorkflowStepStopped(WorkflowStepStoppedPayload) = "workflow.step.stopped" in workflow_run,
     /// Emitted when a workflow step is skipped.
     WorkflowStepSkipped(#[garde(dive)] WorkflowStepSkippedPayload) =

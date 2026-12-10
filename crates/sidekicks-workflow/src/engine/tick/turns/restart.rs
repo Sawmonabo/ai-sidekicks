@@ -321,7 +321,11 @@ impl EngineTick {
             let index = step.execution_index.get();
             let live_step = live.steps.get_mut(&index).expect("a wave's member is live");
             live_step.is_park_canceled = is_parked
-                && winding_down[&index] == WorkflowPhaseCancellationReason::SiblingFailure;
+                && matches!(
+                    winding_down[&index],
+                    WorkflowPhaseCancellationReason::SiblingFailure
+                        | WorkflowPhaseCancellationReason::SiblingStopped
+                );
             live.next_batch
                 .push(canceled_report(step, now.clone(), None));
         }

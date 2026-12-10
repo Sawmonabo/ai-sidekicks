@@ -303,9 +303,9 @@ CREATE TABLE workflow_steps (
   permission_level  TEXT                           -- an agent step whose account cannot run its run's level: the level it ran at in its place, from its workflow.step.started; NULL on every other step
                     CHECK(permission_level IS NULL OR permission_level IN ('readonly','ask','reviewed','sandboxed','yolo')),
   decline_reason    TEXT,                          -- the words typed with the Decline on a command step's own approval card that failed it, from its workflow.step.failed; NULL on every other step and on a bare decline
-  cancellation_reason TEXT                         -- a canceled step: why, from its workflow.step.canceled ('siblingFailure', 'runCanceled' or 'mergeFirstToArrive'); NULL on every other step and on a cancel with no recorded cause
+  cancellation_reason TEXT                         -- a canceled step: why, from its workflow.step.canceled ('siblingFailure', 'siblingStopped', 'runCanceled' or 'mergeFirstToArrive'); NULL on every other step and on a cancel with no recorded cause
                     CHECK(cancellation_reason IS NULL OR (status = 'canceled'
-                      AND cancellation_reason IN ('siblingFailure', 'runCanceled', 'mergeFirstToArrive'))),
+                      AND cancellation_reason IN ('siblingFailure', 'siblingStopped', 'runCanceled', 'mergeFirstToArrive'))),
   total_memory_wait_ms INTEGER NOT NULL DEFAULT 0  -- milliseconds the memory gate held the step, summed over its holds, each from its first workflow.phase.waitingOnMemory to the event that ends it
                     CHECK(total_memory_wait_ms >= 0),
   PRIMARY KEY (workflow_run_id, node_id, attempt, execution_index),  -- the whole WorkflowStepKey the contracts address a step by; with node_id after the run id it also serves a lookup by run and node

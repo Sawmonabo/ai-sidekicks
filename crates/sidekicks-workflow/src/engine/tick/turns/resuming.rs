@@ -1,7 +1,7 @@
 //! A person's Resume in the tick's loop: each step waiting on a spent account resumed ahead of
-//! its armed resume, and each step a failed park stopped run again as its next attempt, all in
+//! its armed resume, and each step a park stopped run again as its next attempt, all in
 //! the turn's one write; a run with nothing a Resume lifts refuses it in words that say why. A
-//! Resume that asks for another version of the workflow moves a failed park there first: the run's
+//! Resume that asks for another version of the workflow moves a park there first: the run's
 //! graph, walk and scope are rebuilt on that version, its unchanged steps kept and replayed.
 
 use std::sync::Arc;

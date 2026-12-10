@@ -186,7 +186,7 @@ Error, a node that needs a repository: `Not run: nodes n4 need a repository. Nam
 ## `workflow_cancel`
 
 ```
-Cancel a run that has not ended: one that is new, running or waiting, or a failed run parked on its failed step.
+Cancel a run that has not ended: one that is new, running or waiting, or a run parked on a failed or stopped step.
 
 {"workflow_run_id": "r-912", "reason": "The person asked to stop the nightly run."}
 ```
@@ -203,7 +203,7 @@ Error, a run that has ended: `Not canceled: r-912 has already ended.`
 ## `workflow_resume`
 
 ```
-Resume a run that is waiting, or a failed run parked on its failed step. It continues on the version it was pinned to; to move it to another version of its workflow, name that version.
+Resume a run that is waiting, or a run parked on a failed or stopped step. It continues on the version it was pinned to; to move it to another version of its workflow, name that version.
 
 {"workflow_run_id": "r-912"}
 ```

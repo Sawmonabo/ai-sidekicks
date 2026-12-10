@@ -139,9 +139,10 @@ impl EngineTick {
         };
         self.deadlines.skip_cap(live.scope.run_id);
         let step = capped.step.clone();
+        let status = capped.status;
         // A parked step ends the run on the cap's error, its row kept as it settled.
         if matches!(
-            capped.status,
+            status,
             WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped
         ) {
             let error = step_failure_error(&step.node_id, &failure);
@@ -150,7 +151,8 @@ impl EngineTick {
                 error,
             };
             live.decide_ending(ending, &mut turn.commit, &at);
-            self.stop_run(live, turn, &step, &at, RunStop::End).await;
+            self.stop_run(live, turn, &step, &at, (status, RunStop::End))
+                .await;
             return;
         }
         let driver = matches!(
@@ -218,8 +220,8 @@ fn capped_step(live: &LiveRun) -> Option<&LiveStep> {
 
 /// Adds the ending of the run of `live` to `turn` where the run is over: the ending a stop decided
 /// once every step left live is a failed or stopped one with nothing winding down and nothing this
-/// turn readied goes on, else `Completed` for a run no stop touched with no step left live or readied;
-/// a run whose mode posts its results posts them after its ending event.
+/// turn readied goes on, else `Completed` for a run no stop touched with no step left live or
+/// readied; a run whose mode posts its results posts them after its ending event.
 pub(super) fn end_when_over(live: &mut LiveRun, turn: &mut RunTurn) {
     let is_wound_down = live.steps.values().all(|live_step| {
         matches!(
