@@ -7,7 +7,9 @@
 //! - A committed event that can move a project's session count, tally or running session names its
 //!   session; a writer that changes a project's row or a run's held root without an event names
 //!   the projects through [`ProjectListFeed::refresh`], and one that changes a session without an
-//!   event names it through [`ProjectListFeed::refresh_sessions`].
+//!   event names it through [`ProjectListFeed::refresh_sessions`]. A project whose folder the
+//!   mounts' health re-probe finds gone or back is named by the re-probe itself, followed from
+//!   the opening read's start until the list drops.
 //! - One task reads every waiting change in one read however many named it: a session reaches the
 //!   projects the last read held it in, the one it sits in now and those its live workflow runs
 //!   work on in workspaces of their own, and only those projects are read again, their sessions'
@@ -34,6 +36,7 @@ use sidekicks_store::events::session::followers::{
     CommittedEvent, FollowerAttachment, SessionEventFollowers,
 };
 use tokio::sync::Notify;
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::project::records::{
@@ -130,6 +133,8 @@ impl ProjectListFeed {
             }
             state.is_collecting = true;
         }
+        // Followed before the read, so a folder found gone or back while it reads is read again.
+        let folder_changes = self.records.folder_health.on_folder_change();
         let read = self.records.read_list().await;
         let mut state = self.shared.lock_state();
         let listed = match read {
@@ -145,6 +150,7 @@ impl ProjectListFeed {
             Arc::clone(&self.shared),
             Arc::clone(&self.records),
             generation,
+            folder_changes,
         )));
         let held = HeldList::new(generation, listed, reading);
         outlet.send(held.list());
@@ -193,6 +199,20 @@ impl SharedFeed {
         }
         // A wake with no task waiting is kept, so a change named while the task reads is not lost.
         self.changed.notify_one();
+    }
+
+    // Keeps every project the held list holds for the reading task, as a change it may have missed.
+    fn collect_held(&self) {
+        let project_ids: Vec<ProjectId> = {
+            let state = self.lock_state();
+            state.held.as_ref().map_or_else(Vec::new, |held| {
+                held.projects
+                    .iter()
+                    .map(|listed| listed.entry.project_id)
+                    .collect()
+            })
+        };
+        self.collect(&[], &project_ids);
     }
 
     // Every waiting change as the projects to read again: those named, and for each named session
@@ -369,10 +389,26 @@ impl HeldList {
     }
 }
 
-// Reads the waiting changes until the list drops, one read per wake however many changes waited.
-async fn read_changes(shared: Arc<SharedFeed>, records: Arc<ProjectRecords>, generation: u64) {
+// Reads the waiting changes until the list drops, one read per wake however many changes waited,
+// a project whose folder `folder_changes` names among them.
+async fn read_changes(
+    shared: Arc<SharedFeed>,
+    records: Arc<ProjectRecords>,
+    generation: u64,
+    mut folder_changes: broadcast::Receiver<ProjectId>,
+) {
+    let mut is_following_folders = true;
     loop {
-        shared.changed.notified().await;
+        tokio::select! {
+            () = shared.changed.notified() => {}
+            change = folder_changes.recv(), if is_following_folders => match change {
+                Ok(project_id) => shared.collect(&[], &[project_id]),
+                // A change was missed, so every project the list holds is read again.
+                Err(RecvError::Lagged(_)) => shared.collect_held(),
+                // Nothing reads the mounts' health any more.
+                Err(RecvError::Closed) => is_following_folders = false,
+            },
+        }
         let Some((session_ids, project_ids)) = shared.take_changes(generation) else {
             return;
         };

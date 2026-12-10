@@ -8,10 +8,13 @@ use futures::future::BoxFuture;
 use rusqlite::Connection;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::stream::feed::{SendGate, SubscriptionClosed};
+use tokio::sync::broadcast;
 
 use crate::machine_settings::MachineSettingsReader;
+use crate::project::folder_health::ProjectFolderHealth;
 use crate::project::records::{ProjectSessionActivity, ProjectSessionFacts};
 use crate::project::service::ForgottenProjectSessions;
 
@@ -25,6 +28,20 @@ impl ProjectSessionActivity for NoSessions {
         _project_ids: Option<&[ProjectId]>,
     ) -> rusqlite::Result<Vec<ProjectSessionFacts>> {
         Ok(Vec::new())
+    }
+}
+
+/// Every project's folder is there and never changes, for tests that read no mount's health.
+pub struct FoldersThere;
+
+impl ProjectFolderHealth for FoldersThere {
+    fn is_folder_gone(&self, _repo_mount_id: RepoMountId) -> bool {
+        false
+    }
+
+    fn on_folder_change(&self) -> broadcast::Receiver<ProjectId> {
+        // No sender is kept, so the receiver reads closed: no change ever comes.
+        broadcast::channel(1).1
     }
 }
 

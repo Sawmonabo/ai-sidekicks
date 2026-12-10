@@ -7,7 +7,7 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::project::records::ProjectRecords;
-use sidekicks_workspace::project::test_doubles::NoSessions;
+use sidekicks_workspace::project::test_doubles::{FoldersThere, NoSessions};
 
 use crate::binding::resolver::McpAttributionTable;
 use crate::binding::store::{McpBindingStore, open_first_observation_drain};
@@ -44,7 +44,11 @@ pub(crate) async fn open_test_inventory(
     let service = Arc::new(McpInventoryService::new(McpInventorySources {
         providers,
         reads: Arc::clone(&reads),
-        projects: Arc::new(ProjectRecords::new(reads, Arc::new(NoSessions))),
+        projects: Arc::new(ProjectRecords::new(
+            reads,
+            Arc::new(NoSessions),
+            Arc::new(FoldersThere),
+        )),
         store,
         tracker,
         attribution: Arc::clone(&attribution),

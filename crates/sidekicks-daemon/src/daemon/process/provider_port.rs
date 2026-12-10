@@ -29,6 +29,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
+use sidekicks_workspace::project::folder_health::ProjectFolderHealth;
 use sidekicks_workspace::project::records::ProjectRecords;
 
 use crate::agent_tools::executor::OfferedSessionTools;
@@ -58,6 +59,8 @@ pub(crate) struct ProviderPortStart<'start> {
     /// Finds the descriptor of a registered provider by its id, which says whether its driver
     /// takes a set of tool servers.
     pub(crate) find_descriptor: ProviderDescriptorLookup,
+    /// The mounts' health re-probe, which the project records read each project's folder from.
+    pub(crate) folder_health: Arc<dyn ProjectFolderHealth>,
 }
 
 /// The session directory's answers to the providers, and the project records they read.
@@ -91,11 +94,13 @@ pub(crate) fn build_provider_port(
         mcp_attribution,
         mcp_tool_servers,
         find_descriptor,
+        folder_health,
     } = start;
     let offered_session_tools = OfferedSessionTools::default();
     let project_records = Arc::new(ProjectRecords::new(
         Arc::clone(&reads),
         Arc::new(ProjectSessionActivityReader::new(plan_holds)),
+        folder_health,
     ));
     let port = Arc::new(SessionDirectoryProviderPort::new(
         SessionDirectoryProviderPortDeps {

@@ -345,6 +345,7 @@ pub(crate) async fn register_method_inputs(
         mcp_attribution: Arc::clone(&mcp.attribution),
         mcp_tool_servers: Arc::clone(&mcp.session_tool_servers),
         find_descriptor: Arc::clone(&providers.find_descriptor),
+        folder_health: Arc::clone(&repo.mount_health) as _,
     })?;
     let mcp_inventory = mcp.build_governance(&McpGovernanceStart {
         providers: &registry,

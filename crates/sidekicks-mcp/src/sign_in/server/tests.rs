@@ -29,7 +29,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_workspace::machine_settings::FixedMachineSettings;
 use sidekicks_workspace::project::records::ProjectRecords;
-use sidekicks_workspace::project::test_doubles::NoSessions;
+use sidekicks_workspace::project::test_doubles::{FoldersThere, NoSessions};
 use sidekicks_workspace::test_rows::project_and_mount_rows;
 
 use super::SignInTargetReads;
@@ -79,6 +79,7 @@ impl TestSources {
             Arc::new(ProjectRecords::new(
                 Arc::clone(&self.reads),
                 Arc::new(NoSessions),
+                Arc::new(FoldersThere),
             )),
         )
     }

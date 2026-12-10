@@ -36,6 +36,7 @@ use sidekicks_workspace::machine_settings::{FixedMachineSettings, MachineSetting
 use sidekicks_workspace::project::records::{
     PROJECT_RECORDS_STATEMENT_CAPACITY, ProjectRecords, ProjectSessionActivity, ProjectSessionFacts,
 };
+use sidekicks_workspace::project::test_doubles::FoldersThere;
 use sidekicks_workspace::test_rows::project_and_mount_rows;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -351,7 +352,11 @@ async fn port_over_a_leg(
         binding_cursors,
         git,
         settings,
-        project_records: Arc::new(ProjectRecords::new(Arc::clone(&pool), Arc::new(Unread))),
+        project_records: Arc::new(ProjectRecords::new(
+            Arc::clone(&pool),
+            Arc::new(Unread),
+            Arc::new(FoldersThere),
+        )),
         mcp_status,
         provider_accounts,
         mcp_attribution: Arc::clone(&mcp_attribution),

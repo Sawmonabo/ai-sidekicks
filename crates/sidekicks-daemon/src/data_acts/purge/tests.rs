@@ -66,6 +66,7 @@ use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
 use sidekicks_workspace::managed::service::ManagedWorkspaceService;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::records::ProjectRecords;
+use sidekicks_workspace::project::test_doubles::FoldersThere;
 use sidekicks_workspace::repo::mount::service::{
     REPO_MOUNT_SERVICE_STATEMENT_CAPACITY, RepoMountService,
 };
@@ -239,6 +240,7 @@ pub(crate) async fn test_purge(
     let projects = ProjectRecords::new(
         Arc::clone(&reads),
         Arc::new(ProjectSessionActivityReader::new(&StoredPlanHolds)),
+        Arc::new(FoldersThere),
     );
     let purge = SessionPurge::new(SessionPurgeDeps {
         writer: Arc::clone(&log.writer),

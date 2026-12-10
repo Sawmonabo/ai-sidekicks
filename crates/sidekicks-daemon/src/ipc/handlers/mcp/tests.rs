@@ -50,6 +50,7 @@ use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::machine_settings::{FixedMachineSettings, MachineSettingsReader};
 use sidekicks_workspace::project::records::{PROJECT_RECORDS_STATEMENT_CAPACITY, ProjectRecords};
+use sidekicks_workspace::project::test_doubles::FoldersThere;
 
 use super::*;
 use crate::daemon::process::method_inputs::mcp::{McpSignInStart, build_sign_ins};
@@ -284,6 +285,7 @@ async fn mcp_methods_over(
     let projects = Arc::new(ProjectRecords::new(
         Arc::clone(&reads),
         Arc::new(ProjectSessionActivityReader::new(&StoredPlanHolds)),
+        Arc::new(FoldersThere),
     ));
     let inventory = Arc::new(McpInventoryService::new(McpInventorySources {
         providers: Arc::clone(&providers),

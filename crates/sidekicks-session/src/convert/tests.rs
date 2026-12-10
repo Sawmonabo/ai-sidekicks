@@ -29,7 +29,7 @@ use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::records::ProjectRecords;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
-use sidekicks_workspace::project::test_doubles::Unreached;
+use sidekicks_workspace::project::test_doubles::{FoldersThere, Unreached};
 use sidekicks_workspace::repo::mount::service::RepoMountService;
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
@@ -277,6 +277,7 @@ impl Fixture {
         let records = Arc::new(ProjectRecords::new(
             Arc::clone(&roots.reads),
             Arc::new(ProjectSessionActivityReader::new(&NoPlanHolds)),
+            Arc::new(FoldersThere),
         ));
         let projects = Arc::new(ProjectService::new(ProjectServiceDeps {
             writer: Arc::clone(&roots.log.writer),

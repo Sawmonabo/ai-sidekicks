@@ -28,6 +28,8 @@
 //! - A project mount that reads `healthy` with no first commit recorded, attached before one was
 //!   kept or while its repository had none, records it the first time its repository has one, so
 //!   a later move can know the repository wherever its folder goes.
+//! - The projects list reads each project's folder from the health a mount's last pass read, and
+//!   is told when a pass finds the folder gone or back (see `project_folder`).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -39,6 +41,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::folders::RepoMountRootResolutionReason;
 use sidekicks_contracts::repo::mount::{
     CapturesHeld, RepoMountHealth, RepoMountId, RepoMountState, WorkspaceState,
@@ -57,6 +60,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::stored_column::{optional_text_column, place_column, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionEventLinkage};
+use tokio::sync::broadcast;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -80,17 +84,21 @@ use crate::trust_envelope::{components_equal, is_contained_within};
 pub(crate) mod current_verdict;
 pub(crate) mod first_verdict;
 mod hold_change;
+mod project_folder;
 mod verdict;
 
 /// The statements the re-probe's reads keep prepared on each read connection.
 pub const REPO_MOUNT_HEALTH_REPROBE_STATEMENT_CAPACITY: usize = 6;
+
+// The folder changes kept for a slow projects list, past which it reads every project again.
+const FOLDER_CHANGE_CAPACITY: usize = 64;
 
 // What every attached-mount read selects, in the order `attached_mount_of` reads it.
 static ATTACHED_MOUNT_COLUMNS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, canonical_root, place, json_extract(metadata, '{COMMON_DIR_METADATA_PATH}'),
         json_extract(metadata, '{ROOT_COMMIT_METADATA_PATH}') IS NOT NULL,
-        json_extract(metadata, '{REPLACED_REPO_MOUNT_METADATA_PATH}')
+        json_extract(metadata, '{REPLACED_REPO_MOUNT_METADATA_PATH}'), project_id
    FROM repo_mounts
   WHERE state = '{}'",
         <&'static str>::from(RepoMountState::Attached)
@@ -314,6 +322,8 @@ struct AttachedMount {
     has_root_commit: bool,
     // The mount a re-attach or a move replaced with this one, while its first verdict is owed.
     replaced_repo_mount_id: Option<RepoMountId>,
+    // The project the mount serves; `None` for a chat's managed mount.
+    project_id: Option<ProjectId>,
 }
 
 impl AttachedMount {
@@ -359,6 +369,8 @@ pub struct RepoMountHealthReprobe {
     passes: KeyedLock<RepoMountId>,
     pass_requests: AtomicU64,
     mounts: Mutex<HashMap<RepoMountId, MountMemory>>,
+    // Each project whose folder a pass found gone, or back.
+    folder_changes: broadcast::Sender<ProjectId>,
 }
 
 impl RepoMountHealthReprobe {
@@ -384,6 +396,7 @@ impl RepoMountHealthReprobe {
             passes: KeyedLock::new(),
             pass_requests: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
+            folder_changes: broadcast::channel(FOLDER_CHANGE_CAPACITY).0,
         }
     }
 
@@ -517,6 +530,15 @@ impl RepoMountHealthReprobe {
         };
         let captures_held = self.packing.carries().captures_held(repo_mount_id);
         let verdict = MountVerdict::of(&health, captures_held.clone());
+        // Kept before the sessions are read, so the projects list hears of a gone folder even when
+        // a session read below fails.
+        let earlier = self
+            .lock_mounts()
+            .get_mut(&repo_mount_id)
+            .map(|memory| memory.health.replace(health.clone()));
+        if let Some(earlier) = earlier {
+            self.tell_folder_change(&mount, earlier.as_ref(), &health);
+        }
 
         let sessions = self
             .reads
@@ -580,9 +602,6 @@ impl RepoMountHealthReprobe {
                 continue;
             }
             sends.push(self.tell(session_id, &told, owed_verdict.flatten()).await);
-        }
-        if let Some(memory) = self.lock_mounts().get_mut(&repo_mount_id) {
-            memory.health = Some(health.clone());
         }
         let sent = settle_sends(repo_mount_id, sends);
         // Cleared only once every session the pass owed was told, each append already kept.
@@ -816,6 +835,7 @@ fn attached_mount_of(row: &Row<'_>) -> rusqlite::Result<AttachedMount> {
         common_dir_anchor: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
         has_root_commit: row.get(4)?,
         replaced_repo_mount_id: optional_text_column(row, 5, |text| RepoMountId::new(&text))?,
+        project_id: optional_text_column(row, 6, |text| ProjectId::new(&text))?,
     })
 }
 

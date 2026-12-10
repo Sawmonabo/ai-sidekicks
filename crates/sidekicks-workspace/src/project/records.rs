@@ -6,7 +6,8 @@
 //! - Every read is on the read pool, so a project writer reads what it committed.
 //! - A list read takes its sessions' activity from the session directory through
 //!   [`ProjectSessionActivity`], on the same connection, so an entry's count, tally and running
-//!   session are read together.
+//!   session are read together, and whether its folder is there from the mounts' health through
+//!   [`ProjectFolderHealth`].
 //! - A read of some projects starts from those projects, so a change to one project reads only
 //!   that project's sessions.
 
@@ -26,10 +27,10 @@ use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState};
 use sidekicks_contracts::session::directory::SessionActivity;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::EntryIdentity;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -40,7 +41,10 @@ use strum::VariantArray;
 
 use crate::git::branch_name_pattern::BranchPatternProject;
 use crate::git::worktree::naming::WorktreeProjectNaming;
+use crate::project::folder_health::ProjectFolderHealth;
 use crate::schema::{CloneOutcome, MountOrigin};
+
+pub(crate) mod cut_short_clones;
 
 /// The distinct statements the records keep prepared on each read connection; the session
 /// activity port counts its own.
@@ -167,19 +171,6 @@ static DETACHED_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
         detached = <&'static str>::from(RepoMountState::Detached),
         attached = <&'static str>::from(RepoMountState::Attached),
         origin = <&'static str>::from(MountOrigin::Attached)
-    )
-});
-
-// A clone recorded running, or holding a staged folder: at the clone service's start no git runs,
-// so the last stop cut it short.
-static CUT_SHORT_CLONES_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT id, clone_outcome = '{running}', folder_path, clone_staging_folder,
-       clone_staging_identity
-  FROM projects
- WHERE state = '{}' AND (clone_outcome = '{running}' OR clone_staging_folder IS NOT NULL)",
-        <&'static str>::from(ProjectState::Cloning),
-        running = <&'static str>::from(CloneOutcome::Running)
     )
 });
 
@@ -321,31 +312,27 @@ pub(crate) struct DetachSubjects {
     pub(crate) archivable_session_ids: Vec<SessionId>,
 }
 
-/// A clone the last stop cut short, as the clone service's start-time recovery reads it: one
-/// recorded running, or one whose staged folder a recovery left unremoved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CutShortClone {
-    /// The cloning project.
-    pub(crate) project_id: ProjectId,
-    /// Whether it is still recorded running.
-    pub(crate) is_running: bool,
-    /// The folder the finished clone is renamed to.
-    pub(crate) folder_path: PathBuf,
-    /// The folder the daemon named for the clone's git, with its identity once it made it;
-    /// `None` before it named one.
-    pub(crate) staged: Option<(PathBuf, Option<EntryIdentity>)>,
-}
-
 /// The project reads, on the daemon's read pool.
 pub struct ProjectRecords {
     reads: Arc<DatabaseReadPool>,
     activity: Arc<dyn ProjectSessionActivity>,
+    /// Whether each project's folder is there, which the list also follows for its changes.
+    pub(crate) folder_health: Arc<dyn ProjectFolderHealth>,
 }
 
 impl ProjectRecords {
-    /// The reads on `reads`, each project session's activity read through `activity`.
-    pub fn new(reads: Arc<DatabaseReadPool>, activity: Arc<dyn ProjectSessionActivity>) -> Self {
-        Self { reads, activity }
+    /// The reads on `reads`, each project session's activity read through `activity` and each
+    /// project's folder through `folder_health`.
+    pub fn new(
+        reads: Arc<DatabaseReadPool>,
+        activity: Arc<dyn ProjectSessionActivity>,
+        folder_health: Arc<dyn ProjectFolderHealth>,
+    ) -> Self {
+        Self {
+            reads,
+            activity,
+            folder_health,
+        }
     }
 
     /// Every project as the list draws it, oldest first. Fails as the read fails.
@@ -366,12 +353,14 @@ impl ProjectRecords {
         project_id: ProjectId,
     ) -> Result<Option<ProjectListEntry>, ProjectReadError> {
         let activity = Arc::clone(&self.activity);
+        let folder_health = Arc::clone(&self.folder_health);
         let listed = self
             .reads
             .read(ReadLength::Short, move |connection| {
                 Ok::<_, ProjectReadError>(read_listed(
                     connection,
                     activity.as_ref(),
+                    folder_health.as_ref(),
                     Some(&[project_id]),
                 )?)
             })
@@ -387,9 +376,15 @@ impl ProjectRecords {
     /// as the read fails.
     pub(crate) async fn read_list(&self) -> Result<ListedProjects, ProjectReadError> {
         let activity = Arc::clone(&self.activity);
+        let folder_health = Arc::clone(&self.folder_health);
         self.reads
             .read(ReadLength::Long, move |connection| {
-                Ok(read_listed(connection, activity.as_ref(), None)?)
+                Ok(read_listed(
+                    connection,
+                    activity.as_ref(),
+                    folder_health.as_ref(),
+                    None,
+                )?)
             })
             .await
     }
@@ -403,6 +398,7 @@ impl ProjectRecords {
         project_ids: Vec<ProjectId>,
     ) -> Result<ProjectChanges, ProjectReadError> {
         let activity = Arc::clone(&self.activity);
+        let folder_health = Arc::clone(&self.folder_health);
         self.reads
             .read(ReadLength::Short, move |connection| {
                 let mut read_project_ids = project_ids;
@@ -418,7 +414,12 @@ impl ProjectRecords {
                 let listed = if read_project_ids.is_empty() {
                     ListedProjects::default()
                 } else {
-                    read_listed(connection, activity.as_ref(), Some(&read_project_ids))?
+                    read_listed(
+                        connection,
+                        activity.as_ref(),
+                        folder_health.as_ref(),
+                        Some(&read_project_ids),
+                    )?
                 };
                 Ok(ProjectChanges {
                     read_project_ids,
@@ -621,32 +622,6 @@ impl ProjectRecords {
             .await
     }
 
-    /// The clones the last stop cut short, which no git runs for at the clone service's start.
-    /// Fails as the read fails.
-    pub(crate) async fn read_cut_short_clones(
-        &self,
-    ) -> Result<Vec<CutShortClone>, ProjectReadError> {
-        self.reads
-            .read(ReadLength::Short, |connection| {
-                Ok(connection
-                    .prepare_cached(&CUT_SHORT_CLONES_SQL)?
-                    .query_map([], |row| {
-                        let staged_folder = row.get::<_, Option<String>>(3)?.map(PathBuf::from);
-                        let staged_identity =
-                            optional_text_column(row, 4, |text| text.parse::<EntryIdentity>())?;
-                        Ok(CutShortClone {
-                            project_id: text_column(row, 0, |text| ProjectId::new(&text))?,
-                            is_running: row.get(1)?,
-                            folder_path: PathBuf::from(row.get::<_, String>(2)?),
-                            // The row's check sets an identity only beside its folder.
-                            staged: staged_folder.map(|folder| (folder, staged_identity)),
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
-            })
-            .await
-    }
-
     /// The folder of the project `session_id` sits in, or `None` for a chat, a session whose
     /// project was forgotten or one whose project has no attached mount. Fails as the read fails.
     pub async fn read_project_root_of_session(
@@ -733,11 +708,12 @@ fn read_roots_on(
         .collect()
 }
 
-// The projects of `project_ids`, or every project when `None`, with their sessions' activity and
-// the session an agent runs in, oldest first.
+// The projects of `project_ids`, or every project when `None`, with their sessions' activity, the
+// session an agent runs in and whether their folder is there, oldest first.
 fn read_listed(
     connection: &Connection,
     activity: &dyn ProjectSessionActivity,
+    folder_health: &dyn ProjectFolderHealth,
     project_ids: Option<&[ProjectId]>,
 ) -> rusqlite::Result<ListedProjects> {
     let project_ids_json = project_ids.map(|project_ids| {
@@ -772,11 +748,12 @@ fn read_listed(
             let activities = facts_by_project
                 .get(&project_id)
                 .map_or(&[][..], Vec::as_slice);
+            let repo_mount_id = optional_text_column(row, 9, |text| RepoMountId::new(&text))?;
             Ok(ListedProject {
                 created_at: row.get(8)?,
                 entry: ProjectListEntry {
                     project_id,
-                    repo_mount_id: optional_text_column(row, 9, |text| RepoMountId::new(&text))?,
+                    repo_mount_id,
                     name: text_column(row, 1, ProjectName::new)?,
                     folder_path: text_column(row, 2, FilesystemPath::new)?,
                     state: text_column(row, 3, closed_word)?,
@@ -789,6 +766,9 @@ fn read_listed(
                     place: optional_text_column(row, 7, stored_json)?,
                     // No distribution can be removed where no WSL place exists.
                     is_distribution_removed: None,
+                    is_folder_gone: repo_mount_id
+                        .is_some_and(|repo_mount_id| folder_health.is_folder_gone(repo_mount_id))
+                        .then(True::default),
                 },
             })
         })?

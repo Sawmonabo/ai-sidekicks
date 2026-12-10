@@ -30,7 +30,7 @@ use crate::project::list_feed::ProjectListFeed;
 use crate::project::records::{
     PROJECT_RECORDS_STATEMENT_CAPACITY, ProjectRecords, ProjectSessionActivity, ProjectSessionFacts,
 };
-use crate::project::test_doubles::OpenGate;
+use crate::project::test_doubles::{FoldersThere, OpenGate};
 use crate::test_rows::PARENT_ROWS_AT;
 
 // Long enough that a read the feed was going to make has made it.
@@ -96,6 +96,7 @@ async fn a_burst_reads_once_an_unchanged_list_is_not_sent_and_a_failed_read_ends
             PROJECT_RECORDS_STATEMENT_CAPACITY,
         )),
         Arc::clone(&activity) as Arc<dyn ProjectSessionActivity>,
+        Arc::new(FoldersThere),
     ));
     let feed = Arc::new(ProjectListFeed::new(records, &log.followers));
     let gate = OpenGate;

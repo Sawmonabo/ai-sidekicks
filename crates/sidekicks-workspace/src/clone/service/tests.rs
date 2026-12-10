@@ -45,7 +45,7 @@ use crate::git::worktree::schema::schema_parts;
 use crate::project::list_feed::ProjectListFeed;
 use crate::project::records::{PROJECT_RECORDS_STATEMENT_CAPACITY, ProjectRecords};
 use crate::project::service::{ProjectService, ProjectServiceDeps};
-use crate::project::test_doubles::{NoSessions, OpenGate, Unreached};
+use crate::project::test_doubles::{FoldersThere, NoSessions, OpenGate, Unreached};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::mount::service::{REPO_MOUNT_SERVICE_STATEMENT_CAPACITY, RepoMountService};
 use crate::repo::root_resolver::RepoRootResolver;
@@ -130,6 +130,7 @@ impl Harness {
         let records = Arc::new(ProjectRecords::new(
             Arc::clone(&self.reads),
             Arc::new(NoSessions),
+            Arc::new(FoldersThere),
         ));
         let projects = Arc::new(ProjectService::new(ProjectServiceDeps {
             writer: Arc::clone(&self.log.writer),

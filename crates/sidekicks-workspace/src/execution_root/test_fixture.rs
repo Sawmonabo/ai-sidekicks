@@ -55,6 +55,7 @@ use crate::git::worktree::setup::test_runner::{test_folder_watcher, test_setup_r
 use crate::git::worktree::watch::WorkingFolderWatcher;
 use crate::project::list_feed::ProjectListFeed;
 use crate::project::records::{ProjectRecords, ProjectSessionActivity};
+use crate::project::test_doubles::FoldersThere;
 use crate::repo::mount::health::RepoMountHealthReprobe;
 use crate::repo::mount::reattach::{
     RepoMountReattachService, RepoMountReattachServiceDeps, RunningHolderLookup,
@@ -341,7 +342,11 @@ impl ExecutionRootFixture {
                 ),
             },
         ));
-        let records = Arc::new(ProjectRecords::new(Arc::clone(&self.reads), sessions));
+        let records = Arc::new(ProjectRecords::new(
+            Arc::clone(&self.reads),
+            sessions,
+            Arc::new(FoldersThere),
+        ));
         let list_feed = Arc::new(ProjectListFeed::new(records, &self.log.followers));
         let tree_moves = Arc::new(MovedTreeFollower::new(MovedTreeFollowerDeps {
             reads: Arc::clone(&self.reads),
