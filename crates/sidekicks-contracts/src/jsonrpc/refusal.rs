@@ -182,11 +182,27 @@ refusal_codes! {
     /// The machine runs none of the channel profiles the device offered, on either carrier, so it
     /// closes the connection with this code.
     ChannelNoCommonProfile = "channel.noCommonProfile" (Unimplemented);
-    /// Sending to the cloud refused because the account's sign-in kind or plan lacks cloud tasks,
-    /// with `data.fields.reason` `signInKindNotEntitled` or `subscriptionRequired`.
+    /// Sending to the cloud refused because the account's stored sign-in kind lacks the provider's
+    /// cloud (`data.fields`: `CloudAccountNotEntitledDetails`).
     CloudAccountNotEntitled = "cloud.accountNotEntitled" (PermissionDenied, 403);
-    /// Sending to the cloud refused because the project has no GitHub remote.
+    /// Sending to the cloud refused because the provider needs a GitHub remote and the project has
+    /// none.
     CloudGithubRemoteRequired = "cloud.githubRemoteRequired" (FailedPrecondition, 409);
+    /// A diff read for an attempt the cloud task does not have.
+    CloudTaskAttemptMissing = "cloud.task.attemptMissing" (NotFound, 404);
+    /// A diff read for a cloud session, which has no diff.
+    CloudTaskDiffUnsupported = "cloud.task.diffUnsupported" (InvalidArgument, 422);
+    /// A start naming no environment, on a provider that needs one, in a project with no stored
+    /// label.
+    CloudTaskEnvironmentRequired = "cloud.task.environmentRequired" (InvalidArgument, 422);
+    /// A read or a bring-back naming cloud work the daemon does not hold.
+    CloudTaskNotFound = "cloud.task.notFound" (NotFound, 404);
+    /// A diff read for a task its provider has not reported ready: still pending, or failed, which
+    /// never becomes ready.
+    CloudTaskNotReady = "cloud.task.notReady" (FailedPrecondition, 409);
+    /// A start on a chat or terminal session; only a project session sends to the cloud.
+    CloudTaskSessionKindUnsupported = "cloud.task.sessionKindUnsupported"
+        (FailedPrecondition, 409);
     /// A call past the connection's calls in flight, refused at once.
     ConnectionCallLimitReached = "connection.call.limitReached" (ResourceExhausted);
     /// Second `connection.initialize` on a connection with latched outcome.

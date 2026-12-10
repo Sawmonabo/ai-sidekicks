@@ -1,6 +1,6 @@
-//! What a driver offers a client: its models and modes, and the execution posture a run starts
-//! under. The `provider.model.list` and `provider.mode.list` replies that carry them are in the
-//! driver's methods.
+//! What a driver offers a client: its models and modes, the legs it may withhold, and the
+//! execution posture a run starts under. The `provider.model.list` and `provider.mode.list` replies
+//! that carry them are in the driver's methods.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,19 @@ pub struct ProviderMode {
     pub id: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
     /// The mode's name.
     pub name: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
+}
+
+/// A part of the product a provider serves from its own service and its driver may withhold. A
+/// call to a withheld one is refused `provider.capability.unsupported` naming it as `leg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderLeg {
+    /// Sending work to the provider's own cloud.
+    CloudTasks,
+    /// Turning a recording into a message's words.
+    Dictation,
+    /// A spoken call with the agent.
+    VoiceCall,
 }
 
 /// The name of the credential deny list handed to the provider, a reference so the list itself is
@@ -200,11 +213,12 @@ impl ExecutionPosture {
 /// The TypeScript module of what a driver offers.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "provider/driver/capabilities",
-    doc: "What a driver offers a client: its models and modes, and the execution posture a run \
-          starts under.",
+    doc: "What a driver offers a client: its models and modes, the legs it may withhold, and the \
+          execution posture a run starts under.",
     definitions: &[
         Definition::read::<ProviderModel>(),
         Definition::read::<ProviderMode>(),
+        Definition::read::<ProviderLeg>(),
         Definition::read::<ExecutionPosture>(),
     ],
     constants: &[],

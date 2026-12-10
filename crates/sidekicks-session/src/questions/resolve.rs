@@ -327,6 +327,7 @@ impl QuestionsService {
                 origin: None,
                 answers_question_id: Some(question_id),
                 plan_message: None,
+                cloud_task: None,
             },
             SessionEvent::UserMessageSent,
         )?;

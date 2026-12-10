@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::driver::capabilities::ProviderLeg;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -195,6 +196,16 @@ pub fn provider_capability_unsupported(
     .with_detail(json!({ "providerId": provider.as_str(), "flag": flag }))
 }
 
+/// The refusal for a call to `leg`, which the provider's driver withholds; its detail carries only
+/// the provider's id and the leg.
+pub fn provider_leg_unsupported(provider: &ProviderId, leg: ProviderLeg) -> DomainError {
+    DomainError::new(
+        PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
+        RefusalCode::ProviderCapabilityUnsupported,
+    )
+    .with_detail(json!({ "providerId": provider.as_str(), "leg": leg }))
+}
+
 /// The refusal for a call the provider itself refused for want of `flag`'s capability, beyond what
 /// the static flag shows: [`provider_capability_unsupported`]'s detail with the provider's own
 /// words as `providerFailureDetail`.
@@ -224,4 +235,21 @@ pub fn test_provider() -> ProviderId {
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_token(text: &str) -> sidekicks_contracts::agent::definition::binding::ProviderToken {
     FreeFormText::new(text.to_owned()).expect("a test token fits")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use sidekicks_contracts::provider::driver::capabilities::ProviderLeg;
+
+    use super::{provider_leg_unsupported, test_provider};
+
+    #[test]
+    fn a_withheld_leg_is_refused_naming_the_provider_and_the_leg() {
+        let refusal = provider_leg_unsupported(&test_provider(), ProviderLeg::CloudTasks);
+        assert_eq!(
+            refusal.detail.map(|detail| Value::Object(*detail)),
+            Some(json!({ "providerId": "test-provider", "leg": "cloudTasks" })),
+        );
+    }
 }

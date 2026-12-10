@@ -537,7 +537,7 @@ interface TurnTasksUpdate {
 // the answering turn's `user.message.sent` row whose `answersQuestionId?` names the question it
 // answers: the message `question.resolve` writes for a held question, and the taken message for a
 // non-waiting one. A question no message names is unanswered. Beside `answersQuestionId?` the same
-// row carries `cloudTaskId?`, which marks a message sent to the provider's cloud with
+// row carries `cloudTask?`, which marks a message sent to the provider's cloud with
 // `cloud.task.start`: the agent never received it.
 
 // question.asked — the record the screen renders, registered in Spec-005's `interactiveRequest`

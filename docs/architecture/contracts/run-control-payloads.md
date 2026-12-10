@@ -61,8 +61,9 @@ interface AgentQueueItemCreateRequest {
   // question on every device. Absent on a send that answers no question.
   answersQuestionId?: QuestionId;
   // A message sent to the provider's cloud is no send here: `cloud.task.start` writes its
-  // `user.message.sent` row carrying `cloudTaskId`, the one link between the message and its task,
-  // and the agent never receives that message.
+  // `user.message.sent` row carrying `cloudTask` (`{taskId, providerAccountId}`), the one link
+  // between the message and its task and the start's one record of the account the task runs
+  // under, and the agent never receives that message.
   // The output-speed level this send's turn alone runs at, the agent's own level unchanged: `Use
   // standard` on a turn that failed for want of flex capacity resends the same words with the
   // provider's standard level here, which Codex takes as `turn/start.serviceTierForTurn`, and the

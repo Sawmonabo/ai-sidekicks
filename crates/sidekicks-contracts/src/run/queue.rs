@@ -15,6 +15,7 @@ use self::refusals::{
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
 use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
+use crate::cloud::CloudTaskLink;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::internal::branded::branded_uuid_id;
@@ -319,8 +320,8 @@ pub struct PlanMessage {
 
 /// The `user.message.sent` payload: the person's message as a transcript row, written when the
 /// daemon accepts the send. `origin` marks the words a voice call heard, `answers_question_id` is
-/// the answered mark of the question a message answers, and `plan_message` marks a message the
-/// daemon sent for a plan's verdict.
+/// the answered mark of the question a message answers, `plan_message` marks a message the daemon
+/// sent for a plan's verdict, and `cloud_task` marks a message sent to the provider's cloud.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserMessageSentPayload {
@@ -382,6 +383,15 @@ pub struct UserMessageSentPayload {
     )]
     #[schemars(with = "PlanMessage")]
     pub plan_message: Option<PlanMessage>,
+    /// The cloud work it started and the account that runs it, on a message sent to the provider's
+    /// cloud, which the agent never received; absent on every other message.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "CloudTaskLink")]
+    pub cloud_task: Option<CloudTaskLink>,
 }
 
 literal! {

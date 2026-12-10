@@ -662,6 +662,7 @@ fn sent_message_draft(
         origin: None,
         answers_question_id,
         plan_message,
+        cloud_task: None,
     };
     let draft = SessionEventDraft::new(sent, SessionEvent::UserMessageSent)
         .map_err(QueueRecordError::Draft)?;

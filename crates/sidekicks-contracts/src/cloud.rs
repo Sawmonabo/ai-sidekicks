@@ -11,8 +11,10 @@ use strum::VariantArray;
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
+use crate::provider::account::record::ProviderAccountId;
 use crate::provider::id::ProviderId;
 use crate::session::id::SessionId;
+use crate::session::methods::SessionTargetRequest;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
 use crate::wire::integer::BoundedInt;
@@ -42,17 +44,14 @@ pub type CloudTaskAttempt = BoundedInt<1, CLOUD_TASK_ATTEMPTS_MAX>;
 /// The label of a cloud environment, as the account's tasks name it or as typed.
 pub type CloudEnvironmentLabel = FreeFormText<CLOUD_ENVIRONMENT_LABEL_MAX_LEN>;
 
-/// Why the account is not entitled to the provider's cloud: it is signed in a way that lacks it,
-/// or it lacks the subscription it needs.
+/// Why the account is not entitled to the provider's cloud: it is signed in a way that lacks it.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
 )]
 #[serde(rename_all = "camelCase")]
 pub enum CloudAccountNotEntitledReason {
-    /// The account's sign-in kind lacks the provider's cloud, as an API key does.
+    /// The account's stored sign-in kind lacks the provider's cloud, as an API key does.
     SignInKindNotEntitled,
-    /// The provider's cloud needs a subscription the account lacks.
-    SubscriptionRequired,
 }
 
 /// The `cloud.accountNotEntitled` refusal's details: why, and the session's provider, so the
@@ -132,6 +131,8 @@ macro_rules! cloud_task {
             pub session_id: SessionId,
             /// The provider whose cloud runs it.
             pub provider: ProviderId,
+            /// Its address on the provider's site, as the start printed it.
+            pub url: HttpsAddress<{ usize::MAX }>,
             /// The environment it runs in.
             pub environment: CloudEnvironmentLabel,
             /// How many attempts it runs.
@@ -158,8 +159,11 @@ cloud_task! {
     CloudTaskFailed {
         /// Always `error`.
         pub state: CloudTaskErrorState,
-        /// The provider's own message.
-        pub error_message: NonEmptyText,
+        /// The provider's own message, or `null` where the provider's route returns none; the
+        /// task's page at `url` shows it.
+        #[serde(deserialize_with = "nullable")]
+        #[schemars(with = "NullableSchema<NonEmptyText>")]
+        pub error_message: Option<NonEmptyText>,
     }
 }
 
@@ -194,6 +198,18 @@ pub enum CloudWork {
     FailedTask(CloudTaskFailed),
     /// A cloud session.
     Session(CloudSession),
+}
+
+/// The mark on a message sent to the provider's cloud, the one link between the message and its
+/// work: the work it started and the start's one record of the account every later read and
+/// bring-back of that work runs under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CloudTaskLink {
+    /// The work.
+    pub task_id: CloudTaskId,
+    /// The account it runs under.
+    pub provider_account_id: ProviderAccountId,
 }
 
 /// `cloud.task.start`: sends one message to the session's provider's cloud instead of to the
@@ -234,13 +250,44 @@ pub struct CloudTaskStartResponse {
     pub task_id: CloudTaskId,
 }
 
-/// `cloud.task.subscribe`: the session whose cloud work the subscription follows.
+/// Whether the session can send to its provider's cloud, read from stored data with no process:
+/// absent, unavailable for one of two reasons, or available.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[garde(allow_unvalidated)]
+pub enum CloudTaskAvailability {
+    /// A chat or terminal session, or a provider without cloud tasks: the menu has no row.
+    Absent {},
+    /// The account's sign-in kind lacks the provider's cloud: the row is grayed with this reason.
+    AccountNotEntitled {
+        /// Why.
+        reason: CloudAccountNotEntitledReason,
+        /// The session's provider, whose own sentence the row draws.
+        provider: ProviderId,
+    },
+    /// The provider needs a GitHub remote and the project has none: the row is grayed with this
+    /// reason.
+    GithubRemoteRequired {},
+    /// The session can send to its provider's cloud.
+    Available {},
+}
+
+/// The environment labels the composer offers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct CloudTaskSubscribeRequest {
-    /// The session.
-    pub session_id: SessionId,
+pub struct CloudEnvironmentListResponse {
+    /// The label of the project's newest task, offered first, or `null` before its first.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<CloudEnvironmentLabel>")]
+    pub project_label: Option<CloudEnvironmentLabel>,
+    /// Every label this account's tasks already name, each once.
+    pub labels: Vec<CloudEnvironmentLabel>,
 }
 
 /// The session's whole set of cloud work, sent first on subscribing and again on each change, so a
@@ -338,15 +385,32 @@ methods! {
             result: CloudTaskStartResponse,
             refusals: [
                 SessionNotFound,
+                CloudTaskSessionKindUnsupported,
+                ProviderCapabilityUnsupported,
                 CloudAccountNotEntitled,
                 CloudGithubRemoteRequired,
-                ProviderCapabilityUnsupported,
+                CloudTaskEnvironmentRequired,
+                ProviderUnavailable,
             ],
+        },
+        /// Reads whether the session can send to its provider's cloud, from stored data alone.
+        CloudTaskAvailabilityRead = query "cloud.task.availability.read" {
+            mutating: false,
+            params: SessionTargetRequest,
+            result: CloudTaskAvailability,
+            refusals: [SessionNotFound],
+        },
+        /// Lists the environment labels the composer offers.
+        CloudEnvironmentList = query "cloud.environment.list" {
+            mutating: false,
+            params: SessionTargetRequest,
+            result: CloudEnvironmentListResponse,
+            refusals: [SessionNotFound, ProviderUnavailable],
         },
         /// Follows the session's cloud work.
         CloudTaskSubscribe = subscription "cloud.task.subscribe" {
             mutating: false,
-            params: CloudTaskSubscribeRequest,
+            params: SessionTargetRequest,
             result: SubscribeAcknowledgmentResponse,
             emission: CloudTaskSubscribeFrame,
             refusals: [SessionNotFound],
@@ -356,21 +420,27 @@ methods! {
             mutating: false,
             params: CloudTaskReadRequest,
             result: CloudWork,
-            refusals: [],
+            refusals: [CloudTaskNotFound],
         },
         /// Reads a ready task's diff.
         CloudTaskDiffRead = query "cloud.task.diff.read" {
             mutating: false,
             params: CloudTaskAttemptRequest,
             result: CloudTaskDiffReadResponse,
-            refusals: [],
+            refusals: [
+                CloudTaskNotFound,
+                CloudTaskDiffUnsupported,
+                CloudTaskAttemptMissing,
+                CloudTaskNotReady,
+                ProviderUnavailable,
+            ],
         },
         /// Brings cloud work back.
         CloudTaskApply = mutation "cloud.task.apply" {
             mutating: true,
             params: CloudTaskAttemptRequest,
             result: CloudTaskApplyResponse,
-            refusals: [],
+            refusals: [CloudTaskNotFound],
         },
     ];
 }
@@ -388,7 +458,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<CloudWork>(),
         Definition::read::<CloudTaskStartRequest>(),
         Definition::read::<CloudTaskStartResponse>(),
-        Definition::read::<CloudTaskSubscribeRequest>(),
+        Definition::read::<CloudTaskLink>(),
+        Definition::read::<CloudTaskAvailability>(),
+        Definition::read::<CloudEnvironmentListResponse>(),
         Definition::read::<CloudTaskSubscribeFrame>(),
         Definition::read::<CloudTaskReadRequest>(),
         Definition::read::<CloudTaskAttemptRequest>(),
@@ -399,3 +471,30 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     constants: TS_CONSTANTS,
     method_tables: &[&CLOUD_METHOD_DESCRIPTORS],
 };
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::CloudWork;
+
+    #[test]
+    fn a_failed_task_without_a_message_keeps_its_address() {
+        let sent = json!({
+            "kind": "task",
+            "taskId": "task_e_1",
+            "sessionId": "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0e",
+            "provider": "codex",
+            "url": "https://chatgpt.com/codex/tasks/task_e_1",
+            "environment": "web",
+            "attempts": 1,
+            "bringBack": null,
+            "state": "error",
+            "errorMessage": null,
+        });
+        let work: CloudWork =
+            serde_json::from_value(sent.clone()).expect("a failed task without a message reads");
+        assert!(matches!(work, CloudWork::FailedTask(_)), "{work:?}");
+        assert_eq!(serde_json::to_value(&work).expect("the work writes"), sent);
+    }
+}

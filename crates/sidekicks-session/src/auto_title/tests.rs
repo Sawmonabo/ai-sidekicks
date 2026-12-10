@@ -287,6 +287,7 @@ fn insert_completed_session(
         origin: None,
         answers_question_id: None,
         plan_message: None,
+        cloud_task: None,
     });
     for statement in
         directory_statements_for(&DirectoryEvent::from(&test_envelope(session_id, &sent)))
