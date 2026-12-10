@@ -18,6 +18,7 @@ import type {
   TranscriptRowContent,
   TranscriptRunStamp,
 } from "../transcript/row.js";
+import type { SessionWaitingChange } from "./controls/events.js";
 import type { PermissionLevel, SessionMode } from "./controls/methods.js";
 import type {
   SessionConversionSkippedFileListRequest,
@@ -188,6 +189,11 @@ export interface SessionRecord {
    * Whether its next turns plan or build, as the mode control reads it.
    */
   sessionMode: SessionMode;
+  /**
+   * The changes to its level and rules its provider process has not taken, empty when none
+   * waits; every entry clears when the process is relaunched at its next idle moment.
+   */
+  waitingChanges: SessionWaitingChange[];
   /**
    * The addresses another session writes to when it messages this one: an inbox the daemon
    * holds for it in each place where a provider that messages other sessions is installed, the

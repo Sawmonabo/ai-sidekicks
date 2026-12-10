@@ -1,6 +1,7 @@
-//! A session's standing rules as Claude Code keeps them. A session rule lives in the process's flag
-//! settings, which carry the session's whole allow and deny lists, so a grant, a block and a revoke
-//! each resend the whole permissions document. A project rule lives in the project's
+//! A session's standing rules as Claude Code keeps them. The process's flag settings carry the
+//! whole allow and deny lists of the rules in force on its session, its own and its project's, so
+//! a grant, a block and a revoke each resend the whole permissions document, a project rule's to
+//! every live process of the project's sessions. A project rule also lives in the project's
 //! `.claude/settings.local.json`, which Claude Code keeps at the repository's root (a worktree's
 //! main checkout) and otherwise beside `.claude/settings.json`, and reads from both places: Claude
 //! Code writes an allow there itself when the answer carries it, and the daemon writes it for the

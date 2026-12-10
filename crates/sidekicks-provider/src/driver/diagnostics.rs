@@ -158,6 +158,14 @@ pub enum DriverDiagnosticKind {
     /// details name the field, or the thread a record could not be placed under, never a value read
     /// from a count.
     TelemetryRecordRefused,
+    /// A config file a session process's start reads the person's tool servers or their
+    /// switch-offs from could not be read, so the process starts without what it holds; details
+    /// name the file and the cause.
+    ToolServerConfigUnread,
+    /// A live process of a project's session did not take its permissions resent with a project
+    /// rule an answer made; the rule stands, and the process takes it with its session's next send
+    /// or launch.
+    ProjectRuleResendFailed,
 }
 
 impl DriverDiagnosticKind {
@@ -219,6 +227,8 @@ impl DriverDiagnosticKind {
             Self::PermissionModeUnknown => "driver.permissionMode.unknown",
             Self::PlanNotRecorded => "driver.plan.notRecorded",
             Self::TelemetryRecordRefused => "driver.telemetry.recordRefused",
+            Self::ToolServerConfigUnread => "driver.toolServers.configUnread",
+            Self::ProjectRuleResendFailed => "driver.projectRule.resendFailed",
         }
     }
 }

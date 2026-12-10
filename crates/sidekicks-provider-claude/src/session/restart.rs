@@ -52,6 +52,7 @@ use crate::session::slots::{
     ClaudeCloseStart, ClaudeSessionSlots, ClaudeSlotClose, ClaudeSlotReading,
 };
 use crate::session::state::{ClaudeLiveSettings, ClaudeSlotSettled, LiveClaudeSession};
+use crate::session::waiting_changes::ClaudeWaitingChanges;
 
 pub(crate) mod account_move;
 pub(crate) mod ended_process;
@@ -122,6 +123,7 @@ pub(crate) struct ClaudeSessionRestarts {
     dispatch: Arc<dyn InboundDispatch>,
     establishment: Weak<ClaudeSessionEstablishment>,
     ports: Arc<DriverPorts>,
+    waiting_changes: Arc<ClaudeWaitingChanges>,
     table: Mutex<ClaudeRestartTable>,
 }
 
@@ -143,6 +145,7 @@ impl ClaudeSessionRestarts {
         dispatch: Arc<dyn InboundDispatch>,
         establishment: Weak<ClaudeSessionEstablishment>,
         ports: Arc<DriverPorts>,
+        waiting_changes: Arc<ClaudeWaitingChanges>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|restarts: &Weak<Self>| {
             let restarts = restarts.clone();
@@ -164,6 +167,7 @@ impl ClaudeSessionRestarts {
                 dispatch,
                 establishment,
                 ports,
+                waiting_changes,
                 table: Mutex::new(ClaudeRestartTable::default()),
             }
         })
@@ -172,6 +176,11 @@ impl ClaudeSessionRestarts {
     /// Every session's slot.
     pub(crate) fn slots(&self) -> &ClaudeSessionSlots {
         &self.slots
+    }
+
+    /// The changes each session's process has not taken, as its record shows them.
+    pub(crate) fn waiting_changes(&self) -> &ClaudeWaitingChanges {
+        &self.waiting_changes
     }
 
     /// Takes `live`'s process, which ended on its own while its slot held it, the slot already
@@ -306,10 +315,49 @@ impl ClaudeSessionRestarts {
             .cloned()
     }
 
-    /// Relaunches `live`'s process before a turn whose step bound it was not started with, on
-    /// the same conversation and binding. Does nothing once the process is no longer the
-    /// session's; fails with the resume's failure, which the session directory records too.
-    pub(crate) async fn relaunch_for_step_bound(
+    /// Relaunches `session_id`'s live process before a turn that starts on it where the relaunch
+    /// its launch owes the session is due, no turn and no background work running; while
+    /// background work runs the turn goes ahead under the held values. Answers whether it
+    /// relaunched; fails as [`Self::relaunch_for_start_change`].
+    pub(crate) async fn relaunch_owed_before_turn(
+        &self,
+        session_id: SessionId,
+    ) -> Result<bool, DriverError> {
+        let Some(live) = self.slots.live_session(session_id) else {
+            return Ok(false);
+        };
+        if !self.take_due_relaunch(&live) {
+            return Ok(false);
+        }
+        self.relaunch_for_start_change(&live).await?;
+        Ok(true)
+    }
+
+    /// Starts the relaunch `live`'s launch owes the session where it is due now, no turn and no
+    /// background work running. Called where such a moment comes: a change to the session's rules
+    /// or level, a turn's hold let go, and each frame read, which may end the last background work.
+    pub(crate) fn start_owed_relaunch(self: &Arc<Self>, live: &Arc<LiveClaudeSession>) {
+        if !self.take_due_relaunch(live) {
+            return;
+        }
+        let (restarts, live) = (Arc::clone(self), Arc::clone(live));
+        tokio::spawn(async move {
+            if let Err(error) = restarts.relaunch_for_start_change(&live).await {
+                record_unheard_claude_failure(
+                    DriverDiagnosticKind::ProcessReportFailed,
+                    live.session_id,
+                    "the relaunch a value held from its launch owed",
+                    &error,
+                );
+            }
+        });
+    }
+
+    /// Relaunches `live`'s process before a turn that needs a start value changed which the
+    /// process cannot change itself, a step bound or a value held from its launch, on the same
+    /// conversation and binding. Does nothing once the process is no longer the session's; fails
+    /// with the resume's failure, which the session directory records too.
+    pub(crate) async fn relaunch_for_start_change(
         &self,
         live: &Arc<LiveClaudeSession>,
     ) -> Result<(), DriverError> {
@@ -450,8 +498,9 @@ impl ClaudeSessionRestarts {
 
     /// Starts the account move or build move parked for `live`'s turn where nothing holds that
     /// turn now, as after its turn settled or after a command's hold was let go with no turn of
-    /// its own, the account move's relaunch landing on the build installed now too; a turn still
-    /// held keeps them parked for its own release.
+    /// its own, the account move's relaunch landing on the build installed now too, and with
+    /// neither the relaunch its launch owes where it is due; a turn still held keeps them parked
+    /// for its own release.
     pub(crate) fn start_moves_waiting_for_turn(self: &Arc<Self>, live: &Arc<LiveClaudeSession>) {
         let session_id = live.session_id;
         let (is_account_move, build_change) = {
@@ -472,6 +521,7 @@ impl ClaudeSessionRestarts {
             return;
         }
         let Some(change) = build_change else {
+            self.start_owed_relaunch(live);
             return;
         };
         let (restarts, live) = (Arc::clone(self), Arc::clone(live));
@@ -767,6 +817,19 @@ impl Drop for ClaudeRelaunchMark<'_> {
 }
 
 impl ClaudeSessionRestarts {
+    // Takes the relaunch `live`'s launch owes where it is due: never while a turn or the process's
+    // background work runs.
+    fn take_due_relaunch(&self, live: &LiveClaudeSession) -> bool {
+        live.launch_held.take_due(|| {
+            self.routes.is_turn_held(live.session_id)
+                || self
+                    .establishment
+                    .upgrade()
+                    .and_then(|establishment| establishment.streams.get(live.session_id))
+                    .is_some_and(|stream| stream.has_background_work())
+        })
+    }
+
     // Marks the session relaunching until the mark drops.
     fn mark_relaunching(&self, session_id: SessionId) -> ClaudeRelaunchMark<'_> {
         self.mark_relaunching_in(&mut lock(&self.table), session_id)

@@ -364,6 +364,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::RepoMountHealthChanged
         | SessionEventType::SessionSweptToCheckout
         | SessionEventType::SessionPendingWorkingFolderChanged
+        | SessionEventType::SessionWaitingChangesChanged
         | SessionEventType::TerminalControlChanged
         | SessionEventType::CloudTaskUpdated
         | SessionEventType::ApprovalRequested
@@ -469,7 +470,8 @@ struct DirectoryUpdate {
 // active. A reasoning update arrives many times within one turn, and each move of last activity
 // would re-order the list, change its shown time and make the search index re-read the session's
 // tag rows, so it does not move it either. A working-folder move held, replaced or canceled is no
-// work done in the session, so its change moves the record's time alone.
+// work done in the session, and nor is a change its process has yet to take, so each moves the
+// record's time alone.
 fn describe_directory_update(
     event: &DirectoryEvent<'_>,
 ) -> Result<DirectoryUpdate, DirectoryRowError> {
@@ -481,7 +483,8 @@ fn describe_directory_update(
             .to_owned(),
         moves_last_activity: event.category != EventCategory::EventMaintenance
             && event.event_type != SessionEventType::AgentThinkingUpdated.as_str()
-            && event.event_type != SessionEventType::SessionPendingWorkingFolderChanged.as_str(),
+            && event.event_type != SessionEventType::SessionPendingWorkingFolderChanged.as_str()
+            && event.event_type != SessionEventType::SessionWaitingChangesChanged.as_str(),
         moves_updated_at: event.category == EventCategory::SessionLifecycle,
     })
 }

@@ -144,6 +144,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::SessionBranchChanged
         | SessionEventType::SessionSweptToCheckout
         | SessionEventType::SessionPendingWorkingFolderChanged
+        | SessionEventType::SessionWaitingChangesChanged
         | SessionEventType::TerminalControlChanged
         | SessionEventType::CloudTaskUpdated
         | SessionEventType::ApprovalRequested

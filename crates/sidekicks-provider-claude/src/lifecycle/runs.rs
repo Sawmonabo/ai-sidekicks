@@ -29,9 +29,10 @@ use crate::session::ultracode::{apply_claude_ultracode, requested_claude_ultraco
 impl ClaudeDriver {
     /// Starts one run's turn on the session's live process: a message's words as typed with its
     /// files, or Claude Code's own review of the changes the item names. A process started with
-    /// another step bound than the session's is relaunched on its conversation, and an Ultracode
-    /// value the process does not hold is applied, both before the turn starts. Fails as the
-    /// relaunch or the apply fails, and as the turn's or the review's start fails.
+    /// another step bound than the session's, or owing the relaunch its launch-held rules wait for,
+    /// is relaunched on its conversation, and an Ultracode value the process does not hold is
+    /// applied, both before the turn starts. Fails as the relaunch or the apply fails, and as the
+    /// turn's or the review's start fails.
     pub(crate) async fn start_run(&self, params: StartRunParams) -> Result<(), DriverError> {
         let parts = self.parts()?;
         let session_id = params.opening.session_id;
@@ -42,7 +43,9 @@ impl ClaudeDriver {
                 .get(session_id)
                 .map(|stream| stream.step_bound());
             if started_bound.is_some_and(|started| started != params.step_bound) {
-                parts.restarts.relaunch_for_step_bound(&live).await?;
+                parts.restarts.relaunch_for_start_change(&live).await?;
+            } else {
+                parts.restarts.relaunch_owed_before_turn(session_id).await?;
             }
         }
         if let Some(is_on) = requested_claude_ultracode(&params.options)
@@ -104,16 +107,24 @@ impl ClaudeDriver {
         })
     }
 
-    /// Compacts the live session's conversation with Claude Code's own `/compact`. Fails, nothing
-    /// sent, `NoLiveSession` while the session has no live process or no stream of it, and
+    /// Compacts the live session's conversation with Claude Code's own `/compact`, after the
+    /// relaunch its launch-held rules owe where it is due. Fails, nothing sent, `NoLiveSession`
+    /// while the session has no live process or no stream of it, and
     /// `DriverError::SessionTurnInFlight` while a turn of the session is held or its last
-    /// `/compact` is still outstanding.
+    /// `/compact` is still outstanding; fails as the relaunch fails.
     pub(crate) async fn compact_context(
         &self,
         params: CompactContextParams,
     ) -> Result<SessionContextCompactResponse, DriverError> {
         let parts = self.parts()?;
-        let live = parts.run_start.live_session(params.session_id)?;
+        let mut live = parts.run_start.live_session(params.session_id)?;
+        if parts
+            .restarts
+            .relaunch_owed_before_turn(params.session_id)
+            .await?
+        {
+            live = parts.run_start.live_session(params.session_id)?;
+        }
         compact_claude_context(
             &live,
             &parts.run_start,

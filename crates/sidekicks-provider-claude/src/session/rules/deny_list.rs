@@ -1,6 +1,6 @@
 //! The person's own deny and ask rules, read from every settings file Claude Code loads for a
 //! process: the managed settings, the account home's own file and the project's shared and local
-//! files. A process that loads none of those files carries them in its `--settings` as deny rules
+//! files. A process that loads none of those files is sent them as deny rules in its flag settings
 //! instead, so a call the person's sessions would ask about is refused rather than allowed. A file
 //! that is absent holds none; one that is not a strict JSON object of the shape Claude Code reads
 //! is refused, and nothing past it is read.
@@ -50,10 +50,9 @@ pub(crate) async fn read_claude_deny_list(
         let Some(settings) = read_strict_settings(&file).await? else {
             continue;
         };
-        // The carried rules load from a `--settings` file, where a `/path` rule anchors at that
-        // file's own folder, so each is made absolute at the folder Claude Code anchors its own
-        // file's at: the account file's config folder, and the working folder for the managed,
-        // shared and local files.
+        // The carried rules leave the file whose folder a `/path` rule anchors at, so each is made
+        // absolute at the folder Claude Code anchors its own file's at: the account file's config
+        // folder, and the working folder for the managed, shared and local files.
         let anchor = match file.parent() {
             Some(config_folder) if file == sources.account_settings_file => config_folder,
             _ => sources.project_folder.working_folder,
@@ -100,10 +99,9 @@ mod tests {
     use crate::session::rules::ClaudeProjectFolder;
 
     // Killed by reading only `deny`, which lets the copy read a file the person's sessions ask
-    // about; by carrying any file's `/path` rule as written, which the copy's `--settings` file
-    // anchors at the daemon's settings folder instead; by anchoring the account file's at the
-    // working folder or another file's at the config folder; and by rewriting a rule of a tool
-    // that names no path.
+    // about; by carrying any file's `/path` rule as written, which leaves the file it anchors at
+    // for the copy's flag settings; by anchoring the account file's at the working folder or
+    // another file's at the config folder; and by rewriting a rule of a tool that names no path.
     #[tokio::test]
     async fn the_ask_copy_deny_list_carries_the_ask_rules_each_path_anchored_at_its_source() {
         let scratch = tempfile::tempdir().expect("a scratch folder");

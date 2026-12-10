@@ -28,8 +28,8 @@ use sidekicks_policy::shell_commands::unwrap_shell_command_line;
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::port::permission_ask::{
-    PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer, ProviderPermissionAsk,
-    ProviderPermissionAskWithdrawal,
+    DECLINED_REFUSAL, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
+    ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
 use sidekicks_provider::port::session_rules::SessionRulePort;
 use sidekicks_std::mutex_lock::lock;
@@ -58,9 +58,6 @@ const PATCH_FILE_HEADERS: [&str; 4] = [
 
 /// The prefix of the request id a held call's card is raised under, which no Codex request id has.
 const HOOK_REQUEST_ID_PREFIX: &str = "hook:";
-
-/// What the agent reads when its held call is declined with no reason given.
-const HELD_CALL_DECLINED_REASON: &str = "The person declined this call.";
 
 /// What the agent reads when its session closed while its call was held.
 const SESSION_CLOSED_REASON: &str = "The session closed before anyone answered.";
@@ -166,7 +163,7 @@ impl CodexCallChecks {
             ProviderPermissionAnswer::Refuse { reason, .. } => CodexHookAnswer::Deny {
                 reason: reason
                     .clone()
-                    .unwrap_or_else(|| HELD_CALL_DECLINED_REASON.to_owned()),
+                    .unwrap_or_else(|| DECLINED_REFUSAL.to_owned()),
             },
         };
         // A call that stopped waiting withdrew its card already.

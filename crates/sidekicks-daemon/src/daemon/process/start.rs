@@ -26,6 +26,7 @@ use sidekicks_recovery::database_file::copy::DatabaseFileCopier;
 use sidekicks_recovery::database_file::sqlite_shell::SqliteShell;
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::search::index::live::{LiveIndex, LiveIndexOptions};
+use sidekicks_session::waiting_changes::clear_waiting_changes;
 use sidekicks_shell::orphan::guard::open_orphan_guard;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
@@ -529,6 +530,13 @@ impl DaemonProcess {
             .await?;
         // Before the socket serves, so no creation is under way.
         settle_interrupted_creations(self.worktree_creator.insert(inputs.worktree_creator)).await;
+        // Before the socket serves and any process starts, since no process outlives the daemon.
+        if let Err(error) = clear_waiting_changes(&reads, &inputs.session.appender).await {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the changes the last processes left waiting could not be cleared"
+            );
+        }
         let mcp_inventory = inputs.mcp_inventory;
         let mcp_owed_sign_outs = inputs.mcp_owed_sign_outs;
         let mcp_mutations = Arc::clone(self.mcp_mutations.insert(inputs.mcp_mutations));

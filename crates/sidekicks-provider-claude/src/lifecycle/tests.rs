@@ -16,6 +16,7 @@ mod bring_up;
 mod daemon_stop;
 mod held_calls;
 mod level_moves;
+mod project_rules;
 mod restarts;
 mod resumed_runs;
 mod session_controls;

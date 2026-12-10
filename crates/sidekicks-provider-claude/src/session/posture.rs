@@ -6,30 +6,29 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_store::events::canonicalizer::{CanonicalizationRefusal, digest_canonical_json};
 
-/// Names the first axis a spawn binds on which a run differs from its session's spawn posture,
-/// with both values, or `None` when none does: the credential policy strictly, then the writable
-/// roots in any order but each as often. `mode` is no such axis, since a live level move changes
-/// it in the running process.
+/// Names the first axis on which a run differs from the posture its session runs at, with both
+/// values, or `None` when none does: the credential policy strictly, then the writable roots in
+/// any order but each as often. The level is no such axis apart from its roots.
 pub(crate) fn find_posture_divergence(
     run_posture: &ExecutionPosture,
-    spawn_posture: &ExecutionPosture,
+    session_posture: &ExecutionPosture,
 ) -> Option<String> {
     let run_policy = run_posture.credential_policy_ref();
-    let spawn_policy = spawn_posture.credential_policy_ref();
-    if run_policy != spawn_policy {
+    let session_policy = session_posture.credential_policy_ref();
+    if run_policy != session_policy {
         return Some(format!(
             "credentialPolicyRef (run {}, session {})",
             run_policy.as_str(),
-            spawn_policy.as_str()
+            session_policy.as_str()
         ));
     }
     let run_roots = run_posture.writable_roots();
-    let spawn_roots = spawn_posture.writable_roots();
-    if do_writable_roots_differ(run_roots, spawn_roots) {
+    let session_roots = session_posture.writable_roots();
+    if do_writable_roots_differ(run_roots, session_roots) {
         return Some(format!(
             "writableRoots (run {}, session {})",
             write_roots_as_json(run_roots),
-            write_roots_as_json(spawn_roots)
+            write_roots_as_json(session_roots)
         ));
     }
     None

@@ -23,9 +23,11 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use crate::DESCRIPTOR;
 use crate::hooks::registration::compose_claude_initialize_request;
+use crate::mcp::config::{list_claude_session_config_homes, read_claude_session_tool_servers};
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, read_claude_attached_advisor};
 use crate::session::errors::ClaudeSessionError;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::ignored_settings::{ClaudeSettingsReport, read_claude_settings_report};
 use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
 use crate::session::permission_level::claude_permission_mode_for;
@@ -36,25 +38,28 @@ use crate::session::process::{
 use crate::session::rules::ClaudeRulesError;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudePermissionMode, ClaudeSettingsReply, ClaudeThinkingDisplay,
+    ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSettingsReply,
+    ClaudeThinkingDisplay,
 };
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::ultracode::{ClaudeUltracodeReading, read_claude_ultracode};
 use crate::spawn::arguments::{
-    ClaudeArgumentsRequest, ClaudeConversationStart, compose_claude_arguments,
+    ClaudeArgumentsRequest, ClaudeConversationStart, ClaudeToolServerSources,
+    compose_claude_arguments,
 };
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher, initialize_reply};
+use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::spawn::settings::{
     ClaudePermissionsRequest, ClaudePreApprovals, ClaudeSessionAdvisor, ClaudeSpawnSettings,
-    compose_claude_spawn_settings,
+    compose_claude_spawn_settings, compose_claude_start_permissions,
 };
 
 /// What every process of one session is spawned from.
 pub(crate) struct ClaudeSessionSpawn<'a> {
     /// The legs the process starts with.
     pub(crate) legs: &'a ClaudeSpawnBoundLegs,
-    /// The session's own standing rules, carried in its `--settings`.
+    /// The session's own standing rules, sent right after its `initialize`.
     pub(crate) session_rules: &'a [ProviderAskRule],
     /// The session's step bound, `None` where it sets none.
     pub(crate) step_bound: Option<u32>,
@@ -63,6 +68,9 @@ pub(crate) struct ClaudeSessionSpawn<'a> {
     pub(crate) in_process_servers: Option<&'a Arc<dyn SpawnInProcessToolServers>>,
     /// How the place the process runs in spells paths.
     pub(crate) path_rules: PathRules,
+    /// Where the person's and the other account homes' Claude Code config is read from, for a
+    /// process that loads the person's own tool servers; `None` for one that loads none of them.
+    pub(crate) config_sources: Option<&'a ClaudeSpawnSources>,
 }
 
 /// What one session process is brought up from.
@@ -114,12 +122,17 @@ pub(crate) struct ClaudeBroughtUp {
     pub(crate) initialize: ClaudeInitializeDeclaration,
     /// What its settings read back.
     pub(crate) settings_readback: ClaudeSettingsReadback,
+    /// The rules and sandbox it holds from its launch.
+    pub(crate) launch_held_rules: ClaudeLaunchHeldRules,
 }
 
 /// Brings one session process up on `executable`, the build resolved at this spawn, so a relaunch
 /// runs whatever the command names now, in the request's mode where given and else its level's
-/// own. Fails with the settings' composition error, the start's error, or a request's failure or
-/// refusal, the process then terminated.
+/// own. A process given config sources has the person's own tool servers, as Claude Code loads
+/// them in its folder, less every name kept out, read fresh at each start; under an
+/// administrator's MCP file it loads only what that file and the daemon give. Fails with the
+/// settings' composition error, the start's error, or a request's failure or refusal, the process
+/// then terminated; a config file that cannot be read fails nothing.
 pub(crate) async fn bring_up_claude_process(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
@@ -127,9 +140,30 @@ pub(crate) async fn bring_up_claude_process(
 ) -> Result<ClaudeBroughtUp, ClaudeLaunchError> {
     let spawn = request.spawn;
     let legs = spawn.legs;
-    let settings = compose_claude_session_settings(&spawn, request.pre_approvals)?;
+    let (mut settings, start_permissions) =
+        compose_claude_session_settings(&spawn, request.pre_approvals)?;
     let has_managed_mcp_file =
         has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref()).await;
+    let mut persons_servers = None;
+    let tool_servers = match spawn.config_sources {
+        // Claude Code loads only the administrator's servers and the daemon's, so nothing of the
+        // person's is read or kept out.
+        _ if has_managed_mcp_file => ClaudeToolServerSources::Managed,
+        None => ClaudeToolServerSources::NoneOfThePersons,
+        Some(sources) => {
+            let homes = list_claude_session_config_homes(sources, &legs.spawn_environment).await;
+            let read = persons_servers
+                .insert(read_claude_session_tool_servers(&homes, &legs.working_directory).await);
+            settings.keep_out_tool_servers(
+                &read.denied_server_names,
+                &read.disabled_mcpjson_server_names,
+            );
+            ClaudeToolServerSources::Persons {
+                person_config: read.person_config.as_deref(),
+            }
+        }
+    };
+    let launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
     // A fork's predecessor keeps running on the session's channel until the fork is adopted, which
     // binds the channel then, so a fork that fails leaves it on the predecessor's process.
     let binds_command_channel =
@@ -143,7 +177,7 @@ pub(crate) async fn bring_up_claude_process(
         output_schema: legs.output_schema.as_ref(),
         subagent_policy: legs.subagent_policy.as_ref(),
         step_bound: spawn.step_bound,
-        has_managed_mcp_file,
+        tool_servers,
         conversation: request.conversation,
         messaging_socket: request.messaging_socket,
         loads_settings_files: matches!(request.pre_approvals, ClaudePreApprovals::Kept),
@@ -163,6 +197,7 @@ pub(crate) async fn bring_up_claude_process(
                 start: executable.start.clone(),
                 arguments,
                 settings,
+                project_tool_servers: persons_servers.and_then(|read| read.project_servers),
                 environment: executable.environment.clone(),
                 working_folder: legs.working_directory.clone(),
                 provider_session_id: request.provider_session_id,
@@ -180,12 +215,20 @@ pub(crate) async fn bring_up_claude_process(
     {
         channel.follow(pinned);
     }
-    match configure(&process, legs.subagent_policy.as_ref(), in_process_servers).await {
+    match configure(
+        &process,
+        legs.subagent_policy.as_ref(),
+        in_process_servers,
+        start_permissions,
+    )
+    .await
+    {
         Ok((initialize_response, settings_readback)) => Ok(ClaudeBroughtUp {
             initialize: initialize_reply::read_claude_initialize_declaration(
                 initialize_response.as_deref(),
             ),
             settings_readback,
+            launch_held_rules,
             process,
         }),
         Err(error) => {
@@ -195,42 +238,55 @@ pub(crate) async fn bring_up_claude_process(
     }
 }
 
-/// The `--settings` document a process of `spawn`'s session starts with, from its legs and the
-/// session's own rules, pre-approved what `pre_approvals` keeps. Fails as the session's own rules
-/// fail to compose.
+/// The `--settings` document a process of `spawn`'s session starts with, from its legs, and the
+/// flag settings it is sent right after `initialize`, from its legs and the session's own rules,
+/// pre-approved what `pre_approvals` keeps. Fails as the session's own rules fail to compose.
 pub(crate) fn compose_claude_session_settings(
     spawn: &ClaudeSessionSpawn<'_>,
     pre_approvals: ClaudePreApprovals<'_>,
-) -> Result<ClaudeSpawnSettings, ClaudeRulesError> {
+) -> Result<(ClaudeSpawnSettings, ClaudeFlagSettings), ClaudeRulesError> {
     let legs = spawn.legs;
-    compose_claude_spawn_settings(
+    let start_permissions = compose_claude_start_permissions(
         &ClaudePermissionsRequest {
             credential_deny_paths: &legs.credential_deny_paths,
             memory_folders: &legs.memory_folders,
+            working_folders: &legs.working_folders,
             session_rules: spawn.session_rules,
             path_rules: spawn.path_rules,
             background_work: &legs.background_work,
         },
         legs.execution_posture.as_ref(),
+        legs.command_channel.as_deref(),
+        pre_approvals,
+    )?;
+    let settings = compose_claude_spawn_settings(
         &legs.advisor,
         legs.output_style.as_deref(),
         legs.command_channel.as_deref(),
         legs.can_ask_for_credentials,
-        pre_approvals,
-    )
+    );
+    Ok((settings, start_permissions))
 }
 
-// `initialize`, the thinking display and the settings readback, in order.
+// `initialize`, the session's rules and sandbox, the thinking display and the settings readback,
+// in order: rules sent before any turn are replaced whole by each later send, where a launch value
+// would stack under it.
 async fn configure(
     process: &ClaudeCodeProcess,
     subagent_policy: Option<&SubagentPolicy>,
     in_process_servers: Vec<String>,
+    start_permissions: ClaudeFlagSettings,
 ) -> Result<(Option<Box<RawValue>>, ClaudeSettingsReadback), ClaudeSessionError> {
     let initialize = process
         .send_initialize(compose_claude_initialize_request(
             subagent_policy,
             in_process_servers,
         ))
+        .await?;
+    process
+        .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
+            settings: start_permissions,
+        })
         .await?;
     process
         .send_control_request(ClaudeControlRequest::SetMaxThinkingTokens {
@@ -303,27 +359,41 @@ pub(crate) fn claude_spawn_permission_mode(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Arc;
 
+    use rstest::rstest;
+    use serde_json::{Value, json};
+    use sidekicks_contracts::free_form_string::FilesystemPath;
+    use sidekicks_contracts::provider::account::record::ProviderAccountId;
+    use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
     use sidekicks_platforms::{
-        PathRules, RUNS_COMMAND_WRAPPER, Spawner, StandInAnswer, StandInProgram, this_process,
-        write_stand_in_program,
+        PathRules, ProgramStart, RUNS_COMMAND_WRAPPER, Spawner, StandInAnswer, StandInProgram,
+        has_file_mode, real_path, this_process, write_stand_in_program,
+    };
+    use sidekicks_provider::account::registry::{
+        PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY, ProviderAccountRegistry,
     };
     use sidekicks_provider::background_work::BackgroundWorkForms;
+    use sidekicks_provider::bounded_poll::poll_until;
     use sidekicks_provider::command::channel::records::LineCapture;
     use sidekicks_provider::command::channel::test_support::link_command_helpers;
     use sidekicks_provider::command::running_set::unbound_running_command_sets;
     use sidekicks_provider::command::waiting_checks::SystemInputWaitReader;
-    use sidekicks_provider::driver::CurrentProviderAccount;
     use sidekicks_provider::driver::child_records::UnrecordedChildren;
     use sidekicks_provider::driver::ports::DriverPorts;
     use sidekicks_provider::driver::test_registry::new_session_id;
     use sidekicks_provider::driver::test_registry::registered_test_accounts;
+    use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountFolders};
     use sidekicks_provider::process_registry::ProviderProcessRegistry;
+    use sidekicks_provider::run::posture::compose_execution_posture;
     use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
     use sidekicks_provider::spawned_version::{ResolvedProviderExecutable, start_resolved_build};
+    use sidekicks_std::file::atomic_write::write_file_atomically;
     use sidekicks_std::port_registration::PortRegistration;
+    use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+    use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
     use tokio::runtime::Handle;
 
     use super::{
@@ -332,13 +402,24 @@ mod tests {
     };
     use crate::DESCRIPTOR;
     use crate::delivery::commands::{ClaudeCommandChannels, ClaudeCommandPrograms};
+    use crate::descriptor::find_claude_descriptor;
     use crate::session::process::{ClaudeProcessEnd, ClaudeProcessListener, ClaudeStreamFrame};
+    use crate::session::scripted::driver::ScriptedDriver;
     use crate::session::transport::inbound::ClaudeInboundRequestEvent;
     use crate::spawn::arguments::ClaudeConversationStart;
     use crate::spawn::launch::ClaudeProcessLauncher;
     use crate::spawn::settings::ClaudeSessionAdvisor;
+    use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 
     struct NoSession;
+
+    // A stand-in that records its arguments, says it has, then waits to be released and exits
+    // without answering, its files still in place while it waits.
+    const RECORDING_STAND_IN: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$RECORD/arguments"
+: > "$RECORD/recorded"
+while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
+"#;
 
     impl ClaudeProcessListener for NoSession {
         fn take_frame(&self, _frame: ClaudeStreamFrame) {}
@@ -419,6 +500,7 @@ mod tests {
             model: "opus".to_owned(),
             execution_posture: None,
             working_directory: folder.path().to_owned(),
+            git_common_folder: None,
             callback_tools: None,
             subagent_policy: None,
             tool_servers: Vec::new(),
@@ -427,12 +509,14 @@ mod tests {
             on_mcp_server_status: None,
             credential_deny_paths: Vec::new(),
             memory_folders: Vec::new(),
+            working_folders: Vec::new(),
             background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
             spawn_environment: Vec::new(),
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,
             command_channel: Some(Arc::clone(&channel)),
             can_ask_for_credentials: true,
+            continues_interrupted_turn: false,
         };
         let launcher = ClaudeProcessLauncher::new(
             spawner,
@@ -454,6 +538,7 @@ mod tests {
                     step_bound: None,
                     in_process_servers: None,
                     path_rules: PathRules::NATIVE,
+                    config_sources: None,
                 },
                 provider_session_id: "fork".to_owned(),
                 account: ClaudeProcessAccount::new(Some(test_provider_account_id())),
@@ -478,5 +563,263 @@ mod tests {
             .close(session_id)
             .await
             .expect("the channel closes");
+    }
+
+    // Killed by the strict flag left on, by the person's config or the project's own servers not
+    // handed over or handed in the wrong order, by a switched-off name of any source left out of
+    // the keep-outs or one of the process's own home's put in, by the project's servers on the
+    // command line, and by their file left readable to others or left after the process. A process
+    // that continues an interrupted turn starts it before `initialize` answers: killed by its deny
+    // rules or sandbox left off its launch settings, by an allow rule put on, or by either put on a
+    // fresh process's, whose rules a later send could then never take back. Killed too by a sandbox
+    // held writable past the git folder, and by every stdio server let in at Sandboxed or kept out
+    // below it.
+    #[rstest]
+    #[case::fresh(PermissionLevel::Sandboxed, false)]
+    #[case::continuing_a_turn(PermissionLevel::Sandboxed, true)]
+    #[case::reviewed(PermissionLevel::Reviewed, false)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_process_starts_with_the_persons_servers_less_every_switched_off_one(
+        #[case] level: PermissionLevel,
+        #[case] continues_interrupted_turn: bool,
+    ) {
+        let fixture = ScriptedDriver::new();
+        let sources = &fixture.driver.sources;
+        let root = fixture.folder.path();
+        std::fs::create_dir_all(fixture.work.join(".git")).expect("the project's git folder");
+        let git_folder =
+            FilesystemPath::new(fixture.work.join(".git").to_string_lossy().into_owned())
+                .expect("the git folder is a path");
+        let project_key = real_path(&fixture.work)
+            .expect("the working folder resolves")
+            .to_string_lossy()
+            .into_owned();
+        let project_servers =
+            json!({"local-docs": {"command": "docs", "env": {"TOKEN": "s3cret"}}});
+        let write_json = |path: &Path, value: &Value| {
+            std::fs::create_dir_all(path.parent().expect("a file has a folder"))
+                .expect("the folder is made");
+            std::fs::write(path, value.to_string()).expect("the file is written");
+        };
+        let person_config = fixture.home.join(".claude.json");
+        write_json(
+            &person_config,
+            &json!({
+                "mcpServers": {"user-docs": {"command": "docs"}},
+                "projects": {&project_key: {
+                    "mcpServers": project_servers.clone(),
+                    "disabledMcpServers": ["person-off", "claude.ai Claude Docs"],
+                    "disabledMcpjsonServers": ["person-legacy-json-off"],
+                }},
+            }),
+        );
+        write_json(
+            &fixture.home.join(".claude/settings.json"),
+            &json!({"disabledMcpjsonServers": ["person-json-off"]}),
+        );
+        let account_folders = |name: &str| ProviderAccountFolders {
+            configuration_folder: root.join(name).join("home"),
+            credential_store_folder: root.join(name).join("store"),
+        };
+        let writer = Arc::new(
+            DatabaseWriter::open(fixture.database.opener(), DatabaseWriterOptions::default())
+                .await
+                .expect("the writer opens its database"),
+        );
+        let connection = fixture.database.reader();
+        for name in ["own", "other"] {
+            let folders = account_folders(name);
+            write_json(
+                &folders.configuration_folder.join(".claude.json"),
+                &json!({"projects": {&project_key: {
+                    "disabledMcpServers": [format!("{name}-off")],
+                }}}),
+            );
+            write_json(
+                &folders.configuration_folder.join("settings.json"),
+                &json!({"disabledMcpjsonServers": [format!("{name}-json-off")]}),
+            );
+            let account = ProviderAccountId::new(format!("account-{name}")).expect("an account id");
+            connection
+                .execute(
+                    "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
+                       billing_mode, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'subscription', '2026-01-01T00:00:00.000Z',
+                       '2026-01-01T00:00:00.000Z')",
+                    rusqlite::params![
+                        account.as_str(),
+                        DESCRIPTOR.id,
+                        folders.configuration_folder.to_string_lossy()
+                    ],
+                )
+                .expect("the account is registered");
+            fixture.accounts.register(account, folders, None);
+        }
+        fixture
+            .services
+            .ports
+            .provider_account_registry
+            .register(Arc::new(ProviderAccountRegistry::new(
+                Arc::new(DatabaseReadPool::new(
+                    fixture.database.path(),
+                    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY,
+                )),
+                writer,
+                root.join("data"),
+                Arc::new(find_claude_descriptor),
+            )))
+            .expect("the registry registers once");
+        let spawn_environment = sources
+            .account_process_environment(&account_folders("own"), &[], &[])
+            .expect("the own account's environment composes");
+        let record = tempfile::tempdir().expect("a record folder");
+        let program = record.path().join("claude-stand-in");
+        write_file_atomically(&program, RECORDING_STAND_IN, 0o755)
+            .await
+            .expect("the stand-in is written");
+        let executable = ResolvedProviderExecutable {
+            requested_command: "claude".to_owned(),
+            resolved_executable_path: program.clone(),
+            start: ProgramStart {
+                program,
+                leading_arguments: Vec::new(),
+            },
+            environment: vec![
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                (
+                    "RECORD".to_owned(),
+                    record.path().to_string_lossy().into_owned(),
+                ),
+            ],
+        };
+        let legs = ClaudeSpawnBoundLegs {
+            session_id: new_session_id(),
+            model: "opus".to_owned(),
+            execution_posture: Some(compose_execution_posture(level, git_folder.clone())),
+            working_directory: fixture.work.clone(),
+            git_common_folder: Some(fixture.work.join(".git")),
+            callback_tools: None,
+            subagent_policy: None,
+            tool_servers: Vec::new(),
+            output_schema: None,
+            on_callback_tool_call: None,
+            on_mcp_server_status: None,
+            credential_deny_paths: Vec::new(),
+            memory_folders: Vec::new(),
+            working_folders: Vec::new(),
+            background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
+            spawn_environment,
+            advisor: ClaudeSessionAdvisor::Unpicked,
+            output_style: None,
+            command_channel: None,
+            can_ask_for_credentials: true,
+            continues_interrupted_turn,
+        };
+        let data_folder = tempfile::tempdir().expect("a data folder");
+        let launcher = ClaudeProcessLauncher::new(
+            Spawner::new(Handle::current()).expect("a spawner"),
+            Arc::new(UnrecordedChildren),
+            Arc::new(ProviderProcessRegistry::default()),
+            registered_test_accounts(CurrentProviderAccount::NoneRegistered),
+            Arc::new(PortRegistration::new("telemetry target")),
+            DriverPorts::new().raw_provider_messages,
+            data_folder.path(),
+        );
+
+        let bring_up = bring_up_claude_process(
+            &launcher,
+            &executable,
+            ClaudeBringUpRequest {
+                spawn: ClaudeSessionSpawn {
+                    legs: &legs,
+                    session_rules: &[],
+                    step_bound: None,
+                    in_process_servers: None,
+                    path_rules: PathRules::NATIVE,
+                    config_sources: Some(sources.as_ref()),
+                },
+                provider_session_id: "conversation".to_owned(),
+                account: ClaudeProcessAccount::new(Some(test_provider_account_id())),
+                conversation: ClaudeConversationStart::New {
+                    provider_session_id: "conversation".to_owned(),
+                },
+                listener: Arc::new(NoSession),
+                turn_holds: None,
+                permission_mode: None,
+                messaging_socket: None,
+                pre_approvals: ClaudePreApprovals::Kept,
+            },
+        );
+        let recorded = record.path().join("recorded");
+        let (brought_up, servers_file) = tokio::join!(bring_up, async {
+            poll_until(|| recorded.exists(), |is_recorded| *is_recorded).await;
+            let arguments = std::fs::read_to_string(record.path().join("arguments"))
+                .expect("the stand-in recorded its arguments");
+            let arguments: Vec<&str> = arguments.lines().collect();
+            assert!(!arguments.contains(&"--strict-mcp-config"), "{arguments:?}");
+            assert!(!arguments.iter().any(|argument| argument.contains("s3cret")));
+            let files: Vec<&str> = (arguments.windows(2))
+                .filter(|pair| pair[0] == "--mcp-config" || pair[0] == "--settings")
+                .map(|pair| pair[1])
+                .collect();
+            let [person, servers, settings] = files.as_slice() else {
+                panic!("the person's config, the project's servers, then the settings: {files:?}");
+            };
+            assert_eq!(Path::new(person), person_config);
+            let servers = Path::new(servers).to_path_buf();
+            assert_eq!(
+                servers.parent(),
+                Some(compose_claude_private_files_folder(data_folder.path()).as_path())
+            );
+            assert!(
+                has_file_mode(&servers, 0o600).expect("the servers file is there while it runs"),
+                "the project's servers are private to the daemon's user"
+            );
+            let read = |path: &Path| -> Value {
+                serde_json::from_slice(&std::fs::read(path).expect("the file reads"))
+                    .expect("the file holds JSON")
+            };
+            assert_eq!(read(&servers), json!({"mcpServers": project_servers}));
+            let settings = read(Path::new(settings));
+            assert_eq!(
+                settings["deniedMcpServers"],
+                json!([
+                    {"serverName": "person-off"},
+                    {"serverName": "claude.ai Claude Docs"},
+                    {"serverName": "other-off"},
+                ])
+            );
+            assert_eq!(
+                settings["disabledMcpjsonServers"],
+                json!([
+                    "person-legacy-json-off",
+                    "person-json-off",
+                    "other-json-off"
+                ])
+            );
+            let allowed = settings.get("allowedMcpServers");
+            if level == PermissionLevel::Sandboxed {
+                assert_eq!(allowed, Some(&json!([{"serverUrl": "*"}])));
+            } else {
+                assert_eq!(allowed, None);
+            }
+            if continues_interrupted_turn {
+                assert_eq!(settings["permissions"]["allow"], json!([]));
+                assert_ne!(settings["permissions"]["deny"], json!([]));
+                assert_eq!(settings["sandbox"]["enabled"], json!(true));
+                assert_eq!(
+                    settings["sandbox"]["filesystem"]["allowWrite"],
+                    json!([git_folder.as_str()])
+                );
+            } else {
+                assert_eq!(settings.get("permissions"), None);
+                assert_eq!(settings.get("sandbox"), None);
+            }
+            std::fs::write(record.path().join("release"), "").expect("the stand-in is released");
+            servers
+        });
+
+        assert!(brought_up.is_err(), "a process that answers nothing fails");
+        poll_until(|| servers_file.exists(), |is_there| !*is_there).await;
     }
 }

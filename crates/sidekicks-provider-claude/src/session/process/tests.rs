@@ -68,6 +68,7 @@ async fn a_stop_with_a_deadline_kills_a_process_that_ignores_its_input_and_its_s
             ),
         ],
         settings: ClaudeSpawnSettings::short_process(false),
+        project_tool_servers: None,
         environment: vec![("PATH".to_owned(), "/bin:/usr/bin".to_owned())],
         working_folder: folder.path().to_owned(),
         provider_session_id: "conversation".to_owned(),

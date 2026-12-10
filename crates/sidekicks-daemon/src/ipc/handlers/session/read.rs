@@ -95,6 +95,7 @@ async fn read_session(
         max_steps_per_turn,
         permission_level,
         session_mode,
+        waiting_changes,
         tags,
     } = session;
     let addresses = sources.addresses.addresses_of(&session_id, place.as_ref());
@@ -114,6 +115,7 @@ async fn read_session(
             max_steps_per_turn,
             permission_level,
             session_mode,
+            waiting_changes,
             addresses,
             tags,
         },

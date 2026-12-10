@@ -77,6 +77,7 @@ pub(crate) async fn resolve_claude_spawn_context(
         .await?;
     Ok(ClaudeSpawnContext {
         working_directory: context.working_directory,
+        git_common_folder: context.git_common_folder,
         every_project_rows: context.every_project_rows,
         project_rows: context.project_rows,
         account_folders: ClaudeAccountFolders::from(&context.account_folders),

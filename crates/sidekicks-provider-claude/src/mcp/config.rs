@@ -47,11 +47,15 @@ mod observe;
 mod policy;
 mod project_key;
 mod root;
+mod session_tool_servers;
 mod write;
 
 pub(crate) use self::account_switch_offs::add_claude_switch_offs;
 pub(crate) use self::compose::compose_claude_mcp_entry;
 pub(crate) use self::entry::{ClaudeDeclaredEntry, ClaudePluginFolders, ClaudeServerEntryReader};
+pub(crate) use self::session_tool_servers::{
+    ClaudeProjectToolServers, list_claude_session_config_homes, read_claude_session_tool_servers,
+};
 
 // The settings key naming a project's `.mcp.json` servers its sessions refuse.
 const DISABLED_MCPJSON_SERVERS_KEY: &str = "disabledMcpjsonServers";
@@ -484,6 +488,17 @@ impl<T> Tolerated<T> {
     }
 }
 
+impl ClaudePersonConfigFile {
+    // The entry the file holds for the project filed under `project_key`, where it is of the
+    // expected shape.
+    fn project(&self, project_key: &str) -> Option<&ClaudeProjectEntry> {
+        self.projects
+            .read()
+            .and_then(|projects| projects.get(project_key))
+            .and_then(Tolerated::read)
+    }
+}
+
 /// Whether `kept_out_server_names` names `server_name`, matched as Claude Code matches them: a
 /// `plugin:` name exactly, any other after the fold of each character outside ASCII letters,
 /// digits, `_` and `-` to `_`, so `my server` keeps out `my_server`.
@@ -529,12 +544,27 @@ pub(super) async fn read_json_file<File: DeserializeOwned>(
 pub(super) async fn read_json_file_reporting_refusal<File: DeserializeOwned>(
     path: &Path,
 ) -> io::Result<Option<File>> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(failure) if is_gone(&failure) => return Ok(None),
-        Err(failure) => return Err(failure),
-    };
-    Ok(serde_json::from_str(&decode_inbound_json(&bytes)).ok())
+    Ok(read_present_file(path)
+        .await?
+        .and_then(|bytes| serde_json::from_str(&decode_inbound_json(&bytes)).ok()))
+}
+
+/// A JSON file read whole as a value: `None` where it is absent. Fails where it cannot be read,
+/// a refused read included, or is not JSON, for a read that reports each such file.
+pub(super) async fn read_json_value(path: &Path) -> io::Result<Option<Value>> {
+    read_present_file(path)
+        .await?
+        .map(|bytes| serde_json::from_str(&decode_inbound_json(&bytes)).map_err(io::Error::from))
+        .transpose()
+}
+
+// The bytes of the file at `path`, `None` where it is absent; fails on any other read failure.
+async fn read_present_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(failure) if is_gone(&failure) => Ok(None),
+        Err(failure) => Err(failure),
+    }
 }
 
 // One of a plugin's own JSON files read into `File`, as [`read_json_file`] reads one, except that
@@ -577,19 +607,36 @@ async fn read_managed_settings(
 }
 
 fn read_setting_names(settings: &Map<String, Value>, key: &str) -> Vec<McpServerName> {
+    read_raw_setting_names(settings, key)
+        .into_iter()
+        .filter_map(|name| McpServerName::new(name).ok())
+        .collect()
+}
+
+// The names `settings` lists under `key`, as Claude Code wrote them; an entry that is not a string
+// is skipped.
+fn read_raw_setting_names(settings: &Map<String, Value>, key: &str) -> Vec<String> {
     find_claude_setting(settings, &[key])
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|name| McpServerName::new(name.as_str()?.to_owned()).ok())
+        .filter_map(|name| Some(name.as_str()?.to_owned()))
         .collect()
 }
 
 fn read_names(list: &ClaudeNameList) -> Vec<McpServerName> {
+    read_raw_names(list)
+        .into_iter()
+        .filter_map(|name| McpServerName::new(name).ok())
+        .collect()
+}
+
+// The names of `list`, as Claude Code wrote them; an entry that is not a string is skipped.
+fn read_raw_names(list: &ClaudeNameList) -> Vec<String> {
     list.read()
         .into_iter()
         .flatten()
-        .filter_map(|name| McpServerName::new(name.read()?.clone()).ok())
+        .filter_map(|name| name.read().cloned())
         .collect()
 }
 

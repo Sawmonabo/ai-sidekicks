@@ -1,9 +1,10 @@
 //! The command line a Claude Code session process starts with: stream-json both ways with the
 //! person's messages replayed, every permission prompt sent to the daemon, the level's permission
-//! mode, the session's model, and how the conversation starts, with none of the person's settings
-//! files loaded for a process pre-approved nothing. No tool server is named on it: the daemon's
-//! servers ride Claude Code's in-process route, named at `initialize`. Its settings document is
-//! named by the launcher, by its file's path alone.
+//! mode, the session's model, how the conversation starts, and the person's own config file of
+//! tool servers, with none of the person's settings files loaded for a process pre-approved
+//! nothing. The daemon's servers ride Claude Code's in-process route, named at `initialize`. Its
+//! settings document and its project's tool servers are named by the launcher, by their files'
+//! paths alone.
 
 use std::path::Path;
 
@@ -16,6 +17,10 @@ use crate::spawn::system_prompt::claude_appended_system_prompt_arguments;
 /// The flag that has Claude Code load no MCP server but those its command line names; under an
 /// administrator's MCP file it makes Claude Code exit at start instead.
 pub(crate) const CLAUDE_NO_MCP_SERVERS: &str = "--strict-mcp-config";
+
+/// The flag that names a file of MCP servers Claude Code loads beside its own sources; given twice,
+/// the later file wins a name both hold.
+pub(crate) const CLAUDE_MCP_CONFIG_FLAG: &str = "--mcp-config";
 
 /// The flag that names the settings document Claude Code loads over the person's own settings, a
 /// path or the document inline.
@@ -55,6 +60,23 @@ pub(crate) enum ClaudeConversationStart {
     },
 }
 
+/// Which MCP servers a process's command line has Claude Code load beside the daemon's own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ClaudeToolServerSources<'a> {
+    /// An administrator's `managed-mcp.json` is deployed, which decides the servers alone: no flag,
+    /// since `--strict-mcp-config` makes Claude Code exit at start under it.
+    Managed,
+    /// None of the person's: `--strict-mcp-config`, for a process that runs no conversation of the
+    /// session's.
+    NoneOfThePersons,
+    /// The person's own, as Claude Code loads them in the working folder, with their config file
+    /// handed over whole where one is given, since a process on an account home never reads it.
+    Persons {
+        /// The person's own `.claude.json`, where it holds an `mcpServers` object.
+        person_config: Option<&'a Path>,
+    },
+}
+
 /// What one spawn's command line is composed from.
 pub(crate) struct ClaudeArgumentsRequest<'a> {
     /// The session's model.
@@ -67,9 +89,8 @@ pub(crate) struct ClaudeArgumentsRequest<'a> {
     pub(crate) subagent_policy: Option<&'a SubagentPolicy>,
     /// The session's step bound, `None` where it sets none.
     pub(crate) step_bound: Option<u32>,
-    /// Whether a readable `managed-mcp.json` sits in the managed settings folder, under which
-    /// Claude Code exits at startup when told to load only the servers it is given.
-    pub(crate) has_managed_mcp_file: bool,
+    /// Which MCP servers it loads beside the daemon's own.
+    pub(crate) tool_servers: ClaudeToolServerSources<'a>,
     /// How the conversation starts.
     pub(crate) conversation: ClaudeConversationStart,
     /// The socket the process listens on for other sessions' messages, which the daemon chose;
@@ -80,8 +101,9 @@ pub(crate) struct ClaudeArgumentsRequest<'a> {
     pub(crate) loads_settings_files: bool,
 }
 
-/// The arguments after the executable. No budget cap, background run, auto-mode opt-in, prompt
-/// opt-out or tool-server file is ever passed.
+/// The arguments after the executable, the person's config file of tool servers the one
+/// `--mcp-config` among them. No budget cap, background run, auto-mode opt-in or prompt opt-out is
+/// ever passed.
 pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "-p",
@@ -110,10 +132,17 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
             .into_iter()
             .map(str::to_owned),
     );
-    // Loads no MCP file of the person's own. A deployed managed file already keeps them out, and
-    // under it this flag makes Claude Code exit at startup.
-    if !request.has_managed_mcp_file {
-        arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
+    match request.tool_servers {
+        ClaudeToolServerSources::Managed => {}
+        ClaudeToolServerSources::NoneOfThePersons => {
+            arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
+        }
+        ClaudeToolServerSources::Persons { person_config } => {
+            if let Some(person_config) = person_config {
+                arguments.push(CLAUDE_MCP_CONFIG_FLAG.to_owned());
+                arguments.push(person_config.to_string_lossy().into_owned());
+            }
+        }
     }
     if let Some(schema) = request.output_schema {
         arguments.push("--json-schema".to_owned());

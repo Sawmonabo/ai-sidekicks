@@ -66,6 +66,7 @@ use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::errors::ClaudeSessionError;
 use crate::session::idle_sleep::ClaudeIdleSleep;
+use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -231,15 +232,17 @@ impl ClaudeInboundRequests {
     /// Answers one request a run is held on under its own id: a question with its answers, one per
     /// question in order, composed into the question tool's own answer; a tool server's form with
     /// the person's answers or close, composed into the server's own result, the turn left running;
-    /// an ask with the approval pipeline's answer, then the rule it made kept; a refusal once
-    /// written closes the call's command window, since the call never ran. The request stays held
-    /// when nothing was written; the session's open asks close once its answer went. Fails for a
+    /// an ask with the approval pipeline's answer, then the rule it made kept, a project rule in
+    /// every live process among `slots` of the project's sessions too; a refusal once written
+    /// closes the call's command window, since the call never ran. The request stays held when
+    /// nothing was written; the session's open asks close once its answer went. Fails for a
     /// request the session no longer holds or an answer of the other kind, as the answer's write
     /// fails, and with [`ProviderRuleNotKeptError`] once the call is answered but its rule was not
     /// kept.
     pub(crate) async fn respond(
         &self,
         live: &LiveClaudeSession,
+        slots: &ClaudeSessionSlots,
         request_id: &str,
         response: ProviderRequestAnswer,
     ) -> Result<(), ClaudeRequestAnswerError> {
@@ -304,7 +307,7 @@ impl ClaudeInboundRequests {
         };
         self.dependencies
             .answer_rules
-            .keep(live, &made_rule)
+            .keep(live, &made_rule, slots)
             .await
             .map_err(|error: ClaudeAnswerRuleError| ProviderRuleNotKeptError {
                 source: Box::new(error),

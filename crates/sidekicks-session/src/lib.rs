@@ -46,4 +46,5 @@ pub mod staged_attachments;
 pub mod tags;
 pub mod transcript;
 pub mod usage_record;
+pub mod waiting_changes;
 pub mod working_folder;

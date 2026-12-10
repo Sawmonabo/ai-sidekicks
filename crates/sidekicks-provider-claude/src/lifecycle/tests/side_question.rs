@@ -227,6 +227,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         model: "haiku".to_owned(),
         execution_posture: None,
         working_directory: project.clone(),
+        git_common_folder: None,
         callback_tools: None,
         subagent_policy: None,
         tool_servers: Vec::new(),
@@ -235,12 +236,14 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         on_mcp_server_status: None,
         credential_deny_paths: Vec::new(),
         memory_folders: Vec::new(),
+        working_folders: Vec::new(),
         background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
         spawn_environment: Vec::new(),
         advisor: ClaudeSessionAdvisor::Unpicked,
         output_style: None,
         command_channel: None,
         can_ask_for_credentials: false,
+        continues_interrupted_turn: false,
     };
     let conversation_files = count_conversation_files(&home.join("projects"));
 
@@ -254,6 +257,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
                 step_bound: None,
                 in_process_servers: None,
                 path_rules: PathRules::NATIVE,
+                config_sources: None,
             },
             provider_account_id: test_provider_account_id(),
             resume_handle: None,

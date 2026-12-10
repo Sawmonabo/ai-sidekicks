@@ -441,7 +441,12 @@ impl ClaudeRunControls {
     ) -> Result<(), DriverError> {
         let live = self.start.live_session_for_run(params.run_id)?;
         self.requests
-            .respond(&live, &params.request_id, params.response)
+            .respond(
+                &live,
+                &self.start.slots,
+                &params.request_id,
+                params.response,
+            )
             .await?;
         Ok(())
     }

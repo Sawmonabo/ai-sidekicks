@@ -269,9 +269,12 @@ impl ClaudeSessionTask {
             .delivery
             .take_frame(&self.stream, routed, is_reviewed)
             .await;
-        // A command's hold let go with no turn of its own lets a move parked for the turn go.
+        // A command's hold let go with no turn of its own lets a move parked for the turn go; any
+        // other frame may end the last background work a relaunch owed from launch waits on.
         if after.is_command_hold_released {
             services.restarts.start_moves_waiting_for_turn(live);
+        } else {
+            services.restarts.start_owed_relaunch(live);
         }
         let is_set_aside = after.is_turn_end_set_aside;
         let is_turn_ending = is_turn_ending && !is_set_aside;
@@ -621,8 +624,14 @@ impl ClaudeSessionTask {
         let services = &self.services;
         let session_id = self.live.session_id;
         let slots = &services.self_started.start.slots;
-        // Every process end ends its leg, a superseded one's included.
+        // Every process end ends its leg, a superseded one's included, and clears the changes it
+        // had yet to take.
         self.live.end_mcp_server_leg();
+        services
+            .restarts
+            .waiting_changes()
+            .clear_ended(&self.live)
+            .await;
         let held = services.delivery.end_session(&self.stream).await;
         services.streams.remove(&self.stream);
         services

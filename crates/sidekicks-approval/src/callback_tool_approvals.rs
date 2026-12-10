@@ -31,6 +31,7 @@ use sidekicks_provider::callback_tools::host::{
 };
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::port::permission_ask::DECLINED_REFUSAL;
 use sidekicks_workflow::runs::step_action::{
     StepActionApproval, StepActionCheck, StepActionVerdict,
 };
@@ -43,9 +44,6 @@ pub(crate) const UNGATED_TOOL_REFUSAL: &str = "This tool has no approval gate, s
 
 /// What the agent reads when its call names no workflow to start.
 pub(crate) const NO_WORKFLOW_REFUSAL: &str = "This call names no workflow to start.";
-
-/// What the agent reads when the person declined the call on its card and typed no words.
-pub(crate) const DECLINED_REFUSAL: &str = "The person declined this call.";
 
 /// What the agent reads when the call's card ended unanswered with its run or its session.
 pub(crate) const CANCELED_REFUSAL: &str =

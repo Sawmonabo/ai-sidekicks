@@ -394,6 +394,24 @@ interface ApprovalRuleRevokeResponse {
   invalidationTrigger: "explicit";
 }
 
+// A change to the session's level or rules its provider process has not taken, as `session.read`'s
+// `waitingChanges` lists them, oldest first: the process holds a value from its launch the change
+// took away (Spec-010 §Default Behavior), so the change applies when the process is
+// relaunched at its next moment with no turn and no background work. A revoked rule leaves the rule
+// list, so its entry carries the rule's category and scope as the list did; `since` is when the
+// change landed. Every entry clears at that relaunch, and when the process ends any other way.
+type SessionWaitingChange =
+  | { kind: "levelMoved"; since: string }
+  | { kind: "ruleRevoked"; category: ApprovalCategory; scope: RememberedScope; since: string };
+
+// session.waitingChanges.changed payload: the list after each change, reported by the session's
+// provider driver and written in one write with the `sessions` row's `waiting_changes`; the
+// daemon's start clears every non-empty list with this event before it serves.
+interface SessionWaitingChangesChangedPayload {
+  sessionId: SessionId;
+  waitingChanges: SessionWaitingChange[]; // empty when none waits
+}
+
 // `approval.denial.override`: `Allow once` on a block by the provider's own reviewer at the
 // `reviewed` level. It tells the agent it may try that one action again, by the provider's own
 // means: on Claude Code the daemon sends the sentence Claude Code's own Recently denied list sends,

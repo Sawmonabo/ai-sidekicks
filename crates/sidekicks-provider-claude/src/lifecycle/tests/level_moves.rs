@@ -1,24 +1,68 @@
 //! A session's level and mode moves reached through the driver: the person's own and one that
 //! follows a mode Claude Code reported running.
 
+use std::error::Error;
 use std::sync::Arc;
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use rstest::rstest;
+use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::session_control::UpdatePermissionLevelParams;
+use sidekicks_provider::driver::test_registry::new_run_id;
+use sidekicks_provider::port::permission_ask::ProviderAskAction;
+use sidekicks_provider::port::session_rules::SessionRulePort;
 use sidekicks_provider::run::posture::compose_execution_posture;
 
+use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::permission_level::ClaudeCommandSandboxCheck;
 use crate::session::scripted::channel::ScriptedChannel;
 use crate::session::scripted::driver::{ScriptedDriver, sandbox_cannot_run};
+use crate::session::scripted::scripted_posture;
+use crate::spawn::legs::assert_claude_session_realization;
+
+// A file change the person allowed on a card for the session, outside its working folder.
+struct OutsideFileAllow;
+
+impl SessionRulePort for OutsideFileAllow {
+    fn read_session_rules(
+        &self,
+        _session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Vec<ProviderAskRule>, Box<dyn Error + Send + Sync>>> {
+        let rule = ProviderAskRule {
+            kind: RememberedScopeKind::Session,
+            sense: RememberedRuleSense::Allow,
+            action: ToolCallActionKind::FileChange,
+            subject: "/elsewhere/notes.md".to_owned(),
+        };
+        async move { Ok(vec![rule]) }.boxed()
+    }
+
+    fn find_revoked_rule(
+        &self,
+        _session_id: SessionId,
+        _action: ProviderAskAction,
+    ) -> BoxFuture<'_, Result<Option<ProviderAskRule>, Box<dyn Error + Send + Sync>>> {
+        async { Ok(None) }.boxed()
+    }
+}
 
 // A reported Sandboxed level moved through the driver sends no mode, fails the sandbox closed and
 // takes the report as the mode the process runs; where the sandbox cannot start it also tells the
 // person, and where it runs it tells no one. Killed by moving a reported level as the person's own
 // move, by a `set_permission_mode` sent for a mode Claude Code runs already, by the sandbox
-// omitted from the flag settings or sent without failing closed, by the notice dropped or sent
-// whatever the check answers, and by the reported mode not taken as the one the process runs.
+// omitted from the flag settings or sent without failing closed, running its commands unasked or
+// closing its escape, by the work folder's edits left unallowed, by the file tools not held to the
+// working directories or the memory folder left out of them or open to commands, by a card's file
+// allow kept at Sandboxed, by the notice dropped or sent whatever the check answers, by the
+// reported mode not taken as the one the process runs, and by a run checked against the posture
+// the process was spawned at rather than the one it was moved to.
 #[rstest]
 #[case::the_sandbox_cannot_run(sandbox_cannot_run, 1)]
 #[tokio::test]
@@ -34,15 +78,27 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
         .slots()
         .live_session(session_id)
         .expect("the session is live");
+    assert!(
+        fixture
+            .services
+            .ports
+            .session_rules
+            .register(Arc::new(OutsideFileAllow))
+            .is_ok()
+    );
     let sent_before = channel.control_requests().len();
-    let work_folder = FilesystemPath::new(fixture.work.to_string_lossy().into_owned())
-        .expect("the work folder is a path");
+    // The repository's git folder sits apart from the working folder, as a session's does.
+    let git_folder = FilesystemPath::new(fixture.home.to_string_lossy().into_owned())
+        .expect("the stand-in git folder is a path");
 
     fixture
         .driver
         .update_permission_level(UpdatePermissionLevelParams {
             session_id,
-            execution_posture: compose_execution_posture(PermissionLevel::Sandboxed, work_folder),
+            execution_posture: compose_execution_posture(
+                PermissionLevel::Sandboxed,
+                git_folder.clone(),
+            ),
             is_provider_reported: true,
         })
         .await
@@ -61,6 +117,32 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
     let sandbox = &flag_settings[0]["settings"]["sandbox"];
     assert_eq!(sandbox["enabled"], true);
     assert_eq!(sandbox["failIfUnavailable"], true);
+    assert_eq!(sandbox["autoAllowBashIfSandboxed"], true);
+    assert_eq!(sandbox["allowUnsandboxedCommands"], false);
+    let permissions = &flag_settings[0]["settings"]["permissions"];
+    let work_edit = format!("Edit(/{}/**)", fixture.work.display());
+    assert!(
+        permissions["allow"]
+            .as_array()
+            .is_some_and(|allow| allow.iter().any(|rule| *rule == work_edit.as_str()))
+    );
+    assert_eq!(permissions["blockWritesOutsideWorkingDirectories"], true);
+    let memory_folder = live.spawn_bound_legs.memory_folders[0].to_string_lossy();
+    let holds_memory_folder = |list: &serde_json::Value| {
+        list.as_array()
+            .is_some_and(|list| list.iter().any(|entry| *entry == *memory_folder))
+    };
+    assert!(holds_memory_folder(&permissions["additionalDirectories"]));
+    assert!(holds_memory_folder(&sandbox["filesystem"]["denyWrite"]));
+    assert!(
+        permissions["allow"]
+            .as_array()
+            .is_some_and(|allow| allow.iter().all(|rule| {
+                !rule
+                    .as_str()
+                    .is_some_and(|rule| rule.contains("/elsewhere/"))
+            }))
+    );
     let unavailable: Vec<_> = fixture
         .engine
         .deliveries()
@@ -75,6 +157,20 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
             .iter()
             .all(|notice| notice["level"] == "sandboxed")
     );
+    // A run declaring the moved posture runs on the process; one declaring the spawn's does not.
+    let run_at = |posture| StartRunParams {
+        execution_posture: Some(posture),
+        ..super::start_params(session_id, new_run_id())
+    };
+    let moved = compose_execution_posture(PermissionLevel::Sandboxed, git_folder);
+    assert!(assert_claude_session_realization(&run_at(moved), &live).is_ok());
+    assert!(matches!(
+        assert_claude_session_realization(&run_at(scripted_posture()), &live),
+        Err(ClaudeSessionError::Unavailable {
+            reason: ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
+            ..
+        })
+    ));
     live.permission_mode
         .note_report("dontAsk", "system", &live.admitted_provider_account_id());
     assert_eq!(live.permission_mode.reported_level(), None);

@@ -107,6 +107,7 @@ export type SessionEventType =
   | "session.branch.changed"
   | "session.sweptToCheckout"
   | "session.pendingWorkingFolder.changed"
+  | "session.waitingChanges.changed"
   | "terminal.control.changed"
   | "cloud.task.updated"
   | "approval.requested"

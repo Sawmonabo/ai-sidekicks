@@ -408,6 +408,9 @@ impl ClaudeDriver {
                     step_bound: None,
                     in_process_servers: servers.as_ref(),
                     path_rules: PathRules::NATIVE,
+                    // A surviving task on one of the person's servers is restored only where the
+                    // server is loaded.
+                    config_sources: Some(self.sources.as_ref()),
                 },
                 provider_session_id: resume_handle.clone(),
                 account: ClaudeProcessAccount::new(Some(account.clone())),

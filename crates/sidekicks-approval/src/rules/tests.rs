@@ -200,6 +200,7 @@ async fn a_revoke_answers_not_kept_only_while_the_rule_file_keeps_it(
             subject: "npm test".to_owned(),
         },
         project_folders: Vec::new(),
+        project_sessions: Vec::new(),
     };
     rules
         .record(&resolved.request, &made)

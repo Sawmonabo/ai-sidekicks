@@ -177,6 +177,7 @@ impl CheckFixture {
                 subject: subject.to_owned(),
             },
             project_folders: Vec::new(),
+            project_sessions: Vec::new(),
         };
         self.rules
             .record(&resolved.request, &made)

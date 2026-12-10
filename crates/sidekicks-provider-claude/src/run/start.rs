@@ -51,7 +51,7 @@ use crate::session::transport::user_message::{
     CLAUDE_RESET_REFUSAL_SENTENCE, ClaudeUserContentBlock, ClaudeWriteAttempt, ClaudeWriteDelivery,
     compose_claude_user_frame, is_reset_request, reset_refusal,
 };
-use crate::spawn::legs::assert_claude_spawn_bound_realization;
+use crate::spawn::legs::assert_claude_session_realization;
 
 /// What a turn the daemon starts on a session itself opens with: words, with the blocks of the
 /// files a person's message carries, written to the session's own process under the message id a
@@ -183,7 +183,7 @@ impl ClaudeRunStart {
                 Some(run_id),
             )
         })?;
-        assert_claude_spawn_bound_realization(params, &live)?;
+        assert_claude_session_realization(params, &live)?;
         // Read before the turn is held, so a file that cannot be read holds nothing; a picture
         // Claude Code refuses fails the run as that refusal.
         let attachment_blocks =
@@ -434,8 +434,8 @@ impl ClaudeRunStart {
     }
 
     // The engine's start of a daemon turn under its new run: the run's binding opened, which opens
-    // a session's process where none is live but for a narration, then the opening carried out
-    // once.
+    // a session's process where none is live but for a narration, the relaunch the process owes
+    // made where due, then the opening carried out once.
     async fn start_turn(
         &self,
         session_id: SessionId,
@@ -492,6 +492,9 @@ impl ClaudeRunStart {
             // The engine starts each run's turn once.
             None => return Ok(()),
         };
+        // A relaunch the process's launch-held rules owe goes first where it is due, so the turn
+        // starts on the process that replaced it.
+        self.restarts.relaunch_owed_before_turn(session_id).await?;
         // Read again: the session may have closed or moved to another process meanwhile, or its
         // process was opened by the binding just now. A narration's process gone before the queue
         // let it go ends the run as the live-only binding would, so the start reads it typed.

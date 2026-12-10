@@ -163,8 +163,7 @@ impl ClaudeSessionUnavailableReason {
                 "Another run's turn is still in flight on this Claude session; it has not settled."
             }
             Self::ExecutionPostureMismatch => {
-                "The run's execution posture does not match the posture the Claude session was \
-                 spawned with."
+                "The run's execution posture does not match the posture the Claude session runs at."
             }
             Self::OutputSchemaUnbound => {
                 "The run requires schema-constrained output but the Claude session was spawned \

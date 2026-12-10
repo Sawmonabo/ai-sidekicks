@@ -9,17 +9,19 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::future::try_join_all;
+use futures::future::{join_all, try_join_all};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::approval::RememberedScopeKind;
 use sidekicks_contracts::question::{QuestionAnswer, QuestionPrompt};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
+use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::question_answers::{
     QUESTION_UNSHOWN_REASON, read_question_answer_texts,
 };
 use sidekicks_provider::port::permission_ask::{
-    ProviderAnswerRule, ProviderAskAction, ProviderPermissionAnswer,
+    DECLINED_REFUSAL, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAnswer,
 };
 use sidekicks_provider::port::repository_reader::{RepositoryReader, RepositoryReading};
 use sidekicks_provider::port::session_rules::SessionRulePort;
@@ -27,14 +29,17 @@ use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
 
 use crate::hooks::pause::ClaudeHookAnswer;
+use crate::session::errors::record_unheard_claude_failure;
 use crate::session::permissions::{
     ClaudePermissionsError, ClaudeProjectRuleFolders, keep_claude_project_rule,
-    keep_claude_session_rule, read_claude_session_rules,
+    keep_claude_rule_in_flag_settings, read_claude_session_rules,
 };
 use crate::session::rules::{
     ClaudeProjectFolder, ClaudeRepository, ClaudeRulesError, compose_claude_project_allow_update,
 };
+use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
+use crate::session::waiting_changes::ClaudeWaitingChanges;
 
 // The input members a file tool names its file or folder by, in the order they are read.
 const CLAUDE_PATH_MEMBERS: [&str; 3] = ["file_path", "notebook_path", "path"];
@@ -81,6 +86,8 @@ pub(crate) struct ClaudeAnswerRules {
     pub(crate) home_folder: PathBuf,
     /// How that place spells and compares paths.
     pub(crate) path_rules: PathRules,
+    /// The changes each session's process has not taken, which a kept rule can end.
+    pub(crate) waiting_changes: Arc<ClaudeWaitingChanges>,
 }
 
 /// Why a made rule could not be kept.
@@ -165,9 +172,9 @@ pub(crate) fn compose_pre_tool_use_allow(updated_input: Option<Map<String, Value
 
 /// The ask's answer in Claude Code's own words: an allow hands back the call's input, with the
 /// command or path as the person corrected it, and a project allow its rule for Claude Code to
-/// write into its own folder's local settings; a refusal carries the decline's reason. Fails when
-/// a correction names an action of a kind Claude Code takes no corrected form of, or the project
-/// allow's rule cannot be composed.
+/// write into its own folder's local settings; a refusal carries the decline's reason, or the
+/// decline words where it has none. Fails when a correction names an action of a kind Claude Code
+/// takes no corrected form of, or the project allow's rule cannot be composed.
 pub(crate) fn compose_claude_ask_answer(
     ask: &ClaudeHeldAsk,
     answer: &ProviderPermissionAnswer,
@@ -175,9 +182,9 @@ pub(crate) fn compose_claude_ask_answer(
 ) -> Result<Value, ClaudeAskAnswerError> {
     let (correction, made_rule) = match answer {
         ProviderPermissionAnswer::Refuse { reason, .. } => {
-            return Ok(
-                json!({"behavior": "deny", "message": reason.as_deref().unwrap_or_default()}),
-            );
+            // Claude Code hands the model an empty message as an error result the API refuses.
+            let message = reason.as_deref().unwrap_or(DECLINED_REFUSAL);
+            return Ok(json!({"behavior": "deny", "message": message}));
         }
         ProviderPermissionAnswer::Allow {
             correction,
@@ -284,18 +291,18 @@ fn with_edited_action(
 
 impl ClaudeAnswerRules {
     /// Keeps the rule an answer made, once the answer went: a session rule by resending the live
-    /// session's permissions with it, a project rule in each of the project's working folders.
-    /// Fails as the rules in force cannot be read or the rule cannot be handed over or written.
+    /// session's permissions with it; a project rule in each of the project's working folders,
+    /// then in the permissions of every live process among `slots` of the project's sessions.
+    /// Fails as the rules in force cannot be read or the rule cannot be handed over or written; a
+    /// project rule's resend that fails is recorded against its session instead.
     pub(crate) async fn keep(
         &self,
         live: &LiveClaudeSession,
         made: &ProviderAnswerRule,
+        slots: &ClaudeSessionSlots,
     ) -> Result<(), ClaudeAnswerRuleError> {
         if made.rule.kind == RememberedScopeKind::Session {
-            let standing = read_claude_session_rules(&self.session_rules, live.session_id)
-                .await
-                .map_err(ClaudeAnswerRuleError::SessionRulesUnreadable)?;
-            keep_claude_session_rule(live, &made.rule, &standing, self.path_rules).await?;
+            self.keep_in_flag_settings(live, &made.rule).await?;
             return Ok(());
         }
         let repositories = self.repositories.require_port()?;
@@ -328,6 +335,40 @@ impl ClaudeAnswerRules {
             self.path_rules,
         )
         .await?;
+        // A Sandboxed session's commands take no host from a repository's settings file, so every
+        // live process of the project gets the rule in its flag settings too. The rule stands once
+        // its files hold it: a process that misses it is recorded, and takes it with its session's
+        // next send or launch.
+        let resends = made
+            .project_sessions
+            .iter()
+            .filter_map(|session_id| slots.live_session(*session_id))
+            .map(|project_live| async move {
+                if let Err(error) = self.keep_in_flag_settings(&project_live, &made.rule).await {
+                    record_unheard_claude_failure(
+                        DriverDiagnosticKind::ProjectRuleResendFailed,
+                        project_live.session_id,
+                        "handing the project rule to the session's process",
+                        &error,
+                    );
+                }
+            });
+        join_all(resends).await;
+        Ok(())
+    }
+
+    // Resends `live`'s permissions with the rules in force on its session and `rule` in place of
+    // any with its kind, action and subject, then reports the changes the resend ended.
+    async fn keep_in_flag_settings(
+        &self,
+        live: &LiveClaudeSession,
+        rule: &ProviderAskRule,
+    ) -> Result<(), ClaudeAnswerRuleError> {
+        let standing = read_claude_session_rules(&self.session_rules, live.session_id)
+            .await
+            .map_err(ClaudeAnswerRuleError::SessionRulesUnreadable)?;
+        keep_claude_rule_in_flag_settings(live, rule, &standing, self.path_rules).await?;
+        self.waiting_changes.report(live).await;
         Ok(())
     }
 }
@@ -369,4 +410,40 @@ pub(crate) async fn read_claude_repository(
     .await?;
     let is_owned_by_user = owned.into_iter().all(|is_owned| is_owned);
     Ok(Some((reading, is_owned_by_user)))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Map;
+    use sidekicks_platforms::PathRules;
+    use sidekicks_provider::port::permission_ask::{ProviderAskAction, ProviderPermissionAnswer};
+
+    use super::{ClaudeHeldAsk, compose_claude_ask_answer};
+
+    // A decline with no words still tells the model why, since an empty message ends every later
+    // turn with the API's refusal. Killed by sending the missing reason as an empty message.
+    #[test]
+    fn a_decline_with_no_reason_carries_words() {
+        let ask = ClaudeHeldAsk {
+            input: Map::new(),
+            action: ProviderAskAction::Command {
+                command: "ls".to_owned(),
+            },
+            tool_use_id: None,
+        };
+        let refusal = ProviderPermissionAnswer::Refuse {
+            reason: None,
+            made_rule: None,
+        };
+
+        let answer = compose_claude_ask_answer(&ask, &refusal, PathRules::NATIVE)
+            .expect("a refusal always composes");
+
+        assert_eq!(answer["behavior"], "deny");
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+    }
 }

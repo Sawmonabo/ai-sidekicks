@@ -41,8 +41,8 @@ use sidekicks_provider::driver::question_answers::QUESTION_UNSHOWN_REASON;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::mcp::elicitation_form::is_form_elicitation;
 use sidekicks_provider::port::permission_ask::{
-    PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer, ProviderPermissionAsk,
-    ProviderPermissionAskWithdrawal, ProviderRuleNotKeptError,
+    DECLINED_REFUSAL, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
+    ProviderPermissionAsk, ProviderPermissionAskWithdrawal, ProviderRuleNotKeptError,
 };
 use sidekicks_provider::port::question::{
     ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionPort, QuestionReply,
@@ -786,7 +786,7 @@ async fn steer_after_answer(
 fn compose_codex_answer(answer: &ProviderPermissionAnswer) -> CodexServerRequestAnswer {
     match answer {
         ProviderPermissionAnswer::Refuse { reason, .. } => CodexServerRequestAnswer::Refuse {
-            reason: reason.clone().unwrap_or_default(),
+            reason: reason.as_deref().unwrap_or(DECLINED_REFUSAL).to_owned(),
         },
         ProviderPermissionAnswer::Allow {
             correction: Some(_),

@@ -554,6 +554,7 @@ fn record_delivery(delivery: &InboundDelivery<'_>) -> RecordedDelivery {
                 SessionScopedRow::GoalUpdated(payload) => payload_of(payload),
                 SessionScopedRow::GoalCleared(payload) => payload_of(payload),
                 SessionScopedRow::ContextCompacted(payload) => payload_of(payload),
+                SessionScopedRow::WaitingChangesChanged(payload) => payload_of(payload),
             });
         }
         InboundDelivery::MachineEvent { row } => {

@@ -45,6 +45,7 @@ use self::stdin::ClaudeInputWriter;
 use crate::DESCRIPTOR;
 use crate::delivery::turn_end::read_claude_result_user_message_uuid;
 use crate::event_normalizer::is_claude_result_frame_kind;
+use crate::mcp::config::ClaudeProjectToolServers;
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::control_requests::ClaudeControlRequests;
 use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
@@ -54,12 +55,12 @@ use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubt
 use crate::session::transport::declarations;
 use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestEvent};
 use crate::session::transport::user_message::{ClaudeUserFrame, ClaudeWriteAttempt};
-use crate::spawn::arguments::CLAUDE_SETTINGS_FLAG;
+use crate::spawn::arguments::{CLAUDE_MCP_CONFIG_FLAG, CLAUDE_SETTINGS_FLAG};
 use crate::spawn::command::compose_claude_command;
 use crate::spawn::environment::CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE;
 use crate::spawn::launch::ClaudeLaunchError;
 use crate::spawn::settings::ClaudeSpawnSettings;
-use crate::spawn::settings::private_file::ClaudeSpawnSettingsFile;
+use crate::spawn::settings::private_file::ClaudePrivateFile;
 use crate::telemetry::{ClaudeExportRegistration, ClaudeExports};
 
 pub(crate) mod account;
@@ -84,10 +85,14 @@ pub(crate) type ClaudeProcessEnd = Result<ProcessExit, Arc<io::Error>>;
 pub(crate) struct ClaudeProcessLaunch {
     /// The resolved program and the arguments put before the command line.
     pub(crate) start: ProgramStart,
-    /// The command line after the program, before `--settings` and its file.
+    /// The command line after the program, before the project's tool servers and the settings
+    /// document are named by their files.
     pub(crate) arguments: Vec<String>,
     /// The settings document, which the process reads from a file of its own.
     pub(crate) settings: ClaudeSpawnSettings,
+    /// The working folder's own servers from the person's config, which the process reads from a
+    /// file of its own, after the person's file; `None` where there are none to hand over.
+    pub(crate) project_tool_servers: Option<ClaudeProjectToolServers>,
     /// The whole environment; nothing is inherited from the daemon.
     pub(crate) environment: Vec<(String, String)>,
     /// The folder the process starts in.
@@ -221,24 +226,26 @@ impl ClaudeCodeProcess {
     /// Starts the process on `spawner`'s thread, recorded in `child_records` until its reap and
     /// its spawn counted in `registry`, with its reader handing what it writes to `listener` and
     /// releasing `turn_holds`' turn at a turn-ending lead `result` and handing each line it reads
-    /// to `raw_messages`. The launch's settings, with the telemetry switches and the process's own
-    /// telemetry token minted for its spawn sequence, are written to a private file in
-    /// `settings_folder` first, named last on the command line and removed, its token refused with
-    /// it, at the reap or as the start fails; the launch's token is handed on a pipe the process
-    /// alone inherits. Fails with `TelemetryBearer` as the telemetry token cannot be minted, with
-    /// `SettingsFile` as the file cannot be written, and with `Spawn` carrying the record's error,
-    /// the spawn's, the spawner's when its thread has ended, or `Unsupported` for a token on a
-    /// system with no such pipe; a spawn whose working folder is gone fails `WorkingFolderGone`.
+    /// to `raw_messages`. The launch's project tool servers and its settings, with the telemetry
+    /// switches and the process's own telemetry token minted for its spawn sequence, are written
+    /// to private files in `private_files_folder` first, named last on the command line in that
+    /// order and removed, the token refused with them, at the reap or as the start fails; the
+    /// launch's token is handed on a pipe the process alone inherits. Fails with `TelemetryBearer`
+    /// as the telemetry token cannot be minted, with `ToolServersFile` or `SettingsFile` as a file
+    /// cannot be written, and with `Spawn` carrying the record's error, the spawn's, the spawner's
+    /// when its thread has ended, or `Unsupported` for a token on a system with no such pipe; a
+    /// spawn whose working folder is gone fails `WorkingFolderGone`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the spawn's handles, its launch and settings folder, and what its reader hands on"
+        reason = "the spawn's handles, its launch and private files folder, and what its reader \
+                  hands on"
     )]
     pub(crate) async fn start(
         spawner: &Spawner,
         child_records: &Arc<dyn DaemonChildRecords>,
         registry: &ProviderProcessRegistry,
         launch: ClaudeProcessLaunch,
-        settings_folder: &Path,
+        private_files_folder: &Path,
         listener: Arc<dyn ClaudeProcessListener>,
         turn_holds: Option<ClaudeTurnHolds>,
         raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
@@ -266,16 +273,27 @@ impl ClaudeCodeProcess {
                 .map(|(target, bearer)| (target.as_ref(), bearer)),
         );
         let document_environment = settings.env.clone();
-        let settings_file = ClaudeSpawnSettingsFile::write(
-            settings_folder,
-            &settings,
+        let mut arguments = launch.arguments;
+        let mut private_files = Vec::with_capacity(2);
+        if let Some(servers) = &launch.project_tool_servers {
+            let servers_file =
+                ClaudePrivateFile::write(private_files_folder, servers.to_document(), None)
+                    .await
+                    .map_err(ClaudeLaunchError::ToolServersFile)?;
+            arguments.push(CLAUDE_MCP_CONFIG_FLAG.to_owned());
+            arguments.push(servers_file.path().to_string_lossy().into_owned());
+            private_files.push(servers_file);
+        }
+        let settings_file = ClaudePrivateFile::write(
+            private_files_folder,
+            serde_json::to_vec(&settings).expect("the settings document always serializes"),
             telemetry.map(|(_target, bearer)| bearer),
         )
         .await
         .map_err(ClaudeLaunchError::SettingsFile)?;
-        let mut arguments = launch.arguments;
         arguments.push(CLAUDE_SETTINGS_FLAG.to_owned());
         arguments.push(settings_file.path().to_string_lossy().into_owned());
+        private_files.push(settings_file);
         let mut command = compose_claude_command(
             &launch.start,
             &arguments,
@@ -374,7 +392,7 @@ impl ClaudeCodeProcess {
         tokio::spawn(own_child(
             child,
             record,
-            settings_file,
+            private_files,
             ends,
             standard_error,
             ProcessExitSettlement {
@@ -609,14 +627,14 @@ async fn wait_out_startup_deadline(mut running_hooks: watch::Receiver<usize>) {
 }
 
 // Owns the child: ends it as asked, a stop followed by a kill once the grace passes and a dropped
-// handle as a kill; removes its settings file and retires its record once its wait returned; reads
+// handle as a kill; removes its private files and retires its record once its wait returned; reads
 // its exit once both its exit and its error output have ended; then, once the reader has handed on
 // every frame, closes the control table and the input, publishes the end and hands it to the
 // listener last.
 async fn own_child(
     mut child: Box<dyn ChildWrapper>,
     record: ChildRecord,
-    settings_file: ClaudeSpawnSettingsFile,
+    private_files: Vec<ClaudePrivateFile>,
     mut ends: watch::Receiver<Option<ChildEnd>>,
     standard_error: impl AsyncRead + Unpin,
     settlement: ProcessExitSettlement,
@@ -648,7 +666,7 @@ async fn own_child(
                 );
             }
         };
-        drop(settings_file);
+        drop(private_files);
         let waited = status.map(|status| (status, ending.asked()));
         // A wait that failed leaves the record for the next start's sweep.
         if waited.is_ok() {

@@ -1,7 +1,8 @@
-//! Hands a live Claude Code process its session's standing rules: a session rule by resending the
-//! session's whole permissions document in its flag settings, which apply from the next call, and
-//! a project rule through the local settings file Claude Code keeps for each of the project's
-//! working folders.
+//! Hands a live Claude Code process its session's standing rules, its own and its project's, by
+//! resending the session's whole permissions document in its flag settings, which apply from the
+//! next call; a project rule is also written into the local settings file Claude Code keeps for
+//! each of the project's working folders, and its keep and revoke resend the permissions of every
+//! live process of the project's sessions.
 
 use std::error::Error;
 use std::path::Path;
@@ -15,6 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::written_name::WrittenNameKind;
 use sidekicks_provider::port::session_rules::SessionRulePort;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::mutex_lock::lock;
@@ -29,7 +31,17 @@ use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionsDocument,
 };
+use crate::spawn::settings::launch_held::ClaudeRulesChange;
 use crate::spawn::settings::{ClaudePermissionsRequest, compose_claude_permissions};
+use crate::written_names::CLAUDE_WRITTEN_NAME_FORMS;
+
+// Claude Code's own tools that list and read a tool server's resources, each kept from a server by
+// a rule naming it.
+const CLAUDE_MCP_RESOURCE_TOOLS: [&str; 3] = [
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+    "ReadMcpResourceDirTool",
+];
 
 /// Why a standing rule could not be handed to Claude Code or taken out of force there.
 #[derive(Debug, thiserror::Error)]
@@ -90,44 +102,66 @@ pub(crate) async fn read_claude_session_rules(
 }
 
 /// The live session's whole permissions document at `level` with `writable_roots` and the rules
-/// in force, `session_rules`, from the legs its process was started with. Fails as the session's
-/// own rules fail to compose.
+/// in force, `session_rules`, from the legs its process was started with, every call to the stdio
+/// servers `stdio_servers_kept_out` names denied. Fails as the session's own rules fail to compose.
 pub(crate) fn compose_live_claude_permissions(
     live: &LiveClaudeSession,
     writable_roots: &[FilesystemPath],
     level: Option<PermissionLevel>,
+    stdio_servers_kept_out: &[String],
     session_rules: &[ProviderAskRule],
     path_rules: PathRules,
 ) -> Result<ClaudePermissionsDocument, ClaudeRulesError> {
     let legs = &live.spawn_bound_legs;
-    compose_claude_permissions(
+    let mut permissions = compose_claude_permissions(
         &ClaudePermissionsRequest {
             credential_deny_paths: &legs.credential_deny_paths,
             memory_folders: &legs.memory_folders,
+            working_folders: &legs.working_folders,
             session_rules,
             path_rules,
             background_work: &legs.background_work,
         },
         writable_roots,
         level,
-    )
+    )?;
+    for server in stdio_servers_kept_out {
+        // Its tools under the prefix Claude Code writes their names with, then its resources.
+        permissions.deny.extend(
+            CLAUDE_WRITTEN_NAME_FORMS
+                .iter()
+                .filter(|form| form.kind == WrittenNameKind::ToolServerTool)
+                .map(|form| form.write(Some(server), "*")),
+        );
+        permissions.deny.extend(
+            CLAUDE_MCP_RESOURCE_TOOLS
+                .iter()
+                .map(|tool| format!("{tool}(server:{server})")),
+        );
+    }
+    Ok(permissions)
 }
 
 /// Resends the live session's whole permissions document at the level it runs at, with the rules
 /// in force, `session_rules`, from the process's next call; a rule the person revoked is left out
-/// of them. Fails when the document cannot be composed or Claude Code refuses it.
+/// of them, and a launch-held deny it no longer gives is owed a relaunch. Fails when the document
+/// cannot be composed or Claude Code refuses it.
 pub(crate) async fn resend_claude_permissions(
     live: &LiveClaudeSession,
     session_rules: &[ProviderAskRule],
+    change: &ClaudeRulesChange<'_>,
     path_rules: PathRules,
 ) -> Result<(), ClaudePermissionsError> {
     let posture = lock(&live.settings).execution_posture.clone();
+    let writable_roots = posture
+        .as_ref()
+        .map_or_default(ExecutionPosture::writable_roots);
+    let level = posture.as_ref().map(ExecutionPosture::permission_level);
     let permissions = compose_live_claude_permissions(
         live,
-        posture
-            .as_ref()
-            .map_or_default(ExecutionPosture::writable_roots),
-        posture.as_ref().map(ExecutionPosture::permission_level),
+        writable_roots,
+        level,
+        &live.launch_held.stdio_servers_kept_out_in_place(),
         session_rules,
         path_rules,
     )
@@ -135,18 +169,19 @@ pub(crate) async fn resend_claude_permissions(
     live.channel
         .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
             settings: ClaudeFlagSettings {
-                permissions: Some(permissions),
+                permissions: Some(permissions.clone()),
                 ..ClaudeFlagSettings::default()
             },
         })
         .await?;
+    live.launch_held.record_owed(&permissions, level, change);
     Ok(())
 }
 
-/// Hands Claude Code the session rule an answer made, once the answer went: the permissions
-/// document is resent with the rules in force, `session_rules`, the made rule in place of any with
-/// its kind, action and subject. Fails as [`resend_claude_permissions`] does.
-pub(crate) async fn keep_claude_session_rule(
+/// Hands `live`'s process the rule an answer made, once the answer went: its permissions document
+/// is resent with the rules in force, `session_rules`, the made rule in place of any with its
+/// kind, action and subject. Fails as [`resend_claude_permissions`] does.
+pub(crate) async fn keep_claude_rule_in_flag_settings(
     live: &LiveClaudeSession,
     rule: &ProviderAskRule,
     session_rules: &[ProviderAskRule],
@@ -160,7 +195,7 @@ pub(crate) async fn keep_claude_session_rule(
         .cloned()
         .collect();
     standing.push(rule.clone());
-    resend_claude_permissions(live, &standing, path_rules).await
+    resend_claude_permissions(live, &standing, &ClaudeRulesChange::RuleKept, path_rules).await
 }
 
 /// Writes the project rule an answer made into the local settings of each of the project's

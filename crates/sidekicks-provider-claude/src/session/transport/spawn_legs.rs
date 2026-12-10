@@ -29,6 +29,8 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     /// The folder the process runs in; a resume by id from any other folder continues the same
     /// conversation, whose file stays under the folder it started in.
     pub(crate) working_directory: PathBuf,
+    /// The repository's git folder, the common one for a linked worktree; `None` outside one.
+    pub(crate) git_common_folder: Option<PathBuf>,
     /// The daemon's callback tools.
     #[expect(
         dead_code,
@@ -37,7 +39,8 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
     /// The session's helper policy.
     pub(crate) subagent_policy: Option<SubagentPolicy>,
-    /// Every tool server the session can reach, each installed by `mcp_set_servers` when on.
+    /// The session's own set of tool servers as the daemon passed it; a resume that names another
+    /// set starts a new process.
     pub(crate) tool_servers: Vec<SessionToolServer>,
     /// The JSON Schema the final output must meet.
     pub(crate) output_schema: Option<Map<String, Value>>,
@@ -53,6 +56,8 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) credential_deny_paths: Vec<CredentialDenyPath>,
     /// Each spelling of the agent-memory folder, which an agent reads and edits at Sandboxed.
     pub(crate) memory_folders: Vec<PathBuf>,
+    /// Each spelling of the working folder, whose files an agent edits at Sandboxed.
+    pub(crate) working_folders: Vec<PathBuf>,
     /// Every provider's background work, denied written plainly at the levels that never ask.
     pub(crate) background_work: Arc<BackgroundWorkForms>,
     /// The process's whole environment.
@@ -67,4 +72,7 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     /// Whether the process's git and ssh may ask for a credential, through the command channel
     /// where one opened; a side question's copy asks no one, so such a question fails at once.
     pub(crate) can_ask_for_credentials: bool,
+    /// Whether the process continues an interrupted turn, which it starts before its
+    /// `initialize` answers.
+    pub(crate) continues_interrupted_turn: bool,
 }

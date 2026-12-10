@@ -60,6 +60,7 @@ use crate::spawn::launch::one_turn::{
 use crate::spawn::launch::session_listing::{ClaudeSessionListing, read_claude_session_listing};
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::one_shot_command::compose_claude_subcommand_arguments;
+use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::version::read_reported_version;
 
 // Each capability probe sent on a process that keeps nothing, its reply in the wire's own shape.
@@ -77,6 +78,8 @@ pub(crate) struct ClaudeStartedSession {
     pub(crate) initialize: ClaudeInitializeDeclaration,
     /// What its settings read back.
     pub(crate) settings_readback: ClaudeSettingsReadback,
+    /// The rules and sandbox it holds from its launch.
+    pub(crate) launch_held_rules: ClaudeLaunchHeldRules,
     /// The build's version and path, read from this process.
     pub(crate) spawned_version: SpawnedVersionBindingCarriers,
     /// The build as resolved for this process, in its environment, which the session's other
@@ -312,6 +315,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                         channel: process,
                         initialize: brought_up.initialize,
                         settings_readback: brought_up.settings_readback,
+                        launch_held_rules: brought_up.launch_held_rules,
                         spawned_version: to_binding_version_carriers(&version),
                         executable: handshake.executable,
                     })

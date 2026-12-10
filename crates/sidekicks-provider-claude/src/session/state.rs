@@ -44,6 +44,7 @@ use crate::session::transport::declarations::{
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::ultracode::ClaudeUltracodeReading;
 use crate::spawn::settings::ClaudeSessionAdvisor;
+use crate::spawn::settings::launch_held::ClaudeLaunchHeld;
 
 /// The router's bounds. The hold covers a helper's frames arriving ahead of its start; the short
 /// timeout means a frame held longer names a helper never announced.
@@ -106,11 +107,10 @@ pub(crate) enum ClaudeToolCallThread {
     Helper(String),
 }
 
-/// What a session's process was started with, kept so a later run is checked against it.
+/// What a session's process was started with that no later send changes, kept so a later run is
+/// checked against it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeSpawnBinding {
-    /// The whole posture, so every axis can be compared.
-    pub(crate) execution_posture: Option<ExecutionPosture>,
     /// The digest of the output schema it binds.
     pub(crate) output_schema_digest: Option<String>,
 }
@@ -189,6 +189,9 @@ pub(crate) struct LiveClaudeSession {
     /// The legs the process was started with; a rewind starts its fork from these, since
     /// deriving them again would guess, and a guess without the posture runs unsandboxed.
     pub(crate) spawn_bound_legs: ClaudeSpawnBoundLegs,
+    /// The rules and sandbox the process holds from its launch, which only a relaunch takes back,
+    /// and the relaunch they owe the session.
+    pub(crate) launch_held: ClaudeLaunchHeld,
     /// What the process's `initialize` reply declared.
     pub(crate) initialize: ClaudeInitializeDeclaration,
     /// The style descriptions and advisors Claude Code offers, kept across a rewind.

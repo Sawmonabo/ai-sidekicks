@@ -433,6 +433,12 @@ impl ClaudeSessionStream {
                 .count()
     }
 
+    /// Whether any of the session's work runs in the background, its commands included, which a
+    /// stop of the process would end.
+    pub(crate) fn has_background_work(&self) -> bool {
+        self.background_work() > 0 || self.lock().command_tasks.has_running_task()
+    }
+
     /// The session's turn now, which the reader stamps on each frame as it reads it.
     pub(crate) fn turn_at_read(&self) -> ClaudeTurnAtRead {
         ClaudeTurnAtRead {

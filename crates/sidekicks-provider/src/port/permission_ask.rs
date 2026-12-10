@@ -105,14 +105,17 @@ pub struct ProviderPermissionAskWithdrawal {
     pub request_id: String,
 }
 
-/// The rule an answer made, with the folders a project rule is written into: every live working
-/// folder of the project, each worktree's own; none for a session rule.
+/// The rule an answer made, with the folders a project rule is written into, every live working
+/// folder of the project, each worktree's own, and the sessions it reaches, the project's, the
+/// answering one among them; neither for a session rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderAnswerRule {
     /// The rule.
     pub rule: ProviderAskRule,
     /// The folders a project rule is written into.
     pub project_folders: Vec<PathBuf>,
+    /// The sessions a project rule reaches, whose providers take it from their next call.
+    pub project_sessions: Vec<SessionId>,
 }
 
 /// The command or path as the person corrected it, and the card they approved it on.
@@ -123,6 +126,9 @@ pub struct ProviderAnswerCorrection {
     /// The card it was approved on.
     pub approval_request_id: ApprovalRequestId,
 }
+
+/// What the agent reads when the person declined its call and typed no words.
+pub const DECLINED_REFUSAL: &str = "The person declined this call.";
 
 /// The approval pipeline's answer to one permission ask, which each driver turns into its
 /// provider's own: an allow, with the command or path as the person corrected it, or a refusal,

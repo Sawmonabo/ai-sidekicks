@@ -252,6 +252,8 @@ async fn run_naming_turn(
                 step_bound: None,
                 in_process_servers: None,
                 path_rules: PathRules::NATIVE,
+                // A title turn starts a conversation of its own, which calls no tool server.
+                config_sources: None,
             },
             provider_account_id,
             resume_handle: None,

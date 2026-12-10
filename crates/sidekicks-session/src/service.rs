@@ -16,6 +16,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::controls::events::SessionWaitingChange;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::event_cursor::{START_OF_LOG_POSITION, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
@@ -45,7 +46,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_text_column, place_column, text_column,
+    StoredJsonFault, closed_word, optional_text_column, place_column, text_column,
 };
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, SessionEventFilter, SessionEventReads, SessionLogReadError,
@@ -79,7 +80,7 @@ pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 7 + 3 + 5 + 6;
 const NO_LIMIT: i64 = -1;
 
 const SELECT_ROW_SQL: &str = "SELECT state, shape, name, muted_at, pending_working_folder,
-       created_at, updated_at, place
+       created_at, updated_at, place, waiting_changes
   FROM sessions
  WHERE id = ?";
 
@@ -265,6 +266,8 @@ pub struct SessionReadRecord {
     pub permission_level: PermissionLevel,
     /// Whether its next turns plan or build.
     pub session_mode: SessionMode,
+    /// The changes to its level and rules its provider process has not taken.
+    pub waiting_changes: Vec<SessionWaitingChange>,
     /// Its tags as first written, in the order of their case fold.
     pub tags: TagList,
 }
@@ -373,6 +376,7 @@ struct SessionRow {
     created_at: WireInstant,
     updated_at: WireInstant,
     place: Option<Place>,
+    waiting_changes: Vec<SessionWaitingChange>,
 }
 
 impl SessionService {
@@ -697,6 +701,7 @@ fn read_session(
             max_steps_per_turn,
             permission_level,
             session_mode,
+            waiting_changes: row.waiting_changes,
             tags: TagList(UniqueList::new(tags).expect("a tag list has no count bound")),
         },
         transcript_cursors: SessionTranscriptCursors {
@@ -828,6 +833,9 @@ impl SessionRow {
             created_at: text_column(row, 5, WireInstant::try_from)?,
             updated_at: text_column(row, 6, WireInstant::try_from)?,
             place: place_column(row, 7)?,
+            waiting_changes: text_column(row, 8, |text| {
+                serde_json::from_str(&text).map_err(StoredJsonFault::from)
+            })?,
         })
     }
 }

@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct as _;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
@@ -480,28 +481,55 @@ pub(crate) enum ClaudePermissionMode {
 }
 
 /// The `permissions` document of a session's settings: the whole list of each kind the daemon
-/// writes, which holds no ask rule.
+/// writes, which holds no ask rule, and at Sandboxed the file tools held to the working
+/// directories.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudePermissionsDocument {
     /// The rules that allow unasked.
     pub(crate) allow: Vec<String>,
     /// The rules that refuse.
     pub(crate) deny: Vec<String>,
+    /// The folders beside the working folder the file tools may write, absolute; empty below
+    /// Sandboxed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) additional_directories: Vec<String>,
+    /// At Sandboxed, the file tools refuse every path outside the working directories, in every
+    /// mode; a running process keeps it until it ends. Absent below Sandboxed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) block_writes_outside_working_directories: Option<ClaudeFixedSwitch<true>>,
 }
 
-/// The command sandbox at Sandboxed: on, failing closed where it cannot run, writable in the
-/// listed folders alone.
+/// The command sandbox at Sandboxed: on, failing closed where it cannot run, running each command
+/// it wraps unasked, with no escape from it, writable in the listed folders alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudeSandboxSettings {
-    /// Always `true`.
-    pub(crate) enabled: bool,
-    /// Always `true`: a command the sandbox cannot run is refused, never run outside it.
-    pub(crate) fail_if_unavailable: bool,
+    /// On.
+    pub(crate) enabled: ClaudeFixedSwitch<true>,
+    /// A command the sandbox cannot run is refused, never run outside it.
+    pub(crate) fail_if_unavailable: ClaudeFixedSwitch<true>,
+    /// A command the sandbox wraps runs unasked, where Claude Code's `dontAsk` would otherwise
+    /// refuse every command that asks before the sandbox sees it.
+    pub(crate) auto_allow_bash_if_sandboxed: ClaudeFixedSwitch<true>,
+    /// No command is retried outside the sandbox, and Claude Code then takes the settings that
+    /// loosen the sandbox only from the person's own user settings, the managed settings and the
+    /// app's, never from a repository's own settings files.
+    pub(crate) allow_unsandboxed_commands: ClaudeFixedSwitch<false>,
     /// No command runs outside the sandbox.
     pub(crate) excluded_commands: Vec<String>,
     /// The folders commands may write in.
     pub(crate) filesystem: ClaudeSandboxFilesystem,
+}
+
+/// A Claude Code setting the daemon always sends as `VALUE`, written as that boolean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClaudeFixedSwitch<const VALUE: bool>;
+
+impl<const VALUE: bool> Serialize for ClaudeFixedSwitch<VALUE> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(VALUE)
+    }
 }
 
 /// The sandbox's file-system grant.
@@ -515,8 +543,44 @@ pub(crate) struct ClaudeSandboxFilesystem {
     pub(crate) deny_write: Vec<String>,
 }
 
-/// The flag settings changed on a live process. Each top-level key is merged whole, so
-/// `permissions` always carries the session's whole document; an absent key is unchanged.
+/// The command sandbox a flag-settings send carries. A send stacks over a sandbox given at launch,
+/// so only `Off` turns that one off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeSandboxSend {
+    /// `null`: the sent sandbox goes, so one given at launch or by the person's settings decides.
+    Removed,
+    /// `{"enabled": false}`: off, one given at launch included.
+    Off,
+    /// On, with these settings.
+    On(ClaudeSandboxSettings),
+}
+
+/// Claude Code's own `allowedMcpServers` letting in only the servers at an address, each of which
+/// `serverUrl` `*` matches and no stdio server does, so every stdio server is kept out from any
+/// source, until the session's sandbox wraps them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeServersAtAnAddressOnly;
+
+/// What a flag-settings send says of `allowedMcpServers`, for a process that keeps its stdio
+/// servers out in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeStdioKeepOutSend {
+    /// `null`: the list a previous send gave goes, so the stdio servers are let in again.
+    Lifted,
+    /// Only the servers at an address.
+    KeptOut,
+}
+
+// One `allowedMcpServers` entry, which lets in the servers whose address matches it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeAllowedMcpServer {
+    server_url: &'static str,
+}
+
+/// The flag settings sent to a process right after its `initialize` and at each later change.
+/// Each top-level key replaces the one sent before it whole, so `permissions` always carries the
+/// session's whole document; an absent key is unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudeFlagSettings {
@@ -529,16 +593,13 @@ pub(crate) struct ClaudeFlagSettings {
     /// One of the output styles the `initialize` reply offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output_style: Option<String>,
-    /// The command sandbox: set at Sandboxed, sent as `null` to remove it at every other level.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        with = "serde_with::rust::double_option"
-    )]
-    #[expect(
-        clippy::option_option,
-        reason = "absent keeps the sandbox, null removes it and a value sets it"
-    )]
-    pub(crate) sandbox: Option<Option<ClaudeSandboxSettings>>,
+    /// The command sandbox: on at Sandboxed, removed or turned off at every other level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sandbox: Option<ClaudeSandboxSend>,
+    /// The stdio servers kept out, or let in again, in a process launched without keeping them
+    /// out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) allowed_mcp_servers: Option<ClaudeStdioKeepOutSend>,
     /// The session's advisor model, `""` for none, which outranks the person's own advisor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) advisor_model: Option<String>,
@@ -548,6 +609,35 @@ pub(crate) struct ClaudeFlagSettings {
     /// Whether Ultracode is on for the session alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ultracode: Option<bool>,
+}
+
+impl Serialize for ClaudeSandboxSend {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Removed => serializer.serialize_none(),
+            Self::Off => {
+                let mut off = serializer.serialize_struct("ClaudeSandboxOff", 1)?;
+                off.serialize_field("enabled", &false)?;
+                off.end()
+            }
+            Self::On(settings) => settings.serialize(serializer),
+        }
+    }
+}
+
+impl Serialize for ClaudeServersAtAnAddressOnly {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        [ClaudeAllowedMcpServer { server_url: "*" }].serialize(serializer)
+    }
+}
+
+impl Serialize for ClaudeStdioKeepOutSend {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Lifted => serializer.serialize_none(),
+            Self::KeptOut => ClaudeServersAtAnAddressOnly.serialize(serializer),
+        }
+    }
 }
 
 impl ClaudeControlRequest {

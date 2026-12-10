@@ -333,7 +333,7 @@ interface McpLiveApplicationResult {
   sessionId: SessionId;
   bindingId: string; // the Plan-003 runtime-binding leg key
   outcome: "applied" | "failed";
-  errorCode?: string; // mcp.* code for a failed leg (e.g. a per-server setMcpServers error)
+  errorCode?: string; // mcp.* code for a failed leg (e.g. a server the provider failed to reload)
   detail?: string; // sanitized — never config values or unsanitized paths
 }
 

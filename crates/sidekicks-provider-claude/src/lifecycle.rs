@@ -76,6 +76,7 @@ use crate::session::restart::ClaudeSessionRestarts;
 use crate::session::restart::ended_process::{ClaudeEndedConversation, ended_conversation_of};
 use crate::session::resting_listing::ClaudeRestingListingReads;
 use crate::session::slots::ClaudeSessionSlots;
+use crate::session::waiting_changes::ClaudeWaitingChanges;
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::installed_build::{ClaudeInstalledBuild, ClaudeProcessStarts};
 use crate::telemetry::ClaudeExports;
@@ -399,6 +400,7 @@ impl ClaudeDriver {
         let idle_sleep = Arc::new(ClaudeIdleSleep::new(Arc::clone(
             &ports.session_schedule_stores,
         )));
+        let waiting_changes = Arc::new(ClaudeWaitingChanges::new(Arc::clone(dispatch)));
         let requests = Arc::new(ClaudeInboundRequests::new(
             ClaudeInboundRequestsDependencies {
                 dispatch: Arc::clone(dispatch),
@@ -413,6 +415,7 @@ impl ClaudeDriver {
                     repositories: Arc::clone(&ports.repositories),
                     home_folder: self.sources.home_folder.clone(),
                     path_rules: PathRules::NATIVE,
+                    waiting_changes: Arc::clone(&waiting_changes),
                 },
                 command_windows: Arc::clone(&command_windows),
                 idle_sleep: Arc::clone(&idle_sleep),
@@ -476,6 +479,7 @@ impl ClaudeDriver {
                 Arc::clone(dispatch),
                 establishment.clone(),
                 Arc::clone(ports),
+                waiting_changes,
             );
             let slots = restarts.slots().clone();
             let inboxes = Arc::new(ClaudeSessionInboxes::new(
@@ -510,6 +514,7 @@ impl ClaudeDriver {
             let session_controls = Arc::new(ClaudeSessionControls::new(
                 run_start.clone(),
                 Arc::clone(&self.starts),
+                Arc::clone(&self.sources),
                 self.staged_changes.clone(),
                 Arc::clone(&ports.session_rules),
                 Arc::clone(&ports.in_process_tool_servers),

@@ -41,7 +41,7 @@ use crate::session::ignored_settings::doctor::{
 use crate::session::settings_file::read_claude_managed_setting;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeSettingsReply};
-use crate::spawn::settings::private_file::compose_claude_settings_folder;
+use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 use crate::spawn::settings::{CLAUDE_CLEANUP_PERIOD_DAYS, CLAUDE_CLEANUP_PERIOD_SETTING};
 
 mod doctor;
@@ -82,7 +82,7 @@ pub(crate) struct ClaudeSettingsReport {
 pub(crate) struct ClaudeIgnoredSettings {
     doctor: ClaudeDoctorReadings,
     dispatch: Arc<dyn InboundDispatch>,
-    daemon_settings_folder: PathBuf,
+    daemon_private_files_folder: PathBuf,
     starts: AtomicU64,
     sessions: Mutex<HashMap<SessionId, ClaudeSessionSettings>>,
 }
@@ -200,7 +200,7 @@ impl ClaudeIgnoredSettings {
         Self {
             doctor: ClaudeDoctorReadings::new(spawner),
             dispatch,
-            daemon_settings_folder: compose_claude_settings_folder(data_folder),
+            daemon_private_files_folder: compose_claude_private_files_folder(data_folder),
             starts: AtomicU64::new(0),
             sessions: Mutex::default(),
         }
@@ -389,7 +389,7 @@ impl ClaudeIgnoredSettings {
             .iter()
             .filter(|dropped| {
                 let file = Path::new(&dropped.file);
-                file.is_absolute() && !file.starts_with(&self.daemon_settings_folder)
+                file.is_absolute() && !file.starts_with(&self.daemon_private_files_folder)
             })
             .map(|dropped| SettingsIgnoredAtKeyNotice {
                 session_id,

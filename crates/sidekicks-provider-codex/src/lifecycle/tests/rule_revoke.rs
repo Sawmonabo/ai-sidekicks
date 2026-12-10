@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
+use sidekicks_contracts::approval::{ApprovalCategory, RememberedRuleSense, RememberedScopeKind};
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::schema::schema_parts;
@@ -80,6 +80,7 @@ async fn a_revoke_reads_the_rules_of_the_sessions_own_account_home() {
                 action: ToolCallActionKind::Command,
                 subject: "cargo build".to_owned(),
             },
+            category: ApprovalCategory::ToolExecution,
             project_folder: Some(project_folder),
         })
         .await;

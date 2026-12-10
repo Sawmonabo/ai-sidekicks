@@ -178,7 +178,10 @@ CREATE TABLE sessions (
   -- The level every process the session opens or resumes starts at, which the run queue's
   -- admission reads.
   permission_level           TEXT NOT NULL DEFAULT '{yolo}'
-                             CHECK(permission_level IN ({permission_levels}))
+                             CHECK(permission_level IN ({permission_levels})),
+  -- The changes to the session's level and rules its provider process has not taken, the wire's
+  -- JSON list, empty while none waits; every start clears it, since no process outlives the daemon.
+  waiting_changes            TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 
 CREATE INDEX idx_sessions_group ON sessions(group_id);

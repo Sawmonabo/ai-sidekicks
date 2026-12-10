@@ -57,6 +57,7 @@ use crate::run::inbound::work::RunWork;
 use crate::run::provider_choice::ProviderChoiceResolver;
 use crate::run::refusals::RunRefusal;
 use crate::transcript::reasoning::split_reasoning_text;
+use crate::waiting_changes::waiting_changes_change_statement;
 
 mod absorb;
 mod work;
@@ -700,6 +701,10 @@ fn session_row_statements(row: &SessionScopedRow) -> Vec<WriteStatement> {
             payload.at.as_str(),
         )],
         SessionScopedRow::UsageTokenCountRecorded(payload) => sighting_statements(payload),
+        SessionScopedRow::WaitingChangesChanged(payload) => vec![waiting_changes_change_statement(
+            &payload.session_id,
+            &payload.waiting_changes,
+        )],
         SessionScopedRow::SideQuestionAnswered(_)
         | SessionScopedRow::UsageCostUpdated(_)
         | SessionScopedRow::OutputStyleChanged(_)

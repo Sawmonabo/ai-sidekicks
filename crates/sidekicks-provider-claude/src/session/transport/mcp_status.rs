@@ -1,4 +1,4 @@
-//! The `mcp_status` answer: each MCP server's name, status, error text, scope, source,
+//! The `mcp_status` answer: each MCP server's name, status, error text, scope, source, transport,
 //! configuration and tool names as a Claude Code process reports them, the configuration read
 //! down to its transport, its stripped address and its program, and the error text's credentials
 //! scrubbed.
@@ -15,6 +15,8 @@ use sidekicks_provider::driver::mcp_server::address::{ServerAddressReading, read
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 
+use crate::mcp::config::STDIO_TYPE;
+
 /// An `mcp_status` answer: one row per MCP server the process holds, under `mcpServers`. Each
 /// member is read leniently, and a row's `config`, which can carry headers, addresses with their
 /// credentials and sign-in settings, keeps no header and no address whole.
@@ -26,7 +28,7 @@ pub(crate) struct ClaudeMcpStatusReply {
 }
 
 /// One MCP server's row in an `mcp_status` answer: its name, status, error text, scope, source,
-/// stripped configuration and tool names; every other member is left unread.
+/// transport, stripped configuration and tool names; every other member is left unread.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeMcpServerStatusRow {
     /// The server's name as configured.
@@ -46,6 +48,10 @@ pub(crate) struct ClaudeMcpServerStatusRow {
     /// Code keys trust on it rather than on the name; absent from a build that predates it.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) source: Option<String>,
+    /// How Claude Code reaches the server, as sent (`stdio`, `http`, `sse`, `sdk`,
+    /// `claudeai-proxy`, …).
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) transport: Option<String>,
     /// The server's configuration, its address stripped and folded as it is read.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) config: Option<ClaudeMcpServerStatusConfig>,
@@ -119,6 +125,16 @@ impl ClaudeMcpStatusReply {
                 <Self as Lenient>::read(&mut deserializer).ok().flatten()
             })
             .unwrap_or_default()
+    }
+
+    /// The names of the servers Claude Code reports reaching over stdio, by the row's own
+    /// `transport`.
+    pub(crate) fn stdio_server_names(&self) -> impl Iterator<Item = &str> {
+        self.servers
+            .iter()
+            .flat_map(|servers| &servers.0)
+            .filter(|row| row.transport.as_deref() == Some(STDIO_TYPE))
+            .filter_map(|row| row.name.as_deref())
     }
 }
 

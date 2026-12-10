@@ -13,6 +13,7 @@ The daemon keeps one row per session it hosts in `sessions`, the directory that 
 - `pending_working_folder` — the folder a `session.workingFolder.update` move goes to, applied at the active run's next boundary; NULL while no move waits. Written by the session service, each change in one write with `session.pendingWorkingFolder.changed`, which the row's rebuild does not fold, so a rebuild, which rewrites only the row's event-derived columns, keeps it; it reaches clients as `pendingWorkingFolder` on `session.read`, and a purge keeps every worktree a pending move names.
 - `pending_working_folder_workspace_id` — the workspace the waiting move was asked for, set and cleared with `pending_working_folder` (a CHECK holds both set or both NULL). A move whose session works in another workspace by the time it is made is dropped, and a run's gate makes only a move asked for the workspace it holds.
 - `permission_level` — the session's permission level, which the run queue's admission reads: every process the session opens or resumes starts at it. `session.create` writes the level the provider's own settings give for the session's project ([Spec-010 §Default Behavior](../../specs/010-approvals-permissions-and-trust-boundaries.md#default-behavior)); the column's `yolo` is that read's answer when they set none. `session.permissionLevel.update` writes it once an open session's provider has taken the level, under the lock the session's opening takes, so the process never runs at another level than the stored one. Written with no event of its own, so a rebuild keeps it.
+- `waiting_changes` — the changes to the session's level and rules its provider process has not taken, as the wire's JSON list of `SessionWaitingChange` entries (`levelMoved`, or `ruleRevoked` with the rule's category and scope, each with `since`), empty while none waits. A change waits when the process holds a value from its launch that the change took away, until the process is relaunched at its next moment with no turn and no background work. The provider's driver reports each change of the list, written in one write with `session.waitingChanges.changed`, which the row's rebuild does not fold, so a rebuild keeps it. The list clears when the owed relaunch runs, when a later change leaves nothing owed and when the process ends any other way; the daemon's start clears every non-empty list, each with its event, before the socket serves, since no process outlives the daemon. It reaches clients as `waitingChanges` on `session.read`.
 
 A session's groups, links and tags are the three layers of [Spec-001 §Groups, Links And Tags](../../specs/001-session-core.md#groups-links-and-tags): one place in the list, any number of relationships, any number of categories. All three are row-canonical daemon state written by the session service and the session tools, not rebuilt from the event log, and removed with their session.
 
@@ -58,7 +59,8 @@ CREATE TABLE sessions (
                              CHECK ((pending_working_folder IS NULL)
                                     = (pending_working_folder_workspace_id IS NULL)),
   permission_level           TEXT NOT NULL DEFAULT 'yolo'
-                             CHECK (permission_level IN ('readonly', 'ask', 'reviewed', 'sandboxed', 'yolo'))
+                             CHECK (permission_level IN ('readonly', 'ask', 'reviewed', 'sandboxed', 'yolo')),
+  waiting_changes            TEXT NOT NULL DEFAULT '[]'  -- the wire's JSON list; empty while none waits
 ) STRICT;
 
 CREATE INDEX idx_sessions_group ON sessions(group_id);

@@ -251,7 +251,9 @@ fn revoke_at_session_provider(
 mod tests {
     use std::sync::Arc;
 
-    use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
+    use sidekicks_contracts::approval::{
+        ApprovalCategory, RememberedRuleSense, RememberedScopeKind,
+    };
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
     use sidekicks_contracts::session::id::SessionId;
@@ -292,6 +294,7 @@ mod tests {
                 action: ToolCallActionKind::Command,
                 subject: "git status".to_owned(),
             },
+            category: ApprovalCategory::ToolExecution,
             project_folder: None,
         })
         .await;

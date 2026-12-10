@@ -32,7 +32,7 @@ use crate::session::process::{
     ClaudeCodeProcess, ClaudeProcessLaunch, ClaudeProcessListener, ClaudeTurnHolds,
 };
 use crate::session::rules::ClaudeRulesError;
-use crate::spawn::settings::private_file::compose_claude_settings_folder;
+use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 
 pub(crate) mod bring_up;
 pub(crate) mod control_only;
@@ -71,6 +71,9 @@ pub(crate) enum ClaudeLaunchError {
     /// The file the process reads its settings from could not be written.
     #[error("the Claude Code process's settings file could not be written")]
     SettingsFile(#[source] io::Error),
+    /// The file the process reads its project's tool servers from could not be written.
+    #[error("the file of the Claude Code process's project tool servers could not be written")]
+    ToolServersFile(#[source] io::Error),
     /// The process's own telemetry token could not be minted.
     #[error("the Claude Code process's telemetry token could not be minted")]
     TelemetryBearer(#[source] getrandom::Error),
@@ -124,7 +127,7 @@ pub(crate) struct ClaudeProcessLauncher {
     telemetry_target: Arc<PortRegistration<Arc<TelemetryTarget>>>,
     raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
     control_only_folder: PathBuf,
-    settings_folder: PathBuf,
+    private_files_folder: PathBuf,
     live: Mutex<LiveProcesses>,
 }
 
@@ -160,7 +163,7 @@ impl ClaudeProcessLauncher {
             control_only_folder: CLAUDE_CONTROL_ONLY_FOLDER
                 .iter()
                 .fold(data_folder.to_path_buf(), |folder, name| folder.join(name)),
-            settings_folder: compose_claude_settings_folder(data_folder),
+            private_files_folder: compose_claude_private_files_folder(data_folder),
             live: Mutex::new(LiveProcesses::default()),
         }
     }
@@ -171,8 +174,8 @@ impl ClaudeProcessLauncher {
     /// token of its own. Fails with `Stopping` once the daemon's stop began, a process that
     /// started meanwhile being stopped again, with `SealedToken` when the account's sign-in or its
     /// token cannot be read, with `TelemetryBearer` when its telemetry token cannot be minted,
-    /// with `SettingsFile` when its settings file cannot be written, and with `Spawn` when it
-    /// could not be started.
+    /// with `ToolServersFile` or `SettingsFile` when a file of its own cannot be written, and with
+    /// `Spawn` when it could not be started.
     pub(crate) async fn start(
         &self,
         mut launch: ClaudeProcessLaunch,
@@ -196,7 +199,7 @@ impl ClaudeProcessLauncher {
                 &self.child_records,
                 &self.processes,
                 launch,
-                &self.settings_folder,
+                &self.private_files_folder,
                 listener,
                 turn_holds,
                 Arc::clone(&self.raw_messages),
@@ -277,6 +280,7 @@ impl From<ClaudeLaunchError> for DriverError {
             | ClaudeLaunchError::Spawn(_)
             | ClaudeLaunchError::WorkingFolderGone { .. }
             | ClaudeLaunchError::SettingsFile(_)
+            | ClaudeLaunchError::ToolServersFile(_)
             | ClaudeLaunchError::TelemetryBearer(_)
             | ClaudeLaunchError::ControlOnlyFolder(_)
             | ClaudeLaunchError::Settings(_)

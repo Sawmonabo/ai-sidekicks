@@ -105,6 +105,7 @@ import type {
   SessionNoticePostedPayload,
   SessionSideQuestionAnsweredPayload,
   SessionSpendLimitReachedPayload,
+  SessionWaitingChangesChangedPayload,
 } from "../session/controls/events.js";
 import type { SessionConvertedPayload } from "../session/convert.js";
 import type { SessionPendingWorkingFolderChangedPayload } from "../session/directory.js";
@@ -272,6 +273,7 @@ export const SESSION_EVENT_TYPES = [
   "session.branch.changed",
   "session.sweptToCheckout",
   "session.pendingWorkingFolder.changed",
+  "session.waitingChanges.changed",
   "agent.providerBinding.changed",
   "agent.providerBinding.changeFailed",
   "approval.requested",
@@ -700,6 +702,10 @@ export type SessionEvent =
   | {
       type: "session.pendingWorkingFolder.changed";
       payload: SessionPendingWorkingFolderChangedPayload;
+    }
+  | {
+      type: "session.waitingChanges.changed";
+      payload: SessionWaitingChangesChangedPayload;
     }
   | {
       type: "agent.providerBinding.changed";

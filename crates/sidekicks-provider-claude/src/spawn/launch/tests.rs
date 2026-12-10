@@ -36,7 +36,7 @@ use crate::session::process::{
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::spawn::launch::session_listing::read_claude_session_listing;
 use crate::spawn::settings::ClaudeSpawnSettings;
-use crate::spawn::settings::private_file::compose_claude_settings_folder;
+use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 
 /// The token sealed for the test's account.
 const SEALED_TOKEN: &str = "sk-ant-oat01-sealed-test-token-5d2e8b";
@@ -111,7 +111,7 @@ async fn a_process_reads_its_settings_from_a_private_file_gone_at_its_end() {
     let path = Path::new(path);
     assert_eq!(
         path.parent(),
-        Some(compose_claude_settings_folder(folder.path()).as_path())
+        Some(compose_claude_private_files_folder(folder.path()).as_path())
     );
     assert!(
         !arguments.iter().any(|argument| argument.contains(token)),
@@ -416,6 +416,7 @@ fn compose_launch(folder: &Path, program: PathBuf) -> ClaudeProcessLaunch {
         },
         arguments: Vec::new(),
         settings: ClaudeSpawnSettings::short_process(false),
+        project_tool_servers: None,
         environment: vec![
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
             ("RECORD".to_owned(), folder.to_string_lossy().into_owned()),

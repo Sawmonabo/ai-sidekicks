@@ -1,17 +1,25 @@
 //! The `--settings` document every Claude Code process starts with: how long Claude Code keeps a
 //! conversation, its agent view held off, every message from another session let in, a session's
-//! whole permission rules, its advisor and output style, the command sandbox at Sandboxed, and in
-//! its `env` the variables the app sets on every process, a session process's command variables
-//! and the telemetry switches; for a process pre-approved nothing, no allow rule and no sandbox,
-//! the person's own deny rules carried beside the session's.
+//! advisor and output style, in its `env` the variables the app sets on every process, a session
+//! process's command variables and the telemetry switches, and the tool servers a session process
+//! keeps out, every stdio server among them at Sandboxed until the session's sandbox wraps them.
+//! Beside it, the flag settings a session process is sent right after `initialize`: the
+//! session's whole permission rules and the command sandbox at Sandboxed, which a launch value
+//! would stack under every later send; for a process pre-approved nothing, no allow rule and no
+//! sandbox, the person's own deny rules carried beside the session's. A process that continues an
+//! interrupted turn starts that turn before `initialize` answers, so its document also holds every
+//! deny rule and a sandbox holding only what the session never takes away, which no later send
+//! takes back.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Serialize, Serializer};
+use sidekicks_contracts::approval::RememberedRuleSense;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
@@ -29,12 +37,16 @@ use crate::session::rules::{
     ClaudeRulesError, compose_claude_session_rule_lists, compose_path_content,
 };
 use crate::session::transport::control::{
-    ClaudePermissionsDocument, ClaudeSandboxFilesystem, ClaudeSandboxSettings,
+    ClaudeFixedSwitch, ClaudeFlagSettings, ClaudePermissionsDocument, ClaudeSandboxFilesystem,
+    ClaudeSandboxSend, ClaudeSandboxSettings, ClaudeServersAtAnAddressOnly,
 };
+use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::spawn::settings::telemetry_switches::{
     NoOtelHeadersHelper, compose_claude_telemetry_switches,
 };
 
+pub(crate) mod launch_held;
 pub(crate) mod private_file;
 pub(crate) mod telemetry_switches;
 
@@ -62,8 +74,11 @@ pub(crate) struct CrossSessionInboundAccepted;
 
 /// The `--settings` document. `advisor_model` is `""` when the session's advisor is off, which
 /// outranks the person's own advisor, and absent where no advisor was picked, so Claude Code's own
-/// settings resolve it; `output_style` is absent where the session chose none. A short process's
-/// document carries no rules, advisor, style or sandbox.
+/// settings resolve it; `output_style` is absent where the session chose none. Only a process that
+/// continues an interrupted turn carries rules and a sandbox, its deny rules alone and the sandbox
+/// writable only where the session always lets it write; every other process gets them after
+/// `initialize` in the flag settings. A short process's document carries
+/// no advisor or style either.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudeSpawnSettings {
@@ -73,18 +88,12 @@ pub(crate) struct ClaudeSpawnSettings {
     pub(crate) disable_agent_view: AgentViewOff,
     /// Messages from other sessions, let in.
     pub(crate) cross_session_inbound: CrossSessionInboundAccepted,
-    /// The session's whole permission rules, absent on a short process.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) permissions: Option<ClaudePermissionsDocument>,
     /// The session's advisor model, `""` for none, absent where none was picked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) advisor_model: Option<String>,
     /// The session's output style.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output_style: Option<String>,
-    /// The command sandbox, at Sandboxed alone.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) sandbox: Option<ClaudeSandboxSettings>,
     /// Every hook of the person's off, written only where `true`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) disable_all_hooks: bool,
@@ -95,24 +104,51 @@ pub(crate) struct ClaudeSpawnSettings {
     /// No exporter headers helper, written with the telemetry switches.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) otel_headers_helper: Option<NoOtelHeadersHelper>,
+    /// The tool servers kept out of a session process in every scope, by name, never spawned.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) denied_mcp_servers: Vec<ClaudeDeniedMcpServer>,
+    /// The project `.mcp.json` servers kept out of a session process, by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) disabled_mcpjson_servers: Vec<String>,
+    /// At Sandboxed, every stdio server kept out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) allowed_mcp_servers: Option<ClaudeServersAtAnAddressOnly>,
+    /// The deny rules a process that continues an interrupted turn holds from its launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) permissions: Option<ClaudePermissionsDocument>,
+    /// The command sandbox such a process holds from its launch, at Sandboxed, writable only in the
+    /// repository's git folder and the command channel's folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sandbox: Option<ClaudeSandboxSettings>,
+}
+
+/// One entry of `deniedMcpServers`, which keeps a server of that name out of the process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClaudeDeniedMcpServer {
+    /// The server's name.
+    pub(crate) server_name: String,
 }
 
 impl ClaudeSpawnSettings {
     /// A short process's document: the cleanup period, the agent view off, messages from other
     /// sessions let in and the app's variables, with every hook of the person's off where
-    /// `are_hooks_off`, and no rules, advisor, style or sandbox.
+    /// `are_hooks_off`, and no advisor or style.
     pub(crate) fn short_process(are_hooks_off: bool) -> Self {
         Self {
             cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
             disable_agent_view: AgentViewOff,
             cross_session_inbound: CrossSessionInboundAccepted,
-            permissions: None,
             advisor_model: None,
             output_style: None,
-            sandbox: None,
             disable_all_hooks: are_hooks_off,
             env: compose_app_variables(),
             otel_headers_helper: None,
+            denied_mcp_servers: Vec::new(),
+            disabled_mcpjson_servers: Vec::new(),
+            allowed_mcp_servers: None,
+            permissions: None,
+            sandbox: None,
         }
     }
 
@@ -126,7 +162,97 @@ impl ClaudeSpawnSettings {
         self.env.extend(compose_claude_telemetry_switches(export));
         self.otel_headers_helper = Some(NoOtelHeadersHelper);
     }
+
+    /// Keeps the servers named `denied` out of the process in every scope and the project
+    /// `.mcp.json` servers named `disabled_mcpjson` out of it, each name once.
+    pub(crate) fn keep_out_tool_servers(&mut self, denied: &[String], disabled_mcpjson: &[String]) {
+        for name in denied {
+            if !self
+                .denied_mcp_servers
+                .iter()
+                .any(|kept| kept.server_name == *name)
+            {
+                self.denied_mcp_servers.push(ClaudeDeniedMcpServer {
+                    server_name: name.clone(),
+                });
+            }
+        }
+        for name in disabled_mcpjson {
+            if !self.disabled_mcpjson_servers.contains(name) {
+                self.disabled_mcpjson_servers.push(name.clone());
+            }
+        }
+    }
+
+    /// Puts into the document what a process of `legs` holds from its launch, `start_permissions`
+    /// being the flag settings it is sent after `initialize`: at Sandboxed, Claude Code's own
+    /// keep-out of every stdio server, until the session's sandbox wraps them. A process whose turn
+    /// starts before `initialize` answers also holds every deny rule and, where it runs one, a
+    /// sandbox writable only in the repository's git folder and the command channel's folder, any
+    /// other writable root coming with the send; no allow rule, which would stay in force past its
+    /// revoke; and at Sandboxed the file tools held to the working directories. Answers what the
+    /// process then holds, the hold on the file tools included at Sandboxed whether or not the turn
+    /// continues.
+    pub(crate) fn hold_from_launch(
+        &mut self,
+        legs: &ClaudeSpawnBoundLegs,
+        start_permissions: &ClaudeFlagSettings,
+    ) -> ClaudeLaunchHeldRules {
+        let posture = legs.execution_posture.as_ref();
+        let keeps_out_stdio_servers =
+            posture.map(ExecutionPosture::permission_level) == Some(PermissionLevel::Sandboxed);
+        self.allowed_mcp_servers = keeps_out_stdio_servers.then_some(ClaudeServersAtAnAddressOnly);
+        let held_document = start_permissions.permissions.as_ref();
+        // The start's send carries it, and no later send lifts it.
+        let blocks_writes_outside = held_document.is_some_and(|permissions| {
+            permissions
+                .block_writes_outside_working_directories
+                .is_some()
+        });
+        if !legs.continues_interrupted_turn {
+            return ClaudeLaunchHeldRules {
+                keeps_out_stdio_servers,
+                blocks_writes_outside,
+                ..ClaudeLaunchHeldRules::default()
+            };
+        }
+        let deny = start_permissions
+            .permissions
+            .as_ref()
+            .map_or_default(|permissions| permissions.deny.clone());
+        let is_sandboxed = matches!(start_permissions.sandbox, Some(ClaudeSandboxSend::On(_)));
+        let sandbox = is_sandboxed.then(|| {
+            let git_folder = legs.git_common_folder.as_deref();
+            let git_roots: Vec<FilesystemPath> = posture
+                .map_or_default(ExecutionPosture::writable_roots)
+                .iter()
+                .filter(|root| git_folder == Some(Path::new(root.as_str())))
+                .cloned()
+                .collect();
+            compose_claude_sandbox_settings(
+                &git_roots,
+                legs.command_channel.as_deref(),
+                &legs.memory_folders,
+            )
+        });
+        self.permissions = Some(ClaudePermissionsDocument {
+            allow: Vec::new(),
+            deny: deny.clone(),
+            additional_directories: held_document
+                .map_or_default(|permissions| permissions.additional_directories.clone()),
+            block_writes_outside_working_directories: held_document
+                .and_then(|permissions| permissions.block_writes_outside_working_directories),
+        });
+        self.sandbox.clone_from(&sandbox);
+        ClaudeLaunchHeldRules {
+            keeps_out_stdio_servers,
+            blocks_writes_outside,
+            deny,
+            sandbox,
+        }
+    }
 }
+
 /// What a session's permission rules are composed from.
 pub(crate) struct ClaudePermissionsRequest<'a> {
     /// The curated credential paths, denied to every file-reading tool.
@@ -134,6 +260,9 @@ pub(crate) struct ClaudePermissionsRequest<'a> {
     /// Each spelling of the agent-memory folder (the config home's and the daemon's own), whose
     /// notes an agent reads and edits unasked at Sandboxed.
     pub(crate) memory_folders: &'a [PathBuf],
+    /// Each spelling of the session's working folder, whose files an agent edits unasked at
+    /// Sandboxed.
+    pub(crate) working_folders: &'a [PathBuf],
     /// The session's own rules.
     pub(crate) session_rules: &'a [ProviderAskRule],
     /// How the place the process runs in spells paths.
@@ -184,13 +313,16 @@ impl fmt::Debug for ClaudeSpawnSettings {
             .field("cleanup_period_days", &self.cleanup_period_days)
             .field("disable_agent_view", &self.disable_agent_view)
             .field("cross_session_inbound", &self.cross_session_inbound)
-            .field("permissions", &self.permissions)
             .field("advisor_model", &self.advisor_model)
             .field("output_style", &self.output_style)
-            .field("sandbox", &self.sandbox)
             .field("disable_all_hooks", &self.disable_all_hooks)
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("otel_headers_helper", &self.otel_headers_helper)
+            .field("denied_mcp_servers", &self.denied_mcp_servers)
+            .field("disabled_mcpjson_servers", &self.disabled_mcpjson_servers)
+            .field("allowed_mcp_servers", &self.allowed_mcp_servers)
+            .field("permissions", &self.permissions)
+            .field("sandbox", &self.sandbox)
             .finish()
     }
 }
@@ -231,31 +363,54 @@ impl ClaudeSessionAdvisor {
     }
 }
 
-/// The `--settings` document for a process at the session's current `posture`, advisor, output
-/// style and own rules, its commands reaching `command_channel` where one opened, asking no one
-/// for a credential unless `can_ask_for_credentials`, pre-approved what `pre_approvals` keeps, and
-/// with every variable the app sets, whatever it pre-approves. Fails as
-/// [`compose_claude_permissions`] does.
+/// The `--settings` document for a session process with the session's advisor and output style,
+/// its commands reaching `command_channel` where one opened, asking no one for a credential unless
+/// `can_ask_for_credentials`, and with every variable the app sets.
 pub(crate) fn compose_claude_spawn_settings(
-    request: &ClaudePermissionsRequest<'_>,
-    posture: Option<&ExecutionPosture>,
     advisor: &ClaudeSessionAdvisor,
     output_style: Option<&str>,
     command_channel: Option<&ClaudeCommandChannel>,
     can_ask_for_credentials: bool,
-    pre_approvals: ClaudePreApprovals<'_>,
-) -> Result<ClaudeSpawnSettings, ClaudeRulesError> {
-    let writable_roots = posture.map_or_default(ExecutionPosture::writable_roots);
-    let level = posture.map(ExecutionPosture::permission_level);
+) -> ClaudeSpawnSettings {
     let mut env = compose_app_variables();
     env.extend(compose_command_variables(
         command_channel,
         can_ask_for_credentials,
     ));
+    ClaudeSpawnSettings {
+        cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
+        disable_agent_view: AgentViewOff,
+        cross_session_inbound: CrossSessionInboundAccepted,
+        advisor_model: advisor.setting(),
+        output_style: output_style.map(str::to_owned),
+        disable_all_hooks: false,
+        env,
+        otel_headers_helper: None,
+        denied_mcp_servers: Vec::new(),
+        disabled_mcpjson_servers: Vec::new(),
+        allowed_mcp_servers: None,
+        permissions: None,
+        sandbox: None,
+    }
+}
+
+/// The flag settings a session process is sent right after `initialize`, at the session's current
+/// `posture` and own rules, pre-approved what `pre_approvals` keeps: the whole permission rules,
+/// and the command sandbox at Sandboxed, its commands reaching `command_channel` where one opened.
+/// Fails as [`compose_claude_permissions`] does.
+pub(crate) fn compose_claude_start_permissions(
+    request: &ClaudePermissionsRequest<'_>,
+    posture: Option<&ExecutionPosture>,
+    command_channel: Option<&ClaudeCommandChannel>,
+    pre_approvals: ClaudePreApprovals<'_>,
+) -> Result<ClaudeFlagSettings, ClaudeRulesError> {
+    let writable_roots = posture.map_or_default(ExecutionPosture::writable_roots);
+    let level = posture.map(ExecutionPosture::permission_level);
     let mut permissions = compose_claude_permissions(request, writable_roots, level)?;
     let sandbox = match pre_approvals {
-        ClaudePreApprovals::Kept => (level == Some(PermissionLevel::Sandboxed))
-            .then(|| compose_claude_sandbox_settings(writable_roots, command_channel)),
+        ClaudePreApprovals::Kept => (level == Some(PermissionLevel::Sandboxed)).then(|| {
+            compose_claude_sandbox_settings(writable_roots, command_channel, request.memory_folders)
+        }),
         // The sandbox runs a command unasked, so a process pre-approved nothing runs without it.
         ClaudePreApprovals::DenyRulesOnly(person_deny_rules) => {
             permissions.allow.clear();
@@ -263,34 +418,47 @@ pub(crate) fn compose_claude_spawn_settings(
             None
         }
     };
-    Ok(ClaudeSpawnSettings {
-        cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
-        disable_agent_view: AgentViewOff,
-        cross_session_inbound: CrossSessionInboundAccepted,
+    Ok(ClaudeFlagSettings {
         permissions: Some(permissions),
-        advisor_model: advisor.setting(),
-        output_style: output_style.map(str::to_owned),
-        sandbox,
-        disable_all_hooks: false,
-        env,
-        otel_headers_helper: None,
+        // A process starts with no sandbox, so one off is left absent.
+        sandbox: sandbox.map(ClaudeSandboxSend::On),
+        ..ClaudeFlagSettings::default()
     })
 }
 
 /// The session's whole permission rules at `level` with `writable_roots`: the credential paths
-/// denied to every file-reading tool, a writable git folder's `hooks/` and `config` denied to
-/// every editing tool, the agent-memory folder allowed at Sandboxed, every provider's background
-/// work written plainly denied at Sandboxed and YOLO, and the session's own rules; no ask rule, so
-/// at Reviewed Claude Code's own reviewer decides every call no rule of the person's asks for.
-/// Claude Code replaces the document whole, so a level move and a rule's grant or revoke each
-/// resend all of it. Fails as the session's own rules fail to compose.
+/// denied to every file-reading tool, a writable git folder's `hooks/` and `config` denied to every
+/// editing tool, every provider's background work written plainly denied at Sandboxed and YOLO,
+/// and the session's own rules; no ask rule, so at Reviewed Claude Code's own reviewer decides
+/// every call no rule of the person's asks for. At Sandboxed the file tools are held to the working
+/// directories, the agent-memory folder one of them, with the memory folder and the working folder
+/// allowed to the editing tools and none of the session's own file-change allows. Claude Code
+/// replaces the document whole at each flag-settings send, so a process's start, a level move and
+/// a rule's grant or revoke each send all of it. Fails as the session's own rules fail to compose.
 pub(crate) fn compose_claude_permissions(
     request: &ClaudePermissionsRequest<'_>,
     writable_roots: &[FilesystemPath],
     level: Option<PermissionLevel>,
 ) -> Result<ClaudePermissionsDocument, ClaudeRulesError> {
     let path_rules = request.path_rules;
-    let own = compose_claude_session_rule_lists(request.session_rules, path_rules)?;
+    let is_sandboxed = level == Some(PermissionLevel::Sandboxed);
+    // A file allow opens its folder to sandboxed commands, so none stands at Sandboxed.
+    let kept_rules: Vec<ProviderAskRule>;
+    let session_rules = if is_sandboxed {
+        kept_rules = request
+            .session_rules
+            .iter()
+            .filter(|rule| {
+                !(rule.action == ToolCallActionKind::FileChange
+                    && rule.sense == RememberedRuleSense::Allow)
+            })
+            .cloned()
+            .collect();
+        &kept_rules[..]
+    } else {
+        request.session_rules
+    };
+    let own = compose_claude_session_rule_lists(session_rules, path_rules)?;
     let mut deny: Vec<String> = request
         .credential_deny_paths
         .iter()
@@ -327,42 +495,62 @@ pub(crate) fn compose_claude_permissions(
         deny.push(path_rule("Edit", root.as_str(), Some("config"), path_rules));
     }
     let mut allow = Vec::new();
-    if level == Some(PermissionLevel::Sandboxed) {
+    let mut additional_directories = Vec::new();
+    if is_sandboxed {
         // `Edit` covers every editing tool; Claude Code never reads a `Write` path rule.
         for folder in request.memory_folders {
             let folder = folder.to_string_lossy();
             allow.push(path_rule("Read", &folder, Some("**"), path_rules));
             allow.push(path_rule("Edit", &folder, Some("**"), path_rules));
+            additional_directories.push(folder.into_owned());
+        }
+        // `dontAsk` refuses an edit no rule allows. The git folder gets none: Claude Code's
+        // protected-path check refuses the editing tools there before any allow rule, so only
+        // commands write it, through the sandbox.
+        for folder in request.working_folders {
+            let folder = folder.to_string_lossy();
+            allow.push(path_rule("Edit", &folder, Some("**"), path_rules));
         }
     }
     allow.extend(own.allow);
-    Ok(ClaudePermissionsDocument { allow, deny })
+    Ok(ClaudePermissionsDocument {
+        allow,
+        deny,
+        additional_directories,
+        block_writes_outside_working_directories: is_sandboxed.then_some(ClaudeFixedSwitch),
+    })
 }
 
-/// The command sandbox at Sandboxed, writable in `writable_roots` and in `command_channel`'s
-/// folder, where the wrapper and askpass a command runs under write their records, but not in its
-/// requests folder, which only the daemon writes: a process's `--settings` carries it, and a live
-/// move into Sandboxed sends it in the flag settings. The daemon never writes
-/// `allowUnsandboxedCommands`, so the person's own setting holds; the empty exclusion list adds
-/// none of the daemon's own.
+/// The command sandbox at Sandboxed, running each command it wraps unasked, writable in
+/// `writable_roots` and in `command_channel`'s folder, where the wrapper and askpass a command runs
+/// under write their records, but not in its requests folder, which only the daemon writes, nor in
+/// `memory_folders`, which the file tools alone write: sent in the flag settings right after a
+/// process's `initialize`, at a live move into Sandboxed and at the launch of a process that
+/// continues a turn. `allowUnsandboxedCommands: false` leaves no escape from it and keeps a
+/// repository's own settings files from loosening it, the person's own user settings still opening
+/// what they name; the empty exclusion list adds none of the daemon's own.
 pub(crate) fn compose_claude_sandbox_settings(
     writable_roots: &[FilesystemPath],
     command_channel: Option<&ClaudeCommandChannel>,
+    memory_folders: &[PathBuf],
 ) -> ClaudeSandboxSettings {
-    let channel_folder = |folder: &Path| folder.to_string_lossy().into_owned();
+    let folder_text = |folder: &Path| folder.to_string_lossy().into_owned();
     ClaudeSandboxSettings {
-        enabled: true,
-        fail_if_unavailable: true,
+        enabled: ClaudeFixedSwitch,
+        fail_if_unavailable: ClaudeFixedSwitch,
+        auto_allow_bash_if_sandboxed: ClaudeFixedSwitch,
+        allow_unsandboxed_commands: ClaudeFixedSwitch,
         excluded_commands: Vec::new(),
         filesystem: ClaudeSandboxFilesystem {
             allow_write: writable_roots
                 .iter()
                 .map(|root| root.as_str().to_owned())
-                .chain(command_channel.map(|channel| channel_folder(channel.folder())))
+                .chain(command_channel.map(|channel| folder_text(channel.folder())))
                 .collect(),
             deny_write: command_channel
-                .map(|channel| channel_folder(&channel.requests_folder()))
+                .map(|channel| folder_text(&channel.requests_folder()))
                 .into_iter()
+                .chain(memory_folders.iter().map(|folder| folder_text(folder)))
                 .collect(),
         },
     }
@@ -462,6 +650,7 @@ mod tests {
         let request = ClaudePermissionsRequest {
             credential_deny_paths: &credential_deny_paths,
             memory_folders: &[],
+            working_folders: &[],
             session_rules: &[],
             path_rules: PathRules::Posix,
             background_work: &BackgroundWorkForms::of_providers(&[&DESCRIPTOR]),

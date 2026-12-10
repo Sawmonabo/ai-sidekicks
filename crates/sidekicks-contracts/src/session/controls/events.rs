@@ -1,13 +1,14 @@
 //! A session's notices and flow rows: the rows its controls write, the notices about its provider
 //! (its build, its restarts, its warnings, its ignored settings, a level that cannot run here), the
 //! moves of its level and mode, the notices about the WSL 2 distribution it runs in, the rebuild of
-//! its worktree folder, the flag from a provider's own reviewer, and the live frame of a provider's
-//! safety hold on a turn.
+//! its worktree folder, the flag from a provider's own reviewer, the live frame of a provider's
+//! safety hold on a turn, and the changes to its level and rules its process has yet to take.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::definition::AgentId;
+use crate::approval::{ApprovalCategory, RememberedScope};
 use crate::command::ExitCode;
 use crate::error::ERROR_MESSAGE_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
@@ -25,6 +26,7 @@ use crate::session::cost::{TokensPerRun, UsdMicros};
 use crate::session::id::SessionId;
 use crate::turn::ProviderTurnId;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::text::{ComposedText, FreeFormText};
 use crate::wire::{Never, literal};
@@ -560,13 +562,56 @@ pub struct ApprovalReviewerFlaggedPayload {
     pub text: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
 }
 
+/// A change to the session's level or rules its provider process has not taken: the process holds
+/// a value from its launch that the change took away, so the change applies when the process is
+/// relaunched at its next moment with no turn and no background work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[garde(allow_unvalidated)]
+pub enum SessionWaitingChange {
+    /// The session's level moved.
+    LevelMoved {
+        /// When the move landed.
+        #[garde(dive)]
+        since: WireInstant,
+    },
+    /// One of the session's rules was revoked.
+    RuleRevoked {
+        /// What the rule was about, as the rule list carries it.
+        category: ApprovalCategory,
+        /// The rule's reach, words and sense, as the rule list carries them.
+        scope: RememberedScope,
+        /// When the revoke landed.
+        #[garde(dive)]
+        since: WireInstant,
+    },
+}
+
+/// The `session.waitingChanges.changed` payload: the changes the session's process has not taken,
+/// as `session.read`'s `waitingChanges` reads them after the change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionWaitingChangesChangedPayload {
+    /// The session.
+    pub session_id: SessionId,
+    /// The changes waiting now, empty when none does.
+    #[garde(dive)]
+    pub waiting_changes: Vec<SessionWaitingChange>,
+}
+
 /// The module's TypeScript face.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/controls/events",
     doc: "A session's notices and flow rows: the rows its controls write, the notices about its \
           provider and about the WSL 2 distribution it runs in, the rebuild of its worktree \
-          folder, the flag from a provider's own reviewer, and the live frame of a provider's \
-          safety hold on a turn.",
+          folder, the flag from a provider's own reviewer, the live frame of a provider's safety \
+          hold on a turn, and the changes to its level and rules its process has yet to take.",
     definitions: &[
         Definition::read::<SessionSideQuestionAnsweredPayload>(),
         Definition::read::<AgentRunStepLimitReachedPayload>(),
@@ -577,6 +622,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionNoticePostedPayload>(),
         Definition::read::<ModerationReviewSignal>(),
         Definition::read::<ApprovalReviewerFlaggedPayload>(),
+        Definition::read::<SessionWaitingChange>(),
+        Definition::read::<SessionWaitingChangesChangedPayload>(),
     ],
     constants: &[],
     method_tables: &[],

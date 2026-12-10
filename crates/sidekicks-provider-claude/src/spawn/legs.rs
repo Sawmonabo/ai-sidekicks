@@ -28,6 +28,8 @@ use sidekicks_provider::run::posture::{
 use sidekicks_provider::spawn_environment::{
     ReservedEnvironmentNames, SessionEnvironment, SpawnEnvironmentError,
 };
+use sidekicks_std::file::real_location::resolve_real_path;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::agent_memory_folder;
 use sidekicks_store::events::canonicalizer::CanonicalizationRefusal;
 
@@ -43,6 +45,7 @@ use crate::spawn::account_home::write_claude_home_retention;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
     compose_claude_process_environment, interrupted_turn_resume_environment,
+    without_interrupted_turn_resume,
 };
 use crate::spawn::settings::ClaudeSessionAdvisor;
 
@@ -55,6 +58,8 @@ const CLAUDE_IN_PROCESS_ROUTE_UNAVAILABLE_DETAIL: &str = "the daemon's in-proces
 pub(crate) struct ClaudeSpawnContext {
     /// The session's working folder, its worktree, absolute.
     pub(crate) working_directory: PathBuf,
+    /// The repository's git folder, the common one for a linked worktree; `None` outside one.
+    pub(crate) git_common_folder: Option<PathBuf>,
     /// The machine's `Every project` environment rows.
     pub(crate) every_project_rows: Vec<EnvironmentRow>,
     /// The session's project's own environment rows, which win over an `Every project` row.
@@ -209,11 +214,13 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         },
         &resume_environment,
     )?;
+    let working_folders = compose_claude_working_folders(&context.working_directory).await;
     Ok(ClaudeSpawnBoundLegs {
         session_id: request.session_id,
         model: request.model,
         execution_posture: request.execution_posture,
         working_directory: context.working_directory,
+        git_common_folder: context.git_common_folder,
         on_callback_tool_call: None,
         callback_tools: None,
         subagent_policy: request.subagent_policy,
@@ -225,13 +232,27 @@ pub(crate) async fn build_claude_spawn_bound_legs(
             Path::new(&context.account_folders.config_folder),
             Path::new(&*services.data_folder),
         ),
+        working_folders,
         background_work: Arc::clone(services.background_work),
         spawn_environment,
         advisor: context.advisor,
         output_style: context.output_style,
         command_channel: request.command_channel,
         can_ask_for_credentials: true,
+        continues_interrupted_turn: request.continues_interrupted_turn,
     })
+}
+
+impl ClaudeSpawnBoundLegs {
+    /// The legs without the interrupted turn a resume continues on the one process it starts, so
+    /// no later process started from them, a fork or a side question, continues it.
+    pub(crate) fn without_interrupted_turn(self) -> Self {
+        Self {
+            spawn_environment: without_interrupted_turn_resume(self.spawn_environment),
+            continues_interrupted_turn: false,
+            ..self
+        }
+    }
 }
 
 /// Each spelling of the agent-memory folder a process whose configuration home is `config_folder`
@@ -251,6 +272,19 @@ pub(crate) fn compose_claude_memory_folders(
         .into_iter()
         .chain([agent_memory_folder(data_folder)])
         .collect()
+}
+
+// Each spelling of the working folder: as given and, where a link leads elsewhere, its real path,
+// since Claude Code checks a path both as given and with the link followed. A folder that does
+// not resolve keeps its one spelling, and the process's start in it reports what is wrong.
+async fn compose_claude_working_folders(working_directory: &Path) -> Vec<PathBuf> {
+    let mut folders = vec![working_directory.to_path_buf()];
+    if let Ok(real) = resolve_real_path(working_directory).await
+        && real.as_path() != working_directory
+    {
+        folders.push(real);
+    }
+    folders
 }
 
 /// Installs the callback-tool registry of the session `legs` start, in `registry`, and returns
@@ -286,13 +320,12 @@ pub(crate) fn bind_claude_callback_tools(
     (legs, callback_tools)
 }
 
-/// The posture and output-schema digest a session is spawned under, which later runs must match.
-/// Fails when the schema has no canonical form.
+/// The output-schema digest a session is spawned under, which later runs must match. Fails when
+/// the schema has no canonical form.
 pub(crate) fn build_claude_spawn_binding(
     legs: &ClaudeSpawnBoundLegs,
 ) -> Result<ClaudeSpawnBinding, CanonicalizationRefusal> {
     Ok(ClaudeSpawnBinding {
-        execution_posture: legs.execution_posture.clone(),
         output_schema_digest: legs
             .output_schema
             .as_ref()
@@ -301,11 +334,12 @@ pub(crate) fn build_claude_spawn_binding(
     })
 }
 
-/// Refuses a run admitted against another realization than its session's spawn: Claude Code binds
-/// the posture's credential list and writable roots, and the output schema, when it starts. Each
-/// axis the run declares nothing on is free. Fails with `ExecutionPostureMismatch`,
+/// Refuses a run admitted against another realization than its session's process runs: the
+/// posture's credential list and writable roots as the session runs at now, which a live level
+/// move sends the running process, and the output schema, which Claude Code binds when it starts.
+/// Each axis the run declares nothing on is free. Fails with `ExecutionPostureMismatch`,
 /// `OutputSchemaUnbound` or `OutputSchemaMismatch`.
-pub(crate) fn assert_claude_spawn_bound_realization(
+pub(crate) fn assert_claude_session_realization(
     params: &StartRunParams,
     live: &LiveClaudeSession,
 ) -> Result<(), ClaudeSessionError> {
@@ -316,17 +350,17 @@ pub(crate) fn assert_claude_spawn_bound_realization(
         run_id: Some(params.run_id),
     };
     if let Some(run_posture) = &params.execution_posture {
-        let Some(spawn_posture) = &live.spawn_binding.execution_posture else {
+        let session_posture = lock(&live.settings).execution_posture.clone();
+        let Some(session_posture) = session_posture else {
             return Err(unavailable(
                 ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
                 Some(
-                    "The run declares an execution posture, but the Claude session was spawned \
-                     with none."
+                    "The run declares an execution posture, but the Claude session runs at none."
                         .to_owned(),
                 ),
             ));
         };
-        if let Some(axis) = find_posture_divergence(run_posture, spawn_posture) {
+        if let Some(axis) = find_posture_divergence(run_posture, &session_posture) {
             return Err(unavailable(
                 ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
                 Some(format!("Execution posture diverges on {axis}.")),

@@ -69,6 +69,7 @@ use crate::session::transport::declarations::{ClaudeInitializeDeclaration, Claud
 use crate::session::transport::inbound::{ClaudeControlFrameReader, ClaudeInboundRequestEvent};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::settings::ClaudeSessionAdvisor;
+use crate::spawn::settings::launch_held::ClaudeLaunchHeld;
 
 pub(crate) mod channel;
 pub(crate) mod daemon_services;
@@ -164,7 +165,6 @@ pub(crate) fn scripted_live_session(
         provider_session_id: SCRIPTED_PROVIDER_SESSION_ID.to_owned(),
         channel,
         spawn_binding: ClaudeSpawnBinding {
-            execution_posture: Some(execution_posture.clone()),
             output_schema_digest: None,
         },
         spawn_bound_legs: ClaudeSpawnBoundLegs {
@@ -172,6 +172,7 @@ pub(crate) fn scripted_live_session(
             model: "opus".to_owned(),
             execution_posture: Some(execution_posture.clone()),
             working_directory: PathBuf::from("/work"),
+            git_common_folder: None,
             callback_tools: None,
             subagent_policy: None,
             tool_servers: Vec::new(),
@@ -180,13 +181,16 @@ pub(crate) fn scripted_live_session(
             on_mcp_server_status: None,
             credential_deny_paths: Vec::new(),
             memory_folders: Vec::new(),
+            working_folders: vec![PathBuf::from("/work")],
             background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
             spawn_environment: Vec::new(),
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,
             command_channel: None,
             can_ask_for_credentials: true,
+            continues_interrupted_turn: false,
         },
+        launch_held: ClaudeLaunchHeld::default(),
         initialize: ClaudeInitializeDeclaration::default(),
         command_choices: async move { choices }.boxed().shared(),
         account: ClaudeProcessAccount::new(Some(test_provider_account_id())),

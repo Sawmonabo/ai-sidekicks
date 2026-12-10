@@ -36,6 +36,7 @@ use self::precedence::{ClaudeMcpAccountServers, rank_claude_mcp_servers};
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
 use crate::session::account_servers::ClaudeAccountReadAsk;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::spawn::launch::control_only::{ClaudeShortProcess, ClaudeShortProcessArrival};
 
@@ -307,22 +308,36 @@ async fn add_account_switch_offs(
     reading: &mut ClaudeMcpConfigReading,
     accounts: &[ProviderAccountId],
 ) -> Result<Vec<(ProviderAccountId, Vec<(String, String)>)>, DriverError> {
-    let sources = &driver.sources;
     let mut environments = Vec::with_capacity(accounts.len());
     for provider_account_id in accounts {
-        let folders = match sources.account_folders(provider_account_id).await {
-            Ok(folders) => folders,
-            Err(AccountFoldersError::NotFound | AccountFoldersError::CredentialHomeUnavailable) => {
-                continue;
-            }
-            Err(error @ AccountFoldersError::Read(_)) => return Err(error.into()),
+        let Some((files, environment)) =
+            resolve_account_config_files(&driver.sources, provider_account_id).await?
+        else {
+            continue;
         };
-        let environment = sources.account_process_environment(&folders, &[], &[])?;
-        let files = ClaudePersonConfigFiles::resolve(&environment, &sources.home_folder).await;
         add_claude_switch_offs(reading, &files.person_config)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
         environments.push((provider_account_id.clone(), environment));
     }
     Ok(environments)
+}
+
+// The config files a process on `provider_account_id`'s home reads, with the environment it starts
+// in; `None` for an account that is gone, or whose home is. Fails as the account's folders cannot
+// be read or its environment composed.
+async fn resolve_account_config_files(
+    sources: &ClaudeSpawnSources,
+    provider_account_id: &ProviderAccountId,
+) -> Result<Option<(ClaudePersonConfigFiles, Vec<(String, String)>)>, DriverError> {
+    let folders = match sources.account_folders(provider_account_id).await {
+        Ok(folders) => folders,
+        Err(AccountFoldersError::NotFound | AccountFoldersError::CredentialHomeUnavailable) => {
+            return Ok(None);
+        }
+        Err(error @ AccountFoldersError::Read(_)) => return Err(error.into()),
+    };
+    let environment = sources.account_process_environment(&folders, &[], &[])?;
+    let files = ClaudePersonConfigFiles::resolve(&environment, &sources.home_folder).await;
+    Ok(Some((files, environment)))
 }

@@ -49,6 +49,7 @@ export function sessionReadReply(input: SessionRecordInput): ScenarioReply {
         attachments: [],
         permissionLevel: "ask",
         sessionMode: "build",
+        waitingChanges: [],
         addresses: [{ address: `/tmp/sidekicks/inbox/${input.sessionId}` }],
         tags: [],
       },

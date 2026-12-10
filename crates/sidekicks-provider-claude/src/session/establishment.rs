@@ -73,7 +73,7 @@ use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::ultracode::requested_claude_ultracode;
 use crate::spawn::arguments::ClaudeConversationStart;
-use crate::spawn::environment::{claude_config_folder, without_interrupted_turn_resume};
+use crate::spawn::environment::claude_config_folder;
 use crate::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeSessionSpawn, claude_spawn_permission_mode,
     open_claude_tool_servers,
@@ -84,6 +84,7 @@ use crate::spawn::legs::{
     ClaudeSpawnLegsRequest, bind_claude_callback_tools, build_claude_spawn_binding,
     build_claude_spawn_bound_legs,
 };
+use crate::spawn::settings::launch_held::ClaudeLaunchHeld;
 use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 
 mod checks;
@@ -546,7 +547,6 @@ impl ClaudeSessionEstablishment {
             ToolCallArgumentStore::new(&sources.data_folder, session_id),
             ClaudeFileToolWrites::start(Arc::clone(&sources.ports.file_tool_writes)),
         ));
-        let is_continuing_turn = continued_turn.is_some();
         if let Some(turn) = continued_turn {
             // The resumed process continues the turn itself, with no message to wait on.
             let before = stream.continue_turn(&turn.run, turn.turn_number, turn.provider_turn_id);
@@ -605,6 +605,7 @@ impl ClaudeSessionEstablishment {
                         .map(|bound| u32::try_from(bound.get()).unwrap_or(u32::MAX)),
                     in_process_servers: tool_servers.as_ref(),
                     path_rules: PathRules::NATIVE,
+                    config_sources: Some(sources.as_ref()),
                 },
                 provider_session_id: provider_session_id.clone(),
                 account: stream.account(),
@@ -713,16 +714,8 @@ impl ClaudeSessionEstablishment {
             spawned_version: started.spawned_version.clone(),
             resumed_binding_id,
             requested_spawn,
-            // A later process started from these legs, a fork or a side question, continues no
-            // turn.
-            spawn_bound_legs: if is_continuing_turn {
-                ClaudeSpawnBoundLegs {
-                    spawn_environment: without_interrupted_turn_resume(legs.spawn_environment),
-                    ..legs
-                }
-            } else {
-                legs
-            },
+            launch_held: ClaudeLaunchHeld::new(started.launch_held_rules.clone()),
+            spawn_bound_legs: legs.without_interrupted_turn(),
         });
         if let Err(error) = before_install(&live).await {
             self.end_unadopted_live(&started, &live).await;

@@ -57,6 +57,7 @@ use crate::spawn::launch::bring_up::{ClaudeBringUpRequest, ClaudeSettingsReadbac
 use crate::spawn::launch::installed_build::{ClaudeProcessStarts, ClaudeStartedSession};
 use crate::spawn::launch::one_turn::{ClaudeOneTurnOutcome, ClaudeOneTurnRequest};
 use crate::spawn::launch::session_listing::ClaudeSessionListing;
+use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 
 /// The program a scripted session's doctor run starts: one that prints nothing and exits 0.
@@ -320,6 +321,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                     resolved_advisor: ClaudeSessionAdvisor::Unpicked,
                     ultracode: None,
                 },
+                launch_held_rules: ClaudeLaunchHeldRules::default(),
                 spawned_version: spawned_build(SCRIPTED_BUILD_VERSION, "/scripted/claude"),
                 // A program that prints nothing, so the session's doctor run reports nothing.
                 executable: ResolvedProviderExecutable {

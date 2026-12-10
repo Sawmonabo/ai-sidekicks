@@ -245,8 +245,16 @@ pub enum ApprovalRuleError {
 /// sessions of the project whose providers read their rules again once the purge has run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithdrawnProjectRules {
-    rules: Vec<ProviderAskRule>,
+    rules: Vec<KeptRule>,
     other_sessions: Vec<SessionId>,
+}
+
+// A rule as its provider keeps it, and what the daemon's record says it is about, which a revoke
+// hands the provider so it can report the rule as the rule list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeptRule {
+    rule: ProviderAskRule,
+    category: ApprovalCategory,
 }
 
 /// One rule in force as the log holds it, with the action kind its ask's row names and whether the
@@ -427,12 +435,20 @@ impl ApprovalRules {
                 return Err(record_failure);
             }
             return Err(self
-                .take_back_unrecorded(&hold, request.session_id, rule, record_failure)
+                .take_back_unrecorded(
+                    &hold,
+                    request.session_id,
+                    &KeptRule {
+                        rule: rule.clone(),
+                        category: request.category,
+                    },
+                    record_failure,
+                )
                 .await);
         }
         let mut replaced = Vec::with_capacity(replaced_rows.len());
         for row in replaced_rows {
-            let replaced_rule = provider_rule_of(&row);
+            let replaced_rule = kept_rule_of(&row);
             self.remove_from_project_files(&hold, row.session_id, &replaced_rule)
                 .await?;
             let payload =
@@ -467,7 +483,7 @@ impl ApprovalRules {
         if !is_in_force {
             return Err(approval_rule_already_revoked(rule_id).into());
         }
-        let rule = provider_rule_of(&row);
+        let rule = kept_rule_of(&row);
         self.remove_from_project_files(&hold, row.session_id, &rule)
             .await
             .map_err(|failure| match failure {
@@ -508,10 +524,10 @@ impl ApprovalRules {
         let own = self
             .read_rule_rows(&SELECT_OWN_RULES_SQL, session_id)
             .await?;
-        let rules: Vec<ProviderAskRule> = own
+        let rules: Vec<KeptRule> = own
             .iter()
             .filter(|row| is_project_rule(row))
-            .map(provider_rule_of)
+            .map(kept_rule_of)
             .collect();
         for rule in &rules {
             self.remove_from_project_files(&hold, session_id, rule)
@@ -549,10 +565,10 @@ impl ApprovalRules {
         &self,
         _hold: &RuleWriteHold<'_>,
         session_id: SessionId,
-        rules: &[ProviderAskRule],
+        rules: &[KeptRule],
     ) -> Result<(), ApprovalRuleError> {
         for rule in rules {
-            let reached = match rule.kind {
+            let reached = match rule.rule.kind {
                 RememberedScopeKind::Project => self.read_project_sessions(session_id).await?,
                 RememberedScopeKind::Session => vec![session_id],
             };
@@ -569,9 +585,9 @@ impl ApprovalRules {
         &self,
         _hold: &RuleWriteHold<'_>,
         maker_session_id: SessionId,
-        rule: &ProviderAskRule,
+        rule: &KeptRule,
     ) -> Result<(), ApprovalRuleError> {
-        match rule.kind {
+        match rule.rule.kind {
             RememberedScopeKind::Session => Ok(()),
             RememberedScopeKind::Project => {
                 for folder in self.read_project_folders(maker_session_id, true).await? {
@@ -588,7 +604,7 @@ impl ApprovalRules {
         &self,
         hold: &RuleWriteHold<'_>,
         session_id: SessionId,
-        rule: &ProviderAskRule,
+        rule: &KeptRule,
         record_failure: ApprovalRuleError,
     ) -> ApprovalRuleError {
         let take_back = async {
@@ -664,12 +680,13 @@ impl ApprovalRules {
     async fn revoke_at(
         &self,
         session_id: SessionId,
-        rule: &ProviderAskRule,
+        rule: &KeptRule,
         project_folder: Option<PathBuf>,
     ) -> Result<(), ApprovalRuleError> {
         (self.revoke_at_provider)(RevokeRuleParams {
             session_id,
-            rule: rule.clone(),
+            rule: rule.rule.clone(),
+            category: rule.category,
             project_folder,
         })
         .await
@@ -685,7 +702,9 @@ impl ApprovalRules {
             .await
     }
 
-    async fn read_project_sessions(
+    /// The sessions of the session's project, itself among them; the session alone for a chat.
+    /// Fails as the read fails.
+    pub(crate) async fn read_project_sessions(
         &self,
         session_id: SessionId,
     ) -> Result<Vec<SessionId>, ApprovalRuleError> {
@@ -792,6 +811,14 @@ fn provider_rule_of(row: &RuleRow) -> ProviderAskRule {
         sense: row.remembered_scope.sense,
         action: row.action,
         subject: row.remembered_scope.pattern.as_str().to_owned(),
+    }
+}
+
+// `row`'s rule as its provider keeps it, with what the row says it is about.
+fn kept_rule_of(row: &RuleRow) -> KeptRule {
+    KeptRule {
+        rule: provider_rule_of(row),
+        category: row.category,
     }
 }
 

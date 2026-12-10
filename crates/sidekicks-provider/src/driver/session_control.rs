@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::approval::ApprovalCategory;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
@@ -365,6 +366,8 @@ pub struct RevokeRuleParams {
     pub session_id: SessionId,
     /// The revoked rule.
     pub rule: ProviderAskRule,
+    /// What the revoked rule was about, as the daemon's record of it holds.
+    pub category: ApprovalCategory,
     /// The working folder whose project rule file holds it, for a project rule.
     pub project_folder: Option<PathBuf>,
 }

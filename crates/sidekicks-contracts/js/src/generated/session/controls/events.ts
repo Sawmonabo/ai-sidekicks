@@ -1,9 +1,11 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// A session's notices and flow rows: the rows its controls write, the notices about its provider and about the WSL 2 distribution it runs in, the rebuild of its worktree folder, the flag from a provider's own reviewer, and the live frame of a provider's safety hold on a turn.
+// A session's notices and flow rows: the rows its controls write, the notices about its provider and about the WSL 2 distribution it runs in, the rebuild of its worktree folder, the flag from a provider's own reviewer, the live frame of a provider's safety hold on a turn, and the changes to its level and rules its process has yet to take.
 
 import type { AgentId } from "../../agent/definition.js";
+import type { ApprovalCategory, RememberedScope } from "../../approval.js";
+import type { WireInstant } from "../../internal/wire-scalars.js";
 import type { DistroName, Place } from "../../place.js";
 import type { ProviderId } from "../../provider/id.js";
 import type { RunId } from "../../run/id.js";
@@ -362,6 +364,34 @@ export type SessionNoticePostedPayload =
  * Which of a provider's reviewer signals a flag carries.
  */
 export type ModerationReviewSignal = "reviewWarning" | "reviewRequired";
+/**
+ * A change to the session's level or rules its provider process has not taken: the process holds
+ * a value from its launch that the change took away, so the change applies when the process is
+ * relaunched at its next moment with no turn and no background work.
+ */
+export type SessionWaitingChange =
+  | {
+      kind: "levelMoved";
+      /**
+       * When the move landed.
+       */
+      since: WireInstant;
+    }
+  | {
+      kind: "ruleRevoked";
+      /**
+       * What the rule was about, as the rule list carries it.
+       */
+      category: ApprovalCategory;
+      /**
+       * The rule's reach, words and sense, as the rule list carries them.
+       */
+      scope: RememberedScope;
+      /**
+       * When the revoke landed.
+       */
+      since: WireInstant;
+    };
 
 /**
  * The `session.sideQuestion.answered` payload: the person's question and the provider's answer,
@@ -494,6 +524,20 @@ export interface ApprovalReviewerFlaggedPayload {
    */
   text: string;
 }
+/**
+ * The `session.waitingChanges.changed` payload: the changes the session's process has not taken,
+ * as `session.read`'s `waitingChanges` reads them after the change.
+ */
+export interface SessionWaitingChangesChangedPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The changes waiting now, empty when none does.
+   */
+  waitingChanges: SessionWaitingChange[];
+}
 
 export {
   validateAgentRunStepLimitReachedPayload,
@@ -504,4 +548,6 @@ export {
   validateSessionNoticePostedPayload,
   validateSessionSideQuestionAnsweredPayload,
   validateSessionSpendLimitReachedPayload,
+  validateSessionWaitingChange,
+  validateSessionWaitingChangesChangedPayload,
 } from "../../checks/session/controls/events.js";

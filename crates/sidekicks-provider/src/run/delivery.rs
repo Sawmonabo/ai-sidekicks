@@ -40,7 +40,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::{SubagentId, SubagentLifecyclePayload};
 use sidekicks_contracts::session::controls::events::{
     ApprovalReviewerFlaggedPayload, RunSafetyBufferingUpdatedPayload, SessionNoticePostedPayload,
-    SessionSideQuestionAnsweredPayload,
+    SessionSideQuestionAnsweredPayload, SessionWaitingChangesChangedPayload,
 };
 use sidekicks_contracts::session::events::{
     SessionAdvisorChangedPayload, SessionOutputStyleChangedPayload,
@@ -459,7 +459,8 @@ unstamped_rows! {
 /// A row about the session as a whole, on no binding: a side question's answer, which never
 /// enters the conversation, and its usage, which no run counts, a priced request's costs, which
 /// may come after its run's binding closed, a change of the session's own advisor or output
-/// style, a change of an agent's goal, which outlives any one run, and a compaction no run holds.
+/// style, a change of an agent's goal, which outlives any one run, a compaction no run holds, and
+/// the changes to the session's level and rules its process has yet to take.
 #[derive(Debug)]
 pub enum SessionScopedRow {
     /// `session.sideQuestion.answered`.
@@ -480,6 +481,8 @@ pub enum SessionScopedRow {
     GoalCleared(SessionGoalClearedPayload),
     /// `session.context.compacted` of a compaction no run holds.
     ContextCompacted(SessionContextCompactedPayload),
+    /// `session.waitingChanges.changed`.
+    WaitingChangesChanged(SessionWaitingChangesChangedPayload),
 }
 
 /// A row about the machine rather than a session, on no binding: an account's quota reading, which
@@ -608,6 +611,11 @@ impl SessionScopedRow {
                 payload.session_id,
                 Vec::new(),
                 SessionEvent::SessionContextCompacted(payload),
+            ),
+            Self::WaitingChangesChanged(payload) => (
+                payload.session_id,
+                Vec::new(),
+                SessionEvent::SessionWaitingChangesChanged(payload),
             ),
         }
     }

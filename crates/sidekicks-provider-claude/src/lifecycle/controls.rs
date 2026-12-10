@@ -63,6 +63,7 @@ use crate::spawn::environment::ClaudeProcessHome;
 use crate::spawn::launch::{
     ClaudeLaunchError, initialize_reply::read_claude_initialize_declaration,
 };
+use crate::spawn::settings::launch_held::ClaudeRulesChange;
 
 mod mcp_sign_in;
 
@@ -145,19 +146,22 @@ impl ClaudeDriver {
                 );
                 let session_rules = session_rules.map_err(DriverError::Internal)?;
                 if params.is_provider_reported {
-                    return parts
+                    parts
                         .session_controls
                         .follow_reported_level(&live, params, can_run_sandbox, &session_rules)
-                        .await;
+                        .await?;
+                } else {
+                    move_claude_permission_level(
+                        &live,
+                        params,
+                        can_run_sandbox,
+                        &session_rules,
+                        PathRules::NATIVE,
+                    )
+                    .await?;
                 }
-                move_claude_permission_level(
-                    &live,
-                    params,
-                    can_run_sandbox,
-                    &session_rules,
-                    PathRules::NATIVE,
-                )
-                .await?;
+                parts.restarts.waiting_changes().report(&live).await;
+                parts.restarts.start_owed_relaunch(&live);
                 Ok(())
             },
             |ended| async move {
@@ -237,11 +241,15 @@ impl ClaudeDriver {
         }
     }
 
-    /// Takes a revoked rule out of force: a project rule out of the folder's local settings, a
-    /// session rule out of the live process's permissions, which a session at rest reads again
-    /// when it opens. A project rule is looked for in the config folder of the home the session
-    /// ran on last, else of the account its stored leg names, else of the provider's current
-    /// account. Fails as the account, the removal, the rules' read or the resend fails.
+    /// Takes a revoked rule out of force: with a project folder, a project rule out of that
+    /// folder's settings files, asked of the session that made it before the revoke is recorded;
+    /// without one, the rule out of the live process's permissions, resent from the rules in force
+    /// on the session, asked once the revoke is recorded of every session it reached, each of the
+    /// project's for a project rule. A session at rest reads its rules again when it opens, and a
+    /// relaunch is owed where the process holds the rule from its launch. A project rule is looked
+    /// for in the config folder of the home the session ran on last, else of the account its
+    /// stored leg names, else of the provider's current account. Fails as the account, the
+    /// removal, the rules' read or the resend fails.
     pub(crate) async fn revoke_rule(&self, params: RevokeRuleParams) -> Result<(), DriverError> {
         let parts = self.composed_parts();
         let live = parts.and_then(|parts| parts.slots().live_session(params.session_id));
@@ -279,7 +287,15 @@ impl ClaudeDriver {
                 .into_iter()
                 .filter(|rule| *rule != params.rule)
                 .collect();
-        resend_claude_permissions(&live, &in_force, PathRules::NATIVE).await?;
+        let revoked = ClaudeRulesChange::RuleRevoked {
+            rule: &params.rule,
+            category: params.category,
+        };
+        resend_claude_permissions(&live, &in_force, &revoked, PathRules::NATIVE).await?;
+        if let Some(parts) = parts {
+            parts.restarts.waiting_changes().report(&live).await;
+            parts.restarts.start_owed_relaunch(&live);
+        }
         Ok(())
     }
 

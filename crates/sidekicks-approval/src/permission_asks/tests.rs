@@ -461,6 +461,7 @@ async fn a_resend_that_finds_its_ask_waiting_hands_the_stored_answer() {
                     subject,
                 },
                 project_folders: Vec::new(),
+                project_sessions: vec![approvals.session_id],
             }),
             answered_by_rule: None,
         }]

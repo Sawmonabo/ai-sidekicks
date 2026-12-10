@@ -158,7 +158,8 @@ session_event_types! {
     /// The event types of the `sessionLifecycle` category: session (including the side
     /// question, the undo record, the pin and mute marks and a chat's conversion), agent, repo,
     /// workspace and worktree (including the branch change, the sweep to the repository root and
-    /// the working-folder move that waits for a run's end), terminal and cloud task.
+    /// the working-folder move that waits for a run's end), the changes to a session's level and
+    /// rules its process has yet to take, terminal and cloud task.
     SESSION_LIFECYCLE_EVENT_TYPES = SessionLifecycle [
         SessionCreated = "session.created",
         SessionActivated = "session.activated",
@@ -197,6 +198,7 @@ session_event_types! {
         SessionBranchChanged = "session.branch.changed",
         SessionSweptToCheckout = "session.sweptToCheckout",
         SessionPendingWorkingFolderChanged = "session.pendingWorkingFolder.changed",
+        SessionWaitingChangesChanged = "session.waitingChanges.changed",
         TerminalControlChanged = "terminal.control.changed",
         CloudTaskUpdated = "cloud.task.updated",
     ]

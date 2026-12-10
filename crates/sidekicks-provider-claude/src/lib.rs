@@ -100,7 +100,7 @@ use crate::session::establishment::context::{CLAUDE_ADVISOR_ROW_ID, read_claude_
 use crate::session::state::ClaudeToolCallThread;
 use crate::session::ultracode::claude_session_options;
 use crate::spawn::settings::private_file::{
-    compose_claude_settings_folder, remove_left_claude_settings_files,
+    compose_claude_private_files_folder, remove_left_claude_private_files,
 };
 
 mod account;
@@ -757,9 +757,10 @@ impl ProviderDriver for ClaudeDriver {
         delivery: SessionMessageDelivery,
     ) -> BoxFuture<'_, Result<SessionMessageSent, DriverError>> {
         async move {
-            let inboxes = &self.parts()?.establishment.task_services.inboxes;
-            deliver_claude_session_message(inboxes, read_registry_folders(self).boxed(), &delivery)
-                .await
+            let parts = self.parts()?;
+            let inboxes = &parts.establishment.task_services.inboxes;
+            let folders = read_registry_folders(self).boxed();
+            deliver_claude_session_message(inboxes, &parts.restarts, folders, &delivery).await
         }
         .boxed()
     }
@@ -798,12 +799,14 @@ impl ProviderDriver for ClaudeDriver {
     }
 
     fn private_file_folders(&self) -> Vec<PathBuf> {
-        vec![compose_claude_settings_folder(&self.sources.data_folder)]
+        vec![compose_claude_private_files_folder(
+            &self.sources.data_folder,
+        )]
     }
 
     fn remove_left_settings_files(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         async {
-            remove_left_claude_settings_files(&self.sources.data_folder)
+            remove_left_claude_private_files(&self.sources.data_folder)
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))
         }

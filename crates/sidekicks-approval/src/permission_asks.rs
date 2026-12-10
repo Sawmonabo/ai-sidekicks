@@ -124,7 +124,8 @@ enum HeldAskState {
     /// is under way or reached the provider, so no second hand goes out blind.
     Answered {
         answer: ProviderPermissionAnswer,
-        made_rule: Option<ProviderAnswerRule>,
+        // Boxed, since a project rule carries its folders and sessions.
+        made_rule: Option<Box<ProviderAnswerRule>>,
         is_handed: bool,
     },
 }
@@ -561,18 +562,23 @@ impl PermissionAsks {
             return Ok(None);
         };
         let made_rule = match stored.asked_scope() {
-            Some(scope) => Some(ProviderAnswerRule {
-                rule: rule_of(scope, ToolCallActionKind::from(&action)),
-                project_folders: match scope.kind {
+            Some(scope) => {
+                let (project_folders, project_sessions) = match scope.kind {
                     RememberedScopeKind::Project => {
-                        self.deps
-                            .rules
-                            .read_project_folders(stored.session_id, false)
-                            .await?
+                        let rules = &self.deps.rules;
+                        tokio::try_join!(
+                            rules.read_project_folders(stored.session_id, false),
+                            rules.read_project_sessions(stored.session_id),
+                        )?
                     }
-                    RememberedScopeKind::Session => Vec::new(),
-                },
-            }),
+                    RememberedScopeKind::Session => (Vec::new(), Vec::new()),
+                };
+                Some(ProviderAnswerRule {
+                    rule: rule_of(scope, ToolCallActionKind::from(&action)),
+                    project_folders,
+                    project_sessions,
+                })
+            }
             None => None,
         };
         let resolution = stored
@@ -594,12 +600,12 @@ impl PermissionAsks {
                 is_handed,
             } => {
                 *is_handed = true;
-                Some((answer.clone(), made_rule.clone()))
+                Some((answer.clone(), made_rule.as_deref().cloned()))
             }
             HeldAskState::Waiting => {
                 ask.state = HeldAskState::Answered {
                     answer: composed.clone(),
-                    made_rule: made_rule.clone(),
+                    made_rule: made_rule.clone().map(Box::new),
                     is_handed: true,
                 };
                 Some((composed, made_rule))
@@ -623,6 +629,7 @@ impl PermissionAsks {
         let made_rule = ProviderAnswerRule {
             rule: rule_of(scope, ToolCallActionKind::from(action)),
             project_folders: Vec::new(),
+            project_sessions: Vec::new(),
         };
         Ok(self.deps.rules.record(stored, &made_rule).await?)
     }

@@ -31,6 +31,7 @@ use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::inbox::receipts::{ELEMENT_CLOSING, ELEMENT_OPENING, HOP_CHAIN_SEPARATOR};
 use crate::live_sessions::{ClaudeLiveSession, read_live_sessions};
 use crate::session::conversation_file::peer_replies::{ClaudePeerReplies, ClaudePeerReplyWait};
+use crate::session::restart::ClaudeSessionRestarts;
 
 /// The frame version Claude Code's own sender writes.
 const FRAME_VERSION: u8 = 1;
@@ -100,13 +101,15 @@ pub(crate) enum ClaudeInboxDeliveryError {
 }
 
 /// Delivers `delivery`, another session's message, into a Claude Code session from the daemon's
-/// inbox: a hosted session's to its own inbox, a terminal session's to the socket its registry
-/// file names, found in the registry folders `registry_folders` reads, its reply kept awaited until
-/// its idle notice. Answers `Refused` with the no-session words where a terminal receiver is gone
-/// and with the system's words where its inbox refused the frame. Fails for a wake-up or a
-/// reminder, as the registry folders' read fails, and as the reply's wait fails.
+/// inbox: a hosted session's to its own inbox, after the relaunch `restarts` holds its process owes
+/// where it is due, a terminal session's to the socket its registry file names, found in the
+/// registry folders `registry_folders` reads, its reply kept awaited until its idle notice.
+/// Answers `Refused` with the no-session words where a terminal receiver is gone and with the
+/// system's words where its inbox refused the frame. Fails for a wake-up or a reminder, as the
+/// relaunch or the registry folders' read fails, and as the reply's wait fails.
 pub(crate) async fn deliver_claude_session_message(
     inboxes: &ClaudeSessionInboxes,
+    restarts: &ClaudeSessionRestarts,
     registry_folders: BoxFuture<'_, Result<Vec<PathBuf>, DriverError>>,
     delivery: &SessionMessageDelivery,
 ) -> Result<SessionMessageSent, DriverError> {
@@ -132,6 +135,9 @@ pub(crate) async fn deliver_claude_session_message(
     let peer_replies = inboxes.peer_replies();
     let written = match &delivery.target {
         SessionMessageTarget::Hosted(session_id) => {
+            // A message into an idle session starts Claude Code's own turn, so the relaunch its
+            // process owes goes first where it is due.
+            restarts.relaunch_owed_before_turn(*session_id).await?;
             let inbox = inboxes.session_inbox_address(*session_id);
             let receiver = ClaudeInboxReceiver::Hosted {
                 inbox: Path::new(inbox.as_str()),

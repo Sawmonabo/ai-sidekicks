@@ -57,6 +57,7 @@ use crate::session::answered_commands::{
 };
 use crate::session::arrivals::deliver_in_session_order;
 use crate::session::errors::ClaudeSessionError;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeSideQuestionHold;
 use crate::session::permission_level::{claude_permission_mode_for, move_claude_permission_level};
 use crate::session::permissions::read_claude_session_rules;
@@ -102,6 +103,8 @@ struct ClaudeControlTables {
 pub(crate) struct ClaudeSessionControls {
     run_start: ClaudeRunStart,
     starts: Arc<dyn ClaudeProcessStarts>,
+    // Where a staged review's process reads the person's tool servers from.
+    sources: Arc<ClaudeSpawnSources>,
     staged_changes: StagedChangesWorktrees,
     session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
     in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
@@ -126,8 +129,8 @@ pub(crate) type ClaudeCopyComposition =
 /// How far a one-turn process may act.
 #[derive(Clone)]
 pub(crate) enum ClaudeOneTurnReach {
-    /// As the session's own process: with its rules, the person's settings files and the daemon's
-    /// tool servers, in `permission_mode` where given and else its level's own.
+    /// As the session's own process: with its rules, the person's settings files and tool servers
+    /// and the daemon's tool servers, in `permission_mode` where given and else its level's own.
     Session {
         /// The mode in place of the level's own.
         permission_mode: Option<ClaudePermissionMode>,
@@ -135,12 +138,12 @@ pub(crate) enum ClaudeOneTurnReach {
         callback_tools: Arc<CallbackToolSpawnBinding>,
     },
     /// A copy that answers the person: plan mode, which runs nothing, with the session's rules and
-    /// the person's settings files and none of the daemon's tool servers, since its calls of them
-    /// would run on no run of the session.
+    /// the person's settings files and no tool server, the daemon's or the person's, since its
+    /// calls of the daemon's would run on no run of the session.
     Plan,
-    /// Read only: in `dontAsk`, pre-approved nothing and holding none of the daemon's tool
-    /// servers, so it asks no one and refuses whatever would need an approval; only deny rules
-    /// hold, the session's own and the person's.
+    /// Read only: in `dontAsk`, pre-approved nothing and holding no tool server, so it asks no one
+    /// and refuses whatever would need an approval; only deny rules hold, the session's own and
+    /// the person's.
     LockedDown {
         /// The person's own deny rules, read from the settings files the process does not load.
         person_deny_rules: Vec<String>,
@@ -174,10 +177,11 @@ impl ClaudeSideQuestionCopy {
 
 impl ClaudeSessionControls {
     /// The controls, which start the session's own runs through `run_start`, its one-turn
-    /// processes through `starts`, a staged review's on a channel of `command_channels`, whose
-    /// spend `one_turn_pricing` records and prices on `recorded_turns`, the tasks `helper_count`
-    /// answers on, and whose helpers count through `helper_count`, and read its command list
-    /// through `read_commands`, else at rest through `resting_listings`.
+    /// processes through `starts`, a staged review's with the person's tool servers read through
+    /// `sources` and on a channel of `command_channels`, whose spend `one_turn_pricing` records and
+    /// prices on `recorded_turns`, the tasks `helper_count` answers on, and whose helpers count
+    /// through `helper_count`, and read its command list through `read_commands`, else at rest
+    /// through `resting_listings`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the controls take each port and service their session's controls reach"
@@ -185,6 +189,7 @@ impl ClaudeSessionControls {
     pub(crate) fn new(
         run_start: ClaudeRunStart,
         starts: Arc<dyn ClaudeProcessStarts>,
+        sources: Arc<ClaudeSpawnSources>,
         staged_changes: StagedChangesWorktrees,
         session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
         in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
@@ -198,6 +203,7 @@ impl ClaudeSessionControls {
         Self {
             run_start,
             starts,
+            sources,
             staged_changes,
             session_rules,
             in_process_tool_servers,
@@ -584,6 +590,7 @@ impl ClaudeSessionControls {
         stop: CancellationToken,
     ) -> impl Future<Output = ClaudeOneTurnOutcome> + Send + 'static {
         let starts = Arc::clone(&self.starts);
+        let sources = Arc::clone(&self.sources);
         let session_rules = Arc::clone(&self.session_rules);
         let in_process_tool_servers = Arc::clone(&self.in_process_tool_servers);
         let helper_count = self.helper_count.clone();
@@ -618,16 +625,25 @@ impl ClaudeSessionControls {
                     };
                 }
             };
-            let (permission_mode, pre_approvals) = match &reach {
+            // Only a copy that acts as the session loads the person's tool servers; a question's
+            // copy starts none of them.
+            let (permission_mode, pre_approvals, config_sources) = match &reach {
                 ClaudeOneTurnReach::Session {
                     permission_mode, ..
-                } => (*permission_mode, ClaudePreApprovals::Kept),
-                ClaudeOneTurnReach::Plan => {
-                    (Some(ClaudePermissionMode::Plan), ClaudePreApprovals::Kept)
-                }
+                } => (
+                    *permission_mode,
+                    ClaudePreApprovals::Kept,
+                    Some(sources.as_ref()),
+                ),
+                ClaudeOneTurnReach::Plan => (
+                    Some(ClaudePermissionMode::Plan),
+                    ClaudePreApprovals::Kept,
+                    None,
+                ),
                 ClaudeOneTurnReach::LockedDown { person_deny_rules } => (
                     Some(ClaudePermissionMode::DontAsk),
                     ClaudePreApprovals::DenyRulesOnly(person_deny_rules),
+                    None,
                 ),
             };
             starts
@@ -638,6 +654,7 @@ impl ClaudeSessionControls {
                         step_bound: None,
                         in_process_servers: in_process_servers.as_ref(),
                         path_rules: PathRules::NATIVE,
+                        config_sources,
                     },
                     provider_account_id,
                     resume_handle,
