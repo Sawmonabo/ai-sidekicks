@@ -68,11 +68,89 @@ const fn descriptors_of<const N: usize>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
-    use sidekicks_provider::driver::ProviderDescriptor;
+    use sidekicks_agent::definition::tool_catalog::find_unlisted_tools;
+    use sidekicks_agent::tools::session::{self, remind};
+    use sidekicks_contracts::agent::definition::ToolName;
+    use sidekicks_provider::background_work::BackgroundWorkForms;
     use sidekicks_provider::driver::install_table::{
         LatestVersionAddress, ProviderInstallKind, ProviderUpdateCommand,
     };
+    use sidekicks_provider::driver::registry::ProviderRegistry;
+    use sidekicks_provider::driver::test_registry::test_driver_services;
+    use sidekicks_provider::driver::{DriverServices, ProviderDescriptor};
+    use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
+
+    use super::{PROVIDER_REGISTRATIONS, PROVIDERS};
+
+    // Here because only the daemon names the drivers. Each driver's built-in tools are read through
+    // the registry: the catalog takes a built-in name of the provider beside a callback tool and a
+    // configured server, takes the reminder tool only where the provider has no wake-up tool of its
+    // own, and refuses a name no source lists, naming it and every name the catalog lists. Killed by
+    // a catalog that skips a source, lists a callback tool a spawn is not offered, takes an
+    // unlisted name, or drops the supported set from its refusal.
+    #[rstest]
+    #[case::claude_code(&sidekicks_provider_claude::DESCRIPTOR, false)]
+    #[case::codex(&sidekicks_provider_codex::DESCRIPTOR, true)]
+    #[tokio::test]
+    async fn the_catalog_lists_each_drivers_built_in_tools_and_refuses_a_name_none_lists(
+        #[case] table_descriptor: &ProviderDescriptor,
+        #[case] is_reminder_offered: bool,
+    ) {
+        let services = DriverServices {
+            reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
+            background_work: Arc::new(BackgroundWorkForms::of_providers(PROVIDERS)),
+            ..test_driver_services()
+        };
+        let registry = ProviderRegistry::register_from(PROVIDER_REGISTRATIONS, &services);
+        let descriptor = registry
+            .descriptor(&table_descriptor.provider_id())
+            .expect("the table's provider is registered");
+        let (built_in, _) = *descriptor
+            .built_in_tools
+            .first()
+            .expect("the driver has built-in tools");
+        let name = |text: &str| ToolName::new(text.to_owned()).expect("the name fits");
+        let callback_tools = session::TOOLS;
+        let callback_name = callback_tools[0].description.name;
+        let reminder = remind::DESCRIPTION.name;
+        let servers = [name("docs")];
+
+        let allowlist = [name(built_in), name(callback_name), name("docs")];
+        assert_eq!(
+            find_unlisted_tools(&allowlist, descriptor, &callback_tools, &servers),
+            None,
+            "{}: a name each source lists is taken",
+            descriptor.id
+        );
+        let reminder_unlisted =
+            find_unlisted_tools(&[name(reminder)], descriptor, &callback_tools, &servers);
+        assert_eq!(
+            reminder_unlisted.is_none(),
+            is_reminder_offered,
+            "{}: the reminder tool is listed only where a spawn is offered it",
+            descriptor.id
+        );
+
+        let allowlist = [name(built_in), name("not_a_tool")];
+        let unlisted = find_unlisted_tools(&allowlist, descriptor, &callback_tools, &servers)
+            .expect("a name no source lists is refused");
+        assert_eq!(unlisted.tool_names.as_slice(), [name("not_a_tool")]);
+        let supported: Vec<&str> = unlisted
+            .supported_tool_names
+            .iter()
+            .map(ToolName::as_str)
+            .collect();
+        let built_ins = descriptor.built_in_tools.iter().map(|&(tool, _)| tool);
+        let offered_callbacks = callback_tools
+            .iter()
+            .map(|tool| tool.description.name)
+            .filter(|&tool| is_reminder_offered || tool != reminder);
+        let expected: Vec<&str> = built_ins.chain(offered_callbacks).chain(["docs"]).collect();
+        assert_eq!(supported, expected, "{}", descriptor.id);
+    }
 
     // Every family a provider ships a build for names its installer, lists each placed kind of
     // install once, `Unknown` only in its own row, and gives every row an update that names what it

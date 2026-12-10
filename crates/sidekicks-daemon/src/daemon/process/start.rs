@@ -90,6 +90,7 @@ use crate::daemon::service_status::remove_service_status;
 use crate::daemon::start_stopped_error::DaemonStartStoppedError;
 use crate::data_acts::export::set_aside_cut_short_export;
 use crate::data_acts::isolation::{check_isolated_process_state, check_isolated_store_state};
+use crate::ipc::handlers::agent::callback_tool::register_callback_tool_list;
 use crate::ipc::local_gateway::{GatewayServices, LocalGateway};
 use crate::observability::diagnostic_buckets::expiry::{
     DiagnosticExpiryDeps, live_diagnostic_files,
@@ -568,6 +569,7 @@ impl DaemonProcess {
         };
         self.tool_server_key_read = None;
         let session = self.session.insert(inputs.session);
+        let offered_session_tools = Arc::clone(&inputs.offered_session_tools);
         // Before the socket and the recovery pass, whose resumes are the first spawns.
         self.tool_server = register_tool_server(ToolServerStart {
             ports: &providers.ports,
@@ -592,6 +594,11 @@ impl DaemonProcess {
             check: Arc::clone(&session.approvals.check),
         })
         .map_err(DaemonStartError::ToolServer)?;
+        let offered_session_tools = offered_session_tools
+            .get()
+            .copied()
+            .expect("the tool server's registration fixes the offered session tools");
+        register_callback_tool_list(&mut builder, offered_session_tools)?;
         let queue = Arc::clone(&session.queue);
         let caller_check = CallerCheck::new(
             Arc::clone(&caller_process_reader),
