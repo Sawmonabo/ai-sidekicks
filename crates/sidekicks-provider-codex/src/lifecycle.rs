@@ -144,7 +144,8 @@ pub(crate) struct CodexDriver {
     /// Every live session's view.
     pub(super) views: Arc<CodexSessionViews>,
     compaction_limits: Arc<CodexCompactionLimits>,
-    model_windows: Arc<CodexModelWindowCache>,
+    /// Each home's model windows, with the calibration their catalogs are handed to.
+    pub(super) model_windows: Arc<CodexModelWindowCache>,
     // The services whose rate limits were read since they first started.
     rate_limits_read: Mutex<HashSet<CodexServiceId>>,
     // The one filing of rate limits, which the session pieces and the account legs share.
