@@ -182,15 +182,16 @@ interface SessionNoticeFastOutputUnavailable {
   reason?: string; // the provider's own words, absent when it sent none
 }
 
-// session.notice.posted of kind `helperMoveNoteBlocked`: the person's own prompt hook blocked the
-// note the app steered into a waiting turn when the person moved its helpers to the background,
-// with the hook's own answer. One line at the end of the turn that took the note,
-// `Blocked by hook · <words>`, or `Blocked by hook` alone (Spec-011 §Required Behavior); the
-// provider keeps no record of the block itself.
-interface SessionNoticeHelperMoveNoteBlocked {
+// session.notice.posted of kind `steeredWordsBlocked`: the person's own prompt hook blocked words
+// the app steered into a turn for the person, never sent as a message of theirs: the note steered
+// into a waiting turn when the person moved its helpers to the background, or the reason or
+// correction steered after the person declined an approval; with the hook's own answer. One line
+// at the end of the turn that took them, `Blocked by hook · <words>`, or `Blocked by hook` alone (Spec-011
+// §Required Behavior); the provider keeps no record of the block itself.
+interface SessionNoticeSteeredWordsBlocked {
   sessionId: SessionId;
-  kind: "helperMoveNoteBlocked";
-  runId: RunId; // the run whose waiting turn took the note
+  kind: "steeredWordsBlocked";
+  runId: RunId; // the run whose turn took the steered words
   words?: string; // the hook's own answer as the provider reports it, absent when it gave none
 }
 

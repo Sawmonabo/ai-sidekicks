@@ -393,13 +393,14 @@ pub enum SessionNotice {
         #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
         reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
-    /// The person's own prompt hook blocked the note the app steered into the run's waiting turn
-    /// when the person moved its helpers to the background, with the hook's own answer; drawn as
-    /// one line at the end of the turn that took the note.
-    HelperMoveNoteBlocked {
+    /// The person's own prompt hook blocked words the app steered into the run's turn for the
+    /// person, never sent as a message of theirs: the note when they moved its helpers to the
+    /// background, or the words their declined approval is followed by; with the hook's own
+    /// answer, drawn as one line at the end of the turn that took them.
+    SteeredWordsBlocked {
         /// The session.
         session_id: SessionId,
-        /// The run whose waiting turn took the note.
+        /// The run whose turn took the steered words.
         run_id: RunId,
         /// The hook's own answer, as the provider reports it, where it gave one.
         #[serde(
@@ -507,7 +508,7 @@ impl SessionNotice {
             | Self::ProviderRestarted { .. }
             | Self::SettingsLoaded { .. }
             | Self::FastOutputUnavailable { .. }
-            | Self::HelperMoveNoteBlocked { .. }
+            | Self::SteeredWordsBlocked { .. }
             | Self::ProviderMissing { .. }
             | Self::DistributionRemoved { .. }
             | Self::WslNotAnswering { .. }

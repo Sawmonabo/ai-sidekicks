@@ -159,8 +159,8 @@ pub(crate) async fn apply_codex_routed_frames(
                 record_turn_end(intake.engine.as_ref(), ended.run_id, turn_end).await;
             }
             // After the turn's end, whoever wrote it, so each notice always follows that end.
-            for words in steers.blocked_note_words {
-                post_blocked_note(intake, record, ended.run_id, words).await;
+            for words in steers.blocked_steered_words {
+                post_blocked_steered_words(intake, record, ended.run_id, words).await;
             }
             // By turn id, never run id, so a stale end cannot retire a newer turn.
             intake.run_routes.retire_turn_route(record, &ended.turn_id);
@@ -352,9 +352,10 @@ fn find_run_binding(
         .or_else(|| record.binding_id.clone())
 }
 
-// Posts the stored notice that the person's own prompt hook blocked a helper move's note in a turn
-// of `run_id`, with the hook's `words` where it gave any; a refused notice is reported by the send.
-async fn post_blocked_note(
+// Posts the stored notice that the person's own prompt hook blocked a helper move's note or a
+// decline's words in a turn of `run_id`, with the hook's `words` where it gave any; a refused
+// notice is reported by the send.
+async fn post_blocked_steered_words(
     intake: &CodexRoutedFramesIntake<'_>,
     record: &CodexSessionRecord,
     run_id: RunId,
@@ -362,7 +363,7 @@ async fn post_blocked_note(
 ) {
     let notice = InboundDelivery::SessionNotice {
         session_id: record.session_id,
-        notice: SessionNoticePostedPayload::Notice(SessionNotice::HelperMoveNoteBlocked {
+        notice: SessionNoticePostedPayload::Notice(SessionNotice::SteeredWordsBlocked {
             session_id: record.session_id,
             run_id,
             words,

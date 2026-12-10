@@ -8,8 +8,8 @@
 //! the turn under go back to the queue. The words a declined approval is followed by, and the note
 //! the app steers into a waiting turn when the person moves its helpers to the background, go the
 //! same way and keep their places among the turn's prompts, but are no messages: their echoes,
-//! refusals and drops reach no queue. A hook's refusal of the note is kept with the hook's own
-//! words, since nothing else records it.
+//! refusals and drops reach no queue. A hook's refusal of either is kept with the hook's own words,
+//! since nothing else records it.
 
 use std::sync::{Arc, LazyLock};
 
@@ -65,15 +65,16 @@ pub(crate) struct CodexSteerSend {
 }
 
 /// What an ended turn's unechoed steers come to: those the person's own hook refused, each with its
-/// words, the app's helper move notes it refused, each with its words where it gave any, and those
-/// a pause or a retry stopped the turn under, which the queue gives back.
+/// words, the steered words it refused that were no message (the app's helper move notes and a
+/// declined approval's words), each with its words where it gave any, and those a pause or a retry
+/// stopped the turn under, which the queue gives back.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CodexEndedTurnSteers {
     /// The refused steers' messages and their hooks' words, in send order.
     pub(crate) refused: Vec<(QueueItemId, FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>)>,
-    /// The hooks' words for each refused helper move note, in send order; `None` where the hooks
-    /// gave none.
-    pub(crate) blocked_note_words: Vec<Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>>,
+    /// The hooks' words for each refused helper move note or decline's words, in send order;
+    /// `None` where the hooks gave none.
+    pub(crate) blocked_steered_words: Vec<Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>>,
     /// The messages of the steers Codex dropped unsent, in send order.
     pub(crate) dropped: Vec<QueueItemId>,
 }
@@ -311,8 +312,8 @@ pub(crate) fn remember_codex_prompt_hook_run(
 /// the rest for the interrupt to take, and a turn that ended by itself lets them go. Codex runs
 /// the hook on the turn's opening prompt and then on each steer it took, in order, so the steer at
 /// place `p` is refused when the prompt after the opening's `p`th one was. A decline's words and
-/// the app's note hold their places; a refused note is answered with its hooks' words alone, and a
-/// decline's words in no list.
+/// the app's note hold their places, and either one refused is answered with its hooks' words
+/// alone.
 pub(crate) fn take_blocked_codex_steers(
     record: &mut CodexSessionRecord,
     turn_id: &str,
@@ -328,7 +329,7 @@ pub(crate) fn take_blocked_codex_steers(
         return CodexEndedTurnSteers::default();
     };
     let mut refused = Vec::new();
-    let mut blocked_note_words = Vec::new();
+    let mut blocked_steered_words = Vec::new();
     unechoed.steers.retain(|steer| {
         let Some(Some(words)) = prompts.get(steer.place + 1) else {
             return true;
@@ -338,10 +339,9 @@ pub(crate) fn take_blocked_codex_steers(
                 steer.message_id,
                 read_provider_words(words).unwrap_or_else(|| BLOCKED_STEER_FALLBACK.clone()),
             )),
-            CodexSteerContent::HelperMoveNote => {
-                blocked_note_words.push(read_provider_words(words));
+            CodexSteerContent::DeclineFollowUp | CodexSteerContent::HelperMoveNote => {
+                blocked_steered_words.push(read_provider_words(words));
             }
-            CodexSteerContent::DeclineFollowUp => {}
         }
         false
     });
@@ -349,7 +349,7 @@ pub(crate) fn take_blocked_codex_steers(
         CodexTurnEnding::Interrupted if !unechoed.steers.is_empty() => {
             return CodexEndedTurnSteers {
                 refused,
-                blocked_note_words,
+                blocked_steered_words,
                 dropped: Vec::new(),
             };
         }
@@ -359,7 +359,7 @@ pub(crate) fn take_blocked_codex_steers(
     record.unechoed_steers_by_turn_id.remove(turn_id);
     CodexEndedTurnSteers {
         refused,
-        blocked_note_words,
+        blocked_steered_words,
         dropped,
     }
 }
