@@ -25,6 +25,7 @@ pub fn mint_standing_rule_id(
     };
     let (scope_kind, scope_id) = match scope {
         None => ("", String::new()),
+        Some(ProviderStandingRuleScope::PersonHome {}) => ("personHome", String::new()),
         Some(ProviderStandingRuleScope::AccountHome { account_id }) => {
             ("accountHome", account_id.as_str().to_owned())
         }

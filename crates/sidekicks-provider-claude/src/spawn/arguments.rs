@@ -99,6 +99,8 @@ pub(crate) struct ClaudeArgumentsRequest<'a> {
     /// Whether Claude Code loads the person's user, project and local settings files; the managed
     /// settings load either way.
     pub(crate) loads_settings_files: bool,
+    /// Whether the model is offered any tool, built in or from a tool server.
+    pub(crate) offers_tools: bool,
 }
 
 /// The arguments after the executable, the person's config file of tool servers the one
@@ -148,9 +150,19 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
         arguments.push("--json-schema".to_owned());
         arguments.push(serde_json::to_string(schema).expect("a JSON object always serializes"));
     }
+    let mut disallowed_tools = Vec::new();
     // The wire names the helper tool `Agent` while `system/init` advertises it as `Task`.
     if matches!(request.subagent_policy, Some(SubagentPolicy::Disabled {})) {
-        arguments.extend(["--disallowedTools", "Agent", "Task"].map(str::to_owned));
+        disallowed_tools.extend(["Agent", "Task"]);
+    }
+    // `--tools` reaches only the built-in tools, so every tool server's are denied beside them.
+    if !request.offers_tools {
+        arguments.extend(["--tools", ""].map(str::to_owned));
+        disallowed_tools.push("mcp__*");
+    }
+    if !disallowed_tools.is_empty() {
+        arguments.push("--disallowedTools".to_owned());
+        arguments.extend(disallowed_tools.into_iter().map(str::to_owned));
     }
     // The daemon counts the steps and stops the run at its bound itself; Claude Code's own limit,
     // one higher, is only the backstop.

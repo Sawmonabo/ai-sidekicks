@@ -7,12 +7,12 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use secrecy::SecretString;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_platforms::{ProgramStart, Spawner, has_file_mode};
+use sidekicks_platforms::{PathRules, ProgramStart, Spawner, has_file_mode};
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::ports::DriverPorts;
@@ -23,7 +23,7 @@ use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
-use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::spawn_environment::{ReservedEnvironmentNames, SessionEnvironment};
 use sidekicks_std::file::atomic_write::write_file_atomically;
 use sidekicks_std::port_registration::PortRegistration;
 
@@ -34,7 +34,10 @@ use crate::session::process::{
     ClaudeProcessEnd, ClaudeProcessLaunch, ClaudeProcessListener, ClaudeStreamFrame,
 };
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
-use crate::spawn::launch::session_listing::read_claude_session_listing;
+use crate::spawn::environment::{
+    ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
+    compose_claude_process_environment,
+};
 use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 use crate::spawn::settings::{ClaudeLaunchSettings, ClaudeSpawnSettings};
 
@@ -61,8 +64,8 @@ cat > /dev/null
 "#;
 
 // Killed by the document inline on the command line, by the token in an argument, by the file
-// left after the process's end, by the file's mode left to the umask, by the person's hooks
-// turned off on a short process that does not ask for it, by one token shared by every process,
+// left after the process's end, by the file's mode left to the umask, by the person's hooks left
+// on in a short process, which no one watches, by one token shared by every process,
 // and by the token's guard dropped before the reap or kept after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_reads_its_settings_from_a_private_file_gone_at_its_end() {
@@ -139,7 +142,7 @@ async fn a_process_reads_its_settings_from_a_private_file_gone_at_its_end() {
         format!("authorization=Bearer {token}")
     );
     assert_eq!(settings["otelHeadersHelper"], "");
-    assert_eq!(settings["disableAllHooks"], Value::Null);
+    assert_eq!(settings["disableAllHooks"], true);
     assert_eq!(
         resolve(&authorization),
         Some(TelemetryHolderId::new(process.identity().spawn_sequence)),
@@ -215,72 +218,138 @@ async fn a_command_the_model_runs_on_a_token_account_reads_no_token() {
     );
 }
 
-// A stand-in that copies the file its last argument names, then answers each control request
-// with an empty success.
-const INITIALIZE_STAND_IN: &str = r#"#!/bin/sh
+// A stand-in that records the token handed on its descriptor, its whole environment and a copy
+// of the settings file its last argument names, then exits.
+const ACCOUNT_STAND_IN: &str = r#"#!/bin/bash
+cat <&"$CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR" > "$RECORD/handed"
+env > "$RECORD/environment"
 for last; do :; done
 cp "$last" "$RECORD/settings"
-while read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-  printf '{"type":"control_response","response":{"subtype":"success",'\
-'"request_id":"%s","response":{}}}\n' "$id"
-done
 "#;
 
-// Killed by the command-list read started with the person's hooks on, which runs their
-// `SessionStart` hook on every palette read.
+// Killed by a sign-in or routing variable of the person's shell reaching the process, by one of
+// the copy's sign-in, routing or helper settings left unpinned, which would bill the person's key
+// or send the account's requests to their gateway, by the copy's own telemetry endpoint or plugin
+// left on, and by the token's descriptor pinned in the document, where it would blank the pipe the
+// account's token arrives on.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_command_list_read_turns_the_persons_hooks_off() {
+async fn an_account_process_signs_in_as_the_account_over_the_persons_settings_copy() {
     let folder = tempfile::tempdir().expect("a scratch folder is made");
     let program = folder.path().join("claude-stand-in");
-    write_file_atomically(&program, INITIALIZE_STAND_IN, 0o755)
+    write_file_atomically(&program, ACCOUNT_STAND_IN, 0o755)
         .await
         .expect("the stand-in is written");
+    let account_home = folder.path().join("accounts").join("one");
+    std::fs::create_dir_all(&account_home).expect("the account's home is made");
+    let person_key = "sk-ant-api03-person-key";
+    let person_gateway = "http://127.0.0.1:9/person-gateway";
+    std::fs::write(
+        account_home.join("settings.json"),
+        json!({
+            "env": {
+                "ANTHROPIC_API_KEY": person_key,
+                "ANTHROPIC_BASE_URL": person_gateway,
+                "CLAUDE_CODE_USE_GATEWAY": "1",
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "http://127.0.0.1:9/person-metrics",
+                "DISABLE_TELEMETRY": "1",
+            },
+            "apiKeyHelper": "/person/key-helper",
+            "enabledPlugins": {"person-plugin@market": true, "off-plugin@market": false},
+        })
+        .to_string(),
+    )
+    .expect("the copy is written");
+    let base = [
+        ("PATH", "/usr/bin:/bin"),
+        ("RECORD", &*folder.path().to_string_lossy()),
+        ("ANTHROPIC_API_KEY", person_key),
+        ("ANTHROPIC_BASE_URL", person_gateway),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let reserved_names = ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR]);
+    let data_folder = folder.path().to_string_lossy();
+    let environment = compose_claude_process_environment(
+        ClaudeProcessEnvironmentRequest {
+            session: SessionEnvironment {
+                base: &base,
+                every_project_rows: &[],
+                project_rows: &[],
+                reserved_names: &reserved_names,
+                rules: PathRules::NATIVE,
+            },
+            deny_env_vars: &[],
+            home: ClaudeProcessHome::Account {
+                folders: &ClaudeAccountFolders {
+                    config_folder: account_home.to_string_lossy().into_owned(),
+                    credential_store_folder: account_home.join("store").to_string_lossy().into(),
+                },
+            },
+            data_folder: &data_folder,
+        },
+        &[],
+    )
+    .expect("the environment composes");
     let launcher = compose_launcher(
         folder.path(),
         Arc::new(SealedToken {
-            mode: ProviderAuthMode::OauthSubscription,
+            mode: ProviderAuthMode::OauthToken,
             tokens_read: AtomicUsize::new(0),
         }),
         None,
     );
-    let executable = ResolvedProviderExecutable {
-        requested_command: "claude".to_owned(),
-        resolved_executable_path: program.clone(),
-        start: ProgramStart {
-            program,
-            leading_arguments: Vec::new(),
-        },
-        environment: vec![
-            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-            (
-                "RECORD".to_owned(),
-                folder.path().to_string_lossy().into_owned(),
-            ),
-        ],
-    };
+    let mut launch = compose_launch(folder.path(), program);
+    launch.environment = environment;
 
-    let listing = tokio::time::timeout(
-        Duration::from_secs(30),
-        read_claude_session_listing(
-            &launcher,
-            &executable,
-            folder.path().to_path_buf(),
-            test_provider_account_id(),
-            false,
-            &[],
-        ),
-    )
-    .await
-    .expect("the read ends");
+    let process = launcher
+        .start(launch, Arc::new(NoSession), None)
+        .await
+        .expect("the process starts");
+    let ended = tokio::time::timeout(Duration::from_secs(30), process.exited())
+        .await
+        .expect("the stand-in exits");
 
-    assert!(listing.is_ok(), "{listing:?}");
-    let settings: Value = serde_json::from_str(
-        &std::fs::read_to_string(folder.path().join("settings"))
-            .expect("the stand-in copied the file"),
-    )
-    .expect("the file holds the document");
-    assert_eq!(settings["disableAllHooks"], true);
+    assert!(ended.is_ok(), "{ended:?}");
+    let recorded =
+        |name| std::fs::read_to_string(folder.path().join(name)).expect("the stand-in recorded it");
+    assert_eq!(
+        recorded("handed"),
+        SEALED_TOKEN,
+        "it signs in with the account's token"
+    );
+    let environment = recorded("environment");
+    assert!(!environment.contains(person_key), "{environment}");
+    assert!(!environment.contains(person_gateway), "{environment}");
+    let settings: Value = serde_json::from_str(&recorded("settings")).expect("the document");
+    for name in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_GATEWAY",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    ] {
+        assert_eq!(settings["env"][name], "", "{name}");
+    }
+    assert_eq!(
+        settings["env"]["CLAUDE_CONFIG_DIR"],
+        account_home.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        settings["env"].get("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"),
+        None
+    );
+    assert_eq!(
+        settings["env"].get("DISABLE_TELEMETRY"),
+        None,
+        "the person's opt-out stays"
+    );
+    assert_eq!(settings["apiKeyHelper"], "");
+    assert_eq!(
+        settings["enabledPlugins"],
+        json!({"person-plugin@market": false})
+    );
+    assert_eq!(settings["disableRemoteControl"], true);
 }
 
 impl ProviderAccountReader for SealedToken {
@@ -415,7 +484,7 @@ fn compose_launch(folder: &Path, program: PathBuf) -> ClaudeProcessLaunch {
             leading_arguments: Vec::new(),
         },
         arguments: Vec::new(),
-        settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process(false))),
+        settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process())),
         project_tool_servers: None,
         environment: vec![
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),

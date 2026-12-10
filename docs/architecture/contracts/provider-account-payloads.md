@@ -760,16 +760,18 @@ interface ProviderAccountUsageWindow {
 // provider.standingRule.list — one row per rule, in the provider's own words, read from every
 // account home and every attached project: on Codex the `.rules` files of the system rule folder,
 // under each account home and in each trusted project's `.codex/rules/` (loaded only once the
-// project is trusted); on Claude Code the `permissions` of the administrator's managed settings and
-// of its user-level, project and project-local settings files. A rule of the system folder or the
-// managed settings holds for every account and project, so it is listed once with no scope. A
-// provider holding none answers an empty list, which the page reads as saying so. Its request is
+// project is trusted); on Claude Code the `permissions` of the administrator's managed settings, of
+// the person's own user-level settings file, which every account's sessions load and which is read
+// once, and of each project's project and project-local settings files. A rule of the system folder
+// or the managed settings holds for every account and project, so it is listed once with no scope.
+// A provider holding none answers an empty list, which the page reads as saying so. Its request is
 // `ProviderRequest`, the provider whose rules are listed.
 interface ProviderStandingRuleListResponse {
   provider: ProviderId;
   rules: Array<{
     ruleId: string; // daemon-minted from the rule's place, its file, its scope, its decision and its text, so one file path in two places names two rules
     scope?: // absent for a rule of the system folder or the managed settings
+      | { kind: "personHome" } // the person's own home, whose settings every account's sessions load
       | { kind: "accountHome"; accountId: ProviderAccountId }
       | { kind: "project"; repoMountId: RepoMountId };
     place?: Place; // where the file is, its path in that place's form; absent on a computer without a WSL 2 distribution

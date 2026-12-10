@@ -253,6 +253,7 @@ impl ClaudeMcpCommand<'_> {
                 &self.sources.spawner,
                 self.executable,
                 &arguments,
+                None,
                 self.working_folder,
                 None,
                 true,
@@ -261,7 +262,9 @@ impl ClaudeMcpCommand<'_> {
         .await;
         let ended = match ran {
             Ok(Ok(ended)) => ended,
-            Ok(Err(error @ ClaudeOneShotError::Start(_))) => {
+            Ok(Err(
+                error @ (ClaudeOneShotError::Start(_) | ClaudeOneShotError::SettingsCopy(_)),
+            )) => {
                 return Err(refused_by_daemon(UNWRITTEN_CONTEXT, &error));
             }
             Ok(Err(error @ ClaudeOneShotError::Wait(_))) => {
@@ -309,7 +312,7 @@ mod tests {
 
     use crate::lifecycle::ClaudeDriver;
     use crate::session::scripted::claude_test_driver_services;
-    use crate::spawn::settings::compose_claude_export_off_settings;
+    use crate::spawn::settings::ClaudeSpawnSettings;
 
     // A driver whose `claude` is a stand-in under a scratch folder: it appends its physical
     // working folder, its `CLAUDE_CONFIG_DIR` and its arguments to the folder's `commands`
@@ -393,7 +396,8 @@ mod tests {
                 "{}|{}|--settings {} mcp {arguments}\n",
                 real_path(folder).unwrap().display(),
                 self.folder("config").display(),
-                compose_claude_export_off_settings()
+                serde_json::to_string(&ClaudeSpawnSettings::export_off())
+                    .expect("the settings document serializes")
             )
         }
 

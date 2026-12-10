@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
 use sidekicks_provider::command::channel::command_channel_root;
@@ -146,12 +145,6 @@ async fn two_sessions_on_two_accounts_brought_up_at_once_each_sign_in_to_their_o
     .await;
 
     assert!(created.iter().all(Result::is_ok), "both sessions open");
-    let settings_file = fixture.folder.path().join("first/home/settings.json");
-    let settings: Value = serde_json::from_slice(
-        &std::fs::read(settings_file).expect("the managed account's settings were written"),
-    )
-    .expect("the managed account's settings are JSON");
-    assert_eq!(settings["cleanupPeriodDays"], 36_500);
     fixture.starts.wait_for_starts(stores.len()).await;
     let started = fixture.starts.take_started();
     assert_eq!(started.len(), stores.len());

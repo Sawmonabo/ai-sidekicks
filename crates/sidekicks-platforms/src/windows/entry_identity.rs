@@ -13,6 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileAttributeTagInfo,
     FileIdInfo, FileStandardInfo,
 };
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 
 use crate::entry_identity::{EntryIdentity, IdentifiedEntry};
 use crate::windows::file_information::read_information;
@@ -37,6 +38,18 @@ pub fn entry_identity(path: &Path) -> io::Result<IdentifiedEntry> {
         identity,
         metadata,
     })
+}
+
+/// Whether the entry at `path`, never followed, is a junction: a reparse point tagged as a mount
+/// point. Fails with the system's error from the open or the read, `NotFound` when nothing is
+/// there.
+pub(crate) fn is_junction(path: &Path) -> io::Result<bool> {
+    let attributes: FILE_ATTRIBUTE_TAG_INFO =
+        read_information(&open_entry(path)?, FileAttributeTagInfo)?;
+    Ok(
+        attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && attributes.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT,
+    )
 }
 
 /// The identity of the entry at `path` alone, read from one handle opened on the entry itself as

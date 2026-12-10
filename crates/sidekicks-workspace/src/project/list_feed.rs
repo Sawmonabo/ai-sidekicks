@@ -548,6 +548,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::SessionSweptToCheckout
         | SessionEventType::SessionPendingWorkingFolderChanged
         | SessionEventType::SessionWaitingChangesChanged
+        | SessionEventType::SessionAddedFoldersChanged
         | SessionEventType::TerminalControlChanged
         | SessionEventType::CloudTaskUpdated
         | SessionEventType::ApprovalRequested

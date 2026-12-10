@@ -39,7 +39,8 @@ use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::{SubagentId, SubagentLifecyclePayload};
 use sidekicks_contracts::session::controls::events::{
-    ApprovalReviewerFlaggedPayload, RunSafetyBufferingUpdatedPayload, SessionNoticePostedPayload,
+    ApprovalReviewerFlaggedPayload, RunSafetyBufferingUpdatedPayload,
+    SessionAddedFoldersChangedPayload, SessionNoticePostedPayload,
     SessionSideQuestionAnsweredPayload, SessionWaitingChangesChangedPayload,
 };
 use sidekicks_contracts::session::events::{
@@ -490,6 +491,8 @@ pub enum SessionScopedRow {
     ContextCompacted(SessionContextCompactedPayload),
     /// `session.waitingChanges.changed`.
     WaitingChangesChanged(SessionWaitingChangesChangedPayload),
+    /// `session.addedFolders.changed`.
+    AddedFoldersChanged(SessionAddedFoldersChangedPayload),
 }
 
 /// A row about the machine rather than a session, on no binding: an account's quota reading, which
@@ -623,6 +626,11 @@ impl SessionScopedRow {
                 payload.session_id,
                 Vec::new(),
                 SessionEvent::SessionWaitingChangesChanged(payload),
+            ),
+            Self::AddedFoldersChanged(payload) => (
+                payload.session_id,
+                Vec::new(),
+                SessionEvent::SessionAddedFoldersChanged(payload),
             ),
         }
     }

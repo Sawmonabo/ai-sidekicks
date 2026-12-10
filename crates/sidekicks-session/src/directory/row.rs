@@ -366,6 +366,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::SessionSweptToCheckout
         | SessionEventType::SessionPendingWorkingFolderChanged
         | SessionEventType::SessionWaitingChangesChanged
+        | SessionEventType::SessionAddedFoldersChanged
         | SessionEventType::TerminalControlChanged
         | SessionEventType::CloudTaskUpdated
         | SessionEventType::ApprovalRequested
@@ -485,7 +486,8 @@ fn describe_directory_update(
         moves_last_activity: event.category != EventCategory::EventMaintenance
             && event.event_type != SessionEventType::AgentThinkingUpdated.as_str()
             && event.event_type != SessionEventType::SessionPendingWorkingFolderChanged.as_str()
-            && event.event_type != SessionEventType::SessionWaitingChangesChanged.as_str(),
+            && event.event_type != SessionEventType::SessionWaitingChangesChanged.as_str()
+            && event.event_type != SessionEventType::SessionAddedFoldersChanged.as_str(),
         moves_updated_at: event.category == EventCategory::SessionLifecycle,
     })
 }

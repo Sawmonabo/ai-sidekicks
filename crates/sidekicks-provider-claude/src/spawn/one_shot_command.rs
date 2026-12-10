@@ -1,5 +1,6 @@
 //! Claude Code commands that run once and exit: started as every child of the daemon starts, in
-//! their resolved build's environment alone, every exporter off, with their exit read and, where
+//! their resolved build's environment alone, every exporter and every hook of the person's off,
+//! kept on their account where they run on an account's home, with their exit read and, where
 //! asked, their output handed to the caller as it arrives and the tail of their error output.
 
 use std::io;
@@ -14,7 +15,8 @@ use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 
 use super::arguments::CLAUDE_SETTINGS_FLAG;
 use super::command::compose_claude_command;
-use super::settings::compose_claude_export_off_settings;
+use super::settings::ClaudeSpawnSettings;
+use crate::session::settings_file::ClaudeSettingsReadError;
 
 /// The longest one write of Claude Code's MCP config runs: the wait for Claude Code's lock and
 /// every `claude` command the write runs share one deadline this far from the write's start.
@@ -41,39 +43,64 @@ pub(crate) enum ClaudeOneShotError {
     /// The wait for its exit failed.
     #[error("the Claude Code command's exit could not be waited for")]
     Wait(#[source] io::Error),
+    /// The person's settings copy in the account's home it runs on could not be read.
+    #[error("the person's Claude Code settings copy in an account's home could not be read")]
+    SettingsCopy(#[source] ClaudeSettingsReadError),
 }
 
-/// The command line of a Claude Code subcommand run outside the launcher: the export-off settings
-/// document inline, then `subcommand`. The document goes first, since the root parser takes its own
-/// options only before a subcommand, and Claude Code reads it before any command runs.
-pub(crate) fn compose_claude_subcommand_arguments(subcommand: &[&str]) -> Vec<String> {
-    [
-        CLAUDE_SETTINGS_FLAG.to_owned(),
-        compose_claude_export_off_settings(),
-    ]
-    .into_iter()
-    .chain(subcommand.iter().map(|argument| (*argument).to_owned()))
-    .collect()
+/// The command line of a Claude Code subcommand run outside the launcher: `settings` inline, then
+/// `subcommand`. The document goes first, since the root parser takes its own options only before
+/// a subcommand, and Claude Code reads it before any command runs.
+pub(crate) fn compose_claude_subcommand_arguments(
+    settings: &ClaudeSpawnSettings,
+    subcommand: &[&str],
+) -> Vec<String> {
+    let document =
+        serde_json::to_string(settings).expect("the settings document always serializes");
+    [CLAUDE_SETTINGS_FLAG.to_owned(), document]
+        .into_iter()
+        .chain(subcommand.iter().map(|argument| (*argument).to_owned()))
+        .collect()
 }
 
-/// Runs `executable` with `arguments` after the export-off settings in `working_folder`, in the
-/// build's environment alone, started on `spawner`'s thread as every child of the daemon starts,
-/// and reads its exit. Its output is read to its end, each chunk of its bytes handed to
-/// `take_output` as it arrives, where the caller gives one, and its error output is kept to its
-/// tail where `is_error_output_kept`; neither is read otherwise. A caller bounds the run by
-/// dropping it, which kills the command. Fails as the command cannot start or the wait for its
-/// exit fails.
+/// The export-off document of a subcommand started in `environment`, pinned to its account where
+/// it runs on `account_home`. Fails as the person's settings copy there cannot be read.
+pub(crate) async fn compose_claude_subcommand_settings(
+    environment: &[(String, String)],
+    account_home: Option<&Path>,
+) -> Result<ClaudeSpawnSettings, ClaudeSettingsReadError> {
+    let mut settings = ClaudeSpawnSettings::export_off();
+    if let Some(account_home) = account_home {
+        settings
+            .pin_to_account_home(environment, account_home)
+            .await?;
+    }
+    Ok(settings)
+}
+
+/// Runs `executable` with `arguments` after the export-off settings, pinned to its account where it
+/// runs on `account_home`, in `working_folder`, in the build's environment alone, started on
+/// `spawner`'s thread as every child of the daemon starts, and reads its exit. Its output is read
+/// to its end, each chunk of its bytes handed to `take_output` as it arrives, where the caller
+/// gives one, and its error output is kept to its tail where `is_error_output_kept`; neither is
+/// read otherwise. A caller bounds the run by
+/// dropping it, which kills the command. Fails as the settings copy cannot be read, the command
+/// cannot start or the wait for its exit fails.
 pub(crate) async fn run_claude_one_shot(
     spawner: &Spawner,
     executable: &ResolvedProviderExecutable,
     arguments: &[&str],
+    account_home: Option<&Path>,
     working_folder: &Path,
     take_output: Option<&mut ClaudeOneShotOutputTaker<'_>>,
     is_error_output_kept: bool,
 ) -> Result<ClaudeOneShotExit, ClaudeOneShotError> {
+    let settings = compose_claude_subcommand_settings(&executable.environment, account_home)
+        .await
+        .map_err(ClaudeOneShotError::SettingsCopy)?;
     let mut command = compose_claude_command(
         &executable.start,
-        &compose_claude_subcommand_arguments(arguments),
+        &compose_claude_subcommand_arguments(&settings, arguments),
         &executable.environment,
         working_folder,
     );

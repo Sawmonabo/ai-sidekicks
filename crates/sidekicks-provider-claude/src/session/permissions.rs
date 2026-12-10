@@ -6,7 +6,7 @@
 
 use std::error::Error;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use sidekicks_contracts::approval::RememberedRuleSense;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -19,9 +19,13 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::written_name::WrittenNameKind;
 use sidekicks_provider::port::session_rules::SessionRulePort;
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
+use crate::session::added_folders::{
+    ClaudeAddedFolderPlaces, ClaudeAddedFoldersError, ask_claude_added_folders,
+};
 use crate::session::errors::ClaudeSessionError;
 use crate::session::rules::{
     ClaudeProjectFolder, ClaudeRulesError, remove_claude_project_rule,
@@ -43,12 +47,18 @@ const CLAUDE_MCP_RESOURCE_TOOLS: [&str; 3] = [
     "ReadMcpResourceDirTool",
 ];
 
+// Each session's turn to send its permissions; see `hold_claude_permission_sends`.
+static PERMISSION_SENDS: LazyLock<KeyedLock<SessionId>> = LazyLock::new(KeyedLock::new);
+
 /// Why a standing rule could not be handed to Claude Code or taken out of force there.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudePermissionsError {
     /// The session's permissions document could not be composed; nothing was sent.
     #[error("the session's Claude Code permission rules could not be composed")]
     Compose(#[source] ClaudeRulesError),
+    /// The folders the person's own settings add could not be read; nothing was sent.
+    #[error(transparent)]
+    AddedFolders(ClaudeAddedFoldersError),
     /// Claude Code refused or did not answer the request.
     #[error(transparent)]
     Session(#[from] ClaudeSessionError),
@@ -72,8 +82,8 @@ pub(crate) struct ClaudeProjectRuleFolders<'a> {
     pub(crate) home_folder: &'a Path,
 }
 
-/// Where a revoked project rule is taken out: the user settings, the project's shared and local
-/// files, and the managed settings Claude Code also reads it from, which the daemon never edits.
+/// Where a revoked project rule is taken out: the project's shared and local files, and the managed
+/// settings Claude Code also reads it from, which the daemon never edits.
 #[expect(
     clippy::struct_field_names,
     reason = "each field is a folder, named as the other settings reads name the same folders"
@@ -83,8 +93,6 @@ pub(crate) struct ClaudeProjectRuleRemoval<'a> {
     pub(crate) project_folder: &'a ClaudeProjectFolder<'a>,
     /// The administrator's managed settings folder; `None` where the system has none.
     pub(crate) managed_settings_folder: Option<&'a Path>,
-    /// The config folder of the Claude Code home the session runs on, holding its user settings.
-    pub(crate) config_folder: &'a Path,
     /// The home folder of the place the session runs in.
     pub(crate) home_folder: &'a Path,
 }
@@ -101,18 +109,51 @@ pub(crate) async fn read_claude_session_rules(
     }
 }
 
+/// One session's turn to send its permissions, which only [`hold_claude_permission_sends`] makes;
+/// the turn passes when it drops.
+pub(crate) struct ClaudePermissionSendTurn {
+    session_id: SessionId,
+    _hold: KeyHold<'static, SessionId>,
+}
+
+/// Takes `session_id`'s turn to send its permissions. Every permissions send of the session runs
+/// holding it, from the read of its level and rules in force to Claude Code's answer, so a document
+/// composed from an older level or older rules never lands after a newer one.
+pub(crate) async fn hold_claude_permission_sends(
+    session_id: SessionId,
+) -> ClaudePermissionSendTurn {
+    ClaudePermissionSendTurn {
+        session_id,
+        _hold: PERMISSION_SENDS.acquire(session_id).await,
+    }
+}
+
 /// The live session's whole permissions document at `level` with `writable_roots` and the rules
-/// in force, `session_rules`, from the legs its process was started with, every call to the stdio
-/// servers `stdio_servers_kept_out` names denied. Fails as the session's own rules fail to compose.
-pub(crate) fn compose_live_claude_permissions(
+/// in force, `session_rules`, from the legs its process was started with and the folders the
+/// person's own settings add as the process reports them now, which the session's record then
+/// shows, every call to the stdio servers `stdio_servers_kept_out` names denied; composed holding
+/// the session's turn, `turn`. Fails as the folders cannot be read or the session's own rules fail
+/// to compose.
+pub(crate) async fn compose_live_claude_permissions(
+    turn: &ClaudePermissionSendTurn,
     live: &LiveClaudeSession,
     writable_roots: &[FilesystemPath],
     level: Option<PermissionLevel>,
     stdio_servers_kept_out: &[String],
     session_rules: &[ProviderAskRule],
     path_rules: PathRules,
-) -> Result<ClaudePermissionsDocument, ClaudeRulesError> {
+) -> Result<ClaudePermissionsDocument, ClaudePermissionsError> {
+    debug_assert_eq!(
+        turn.session_id, live.session_id,
+        "the turn is the session's own"
+    );
     let legs = &live.spawn_bound_legs;
+    let added_folders = ask_claude_added_folders(
+        &*live.channel,
+        &ClaudeAddedFolderPlaces::of(&legs.working_folders, &legs.spawn_environment),
+    )
+    .await
+    .map_err(ClaudePermissionsError::AddedFolders)?;
     let mut permissions = compose_claude_permissions(
         &ClaudePermissionsRequest {
             credential_deny_paths: &legs.credential_deny_paths,
@@ -121,10 +162,12 @@ pub(crate) fn compose_live_claude_permissions(
             session_rules,
             path_rules,
             background_work: &legs.background_work,
+            added_folders: &added_folders,
         },
         writable_roots,
         level,
-    )?;
+    )
+    .map_err(ClaudePermissionsError::Compose)?;
     for server in stdio_servers_kept_out {
         // Its tools under the prefix Claude Code writes their names with, then its resources.
         permissions.deny.extend(
@@ -139,14 +182,18 @@ pub(crate) fn compose_live_claude_permissions(
                 .map(|tool| format!("{tool}(server:{server})")),
         );
     }
+    live.added_folder_reports
+        .report(live.session_id, &added_folders)
+        .await;
     Ok(permissions)
 }
 
 /// Resends the live session's whole permissions document at the level it runs at, with the rules
-/// in force, `session_rules`, from the process's next call; a rule the person revoked is left out
-/// of them, and a launch-held deny it no longer gives is owed a relaunch. Fails when the document
-/// cannot be composed or Claude Code refuses it.
+/// in force, `session_rules`, read holding the session's turn, `turn`, from the process's next
+/// call; a rule the person revoked is left out of them, and a launch-held deny it no longer gives
+/// is owed a relaunch. Fails when the document cannot be composed or Claude Code refuses it.
 pub(crate) async fn resend_claude_permissions(
+    turn: &ClaudePermissionSendTurn,
     live: &LiveClaudeSession,
     session_rules: &[ProviderAskRule],
     change: &ClaudeRulesChange<'_>,
@@ -158,6 +205,7 @@ pub(crate) async fn resend_claude_permissions(
         .map_or_default(ExecutionPosture::writable_roots);
     let level = posture.as_ref().map(ExecutionPosture::permission_level);
     let permissions = compose_live_claude_permissions(
+        turn,
         live,
         writable_roots,
         level,
@@ -165,7 +213,7 @@ pub(crate) async fn resend_claude_permissions(
         session_rules,
         path_rules,
     )
-    .map_err(ClaudePermissionsError::Compose)?;
+    .await?;
     live.channel
         .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
             settings: ClaudeFlagSettings {
@@ -179,9 +227,11 @@ pub(crate) async fn resend_claude_permissions(
 }
 
 /// Hands `live`'s process the rule an answer made, once the answer went: its permissions document
-/// is resent with the rules in force, `session_rules`, the made rule in place of any with its
-/// kind, action and subject. Fails as [`resend_claude_permissions`] does.
+/// is resent with the rules in force, `session_rules`, read holding the session's turn, `turn`,
+/// the made rule in place of any with its kind, action and subject. Fails as
+/// [`resend_claude_permissions`] does.
 pub(crate) async fn keep_claude_rule_in_flag_settings(
+    turn: &ClaudePermissionSendTurn,
     live: &LiveClaudeSession,
     rule: &ProviderAskRule,
     session_rules: &[ProviderAskRule],
@@ -195,7 +245,14 @@ pub(crate) async fn keep_claude_rule_in_flag_settings(
         .cloned()
         .collect();
     standing.push(rule.clone());
-    resend_claude_permissions(live, &standing, &ClaudeRulesChange::RuleKept, path_rules).await
+    resend_claude_permissions(
+        turn,
+        live,
+        &standing,
+        &ClaudeRulesChange::RuleKept,
+        path_rules,
+    )
+    .await
 }
 
 /// Writes the project rule an answer made into the local settings of each of the project's
@@ -221,7 +278,7 @@ pub(crate) async fn keep_claude_project_rule(
     .map_err(ClaudePermissionsError::ProjectRuleWrite)
 }
 
-/// Takes a revoked project rule out of every settings file the person keeps for the folder
+/// Takes a revoked project rule out of every settings file the project keeps for the folder
 /// `removal` names, unless a managed settings file keeps it; a rule no file holds is already out
 /// of force. Fails as the removal fails otherwise.
 pub(crate) async fn revoke_claude_project_rule(
@@ -232,7 +289,6 @@ pub(crate) async fn revoke_claude_project_rule(
     match remove_claude_project_rule(
         std::slice::from_ref(removal.project_folder),
         removal.managed_settings_folder,
-        removal.config_folder,
         removal.home_folder,
         path_rules,
         rule,
@@ -243,12 +299,14 @@ pub(crate) async fn revoke_claude_project_rule(
         Err(failure) => Err(ClaudePermissionsError::ProjectRuleRemoval(failure)),
     }
 }
+
 impl From<ClaudePermissionsError> for DriverError {
     /// Claude Code's refusal or silence keeps its own answer; every other failure is internal.
     fn from(error: ClaudePermissionsError) -> Self {
         match error {
             ClaudePermissionsError::Session(error) => error.into(),
             error @ (ClaudePermissionsError::Compose(_)
+            | ClaudePermissionsError::AddedFolders(_)
             | ClaudePermissionsError::ProjectRuleWrite(_)
             | ClaudePermissionsError::ProjectRuleRemoval(_)) => Self::Internal(Box::new(error)),
         }

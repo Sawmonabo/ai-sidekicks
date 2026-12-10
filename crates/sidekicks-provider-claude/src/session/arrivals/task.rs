@@ -67,6 +67,7 @@ use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::rewind::ClaudeConversationCuts;
 use crate::run::self_started_turns::ClaudeSelfStartedTurns;
 use crate::run::settlement::ClaudeTurnSettlement;
+use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::context_reading::ClaudeContextReadings;
 use crate::session::controls::ClaudeSessionControls;
 use crate::session::idle_sleep::ClaudeIdleSleep;
@@ -148,6 +149,8 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) context_readings: Arc<ClaudeContextReadings>,
     /// Each live process's settings readings, read again after a settings file's change.
     pub(crate) ignored_settings: Arc<ClaudeIgnoredSettings>,
+    /// Where each reading of the folders the person's own settings add is written on the record.
+    pub(crate) added_folder_reports: Arc<ClaudeAddedFolderReports>,
     /// Each session process's export, which its streamed usage and lead `result`s feed and its
     /// end decides.
     pub(crate) exports: Arc<ClaudeExports>,
@@ -491,6 +494,11 @@ impl ClaudeSessionTask {
                 )
                 .await;
                 services.ignored_settings.read_again(session_id);
+                // Its permissions are resent on their own task, since the send waits on an answer
+                // this task reads.
+                let controls = Arc::clone(&services.controls);
+                let live = Arc::clone(live);
+                tokio::spawn(async move { controls.follow_settings_change(&live).await });
             }
             ClaudeRequestRoute::Answer { request_id, answer } => {
                 answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)
@@ -718,6 +726,10 @@ impl ClaudeSessionTask {
         }
         services.idle_sleep.note_process_ended(session_id);
         services.ignored_settings.forget_process(session_id);
+        services
+            .added_folder_reports
+            .forget_process(session_id)
+            .await;
         services.requests.forget_session(session_id);
         services.settlement.handshakes.forget_handshake(session_id);
         services.dialogs.forget_session(session_id);

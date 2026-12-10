@@ -102,6 +102,7 @@ import type {
   AgentRunStepLimitReachedPayload,
   AgentRunTokenLimitReachedPayload,
   ApprovalReviewerFlaggedPayload,
+  SessionAddedFoldersChangedPayload,
   SessionNoticePostedPayload,
   SessionSideQuestionAnsweredPayload,
   SessionSpendLimitReachedPayload,
@@ -274,6 +275,7 @@ export const SESSION_EVENT_TYPES = [
   "session.sweptToCheckout",
   "session.pendingWorkingFolder.changed",
   "session.waitingChanges.changed",
+  "session.addedFolders.changed",
   "agent.providerBinding.changed",
   "agent.providerBinding.changeFailed",
   "approval.requested",
@@ -706,6 +708,10 @@ export type SessionEvent =
   | {
       type: "session.waitingChanges.changed";
       payload: SessionWaitingChangesChangedPayload;
+    }
+  | {
+      type: "session.addedFolders.changed";
+      payload: SessionAddedFoldersChangedPayload;
     }
   | {
       type: "agent.providerBinding.changed";

@@ -1,8 +1,9 @@
 //! Claude Code's own interactive sign-in on one account's home: `claude auth login --claudeai` run
 //! on that home's folders, its sign-in address and each wait for a pasted code read from its
 //! output, the code the person pastes written to its input and nowhere else, and the status read
-//! that names who signed in once it ended. Every variable that would sign the process in ahead of
-//! the home's own sign-in is removed from both.
+//! that names who signed in once it ended. Neither inherits a variable that would sign the process
+//! in ahead of the home's own sign-in, which no process on an account's home does, nor a custom
+//! sign-in host Claude Code refuses.
 
 use std::io;
 use std::path::Path;
@@ -40,9 +41,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::DESCRIPTOR;
 use crate::account::ClaudeAccountLegs;
 use crate::account::credentials::{
-    CUSTOM_SIGN_IN_HOST_VARIABLE, ClaudeCustomSignInBase, SIGN_IN_OVERRIDE_VARIABLES,
-    read_custom_sign_in_base,
+    CUSTOM_SIGN_IN_HOST_VARIABLE, ClaudeCustomSignInBase, read_custom_sign_in_base,
 };
+use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::command::compose_claude_command;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessHome, compose_claude_scratch_folder,
@@ -50,7 +51,9 @@ use crate::spawn::environment::{
 use crate::spawn::launch::control_only::{
     CLAUDE_SUBSCRIPTION_SOURCE, ClaudeSignInSources, probe_claude_sign_in,
 };
-use crate::spawn::one_shot_command::compose_claude_subcommand_arguments;
+use crate::spawn::one_shot_command::{
+    compose_claude_subcommand_arguments, compose_claude_subcommand_settings,
+};
 
 /// The arguments after the Claude Code command that start its claude.ai sign-in.
 const CLAUDE_SIGN_IN_ARGUMENTS: [&str; 3] = ["auth", "login", "--claudeai"];
@@ -157,6 +160,9 @@ enum ClaudeSignInError {
     /// The home's scratch folder, where the command runs, could not be made.
     #[error("the folder Claude Code's sign-in runs in could not be made")]
     WorkingFolder(#[source] io::Error),
+    /// The person's settings copy in the account's home could not be read.
+    #[error("the person's Claude Code settings copy in the account's home could not be read")]
+    SettingsCopy(#[source] ClaudeSettingsReadError),
     /// The command could not start.
     #[error("Claude Code's sign-in could not start")]
     Start(#[source] io::Error),
@@ -213,7 +219,16 @@ pub(super) async fn start_claude_sign_in(
         &legs.sources.0.data_folder.to_string_lossy(),
         Path::new(&folders.config_folder),
     );
-    Ok(start_flow(legs, &executable, &working_folder, arm, &scope.hosts).await?)
+    let account_home = Path::new(&folders.config_folder);
+    Ok(start_flow(
+        legs,
+        &executable,
+        account_home,
+        &working_folder,
+        arm,
+        &scope.hosts,
+    )
+    .await?)
 }
 
 /// Reads who signed in on `home` after a sign-in there, through a process that keeps nothing run
@@ -247,10 +262,10 @@ impl From<ClaudeSignInError> for DriverError {
 }
 
 impl SignInScope {
-    // The variables that would sign in ahead of the home, and a custom sign-in host Claude Code
-    // refuses; an accepted one stays, and its host is a sign-in host beside Claude Code's own.
+    // A custom sign-in host Claude Code refuses; an accepted one stays, and its host is a sign-in
+    // host beside Claude Code's own.
     fn read(environment: &[(String, String)]) -> Self {
-        let mut removed = SIGN_IN_OVERRIDE_VARIABLES.to_vec();
+        let mut removed = Vec::new();
         let mut hosts = vec![CLAUDE_SIGN_IN_HOST.to_owned()];
         match read_custom_sign_in_base(environment) {
             ClaudeCustomSignInBase::Unset => {}
@@ -289,11 +304,12 @@ fn read_claude_sign_in_mode(sources: &ClaudeSignInSources) -> Option<ProviderAut
     }
 }
 
-// Starts the flow on the spawner's thread, reads its address and hands the rest of the flow to a
-// task of its own; a flow that writes no usable address is stopped.
+// Starts the flow on `account_home` on the spawner's thread, reads its address and hands the rest
+// of the flow to a task of its own; a flow that writes no usable address is stopped.
 async fn start_flow(
     legs: &ClaudeAccountLegs,
     executable: &ResolvedProviderExecutable,
+    account_home: &Path,
     working_folder: &Path,
     arm: ProviderSignInArm,
     hosts: &[String],
@@ -301,9 +317,12 @@ async fn start_flow(
     tokio::fs::create_dir_all(working_folder)
         .await
         .map_err(ClaudeSignInError::WorkingFolder)?;
+    let settings = compose_claude_subcommand_settings(&executable.environment, Some(account_home))
+        .await
+        .map_err(ClaudeSignInError::SettingsCopy)?;
     let mut command = compose_claude_command(
         &executable.start,
-        &compose_claude_subcommand_arguments(&CLAUDE_SIGN_IN_ARGUMENTS),
+        &compose_claude_subcommand_arguments(&settings, &CLAUDE_SIGN_IN_ARGUMENTS),
         &executable.environment,
         working_folder,
     );

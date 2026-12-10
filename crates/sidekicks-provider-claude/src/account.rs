@@ -16,10 +16,10 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::driver::contract::account::{
-    MemoryImportStore, ProviderAccountLegs, ProviderMemoryImportLegs, ProviderObserveLegs,
-    ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation, ProviderSwitchLegs,
-    ProviderTokenLimitsLegs, ProviderTokenStatusLegs, ProviderWindowTurnLegs, SessionAccountMove,
-    SessionToMove, SwitchMovesAccepted,
+    MemoryImportStore, ProviderAccountLegs, ProviderHomeSetupLegs, ProviderMemoryImportLegs,
+    ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
+    ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs, ProviderWindowTurnLegs,
+    SessionAccountMove, SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::DriverPorts;
@@ -39,6 +39,7 @@ use crate::spawn::environment::{
 };
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::installed_build::resolve_claude_build;
+use crate::spawn::own_setup::ClaudeOwnSetup;
 
 pub(super) mod credentials;
 pub(super) mod helper_mode;
@@ -60,12 +61,14 @@ struct ClaudeAccountProcessSources(HelperModeServices);
 
 /// What Claude Code's account legs start their processes from: the sources every Claude Code
 /// process on an account's home starts from, and the driver's launcher, which every Claude Code
-/// process the driver keeps starts through; the driver's models each account's limits read
-/// names, which its sessions' events read their windows by; and what a switch moves: the
-/// driver's sessions, their bindings, the stored bindings it reads and the accounts they read.
+/// process the driver keeps starts through; the person's own setup, handed to each home at the
+/// daemon's start; the driver's models each account's limits read names, which its sessions'
+/// events read their windows by; and what a switch moves: the driver's sessions, their bindings,
+/// the stored bindings it reads and the accounts they read.
 pub(crate) struct ClaudeAccountLegs {
     sources: ClaudeAccountProcessSources,
     launcher: Arc<ClaudeProcessLauncher>,
+    own_setup: Arc<ClaudeOwnSetup>,
     usage_probe_models: Arc<ClaudeUsageProbeModels>,
     sessions: OnceLock<Weak<ClaudeSessionEstablishment>>,
     bindings: Arc<dyn RuntimeBindingWriter>,
@@ -74,17 +77,20 @@ pub(crate) struct ClaudeAccountLegs {
 }
 
 impl ClaudeAccountLegs {
-    /// The legs over the shared services, starting their kept processes through `launcher` and
-    /// noting each limits read's models in `usage_probe_models`; the sessions a switch moves are
-    /// attached once the driver composes them. They hold handles and do no I/O.
+    /// The legs over the shared services, starting their kept processes through `launcher`,
+    /// handing `own_setup` to each account's home at the daemon's start and noting each
+    /// limits read's models in `usage_probe_models`; the sessions a switch moves are attached once
+    /// the driver composes them. They hold handles and do no I/O.
     pub(crate) fn new(
         services: &DriverServices,
         launcher: Arc<ClaudeProcessLauncher>,
         usage_probe_models: Arc<ClaudeUsageProbeModels>,
+        own_setup: Arc<ClaudeOwnSetup>,
     ) -> Self {
         Self {
             sources: ClaudeAccountProcessSources(helper_mode_services_over(services)),
             launcher,
+            own_setup,
             usage_probe_models,
             sessions: OnceLock::new(),
             bindings: Arc::clone(&services.runtime_bindings),
@@ -147,6 +153,27 @@ impl ProviderAccountLegs for ClaudeAccountLegs {
 
     fn token_status_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderTokenStatusLegs>> {
         Some(self)
+    }
+
+    fn home_setup_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderHomeSetupLegs>> {
+        Some(self)
+    }
+}
+
+impl ProviderHomeSetupLegs for ClaudeAccountLegs {
+    // The person's own setup handed to the home, its config folder, which the watch then keeps
+    // handing over.
+    fn set_up_home<'call>(
+        &'call self,
+        home: &'call CredentialHome,
+    ) -> BoxFuture<'call, Result<(), DriverError>> {
+        async move {
+            self.own_setup
+                .hand_over(home.path())
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))
+        }
+        .boxed()
     }
 }
 
@@ -284,10 +311,12 @@ pub(crate) fn test_account_legs(
     services: &DriverServices,
     sessions: Weak<ClaudeSessionEstablishment>,
 ) -> ClaudeAccountLegs {
+    let own_setup = Arc::new(ClaudeOwnSetup::new(None));
     let legs = ClaudeAccountLegs::new(
         services,
-        crate::lifecycle::compose_claude_launcher(services),
+        crate::lifecycle::compose_claude_launcher(services, &own_setup),
         Arc::default(),
+        own_setup,
     );
     legs.attach_sessions(sessions);
     legs

@@ -7,7 +7,8 @@
 //! each lead assistant message's usage gives a mid-turn reading on the last read's window, which
 //! the next read replaces, and a turn too long for the window files a row marked exceeded with no
 //! counts. A helper gets no row. Whether the session compacts, which the stream reads off Claude
-//! Code's `status` frames, goes to the same intake.
+//! Code's `status` frames, goes to the same intake. A memory file the account folder stands in for
+//! is named as the person's own.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,7 +44,11 @@ use crate::delivery::stream::ClaudeSessionStreams;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::arrivals::deliver_in_session_order;
 use crate::session::errors::record_unheard_claude_failure;
+use crate::session::establishment::spawn_sources::{
+    ClaudeSpawnSources, claude_account_config_folder,
+};
 use crate::session::inspector_reads::ClaudeInspectorReads;
+use crate::session::person_files::ClaudePersonFiles;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{ClaudeContextUsageDetail, ClaudeControlRequest};
 use crate::session::transport::declarations::ClaudeMessageUsageObservation;
@@ -162,6 +167,7 @@ pub(crate) struct ClaudeContextReadings {
     dispatch: Arc<dyn InboundDispatch>,
     streams: Arc<ClaudeSessionStreams>,
     inspector_reads: Arc<ClaudeInspectorReads>,
+    sources: Arc<ClaudeSpawnSources>,
     sessions: Mutex<HashMap<SessionId, ClaudeSessionReads>>,
     next_reading_task: AtomicU64,
 }
@@ -169,18 +175,20 @@ pub(crate) struct ClaudeContextReadings {
 impl ClaudeContextReadings {
     /// Readings published through `publisher` once registered, their rows filed through
     /// `dispatch` in each session's order on `streams`, and the memory files each names kept in
-    /// `inspector_reads`.
+    /// `inspector_reads`, the person's own named where `sources` place them.
     pub(crate) fn new(
         publisher: Arc<PortRegistration<Arc<dyn ContextReadingPublisher>>>,
         dispatch: Arc<dyn InboundDispatch>,
         streams: Arc<ClaudeSessionStreams>,
         inspector_reads: Arc<ClaudeInspectorReads>,
+        sources: Arc<ClaudeSpawnSources>,
     ) -> Self {
         Self {
             publisher,
             dispatch,
             streams,
             inspector_reads,
+            sources,
             sessions: Mutex::default(),
             next_reading_task: AtomicU64::new(0),
         }
@@ -373,7 +381,15 @@ impl ClaudeContextReadings {
                 return;
             }
         };
-        let Some(read) = compose_claude_context_read(live.session_id, reply.as_deref()) else {
+        let config_folder = claude_account_config_folder(&live.spawn_bound_legs.spawn_environment);
+        let person_settings_file = self.sources.person_settings_file().await;
+        let person_files = ClaudePersonFiles {
+            config_folder: &config_folder,
+            person_settings_file: &person_settings_file,
+        };
+        let Some(read) =
+            compose_claude_context_read(live.session_id, reply.as_deref(), person_files)
+        else {
             return;
         };
         if !self.hold_read(live.session_id, task, read.clone()) {
@@ -430,17 +446,21 @@ pub(crate) fn claude_exceeded_window_row(
 
 /// `session_id`'s context reading from a `get_context_usage` `reply`: the used tokens against the
 /// window (`maxTokens`, else `rawMaxTokens`), the top stop where Claude Code compacts, the bottom
-/// stop the fixed start plus a tenth of the window, and the report's rows; `None` for a reply
-/// that names no window.
+/// stop the fixed start plus a tenth of the window, and the report's rows, each memory file the
+/// person's own where `person_files` stand in for it; `None` for a reply that names no window.
 pub(crate) fn compose_claude_context_read(
     session_id: SessionId,
     reply: Option<&RawValue>,
+    person_files: ClaudePersonFiles<'_>,
 ) -> Option<ClaudeContextRead> {
-    let reply = <ClaudeContextReply as Lenient>::read(&mut serde_json::Deserializer::from_str(
+    let mut reply = <ClaudeContextReply as Lenient>::read(&mut serde_json::Deserializer::from_str(
         reply?.get(),
     ))
     .ok()
     .flatten()?;
+    if let Some(memory_files) = reply.memory_files.as_mut() {
+        name_memory_files_as_person(&mut memory_files.0, person_files);
+    }
     let window = count(reply.max_tokens.as_deref()).or(count(reply.raw_max_tokens.as_deref()))?;
     let window_tokens = SafeInt::<1>::new(window)?;
     // With no compaction point Claude Code does not compact, so the slider reaches the window.
@@ -507,6 +527,37 @@ pub(crate) fn compose_claude_context_read(
         model: reply.model.filter(|model| !model.is_empty()),
         memory_files,
     })
+}
+
+// `files`, each named as the person's own where `person_files` stand in for it, a file then named
+// twice kept once with both counts: the person's `CLAUDE.md` under the one-line import of it that
+// stands in for it where the system refuses a file link, whose tokens are theirs to read.
+fn name_memory_files_as_person(
+    files: &mut Vec<ClaudeNamedPart>,
+    person_files: ClaudePersonFiles<'_>,
+) {
+    let mut named: Vec<ClaudeNamedPart> = Vec::with_capacity(files.len());
+    for mut file in files.drain(..) {
+        file.path = file.path.map(|path| person_files.name_as_person(&path));
+        match named
+            .iter_mut()
+            .find(|held| held.path.is_some() && held.path == file.path)
+        {
+            Some(held) => held.tokens = add_counts(held.tokens.as_deref(), file.tokens.as_deref()),
+            None => named.push(file),
+        }
+    }
+    *files = named;
+}
+
+// The sum of two counts as a member, a count that does not read taken as none; `None` where
+// neither reads.
+fn add_counts(first: Option<&RawValue>, second: Option<&RawValue>) -> Option<Box<RawValue>> {
+    let sum = match (count(first), count(second)) {
+        (None, None) => return None,
+        (first, second) => first.unwrap_or(0).saturating_add(second.unwrap_or(0)),
+    };
+    Some(RawValue::from_string(sum.to_string()).expect("a whole number is a JSON value"))
 }
 
 // One row of the report as a bucket, with the parts the report names for it.

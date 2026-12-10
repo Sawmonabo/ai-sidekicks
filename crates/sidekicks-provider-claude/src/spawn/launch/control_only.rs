@@ -27,7 +27,9 @@ use crate::session::process::{
     ClaudeStreamFrame,
 };
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::control::{ClaudeContextUsageDetail, ClaudeControlRequest};
+use crate::session::transport::control::{
+    ClaudeContextUsageDetail, ClaudeControlRequest, ClaudePermissionMode,
+};
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::session::transport::readings::ClaudeModelCatalogReading;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
@@ -188,8 +190,8 @@ pub(crate) fn compose_claude_short_initialize_request(
 impl ClaudeShortProcess {
     /// Starts `executable` with `arguments` in `working_folder`, under `provider_account_id`'s
     /// account where given, handed `token` where given and else the account's sealed one, with a
-    /// short process's settings, every hook of the person's off where `are_hooks_off`. Fails as
-    /// the launcher's start does.
+    /// short process's settings and every hook of the person's off. Fails as the launcher's start
+    /// does.
     pub(crate) async fn start(
         launcher: &ClaudeProcessLauncher,
         executable: &ResolvedProviderExecutable,
@@ -197,14 +199,11 @@ impl ClaudeShortProcess {
         working_folder: PathBuf,
         provider_account_id: Option<ProviderAccountId>,
         token: Option<SecretString>,
-        are_hooks_off: bool,
     ) -> Result<Self, ClaudeLaunchError> {
         let launch = ClaudeProcessLaunch {
             start: executable.start.clone(),
             arguments,
-            settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process(
-                are_hooks_off,
-            ))),
+            settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process())),
             project_tool_servers: None,
             environment: executable.environment.clone(),
             working_folder,
@@ -232,9 +231,7 @@ impl ClaudeShortProcess {
         let launch = ClaudeProcessLaunch {
             start: executable.start.clone(),
             arguments,
-            settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process(
-                true,
-            ))),
+            settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process())),
             project_tool_servers: None,
             environment: executable.environment.clone(),
             working_folder,
@@ -246,12 +243,17 @@ impl ClaudeShortProcess {
         Self::launch(launcher, launch).await
     }
 
-    /// Starts `launch` as it is composed, its stream's frames kept for the reads that wait on them.
-    /// Fails as the launcher's start does.
+    /// Starts `launch` in Claude Code's default mode, which no `defaultMode` in a settings file of
+    /// the home it runs on moves, its stream's frames kept for the reads that wait on them. Fails
+    /// as the launcher's start does.
     pub(crate) async fn launch(
         launcher: &ClaudeProcessLauncher,
-        launch: ClaudeProcessLaunch,
+        mut launch: ClaudeProcessLaunch,
     ) -> Result<Self, ClaudeLaunchError> {
+        launch.arguments.extend([
+            "--permission-mode".to_owned(),
+            <&str>::from(ClaudePermissionMode::Default).to_owned(),
+        ]);
         let (listener, arrivals) = ForwardedArrivals::open();
         let process = launcher.start(launch, listener, None).await?;
         Ok(Self {
@@ -282,7 +284,6 @@ impl ClaudeShortProcess {
             working_folder,
             provider_account_id,
             token,
-            false,
         )
         .await
     }

@@ -60,6 +60,7 @@ use crate::spawn::launch::one_turn::{
 use crate::spawn::launch::session_listing::{ClaudeSessionListing, read_claude_session_listing};
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::one_shot_command::compose_claude_subcommand_arguments;
+use crate::spawn::settings::ClaudeSpawnSettings;
 use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::version::read_reported_version;
 
@@ -237,7 +238,6 @@ impl ClaudeInstalledBuild {
             working_folder,
             Some(provider_account_id),
             None,
-            false,
         )
         .await?;
         if let Err(error) = short.initialize().await {
@@ -277,7 +277,7 @@ async fn resolve_claude_build_in_folders(
         command,
         environment,
         search_folders,
-        &compose_claude_subcommand_arguments(&[]),
+        &compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[]),
     )
     .await
 }

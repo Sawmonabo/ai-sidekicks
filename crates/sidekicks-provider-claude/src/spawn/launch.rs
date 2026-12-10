@@ -5,7 +5,9 @@
 //! version, a session's figures, a resting session's commands and agents), the one-turn process
 //! and the process that renames a stopped conversation.
 //! A process on a token account is handed that account's token there, on a pipe only it reads, and
-//! every process its telemetry switches, in the settings file it reads by path.
+//! every process its telemetry switches, in the settings file it reads by path; a process on an
+//! account's home is started only once the person's own setup is handed to that home, its settings
+//! keeping it on the account over the person's settings copy there.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -16,7 +18,8 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{PathRules, Spawner};
+use sidekicks_provider::account::credential_home::is_account_home;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -27,11 +30,16 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::time::Instant;
 
+use crate::session::added_folders::ClaudeAddedFoldersError;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::process::{
     ClaudeCodeProcess, ClaudeProcessLaunch, ClaudeProcessListener, ClaudeTurnHolds,
 };
 use crate::session::rules::ClaudeRulesError;
+use crate::session::settings_file::ClaudeSettingsReadError;
+use crate::spawn::environment::claude_config_folder;
+use crate::spawn::own_setup::{ClaudeOwnSetup, ClaudeOwnSetupError};
+use crate::spawn::settings::ClaudeLaunchSettings;
 use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 
 pub(crate) mod bring_up;
@@ -116,6 +124,15 @@ pub(crate) enum ClaudeLaunchError {
     /// The build the command names could not be resolved, or its version not read.
     #[error(transparent)]
     Build(#[from] DriverError),
+    /// The person's own setup could not be handed to the account's home the process runs on.
+    #[error(transparent)]
+    OwnSetup(#[from] ClaudeOwnSetupError),
+    /// The person's settings copy in the account's home the process runs on could not be read.
+    #[error("the person's Claude Code settings copy in an account's home could not be read")]
+    SettingsCopy(#[source] ClaudeSettingsReadError),
+    /// The folders the person's own settings add to the session could not be read.
+    #[error(transparent)]
+    AddedFolders(#[from] ClaudeAddedFoldersError),
 }
 
 /// Starts every Claude Code process and keeps the live ones, so the daemon's stop ends them all.
@@ -126,8 +143,12 @@ pub(crate) struct ClaudeProcessLauncher {
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     telemetry_target: Arc<PortRegistration<Arc<TelemetryTarget>>>,
     raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
+    data_folder: PathBuf,
     control_only_folder: PathBuf,
     private_files_folder: PathBuf,
+    // The person's own setup, handed to an account's home before a process starts on it; none for
+    // a test's launcher.
+    own_setup: Option<Arc<ClaudeOwnSetup>>,
     live: Mutex<LiveProcesses>,
 }
 
@@ -164,18 +185,29 @@ impl ClaudeProcessLauncher {
                 .iter()
                 .fold(data_folder.to_path_buf(), |folder, name| folder.join(name)),
             private_files_folder: compose_claude_private_files_folder(data_folder),
+            data_folder: data_folder.to_path_buf(),
+            own_setup: None,
             live: Mutex::new(LiveProcesses::default()),
         }
     }
 
-    /// Starts one process and keeps it until it exits: a launch naming a pasted token's account and
+    /// The launcher handing `own_setup` to the account's home a process runs on before it starts.
+    pub(crate) fn handing_over(mut self, own_setup: Arc<ClaudeOwnSetup>) -> Self {
+        self.own_setup = Some(own_setup);
+        self
+    }
+
+    /// Starts one process and keeps it until it exits: a process whose config folder is an
+    /// account's home is started once the person's own setup is handed to that home, pinned to that
+    /// account over the person's settings copy there, a launch naming a pasted token's account and
     /// carrying no token is handed the token sealed for that account, so every process on a token
     /// account signs in with it, and it exports to the telemetry target as registered now under a
-    /// token of its own. Fails with `Stopping` once the daemon's stop began, a process that
-    /// started meanwhile being stopped again, with `SealedToken` when the account's sign-in or its
-    /// token cannot be read, with `TelemetryBearer` when its telemetry token cannot be minted,
-    /// with `ToolServersFile` or `SettingsFile` when a file of its own cannot be written, and with
-    /// `Spawn` when it could not be started.
+    /// token of its own. Fails with `Stopping` once the daemon's stop began, a process that started
+    /// meanwhile being stopped again, with `OwnSetup` when the setup cannot be handed over, with
+    /// `SettingsCopy` when the copy cannot be read, with `SealedToken` when the account's sign-in
+    /// or its token cannot be read, with `TelemetryBearer` when its telemetry token cannot be
+    /// minted, with `ToolServersFile` or `SettingsFile` when a file of its own cannot be written,
+    /// and with `Spawn` when it could not be started.
     pub(crate) async fn start(
         &self,
         mut launch: ClaudeProcessLaunch,
@@ -184,6 +216,19 @@ impl ClaudeProcessLauncher {
     ) -> Result<Arc<ClaudeCodeProcess>, ClaudeLaunchError> {
         if self.lock().stop_deadline.is_some() {
             return Err(ClaudeLaunchError::Stopping);
+        }
+        if let Some(account_home) = self.read_account_home(&launch.environment) {
+            if let Some(own_setup) = &self.own_setup {
+                own_setup.hand_over(&account_home).await?;
+            }
+            // A config switch runs on the person's own config folder, never an account's home, so
+            // only the daemon's own document is pinned.
+            if let ClaudeLaunchSettings::Daemon(settings) = &mut launch.settings {
+                settings
+                    .pin_to_account_home(&launch.environment, &account_home)
+                    .await
+                    .map_err(ClaudeLaunchError::SettingsCopy)?;
+            }
         }
         if launch.token.is_none()
             && let Some(provider_account_id) = launch.account.read()
@@ -263,6 +308,13 @@ impl ClaudeProcessLauncher {
         Ok(self.control_only_folder.clone())
     }
 
+    // The account's home a process started in `environment` reads as its config folder, the folder
+    // the process itself reads, so a read on a folder made for it alone is no account's.
+    fn read_account_home(&self, environment: &[(String, String)]) -> Option<PathBuf> {
+        claude_config_folder(environment, PathRules::NATIVE)
+            .filter(|config_folder| is_account_home(&self.data_folder, config_folder))
+    }
+
     fn lock(&self) -> MutexGuard<'_, LiveProcesses> {
         lock(&self.live)
     }
@@ -289,7 +341,10 @@ impl From<ClaudeLaunchError> for DriverError {
             | ClaudeLaunchError::TurnErrored { .. }
             | ClaudeLaunchError::TurnStopped
             | ClaudeLaunchError::Unanswered { .. }
-            | ClaudeLaunchError::InitializeUnreadable(_)) => Self::Internal(Box::new(error)),
+            | ClaudeLaunchError::InitializeUnreadable(_)
+            | ClaudeLaunchError::OwnSetup(_)
+            | ClaudeLaunchError::SettingsCopy(_)
+            | ClaudeLaunchError::AddedFolders(_)) => Self::Internal(Box::new(error)),
         }
     }
 }

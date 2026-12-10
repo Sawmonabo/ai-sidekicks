@@ -2,7 +2,8 @@
 //! notices in Claude Code's own words: each file or key its `get_settings` reply says it dropped,
 //! asked as the process starts and again after each settings file's change; a managed
 //! `cleanupPeriodDays` below the daemon's retention; and each malformed entry `claude doctor` says
-//! it skipped while the rest of its file loaded, which no reply names. Each start's reading, and
+//! it skipped while the rest of its file loaded, which no reply names. A notice on the account
+//! folder's copy of the person's settings names the person's own file. Each start's reading, and
 //! each start that fails before its process is followed, begins with the notice that ends every
 //! earlier start's, posted where one may stand; a reading of an earlier start's process posts
 //! nothing once a later start began. A notice is posted once while it stands; one a later reading
@@ -38,9 +39,12 @@ use crate::session::establishment::spawn_sources::ClaudeSettingsSourcesReading;
 use crate::session::ignored_settings::doctor::{
     ClaudeDoctorReadings, hash_claude_settings_content,
 };
+use crate::session::person_files::ClaudePersonFiles;
 use crate::session::settings_file::read_claude_managed_setting;
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::control::{ClaudeControlRequest, ClaudeSettingsReply};
+use crate::session::transport::control::{
+    ClaudeControlRequest, ClaudeSettingsReply, FLAG_SETTINGS_SOURCE, POLICY_SETTINGS_SOURCE,
+};
 use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 use crate::spawn::settings::{CLAUDE_CLEANUP_PERIOD_DAYS, CLAUDE_CLEANUP_PERIOD_SETTING};
 
@@ -49,12 +53,6 @@ mod doctor;
 // How long the settings files stay unchanged before a change is read, so a save that truncates
 // and then writes is read once, whole.
 const SETTINGS_QUIET_TIME: Duration = Duration::from_secs(1);
-
-// The source of the settings the daemon passes with `--settings`, whose retention is its own.
-const FLAG_SETTINGS_SOURCE: &str = "flagSettings";
-
-// The administrator's managed source, the one that outranks the daemon's.
-const POLICY_SETTINGS_SOURCE: &str = "policySettings";
 
 /// One settings file, or one key in it, that Claude Code dropped, in its own words.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,8 +310,10 @@ impl ClaudeIgnoredSettings {
         if raised.start != watch.start {
             return;
         }
-        let mut notices = self.dropped_setting_notices(watch.session_id, &report.dropped);
-        let managed_settings_folder = watch.sources.sources().managed_settings_folder;
+        let sources = watch.sources.sources();
+        let mut notices =
+            self.dropped_setting_notices(watch.session_id, &report.dropped, sources.person_files());
+        let managed_settings_folder = sources.managed_settings_folder;
         if let Some(notice) =
             retention_notice(watch.session_id, report, managed_settings_folder).await
         {
@@ -348,6 +348,7 @@ impl ClaudeIgnoredSettings {
                 watch.session_id,
                 settings,
                 &watch.executable,
+                sources.person_files().account_home(),
                 sources.project_folder.working_folder,
             )
         };
@@ -358,7 +359,8 @@ impl ClaudeIgnoredSettings {
         if raised.start != watch.start || raised.doctor_content != Some(settings.content) {
             return;
         }
-        let notices = self.dropped_setting_notices(watch.session_id, &entries);
+        let notices =
+            self.dropped_setting_notices(watch.session_id, &entries, sources.person_files());
         let posts = raised.take_fresh(watch.session_id, ClaudeSettingsReader::Doctor, notices);
         self.post_notices(watch.session_id, posts).await;
     }
@@ -377,13 +379,15 @@ impl ClaudeIgnoredSettings {
         }
     }
 
-    // The notice of each dropped setting: its file, its key where one was named, and Claude
-    // Code's words. A file of the daemon's own, or one named by no absolute path (the inline
-    // settings a one-shot command takes), is never reported.
+    // The notice of each dropped setting: its file, the person's own for the copy `person_files`
+    // stands in for, its key where one was named, and Claude Code's words. A file of the daemon's
+    // own, or one named by no absolute path (the inline settings a one-shot command takes), is
+    // never reported.
     fn dropped_setting_notices(
         &self,
         session_id: SessionId,
         dropped: &[ClaudeDroppedSetting],
+        person_files: ClaudePersonFiles<'_>,
     ) -> Vec<SettingsIgnoredAtKeyNotice> {
         dropped
             .iter()
@@ -395,7 +399,7 @@ impl ClaudeIgnoredSettings {
                 session_id,
                 kind: SettingsIgnoredKind::Value,
                 provider: DESCRIPTOR.provider_id(),
-                file: FilesystemPath::new(dropped.file.clone()).ok(),
+                file: FilesystemPath::new(person_files.name_as_person(&dropped.file)).ok(),
                 key: ComposedText::new(dropped.key.clone()),
                 line: None,
                 text: read_provider_words(&dropped.message),

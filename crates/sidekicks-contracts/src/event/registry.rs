@@ -200,6 +200,7 @@ session_event_types! {
         SessionSweptToCheckout = "session.sweptToCheckout",
         SessionPendingWorkingFolderChanged = "session.pendingWorkingFolder.changed",
         SessionWaitingChangesChanged = "session.waitingChanges.changed",
+        SessionAddedFoldersChanged = "session.addedFolders.changed",
         TerminalControlChanged = "terminal.control.changed",
         CloudTaskUpdated = "cloud.task.updated",
     ]

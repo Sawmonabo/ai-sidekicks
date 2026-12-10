@@ -3,7 +3,7 @@
 //! legs and a helper mode's, run with no daemon serving, both sign a home out through it.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::ProviderAccountFolders;
@@ -11,6 +11,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
 use crate::account::ClaudeAccountProcessSources;
+use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessHome, compose_claude_scratch_folder,
 };
@@ -31,6 +32,9 @@ enum ClaudeSignOutError {
     /// The wait for its exit failed.
     #[error("Claude Code's sign-out's exit could not be waited for")]
     Wait(#[source] io::Error),
+    /// The person's settings copy in the account's home could not be read.
+    #[error("the person's Claude Code settings copy in the account's home could not be read")]
+    SettingsCopy(#[source] ClaudeSettingsReadError),
     /// It exited with a failure code.
     #[error("Claude Code's sign-out exited with code {exit_code}")]
     Failed {
@@ -66,16 +70,22 @@ pub(super) async fn sign_out_claude_home(
         &sources.0.data_folder.to_string_lossy(),
         &folders.configuration_folder,
     );
-    run_sign_out(&sources.0.spawner, &executable, working_folder)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))
+    run_sign_out(
+        &sources.0.spawner,
+        &executable,
+        &folders.configuration_folder,
+        working_folder,
+    )
+    .await
+    .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
-// Runs the sign-out in `working_folder`, made first, killed if the caller's bound drops the wait,
-// and reads its exit.
+// Runs the sign-out on `account_home` in `working_folder`, made first, killed if the caller's bound
+// drops the wait, and reads its exit.
 async fn run_sign_out(
     spawner: &Spawner,
     executable: &ResolvedProviderExecutable,
+    account_home: &Path,
     working_folder: PathBuf,
 ) -> Result<(), ClaudeSignOutError> {
     tokio::fs::create_dir_all(&working_folder)
@@ -85,6 +95,7 @@ async fn run_sign_out(
         spawner,
         executable,
         &CLAUDE_SIGN_OUT_ARGUMENTS,
+        Some(account_home),
         &working_folder,
         None,
         false,
@@ -93,6 +104,7 @@ async fn run_sign_out(
     .map_err(|error| match error {
         ClaudeOneShotError::Start(error) => ClaudeSignOutError::Start(error),
         ClaudeOneShotError::Wait(error) => ClaudeSignOutError::Wait(error),
+        ClaudeOneShotError::SettingsCopy(error) => ClaudeSignOutError::SettingsCopy(error),
     })?;
     if ended.is_success() {
         return Ok(());
@@ -117,7 +129,6 @@ mod tests {
 
     use crate::account::test_account_legs;
     use crate::session::scripted::claude_test_driver_services;
-    use crate::spawn::settings::compose_claude_export_off_settings;
 
     // The folders of `name`'s account under `root`.
     fn account_folders(root: &Path, name: &str) -> ProviderAccountFolders {
@@ -157,17 +168,6 @@ mod tests {
         services
     }
 
-    // What the stand-in recorded for `folders`' home: its configuration and store folders and
-    // `auth logout` after the export-off settings, one line a run.
-    fn signed_out_line(folders: &ProviderAccountFolders) -> String {
-        format!(
-            "{}|{}|--settings {} auth logout\n",
-            folders.configuration_folder.display(),
-            folders.credential_store_folder.display(),
-            compose_claude_export_off_settings()
-        )
-    }
-
     // Killed by a sign-out run on the person's own home, which no account variable names, or on
     // any account's folders but the one named.
     #[tokio::test]
@@ -184,6 +184,20 @@ mod tests {
         let recorded = tokio::fs::read_to_string(root.path().join("sign-outs"))
             .await
             .expect("the stand-in ran");
-        assert_eq!(recorded, signed_out_line(&named));
+        let (homes, arguments) = recorded
+            .split_once("|--settings ")
+            .expect("the run names its settings");
+        assert_eq!(
+            homes,
+            format!(
+                "{}|{}",
+                named.configuration_folder.display(),
+                named.credential_store_folder.display()
+            )
+        );
+        assert!(
+            recorded.lines().count() == 1 && arguments.ends_with(" auth logout\n"),
+            "{recorded}"
+        );
     }
 }

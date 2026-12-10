@@ -20,7 +20,7 @@ use crate::place::Place;
 use crate::provider::account::record::ProviderAccountId;
 use crate::run::id::RunId;
 use crate::run::state::RunState;
-use crate::session::controls::events::SessionWaitingChange;
+use crate::session::controls::events::{SessionAddedFolder, SessionWaitingChange};
 use crate::session::controls::methods::{PermissionLevel, SessionMode};
 use crate::session::convert::{
     SessionConversionSkippedFileListRequest, SessionConversionSkippedFileListResponse,
@@ -174,6 +174,10 @@ pub struct SessionRecord {
     /// waits; every entry clears when the process is relaunched at its next idle moment.
     #[garde(dive)]
     pub waiting_changes: Vec<SessionWaitingChange>,
+    /// The folders outside its worktree that the person's own provider settings, or their
+    /// administrator's, let it write, as its provider last reported them; empty where none does or
+    /// none was reported yet.
+    pub added_folders: Vec<SessionAddedFolder>,
     /// The addresses another session writes to when it messages this one: an inbox the daemon
     /// holds for it in each place where a provider that messages other sessions is installed, the
     /// session's own place first, each stable for its whole life.

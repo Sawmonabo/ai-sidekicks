@@ -67,7 +67,7 @@ async fn a_stop_with_a_deadline_kills_a_process_that_ignores_its_input_and_its_s
                 nonce_file.display()
             ),
         ],
-        settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process(false))),
+        settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process())),
         project_tool_servers: None,
         environment: vec![("PATH".to_owned(), "/bin:/usr/bin".to_owned())],
         working_folder: folder.path().to_owned(),

@@ -158,29 +158,40 @@ pub async fn rewrite_file_in_place(
 
 /// Replaces `file_path` with `contents` as [`write_file_atomically`] does, unless it already holds
 /// exactly them with exactly `mode`, so a reader that has the file open never meets a rewrite it
-/// did not need. A file that cannot be read is replaced. Fails as [`write_file_atomically`] does.
+/// did not need. A file that cannot be read, and a link, are replaced. Fails as
+/// [`write_file_atomically`] does.
 pub async fn write_file_atomically_if_changed(
     file_path: &Path,
     contents: &'static [u8],
     mode: u32,
 ) -> Result<(), AtomicWriteError> {
-    let held_path = file_path.to_path_buf();
-    let is_held = tokio::task::spawn_blocking(move || {
-        std::fs::read(&held_path).is_ok_and(|held| held == contents)
-            && matches!(
-                sidekicks_platforms::has_file_mode(&held_path, mode),
-                Ok(true)
-            )
-    })
-    .await
-    .map_err(|failure| AtomicWriteError::Interrupted {
-        path: file_path.to_path_buf(),
-        failure,
-    })?;
+    let target = file_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || write_and_flush_if_changed(&target, contents, mode))
+        .await
+    {
+        Ok(written) => written,
+        Err(failure) => Err(AtomicWriteError::Interrupted {
+            path: file_path.to_path_buf(),
+            failure,
+        }),
+    }
+}
+
+/// Replaces `target` with `contents` as [`write_and_flush`] does, unless a file, never a link,
+/// already stands there holding exactly them with exactly `mode`. A file that cannot be read is
+/// replaced. Blocks; fails as [`write_and_flush`] does.
+pub fn write_and_flush_if_changed(
+    target: &Path,
+    contents: &[u8],
+    mode: u32,
+) -> Result<(), AtomicWriteError> {
+    let is_held = std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file())
+        && std::fs::read(target).is_ok_and(|held| held == contents)
+        && matches!(sidekicks_platforms::has_file_mode(target, mode), Ok(true));
     if is_held {
         return Ok(());
     }
-    write_file_atomically(file_path, contents, mode).await
+    write_and_flush(target, contents, mode)
 }
 
 /// Replaces `target` with `contents` as [`write_file_atomically`] does, on the calling thread: the

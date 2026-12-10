@@ -31,11 +31,11 @@ use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeSessionTitleReply, ClaudeTitleSource,
+    ClaudeControlRequest, ClaudePermissionMode, ClaudeSessionTitleReply, ClaudeTitleSource,
 };
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::ClaudeLaunchError;
-use crate::spawn::launch::bring_up::ClaudeSessionSpawn;
+use crate::spawn::launch::bring_up::{ClaudeRunVisibility, ClaudeSessionSpawn};
 use crate::spawn::launch::installed_build::ClaudeProcessStarts;
 use crate::spawn::launch::one_turn::{ClaudeOneTurnOutcome, ClaudeOneTurnRequest};
 use crate::spawn::legs::{
@@ -257,8 +257,15 @@ async fn run_naming_turn(
             },
             provider_account_id,
             resume_handle: None,
-            permission_mode: None,
+            // It needs no tool and no one watches it, so it refuses whatever would ask, in place
+            // of the session's level or any `defaultMode` of the settings files.
+            permission_mode: Some(ClaudePermissionMode::DontAsk),
             pre_approvals: ClaudePreApprovals::Kept,
+            // No one sees it and it writes only a title, so it runs none of the person's hooks and
+            // is offered no tool their allow rules could let run.
+            visibility: ClaudeRunVisibility::Hidden {
+                offers_tools: false,
+            },
             text,
             stop: stop.clone(),
             // Its helper tool is withheld.

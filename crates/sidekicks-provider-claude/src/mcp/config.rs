@@ -31,12 +31,13 @@ use sidekicks_std::missing_entry::is_gone;
 use self::policy::read_server_policy;
 use self::root::read_claude_mcp_root;
 use crate::DESCRIPTOR;
-use crate::account::credentials::{CONFIG_FOLDER_VARIABLE, CUSTOM_SIGN_IN_HOST_VARIABLE};
+use crate::account::credentials::CUSTOM_SIGN_IN_HOST_VARIABLE;
 use crate::session::rules::{CLAUDE_USER_SETTINGS_FILE, compose_claude_tool_server_name};
 use crate::session::settings_file::{
     ClaudeSettingsReadError, find_claude_setting, list_managed_settings_files,
     read_claude_settings_file,
 };
+use crate::spawn::environment::{ClaudeConfigPlaces, claude_configured_places};
 
 mod compose;
 mod edit;
@@ -375,26 +376,23 @@ pub(crate) struct InstalledPluginRoot {
 }
 
 impl ClaudePersonConfigFiles {
-    /// The person's files as a Claude Code process started in `environment` on `home` reads them:
-    /// the config file as Claude Code picks it, a non-empty `.config.json` in the config folder
-    /// over the `.claude.json` in `CLAUDE_CONFIG_DIR`, else in the home, which takes the custom
-    /// sign-in suffix where `CLAUDE_CODE_CUSTOM_OAUTH_URL` holds anything.
+    /// The person's files as a Claude Code process started in `environment` on `home` reads them,
+    /// in the folder `CLAUDE_CONFIG_DIR` names, else in `home`: the config file as Claude Code
+    /// picks it, a non-empty `.config.json` in the config folder over the `.claude.json` beside
+    /// it, which takes the custom sign-in suffix where `CLAUDE_CODE_CUSTOM_OAUTH_URL` holds
+    /// anything.
     pub(crate) async fn resolve(environment: &[(String, String)], home: &Path) -> Self {
         let suffix = PathRules::NATIVE
             .environment_value(environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
             .filter(|host| !host.is_empty())
             .map_or("", |_host| CUSTOM_SIGN_IN_CONFIG_SUFFIX);
         let person_config_file = format!("{PERSON_CONFIG_FILE_STEM}{suffix}.json");
-        let (config_folder, person_config) = match PathRules::NATIVE
-            .environment_value(environment, CONFIG_FOLDER_VARIABLE)
-            .filter(|folder| !folder.is_empty())
-        {
-            Some(folder) => (
-                Path::new(folder).to_path_buf(),
-                Path::new(folder).join(&person_config_file),
-            ),
-            None => (home.join(".claude"), home.join(&person_config_file)),
-        };
+        let ClaudeConfigPlaces {
+            config_folder,
+            config_file_folder,
+        } = claude_configured_places(environment, PathRules::NATIVE)
+            .unwrap_or_else(|| ClaudeConfigPlaces::in_home(home.to_path_buf()));
+        let person_config = config_file_folder.join(&person_config_file);
         let legacy_config = config_folder.join(LEGACY_PERSON_CONFIG_FILE);
         let is_legacy_read = tokio::fs::metadata(&legacy_config)
             .await
@@ -618,20 +616,11 @@ async fn read_managed_settings(
 }
 
 fn read_setting_names(settings: &Map<String, Value>, key: &str) -> Vec<McpServerName> {
-    read_raw_setting_names(settings, key)
-        .into_iter()
-        .filter_map(|name| McpServerName::new(name).ok())
-        .collect()
-}
-
-// The names `settings` lists under `key`, as Claude Code wrote them; an entry that is not a string
-// is skipped.
-fn read_raw_setting_names(settings: &Map<String, Value>, key: &str) -> Vec<String> {
     find_claude_setting(settings, &[key])
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|name| Some(name.as_str()?.to_owned()))
+        .filter_map(|name| McpServerName::new(name.as_str()?.to_owned()).ok())
         .collect()
 }
 

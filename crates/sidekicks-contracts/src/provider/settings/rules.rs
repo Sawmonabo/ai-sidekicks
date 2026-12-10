@@ -93,7 +93,8 @@ branded_text! {
     pub struct ProviderStandingRuleId(1..=PROVIDER_STANDING_RULE_ID_MAX_LEN);
 }
 
-/// Where a standing rule holds: one account's home, or one attached project.
+/// Where a standing rule holds: the person's own home, one account's home, or one attached
+/// project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
@@ -102,6 +103,8 @@ branded_text! {
     deny_unknown_fields
 )]
 pub enum ProviderStandingRuleScope {
+    /// The person's own home, whose settings every account's sessions load.
+    PersonHome {},
     /// One account's home.
     AccountHome {
         /// The account.

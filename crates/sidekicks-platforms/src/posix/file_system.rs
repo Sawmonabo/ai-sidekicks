@@ -106,6 +106,13 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Removes the link at `path` itself, a link to a folder included, never what it leads to: a folder
+/// standing there is refused, never emptied. Fails with the removal's error, `NotFound` where
+/// nothing is there.
+pub fn remove_link(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
 /// A file whose removal, and so its folder's, the system refuses until this is dropped: its folder
 /// is made read-only (mode `0o555`) and given its mode back on drop. A process running as root
 /// removes it anyway.
@@ -157,13 +164,16 @@ pub fn is_superuser() -> bool {
     nix::unistd::geteuid().is_root()
 }
 
-/// Makes `link` a symbolic link to the folder `target`. Fails with the system's error.
+/// Makes `link` a symbolic link to the folder `target`, an absolute path, which any process may
+/// make. Fails with the system's error, `AlreadyExists` where anything is at `link`.
 pub fn make_folder_link(target: &Path, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
-/// Makes `link` a symbolic link to the file `target`. Fails with the system's error.
-#[cfg(any(test, feature = "test-support"))]
+/// Makes `link` a symbolic link to the file `target`, as written. Fails with the system's error,
+/// which [`is_link_refusal`] never reads as a refusal here.
+///
+/// [`is_link_refusal`]: crate::is_link_refusal
 pub fn make_file_link(target: &Path, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }

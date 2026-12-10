@@ -20,7 +20,8 @@ use sidekicks_provider::spawn_environment::{
 
 use crate::DESCRIPTOR;
 use crate::account::credentials::{
-    API_KEY_VARIABLE, CONFIG_FOLDER_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
+    API_KEY_VARIABLE, CONFIG_FOLDER_VARIABLE, OAUTH_REFRESH_TOKEN_VARIABLE, OAUTH_SCOPES_VARIABLE,
+    OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
 };
 use crate::spawn::settings::telemetry_switches::CLAUDE_TELEMETRY_VARIABLES;
 
@@ -90,6 +91,69 @@ pub(crate) const CLAUDE_PROVIDER_SWITCH_VARIABLES: [&str; 6] = [
 /// gateway.
 pub(crate) const CLAUDE_GATEWAY_SWITCH_VARIABLE: &str = "CLAUDE_CODE_USE_GATEWAY";
 
+/// Every variable that signs Claude Code in or routes its model requests, which would take a
+/// process off its account's own sign-in: withheld from the environment of every process that signs
+/// in as an account, and set in the settings document of a process on an account's home over the
+/// person's settings copy there. A process on no account's sign-in keeps them as the person's
+/// terminal does, but for `CLAUDE_CODE_OAUTH_TOKEN`, which the descriptor withholds from every
+/// process. The network proxies are not among them.
+pub(crate) const CLAUDE_SIGN_IN_AND_ROUTING_VARIABLES: [&str; 41] = [
+    // The sign-ins.
+    API_KEY_VARIABLE,
+    "ANTHROPIC_AUTH_TOKEN",
+    OAUTH_TOKEN_VARIABLE,
+    OAUTH_REFRESH_TOKEN_VARIABLE,
+    OAUTH_SCOPES_VARIABLE,
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_WORKSPACE_ID",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    // The endpoints.
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_AWS_WORKSPACE_ID",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+    "ANTHROPIC_GOOGLE_CLOUD_PROJECT",
+    "ANTHROPIC_GOOGLE_CLOUD_LOCATION",
+    "ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    // The provider switches, and the switches that skip a provider's own sign-in.
+    CLAUDE_PROVIDER_SWITCH_VARIABLES[0],
+    CLAUDE_PROVIDER_SWITCH_VARIABLES[1],
+    CLAUDE_PROVIDER_SWITCH_VARIABLES[2],
+    CLAUDE_PROVIDER_SWITCH_VARIABLES[3],
+    CLAUDE_PROVIDER_SWITCH_VARIABLES[4],
+    CLAUDE_PROVIDER_SWITCH_VARIABLES[5],
+    CLAUDE_GATEWAY_SWITCH_VARIABLE,
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    "CLAUDE_CODE_SKIP_MANTLE_AUTH",
+    "CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH",
+    "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH",
+    // The switch that hands the routing to a host app, which then ignores the person's own.
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+];
+
+/// Whether `name` is one of the person's telemetry settings no Claude Code process inherits.
+pub(crate) fn is_claude_telemetry_name(name: &str) -> bool {
+    CLAUDE_TELEMETRY_WITHHELD
+        .prefixes
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || CLAUDE_TELEMETRY_WITHHELD.names.contains(&name)
+}
+
 /// The folders of an account the daemon manages, which Claude Code reads through
 /// `CLAUDE_CONFIG_DIR` and `CLAUDE_SECURESTORAGE_CONFIG_DIR`; each an absolute path.
 pub(crate) struct ClaudeAccountFolders {
@@ -97,6 +161,25 @@ pub(crate) struct ClaudeAccountFolders {
     pub(crate) config_folder: String,
     /// The account's credential store.
     pub(crate) credential_store_folder: String,
+}
+
+/// Where one Claude Code process keeps its config.
+pub(crate) struct ClaudeConfigPlaces {
+    /// Its config folder.
+    pub(crate) config_folder: PathBuf,
+    /// The folder its `.claude.json` sits in.
+    pub(crate) config_file_folder: PathBuf,
+}
+
+impl ClaudeConfigPlaces {
+    /// The places in `home` where no config folder is named: `.claude` in it, and `.claude.json`
+    /// in the home itself.
+    pub(crate) fn in_home(home: PathBuf) -> Self {
+        Self {
+            config_folder: home.join(".claude"),
+            config_file_folder: home,
+        }
+    }
 }
 
 /// The Claude Code home one process runs on.
@@ -156,20 +239,53 @@ pub(crate) fn compose_claude_scratch_folder(data_folder: &str, config_folder: &P
 }
 
 /// The config folder a Claude Code process started in `spawn_environment`, in a place that spells
-/// paths by `rules`, reads: `CLAUDE_CONFIG_DIR` where set, else `.claude` in that environment's
-/// home, else in the daemon's own. `None` where no home is known at all.
+/// paths by `rules`, reads: `CLAUDE_CONFIG_DIR` where set and not empty, else `.claude` in that
+/// environment's home, else in the daemon's own. `None` where no home is known at all.
 pub(crate) fn claude_config_folder(
     spawn_environment: &[(String, String)],
     rules: PathRules,
 ) -> Option<PathBuf> {
-    if let Some(configured) = rules.environment_value(spawn_environment, CONFIG_FOLDER_VARIABLE) {
-        return Some(PathBuf::from(configured));
-    }
-    let home = rules
+    claude_config_places(spawn_environment, rules).map(|places| places.config_folder)
+}
+
+/// Where a Claude Code process started in `spawn_environment` keeps its config: its config folder,
+/// as [`claude_config_folder`] reads it, and the folder its `.claude.json` sits in, that config
+/// folder where `CLAUDE_CONFIG_DIR` moved it and else the home. `None` where no home is known.
+pub(crate) fn claude_config_places(
+    spawn_environment: &[(String, String)],
+    rules: PathRules,
+) -> Option<ClaudeConfigPlaces> {
+    claude_configured_places(spawn_environment, rules)
+        .or_else(|| claude_home_places(spawn_environment, rules))
+}
+
+/// The places `CLAUDE_CONFIG_DIR` names in `spawn_environment`, both in that folder; `None` where
+/// it is unset or empty.
+pub(crate) fn claude_configured_places(
+    spawn_environment: &[(String, String)],
+    rules: PathRules,
+) -> Option<ClaudeConfigPlaces> {
+    rules
+        .environment_value(spawn_environment, CONFIG_FOLDER_VARIABLE)
+        .filter(|configured| !configured.is_empty())
+        .map(|configured| ClaudeConfigPlaces {
+            config_folder: PathBuf::from(configured),
+            config_file_folder: PathBuf::from(configured),
+        })
+}
+
+/// Where a Claude Code process started in `spawn_environment` keeps its config when no config
+/// folder is named: `.claude` in that environment's home, else in the daemon's own, and its
+/// `.claude.json` in that home. `None` where no home is known at all.
+pub(crate) fn claude_home_places(
+    spawn_environment: &[(String, String)],
+    rules: PathRules,
+) -> Option<ClaudeConfigPlaces> {
+    rules
         .environment_value(spawn_environment, rules.home_environment_name())
         .map(PathBuf::from)
-        .or_else(std::env::home_dir)?;
-    Some(home.join(".claude"))
+        .or_else(std::env::home_dir)
+        .map(ClaudeConfigPlaces::in_home)
 }
 
 /// The value of the text variable `name` in `environment` as Claude Code reads it: trimmed of
@@ -185,41 +301,66 @@ pub(crate) fn claude_text_variable<'environment>(
 }
 
 /// The whole environment a session process, a relaunch or the sign-in check starts with, the
-/// person's telemetry settings withheld, with `additional_mandated_pairs` (a pair a caller sets on
-/// this one process) over it. Fails as `build_provider_process_environment` does: a mandated name
-/// claimed twice, or an account or scratch folder that is relative or ends up empty.
+/// person's telemetry settings withheld, and on a home that signs in as an account every variable
+/// of [`CLAUDE_SIGN_IN_AND_ROUTING_VARIABLES`] too, with `additional_mandated_pairs` (a pair a
+/// caller sets on this one process) over it. Fails as `build_provider_process_environment` does:
+/// a mandated name claimed twice, or an account or scratch folder that is relative or ends up
+/// empty.
 pub(crate) fn compose_claude_process_environment(
     request: ClaudeProcessEnvironmentRequest<'_>,
     additional_mandated_pairs: &[(String, String)],
 ) -> Result<Vec<(String, String)>, SpawnEnvironmentError> {
-    let (config_folder, credential_store_folder, scratch_folder) = match request.home {
-        ClaudeProcessHome::Account { folders } => (
-            folders.config_folder.clone(),
-            folders.credential_store_folder.clone(),
-            compose_claude_scratch_folder(request.data_folder, Path::new(&folders.config_folder))
+    let (config_folder, credential_store_folder, scratch_folder, signs_in_as_account) =
+        match request.home {
+            ClaudeProcessHome::Account { folders } => (
+                folders.config_folder.clone(),
+                folders.credential_store_folder.clone(),
+                compose_claude_scratch_folder(
+                    request.data_folder,
+                    Path::new(&folders.config_folder),
+                )
                 .to_string_lossy()
                 .into_owned(),
-        ),
-        ClaudeProcessHome::PluginHome { folder } => {
-            let scratch_folder = compose_claude_scratch_folder(request.data_folder, folder);
-            let folder = folder.to_string_lossy().into_owned();
-            (
-                folder.clone(),
+                true,
+            ),
+            ClaudeProcessHome::PluginHome { folder } => {
+                let scratch_folder = compose_claude_scratch_folder(request.data_folder, folder);
+                let folder = folder.to_string_lossy().into_owned();
+                (
+                    folder.clone(),
+                    folder,
+                    scratch_folder.to_string_lossy().into_owned(),
+                    false,
+                )
+            }
+            ClaudeProcessHome::Throwaway { folder } => {
+                let folder = folder.to_string_lossy().into_owned();
+                (folder.clone(), folder.clone(), folder, false)
+            }
+            ClaudeProcessHome::AccountStore {
                 folder,
-                scratch_folder.to_string_lossy().into_owned(),
-            )
-        }
-        ClaudeProcessHome::Throwaway { folder } => {
-            let folder = folder.to_string_lossy().into_owned();
-            (folder.clone(), folder.clone(), folder)
-        }
-        ClaudeProcessHome::AccountStore {
-            folder,
-            credential_store_folder,
-        } => {
-            let folder = folder.to_string_lossy().into_owned();
-            (folder.clone(), credential_store_folder.to_owned(), folder)
-        }
+                credential_store_folder,
+            } => {
+                let folder = folder.to_string_lossy().into_owned();
+                (
+                    folder.clone(),
+                    credential_store_folder.to_owned(),
+                    folder,
+                    true,
+                )
+            }
+        };
+    // A process that signs in as an account takes none of the person's own sign-in or routing,
+    // which would come ahead of the account's.
+    let deny_env_vars: Vec<&str> = if signs_in_as_account {
+        request
+            .deny_env_vars
+            .iter()
+            .copied()
+            .chain(CLAUDE_SIGN_IN_AND_ROUTING_VARIABLES)
+            .collect()
+    } else {
+        request.deny_env_vars.to_vec()
     };
     let credential_homes = [
         (CONFIG_FOLDER_VARIABLE.to_owned(), config_folder),
@@ -233,7 +374,7 @@ pub(crate) fn compose_claude_process_environment(
         &ProviderEnvironmentRequest {
             session: request.session,
             descriptor: &DESCRIPTOR,
-            deny_env_vars: request.deny_env_vars,
+            deny_env_vars: &deny_env_vars,
             credential_homes: &credential_homes,
         },
         additional_mandated_pairs,
@@ -241,9 +382,10 @@ pub(crate) fn compose_claude_process_environment(
     )
 }
 
-/// The environment a Claude Code process composes from `session` on no home of the daemon's: the
-/// names [`compose_claude_process_environment`] withholds withheld, with no config, credential or
-/// scratch folder, so a read fills an entry's variables as the process would. Fails as
+/// The environment a Claude Code process on no home of the daemon's composes from `session`, with
+/// no config, credential or scratch folder, so a read fills an entry's variables as the process
+/// would. It withholds what [`compose_claude_process_environment`] withholds from a process that
+/// signs in as no account: the descriptor's names and the person's telemetry settings. Fails as
 /// `build_provider_process_environment` does: an inherited account folder variable that is empty.
 pub(crate) fn compose_claude_environment_without_home(
     session: SessionEnvironment<'_>,

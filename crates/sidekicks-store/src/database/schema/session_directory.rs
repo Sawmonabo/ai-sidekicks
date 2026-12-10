@@ -181,7 +181,10 @@ CREATE TABLE sessions (
                              CHECK(permission_level IN ({permission_levels})),
   -- The changes to the session's level and rules its provider process has not taken, the wire's
   -- JSON list, empty while none waits; every start clears it, since no process outlives the daemon.
-  waiting_changes            TEXT NOT NULL DEFAULT '[]'
+  waiting_changes            TEXT NOT NULL DEFAULT '[]',
+  -- The folders outside the session's worktree that the person's own provider settings let it
+  -- write, the wire's JSON list as its driver last reported them, empty while none is.
+  added_folders              TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 
 CREATE INDEX idx_sessions_group ON sessions(group_id);

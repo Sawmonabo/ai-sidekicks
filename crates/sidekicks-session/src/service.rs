@@ -16,7 +16,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::controls::events::SessionWaitingChange;
+use sidekicks_contracts::session::controls::events::{SessionAddedFolder, SessionWaitingChange};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::event_cursor::{START_OF_LOG_POSITION, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
@@ -80,7 +80,7 @@ pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 7 + 3 + 5 + 6;
 const NO_LIMIT: i64 = -1;
 
 const SELECT_ROW_SQL: &str = "SELECT state, shape, name, muted_at, pending_working_folder,
-       created_at, updated_at, place, waiting_changes
+       created_at, updated_at, place, waiting_changes, added_folders
   FROM sessions
  WHERE id = ?";
 
@@ -268,6 +268,8 @@ pub struct SessionReadRecord {
     pub session_mode: SessionMode,
     /// The changes to its level and rules its provider process has not taken.
     pub waiting_changes: Vec<SessionWaitingChange>,
+    /// The folders outside its worktree the person's own provider settings let it write.
+    pub added_folders: Vec<SessionAddedFolder>,
     /// Its tags as first written, in the order of their case fold.
     pub tags: TagList,
 }
@@ -377,6 +379,7 @@ struct SessionRow {
     updated_at: WireInstant,
     place: Option<Place>,
     waiting_changes: Vec<SessionWaitingChange>,
+    added_folders: Vec<SessionAddedFolder>,
 }
 
 impl SessionService {
@@ -702,6 +705,7 @@ fn read_session(
             permission_level,
             session_mode,
             waiting_changes: row.waiting_changes,
+            added_folders: row.added_folders,
             tags: TagList(UniqueList::new(tags).expect("a tag list has no count bound")),
         },
         transcript_cursors: SessionTranscriptCursors {
@@ -834,6 +838,9 @@ impl SessionRow {
             updated_at: text_column(row, 6, WireInstant::try_from)?,
             place: place_column(row, 7)?,
             waiting_changes: text_column(row, 8, |text| {
+                serde_json::from_str(&text).map_err(StoredJsonFault::from)
+            })?,
+            added_folders: text_column(row, 9, |text| {
                 serde_json::from_str(&text).map_err(StoredJsonFault::from)
             })?,
         })

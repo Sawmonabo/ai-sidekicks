@@ -43,7 +43,7 @@ use crate::session::scripted::driver::{ScriptedDriver, resume_params};
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::ClaudeProcessLauncher;
-use crate::spawn::launch::bring_up::ClaudeSessionSpawn;
+use crate::spawn::launch::bring_up::{ClaudeRunVisibility, ClaudeSessionSpawn};
 use crate::spawn::launch::one_turn::{ClaudeOneTurnRequest, run_claude_one_turn};
 use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 
@@ -107,8 +107,11 @@ async fn a_session_asks_copy_is_locked_down_and_the_persons_holds_no_tool_server
         .script_one_turn(one_turn_outcome(one_turn_reply("for the session"), None));
     let conversation_home = fixture.folder.path().join("conversation-home");
     std::fs::create_dir_all(&conversation_home).expect("the home is made");
+    // The person's own settings, which the account's home holds only a copy of.
+    let person_folder = fixture.folder.path().join("home").join(".claude");
+    std::fs::create_dir_all(&person_folder).expect("the person's folder is made");
     std::fs::write(
-        conversation_home.join("settings.json"),
+        person_folder.join("settings.json"),
         json!({"permissions": {"allow": [PERSON_ALLOW_RULE], "deny": [PERSON_DENY_RULE]}})
             .to_string(),
     )
@@ -263,6 +266,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
             resume_handle: None,
             permission_mode: Some(ClaudePermissionMode::DontAsk),
             pre_approvals: ClaudePreApprovals::DenyRulesOnly(&[]),
+            visibility: ClaudeRunVisibility::Hidden { offers_tools: true },
             text: OutboundText {
                 text: format!(
                     "Use the Write tool to create the file {} holding the word made, then answer \

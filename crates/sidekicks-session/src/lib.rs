@@ -7,6 +7,7 @@
 //! session ran on. It sits over std, store, ipc, workspace, provider and mcp and is taken by
 //! approval, queue, artifact, recovery and the program.
 
+pub(crate) mod added_folders;
 pub mod addresses;
 pub mod agent_tree;
 pub mod agents;

@@ -10,9 +10,7 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::redaction::sanitize_failure_chain;
-use sidekicks_provider::driver::AccountFoldersError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
     McpFailedRoot, McpProbeReading, McpProbeTarget, McpServersReadRequest,
@@ -36,7 +34,6 @@ use self::precedence::{ClaudeMcpAccountServers, rank_claude_mcp_servers};
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
 use crate::session::account_servers::ClaudeAccountReadAsk;
-use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::spawn::launch::control_only::{ClaudeShortProcess, ClaudeShortProcessArrival};
 
@@ -285,23 +282,4 @@ impl From<ClaudeShortProcess> for ClaudeMcpProcess {
             arrivals: arrivals.into_inner(),
         }
     }
-}
-
-// The config files a process on `provider_account_id`'s home reads, with the environment it starts
-// in; `None` for an account that is gone, or whose home is. Fails as the account's folders cannot
-// be read or its environment composed.
-async fn resolve_account_config_files(
-    sources: &ClaudeSpawnSources,
-    provider_account_id: &ProviderAccountId,
-) -> Result<Option<(ClaudePersonConfigFiles, Vec<(String, String)>)>, DriverError> {
-    let folders = match sources.account_folders(provider_account_id).await {
-        Ok(folders) => folders,
-        Err(AccountFoldersError::NotFound | AccountFoldersError::CredentialHomeUnavailable) => {
-            return Ok(None);
-        }
-        Err(error @ AccountFoldersError::Read(_)) => return Err(error.into()),
-    };
-    let environment = sources.account_process_environment(&folders, &[], &[])?;
-    let files = ClaudePersonConfigFiles::resolve(&environment, &sources.home_folder).await;
-    Ok(Some((files, environment)))
 }

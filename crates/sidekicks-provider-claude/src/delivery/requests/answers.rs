@@ -31,8 +31,8 @@ use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::permissions::{
-    ClaudePermissionsError, ClaudeProjectRuleFolders, keep_claude_project_rule,
-    keep_claude_rule_in_flag_settings, read_claude_session_rules,
+    ClaudePermissionsError, ClaudeProjectRuleFolders, hold_claude_permission_sends,
+    keep_claude_project_rule, keep_claude_rule_in_flag_settings, read_claude_session_rules,
 };
 use crate::session::rules::{
     ClaudeProjectFolder, ClaudeRepository, ClaudeRulesError, compose_claude_project_allow_update,
@@ -364,10 +364,12 @@ impl ClaudeAnswerRules {
         live: &LiveClaudeSession,
         rule: &ProviderAskRule,
     ) -> Result<(), ClaudeAnswerRuleError> {
+        let turn = hold_claude_permission_sends(live.session_id).await;
         let standing = read_claude_session_rules(&self.session_rules, live.session_id)
             .await
             .map_err(ClaudeAnswerRuleError::SessionRulesUnreadable)?;
-        keep_claude_rule_in_flag_settings(live, rule, &standing, self.path_rules).await?;
+        keep_claude_rule_in_flag_settings(&turn, live, rule, &standing, self.path_rules).await?;
+        drop(turn);
         self.waiting_changes.report(live).await;
         Ok(())
     }

@@ -3,6 +3,7 @@
 //! argument, the reply reserve, and the context window of the session's model and of each catalog
 //! model not read yet. A figure Claude Code refuses is absent, never guessed.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
@@ -128,12 +129,12 @@ pub(crate) async fn read_claude_reply_reserve(
 // The `env` of a flag-settings patch that sets `pairs` over the settings `document`'s own, an empty
 // value putting the document's back, or none.
 fn compose_environment_patch(
-    document: &BTreeMap<&'static str, String>,
+    document: &BTreeMap<Cow<'static, str>, String>,
     pairs: &[(&str, &str)],
 ) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = document
         .iter()
-        .map(|(key, value)| ((*key).to_owned(), value.clone()))
+        .map(|(key, value)| (key.clone().into_owned(), value.clone()))
         .collect();
     for &(key, value) in pairs {
         let value = match value {

@@ -1,6 +1,6 @@
 //! The paths Claude Code's own deny rules refuse on this machine, read from its settings files:
-//! the managed settings and each account home's and the person's own settings file as global
-//! entries, and each attached project's shared and local ones under the project.
+//! the managed settings and the person's own settings file, which every account folder holds a
+//! copy of, as global entries, and each attached project's shared and local ones under the project.
 
 #![expect(
     dead_code,
@@ -29,24 +29,17 @@ const SANDBOX_DENY_LISTS: [&str; 2] = ["denyRead", "denyWrite"];
 
 /// The paths Claude Code's own deny rules refuse: the pattern of every `Read(…)` and `Edit(…)`
 /// entry of `permissions.deny` and every `sandbox.filesystem.denyRead` and `denyWrite` entry, in
-/// the managed settings and each account home's and the person's own settings file (global) and
-/// each project's shared and local ones. Fails as a file or the managed drop-in folder cannot be
+/// the managed settings and the person's own settings file (global) and each project's shared and
+/// local ones. Fails as a file or the managed drop-in folder cannot be
 /// read, a file is not a strict JSON object of Claude Code's shape, or an entry does not fit the
 /// list.
 pub(crate) async fn read_claude_protected_paths(
     sources: &ClaudeRuleListingSources<'_>,
 ) -> Result<Vec<ProviderProtectedPath>, ClaudeRulesError> {
     let mut global_files = read_managed_settings_files(sources).await?;
-    for home in sources
-        .account_homes
-        .iter()
-        .map(|account_home| &account_home.home)
-        .chain([&sources.person])
-    {
-        let file = resolve_home_settings(home).await;
-        if !global_files.contains(&file) {
-            global_files.push(file);
-        }
+    let person_file = resolve_home_settings(&sources.person).await;
+    if !global_files.contains(&person_file) {
+        global_files.push(person_file);
     }
     let mut entries = Vec::new();
     for file in global_files {

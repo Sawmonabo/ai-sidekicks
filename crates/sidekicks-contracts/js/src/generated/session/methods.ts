@@ -18,7 +18,7 @@ import type {
   TranscriptRowContent,
   TranscriptRunStamp,
 } from "../transcript/row.js";
-import type { SessionWaitingChange } from "./controls/events.js";
+import type { SessionAddedFolder, SessionWaitingChange } from "./controls/events.js";
 import type { PermissionLevel, SessionMode } from "./controls/methods.js";
 import type {
   SessionConversionSkippedFileListRequest,
@@ -194,6 +194,12 @@ export interface SessionRecord {
    * waits; every entry clears when the process is relaunched at its next idle moment.
    */
   waitingChanges: SessionWaitingChange[];
+  /**
+   * The folders outside its worktree that the person's own provider settings, or their
+   * administrator's, let it write, as its provider last reported them; empty where none does or
+   * none was reported yet.
+   */
+  addedFolders: SessionAddedFolder[];
   /**
    * The addresses another session writes to when it messages this one: an inbox the daemon
    * holds for it in each place where a provider that messages other sessions is installed, the

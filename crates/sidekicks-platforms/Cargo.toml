@@ -13,8 +13,6 @@ publish.workspace = true
 ignored = [
   # The background browser's DevTools pipe on fixed descriptors.
   "command-fds",
-  # The link to an agent's memory folder on Windows.
-  "junction",
 ]
 
 [[bin]]
@@ -56,10 +54,9 @@ libmimalloc-sys.workspace = true
 mimalloc.workspace = true
 tree-sitter.workspace = true
 
-# Resolve the dependencies for the Unix browser pipe and the Windows agent-memory link.
+# Resolve the dependency for the Unix browser pipe.
 [target."cfg(false)".dependencies]
 command-fds.workspace = true
-junction.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 notify.workspace = true
@@ -82,6 +79,7 @@ subtle.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 async-io.workspace = true
+junction.workspace = true
 tokio-util = { workspace = true, features = ["compat"] }
 uds_windows.workspace = true
 walkdir.workspace = true

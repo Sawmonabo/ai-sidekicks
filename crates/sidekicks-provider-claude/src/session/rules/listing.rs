@@ -1,13 +1,17 @@
 //! The standing rules Claude Code holds on this machine, read from its own settings files: the
-//! managed settings, each account home's settings file and each attached project's shared and
-//! local ones. A rule is revoked by removing its one entry from the file it sits in, every other
-//! byte kept; a managed rule is never revoked. A file that is absent holds nothing; one that is not
-//! a strict JSON object of the shape Claude Code reads is refused.
+//! managed settings, the person's own settings file, which every account folder holds a copy of,
+//! and each attached project's shared and local ones. A rule is revoked by removing its one entry
+//! from the file it sits in, every other byte kept, the person's own file included, so the copy in
+//! every account folder follows; a managed rule is never revoked. A file that is absent holds
+//! nothing; one that is not a strict JSON object of the shape Claude Code reads is refused.
 
-#![expect(
-    dead_code,
-    reason = "the settings page's standing rule list and its revoke call these through the \
-              driver"
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the settings page's standing rule list and its revoke call these through the \
+                  driver"
+    )
 )]
 
 use std::collections::HashSet;
@@ -16,7 +20,6 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::settings::rules::{
     ProviderStandingRule, ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome,
     ProviderStandingRuleScope,
@@ -50,14 +53,6 @@ pub(crate) struct ClaudeRuleHome<'a> {
     pub(crate) environment: &'a [(String, String)],
 }
 
-/// One account home the app manages, as the account's rules are scoped.
-pub(crate) struct ClaudeRuleAccountHome<'a> {
-    /// The account.
-    pub(crate) account_id: ProviderAccountId,
-    /// Its home.
-    pub(crate) home: ClaudeRuleHome<'a>,
-}
-
 /// One attached project and the folder its settings files are read at.
 pub(crate) struct ClaudeRuleProject<'a> {
     /// The project.
@@ -72,9 +67,7 @@ pub(crate) struct ClaudeRuleListingSources<'a> {
     /// The folder of Claude Code's managed settings, which rank above every other file and hold
     /// for every account and project; `None` where the system names none.
     pub(crate) managed_settings_folder: Option<&'a Path>,
-    /// The account homes.
-    pub(crate) account_homes: &'a [ClaudeRuleAccountHome<'a>],
-    /// The person's own home, read only for its protected paths.
+    /// The person's own home, whose settings file holds their user-level rules.
     pub(crate) person: ClaudeRuleHome<'a>,
     /// The attached projects.
     pub(crate) projects: &'a [ClaudeRuleProject<'a>],
@@ -96,9 +89,10 @@ struct RuleFile {
 }
 
 /// Every entry of `permissions.allow`, `deny` and `ask` in the managed settings, under no scope,
-/// each account home's settings file and each project's shared and local ones, one row per entry,
-/// its decision the list's name. Fails as a file or the managed drop-in folder cannot be read, a
-/// file is not a strict JSON object of Claude Code's shape, or an entry does not fit the list.
+/// the person's own settings file, read once for every account, and each project's shared and
+/// local ones, one row per entry, its decision the list's name. Fails as a file or the managed
+/// drop-in folder cannot be read, a file is not a strict JSON object of Claude Code's shape, or an
+/// entry does not fit the list.
 pub(crate) async fn list_claude_standing_rules(
     sources: &ClaudeRuleListingSources<'_>,
 ) -> Result<Vec<ProviderStandingRule>, ClaudeRulesError> {
@@ -180,8 +174,8 @@ async fn list_rules(
     Ok(listed)
 }
 
-// The managed settings files, then each account home's settings file, then each project's shared
-// and local ones. Fails where the managed drop-in folder cannot be listed.
+// The managed settings files, then the person's own settings file, then each project's shared and
+// local ones. Fails where the managed drop-in folder cannot be listed.
 async fn rule_files(
     sources: &ClaudeRuleListingSources<'_>,
 ) -> Result<Vec<RuleFile>, ClaudeRulesError> {
@@ -190,14 +184,10 @@ async fn rule_files(
         .into_iter()
         .map(|file| RuleFile { scope: None, file })
         .collect();
-    for account_home in sources.account_homes {
-        files.push(RuleFile {
-            scope: Some(ProviderStandingRuleScope::AccountHome {
-                account_id: account_home.account_id.clone(),
-            }),
-            file: resolve_home_settings(&account_home.home).await,
-        });
-    }
+    files.push(RuleFile {
+        scope: Some(ProviderStandingRuleScope::PersonHome {}),
+        file: resolve_home_settings(&sources.person).await,
+    });
     for project in sources.projects {
         for file in project_settings_files(project.folder) {
             files.push(RuleFile {

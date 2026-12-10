@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::mcp::config::ClaudePersonConfigFiles;
 use crate::mcp::sign_in::saved_credentials::ClaudeSavedSignIn;
-use crate::spawn::environment::{claude_config_folder, claude_text_variable};
+use crate::spawn::environment::{claude_config_folder, claude_home_places, claude_text_variable};
 
 /// The file in the credential folder Claude Code keeps a sign-in in where the keychain is not used.
 pub(crate) const CLAUDE_CREDENTIALS_FILE: &str = ".credentials.json";
@@ -70,22 +70,14 @@ pub(crate) const OAUTH_TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 pub(crate) const API_KEY_VARIABLE: &str = "ANTHROPIC_API_KEY";
 
 /// The variable whose refresh token `claude auth login` signs in with, skipping its own flow.
-const OAUTH_REFRESH_TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_REFRESH_TOKEN";
-
-/// The variables that would sign a process in ahead of its home's own sign-in, which a sign-in and
-/// its status read remove so they act on the home alone.
-pub(crate) const SIGN_IN_OVERRIDE_VARIABLES: [&str; 3] = [
-    OAUTH_TOKEN_VARIABLE,
-    API_KEY_VARIABLE,
-    OAUTH_REFRESH_TOKEN_VARIABLE,
-];
+pub(crate) const OAUTH_REFRESH_TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_REFRESH_TOKEN";
 
 /// How many UTF-16 units at the trimmed key's end Claude Code files its approval under.
 const API_KEY_APPROVAL_UNITS: usize = 20;
 
 /// The variable listing the scopes Claude Code gives a token its environment hands it, separated
 /// by white space.
-const OAUTH_SCOPES_VARIABLE: &str = "CLAUDE_CODE_OAUTH_SCOPES";
+pub(crate) const OAUTH_SCOPES_VARIABLE: &str = "CLAUDE_CODE_OAUTH_SCOPES";
 
 /// The scopes Claude Code gives the environment's token where the scopes variable names none.
 const ENVIRONMENT_TOKEN_SCOPES: [&str; 1] = ["user:inference"];
@@ -489,7 +481,9 @@ pub(crate) async fn is_claude_api_key_approved(environment: &[(String, String)])
     let Some(key) = claude_text_variable(environment, API_KEY_VARIABLE) else {
         return false;
     };
-    let Some(home) = environment_home(environment) else {
+    let Some(home) =
+        claude_home_places(environment, PathRules::NATIVE).map(|places| places.config_file_folder)
+    else {
         tracing::debug!("the API key's approval is not read: the account names no home");
         return false;
     };
@@ -615,27 +609,13 @@ fn read_handed_token_scopes(environment: &[(String, String)]) -> Vec<String> {
 pub(crate) fn claude_credential_folder(environment: &[(String, String)]) -> Option<PathBuf> {
     let rules = PathRules::NATIVE;
     let folder = match rules.environment_value(environment, SECURE_STORAGE_FOLDER_VARIABLE) {
-        Some("") => default_claude_home(environment)?,
+        Some("") => claude_home_places(environment, rules)?.config_folder,
         Some(folder) => PathBuf::from(folder),
         None => claude_config_folder(environment, rules)?,
     };
     Some(PathBuf::from(
         folder.to_string_lossy().nfc().collect::<String>(),
     ))
-}
-
-// `.claude` in `environment`'s home, else in the daemon's own.
-fn default_claude_home(environment: &[(String, String)]) -> Option<PathBuf> {
-    Some(environment_home(environment)?.join(".claude"))
-}
-
-/// The home `environment` names, else the daemon's own.
-pub(crate) fn environment_home(environment: &[(String, String)]) -> Option<PathBuf> {
-    let rules = PathRules::NATIVE;
-    rules
-        .environment_value(environment, rules.home_environment_name())
-        .map(PathBuf::from)
-        .or_else(std::env::home_dir)
 }
 
 /// The keychain service Claude Code started in `environment` files its sign-in under: the base

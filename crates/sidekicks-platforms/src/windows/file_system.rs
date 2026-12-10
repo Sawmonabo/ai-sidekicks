@@ -1,7 +1,8 @@
 //! Making, opening, renaming and removing entries on Windows: `create_new_file` makes a file only
 //! where nothing stands, `open_regular_file` opens one without following a link,
-//! `rename_replacing` renames over a file at the destination and is on disk when it returns, and
-//! `remove_tree` removes a path and everything under it, as `rm -rf` does.
+//! `rename_replacing` renames over a file at the destination and is on disk when it returns, the
+//! folder and file links are made, and `remove_tree` removes a path and everything under it, as
+//! `rm -rf` does.
 
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
@@ -10,12 +11,14 @@ use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use walkdir::WalkDir;
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
 use crate::regular_file_open::{RegularFileOpen, check_stays_beneath};
+use crate::windows::error_codes::win32_code;
 use crate::windows::real_path::verbatim_path;
 
 /// Whether a rename of a folder replaces an empty folder already at its destination: never, since
@@ -75,9 +78,37 @@ pub fn file_mode(path: &Path) -> io::Result<u32> {
 }
 
 /// Renames `from` to `to` in one step, written through to disk before it returns: a file at `to` is
-/// replaced, and a folder at `to` is refused, empty or not. Fails with `InvalidInput` when a path
-/// holds a NUL, or with the system's error, a move across volumes among them.
+/// replaced, a read-only one too, as macOS and Linux replace it, and a folder at `to` is refused,
+/// empty or not. Fails with `InvalidInput` when a path holds a NUL, or with the system's error, a
+/// move across volumes among them; a read-only file whose move still fails is left writable.
 pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    match move_replacing(from, to) {
+        // The system refuses to replace a read-only file; its attribute is cleared and the move
+        // made once more.
+        Err(refusal)
+            if win32_code(&refusal) == Some(ERROR_ACCESS_DENIED) && is_read_only_file(to) =>
+        {
+            let mut permissions = fs::symlink_metadata(to)?.permissions();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "Windows clears only the read-only attribute"
+            )]
+            permissions.set_readonly(false);
+            fs::set_permissions(to, permissions)?;
+            move_replacing(from, to)
+        }
+        moved => moved,
+    }
+}
+
+// Whether a file, never a link, stands at `path` with its read-only attribute set.
+fn is_read_only_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
+}
+
+// Moves `from` over `to` with `MoveFileExW`, a file at `to` replaced, written through to disk.
+fn move_replacing(from: &Path, to: &Path) -> io::Result<()> {
     let mut from_units = verbatim_path(from)?;
     from_units.push(0);
     let mut to_units = verbatim_path(to)?;
@@ -125,6 +156,18 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
         // Missing at the start, or removed meanwhile by another remover.
         Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,
+    }
+}
+
+/// Removes the link or junction at `path` itself, never what it leads to: a folder standing there
+/// is refused unless empty, and never emptied. Fails with the stat's or the removal's error,
+/// `NotFound` where nothing is there.
+pub fn remove_link(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
+        // A link to a folder or a junction is a folder entry, removed as one.
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
     }
 }
 
@@ -203,15 +246,34 @@ pub fn is_superuser() -> bool {
     false
 }
 
-/// Makes `link` a symbolic link to the folder `target`, which needs the person's developer mode or
-/// the right to make links. Fails with the system's error.
+/// Makes `link` a junction to the folder `target`, an absolute path, which any process may make,
+/// with no developer mode or right to make links. Fails with the system's error, `AlreadyExists`
+/// where anything is at `link`; a failure after the junction's empty folder was made removes it.
 pub fn make_folder_link(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
+    match fs::symlink_metadata(link) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+        Err(failure) => return Err(failure),
+    }
+    junction::create(target, link).inspect_err(|_| {
+        // The junction is made as an empty folder before its target is set, so a failure past
+        // that leaves a plain folder in the link's place; a folder never made answers `NotFound`.
+        if let Err(removal) = fs::remove_dir(link)
+            && removal.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                error = &removal as &(dyn Error + 'static),
+                "the empty folder a failed junction left could not be removed"
+            );
+        }
+    })
 }
 
 /// Makes `link` a symbolic link to the file `target`, which needs the person's developer mode or
-/// the right to make links. Fails with the system's error.
-#[cfg(any(test, feature = "test-support"))]
+/// the right to make links. Fails with the system's error, which [`is_link_refusal`] reads as the
+/// refusal of a process without either.
+///
+/// [`is_link_refusal`]: crate::is_link_refusal
 pub fn make_file_link(target: &Path, link: &Path) -> io::Result<()> {
     std::os::windows::fs::symlink_file(target, link)
 }

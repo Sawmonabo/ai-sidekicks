@@ -92,7 +92,6 @@ async fn observe_claude_limits(
                 legs.launcher.control_only_folder().await?,
                 Some(provider_account_id.clone()),
                 None,
-                false,
             )
             .await?;
             let answer = read_usage(&short).await;

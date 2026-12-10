@@ -231,15 +231,14 @@ mod tests {
     use super::{ClaudeGoalFile, ClaudeGoalFork, read_new_records};
     use crate::goals::records::GoalStatusRecord;
     use crate::goals::records::tests::{append, goal_status_line, record};
-    use crate::session::establishment::spawn_sources::claude_account_settings_file;
     use crate::session::rules::ClaudeProjectFolder;
     use crate::session::settings_file::ClaudeSettingsSources;
 
-    // Settings read from the account home's own file alone.
+    // Settings read from the person's own file alone, in `home`, also the process's config folder.
     fn person_settings_only<'a>(
         home: &'a Path,
         project: &'a Path,
-        account_settings_file: &'a Path,
+        person_settings_file: &'a Path,
     ) -> ClaudeSettingsSources<'a> {
         ClaudeSettingsSources {
             managed_settings_folder: None,
@@ -248,7 +247,8 @@ mod tests {
                 repository: None,
             },
             home_folder: home,
-            account_settings_file,
+            person_settings_file,
+            config_folder: home,
             path_rules: PathRules::NATIVE,
         }
     }
@@ -285,7 +285,7 @@ mod tests {
             resume_handle: "before",
             resume_at_message_uuid: "at",
         };
-        let settings_file = claude_account_settings_file(&spawn_environment);
+        let settings_file = home.path().join("settings.json");
         let settings = person_settings_only(home.path(), &project, &settings_file);
         let (file, restored) =
             ClaudeGoalFile::open(&spawn_environment, "after", Some(fork), &settings).await;

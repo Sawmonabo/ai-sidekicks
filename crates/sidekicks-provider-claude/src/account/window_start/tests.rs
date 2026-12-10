@@ -122,7 +122,12 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
         .iter()
         .copied()
         .chain(no_mcp_servers)
-        .chain([CLAUDE_WINDOW_TURN_LINE, "--settings"])
+        .chain([
+            CLAUDE_WINDOW_TURN_LINE,
+            "--permission-mode",
+            "default",
+            "--settings",
+        ])
         .flat_map(|argument| [argument, "\n"])
         .collect();
     assert_eq!(

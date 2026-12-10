@@ -1,7 +1,9 @@
 //! The hooks a Claude Code process lists, read from its `get_hooks_listing` reply into the
 //! inspector's listing by event: each hook in Claude Code's own words with the settings file it
-//! came from, the settings files it skipped, and what managed settings do to the hooks. The reply
-//! is untrusted, so each member is read leniently and a row naming no hook is skipped.
+//! came from, the settings files it skipped, and what managed settings do to the hooks. A user hook
+//! and a skipped file of the person's name the person's own file, never the account folder's copy
+//! the process read. The reply is untrusted, so each member is read leniently and a row naming no
+//! hook is skipped.
 
 use std::path::{Path, PathBuf};
 
@@ -21,6 +23,7 @@ use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 
 use crate::DESCRIPTOR;
+use crate::session::person_files::ClaudePersonFiles;
 use crate::session::rules::{
     CLAUDE_SHARED_SETTINGS_FILE, list_claude_local_settings_files, settings_path,
 };
@@ -28,14 +31,10 @@ use crate::session::settings_file::{
     ClaudeSettingsFiles, ClaudeSettingsReadError, ClaudeSettingsSources, find_claude_setting,
     read_claude_managed_settings, read_claude_settings_files,
 };
-use crate::session::transport::control::ClaudeSettingsErrorRow;
-
-// The tiers a listed hook names as its `source`, each kept in one known settings file or set of
-// them; a plugin's or a session's hook, or a tier not named here, has no file to name.
-const USER_SETTINGS_SOURCE: &str = "userSettings";
-const PROJECT_SETTINGS_SOURCE: &str = "projectSettings";
-const LOCAL_SETTINGS_SOURCE: &str = "localSettings";
-const POLICY_SETTINGS_SOURCE: &str = "policySettings";
+use crate::session::transport::control::{
+    ClaudeSettingsErrorRow, LOCAL_SETTINGS_SOURCE, POLICY_SETTINGS_SOURCE, PROJECT_SETTINGS_SOURCE,
+    USER_SETTINGS_SOURCE,
+};
 
 // The members of a stored hook that hold what it runs: a command's, a prompt's or an agent's, and
 // an HTTP hook's address.
@@ -144,7 +143,7 @@ pub(crate) async fn read_claude_hook_listing(
         .errors
         .map_or_default(|errors| errors.0)
         .into_iter()
-        .filter_map(read_settings_error)
+        .filter_map(|row| read_settings_error(row, sources.person_files()))
         .collect();
 
     let mut unread = Vec::new();
@@ -184,7 +183,7 @@ pub(crate) async fn read_claude_hook_listing(
     );
     for listed in &mut listed {
         let file = match listed.hook.source.as_str() {
-            USER_SETTINGS_SOURCE => Some(sources.account_settings_file),
+            USER_SETTINGS_SOURCE => Some(sources.person_settings_file),
             PROJECT_SETTINGS_SOURCE => Some(shared_settings_file.as_path()),
             // The local pair is every file Claude Code reads for its tier, so the only one present
             // holds the hook. The policy tier also takes managed sources the daemon never reads,
@@ -195,6 +194,7 @@ pub(crate) async fn read_claude_hook_listing(
             POLICY_SETTINGS_SOURCE => managed_files
                 .as_deref()
                 .and_then(|files| pick_source_file(files, listed, false)),
+            // A plugin's or a session's hook, or another tier, has no file to name.
             _ => None,
         };
         listed.hook.source_path =
@@ -234,9 +234,14 @@ fn read_hook(row: HookRow) -> Option<ListedHook> {
     })
 }
 
-fn read_settings_error(row: ClaudeSettingsErrorRow) -> Option<ProviderHookSettingsError> {
+fn read_settings_error(
+    row: ClaudeSettingsErrorRow,
+    person_files: ClaudePersonFiles<'_>,
+) -> Option<ProviderHookSettingsError> {
     Some(ProviderHookSettingsError {
-        file: row.file.and_then(|file| FilesystemPath::new(file).ok()),
+        file: row
+            .file
+            .and_then(|file| FilesystemPath::new(person_files.name_as_person(&file)).ok()),
         path: NulFreeText::new(row.path.unwrap_or_default()).ok()?,
         message: row.message.and_then(ComposedText::new)?,
     })

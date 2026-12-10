@@ -50,7 +50,6 @@ pub(crate) async fn read_claude_session_listing(
         working_directory,
         Some(provider_account_id),
         None,
-        true,
     )
     .await?;
     // Sent first and alone, so its wait for the command load is cut short by no other request.

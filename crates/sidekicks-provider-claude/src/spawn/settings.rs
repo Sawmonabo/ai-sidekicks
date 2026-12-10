@@ -1,8 +1,10 @@
 //! The `--settings` document every Claude Code process starts with: how long Claude Code keeps a
 //! conversation, its agent view held off, every message from another session let in, a session's
 //! advisor and output style, in its `env` the variables the app sets on every process, a session
-//! process's command variables and the telemetry switches, and the tool servers a session process
-//! keeps out, every stdio server among them at Sandboxed until the session's sandbox wraps them.
+//! process's command variables and the telemetry switches, the tool servers a session process
+//! keeps out, every stdio server among them at Sandboxed until the session's sandbox wraps them,
+//! every hook of the person's off in a process no one watches, and on an account's home what keeps
+//! the process on that account over the person's settings copy there.
 //! Beside it, the flag settings a session process is sent right after `initialize`: the
 //! session's whole permission rules and the command sandbox at Sandboxed, which a launch value
 //! would stack under every later send; for a process pre-approved nothing, no allow rule and no
@@ -11,6 +13,7 @@
 //! deny rule and a sandbox holding only what the session never takes away, which no later send
 //! takes back.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -33,6 +36,7 @@ use sidekicks_workspace::git::process::environment::{
 
 use crate::DESCRIPTOR;
 use crate::delivery::commands::ClaudeCommandChannel;
+use crate::session::added_folders::ClaudeAddedFolder;
 use crate::session::rules::{
     ClaudeRulesError, compose_claude_session_rule_lists, compose_path_content,
 };
@@ -41,18 +45,19 @@ use crate::session::transport::control::{
     ClaudeSandboxSend, ClaudeSandboxSettings, ClaudeServersAtAnAddressOnly,
 };
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+use crate::spawn::settings::account_pins::ClaudeAccountPins;
 use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::spawn::settings::telemetry_switches::{
     NoOtelHeadersHelper, compose_claude_telemetry_switches,
 };
 
+pub(crate) mod account_pins;
 pub(crate) mod launch_held;
 pub(crate) mod private_file;
 pub(crate) mod telemetry_switches;
 
 /// How many days Claude Code keeps a conversation file before cleaning it up: long enough that a
-/// session's own history never disappears under it. Written at every start and in each account
-/// home.
+/// session's own history never disappears under it. Written in every process's own document.
 pub(crate) const CLAUDE_CLEANUP_PERIOD_DAYS: u32 = 36_500;
 
 /// The setting that holds how many days Claude Code keeps a conversation file, as its settings
@@ -94,13 +99,13 @@ pub(crate) struct ClaudeSpawnSettings {
     /// The session's output style.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output_style: Option<String>,
-    /// Every hook of the person's off, written only where `true`.
+    /// Every hook of the person's off, for a process no one watches, written only where `true`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) disable_all_hooks: bool,
     /// The variables Claude Code sets inside the process, over its starting environment and the
     /// person's own settings files: the app's own on every process, a session process's command
-    /// variables, and the telemetry switches.
-    pub(crate) env: BTreeMap<&'static str, String>,
+    /// variables, the telemetry switches, and on an account's home its sign-in and routing.
+    pub(crate) env: BTreeMap<Cow<'static, str>, String>,
     /// No exporter headers helper, written with the telemetry switches.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) otel_headers_helper: Option<NoOtelHeadersHelper>,
@@ -117,6 +122,10 @@ pub(crate) struct ClaudeSpawnSettings {
     /// repository's git folder and the command channel's folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sandbox: Option<ClaudeSandboxSettings>,
+    /// On an account's home, what keeps the process on that account over the person's settings
+    /// copy there.
+    #[serde(flatten)]
+    pub(crate) account_pins: Option<ClaudeAccountPins>,
 }
 
 /// The `--settings` document a process starts with: the daemon's own, or the config switch's.
@@ -149,24 +158,34 @@ impl ClaudeConfigSwitchSettings {
 }
 
 impl ClaudeSpawnSettings {
-    /// A short process's document: the cleanup period, the agent view off, messages from other
-    /// sessions let in and the app's variables, with every hook of the person's off where
-    /// `are_hooks_off`, and no advisor or style.
-    pub(crate) fn short_process(are_hooks_off: bool) -> Self {
+    /// The document of a process no one watches: the cleanup period, the agent view off, messages
+    /// from other sessions let in, the app's variables and every hook of the person's off, with no
+    /// advisor or style.
+    pub(crate) fn short_process() -> Self {
         Self {
             cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
             disable_agent_view: AgentViewOff,
             cross_session_inbound: CrossSessionInboundAccepted,
             advisor_model: None,
             output_style: None,
-            disable_all_hooks: are_hooks_off,
+            disable_all_hooks: true,
             env: compose_app_variables(),
             otel_headers_helper: None,
             disabled_mcpjson_servers: Vec::new(),
             allowed_mcp_servers: None,
             permissions: None,
             sandbox: None,
+            account_pins: None,
         }
+    }
+
+    /// The document a Claude Code subcommand run outside the launcher carries inline, every
+    /// exporter and every hook of the person's off: it holds no token, so it needs no file of its
+    /// own.
+    pub(crate) fn export_off() -> Self {
+        let mut settings = Self::short_process();
+        settings.set_telemetry_switches(None);
+        settings
     }
 
     /// Puts the telemetry switches into the document: the export to the target's receiver under
@@ -176,7 +195,11 @@ impl ClaudeSpawnSettings {
         &mut self,
         export: Option<(&TelemetryTarget, &TelemetryBearer)>,
     ) {
-        self.env.extend(compose_claude_telemetry_switches(export));
+        self.env.extend(
+            compose_claude_telemetry_switches(export)
+                .into_iter()
+                .map(|(name, value)| (Cow::Borrowed(name), value)),
+        );
         self.otel_headers_helper = Some(NoOtelHeadersHelper);
     }
 
@@ -275,6 +298,8 @@ pub(crate) struct ClaudePermissionsRequest<'a> {
     pub(crate) path_rules: PathRules,
     /// Every provider's background work, denied written plainly at the levels that never ask.
     pub(crate) background_work: &'a BackgroundWorkForms,
+    /// The folders the person's own settings add, as Claude Code reports them.
+    pub(crate) added_folders: &'a [ClaudeAddedFolder],
 }
 
 /// What a process may do unasked.
@@ -328,16 +353,9 @@ impl fmt::Debug for ClaudeSpawnSettings {
             .field("allowed_mcp_servers", &self.allowed_mcp_servers)
             .field("permissions", &self.permissions)
             .field("sandbox", &self.sandbox)
+            .field("account_pins", &self.account_pins)
             .finish()
     }
-}
-
-/// The document a Claude Code subcommand run outside the launcher carries inline, every exporter
-/// off: it holds no token, so it needs no file of its own.
-pub(crate) fn compose_claude_export_off_settings() -> String {
-    let mut settings = ClaudeSpawnSettings::short_process(false);
-    settings.set_telemetry_switches(None);
-    serde_json::to_string(&settings).expect("the settings document always serializes")
 }
 
 impl ClaudeSessionAdvisor {
@@ -378,10 +396,11 @@ pub(crate) fn compose_claude_spawn_settings(
     can_ask_for_credentials: bool,
 ) -> ClaudeSpawnSettings {
     let mut env = compose_app_variables();
-    env.extend(compose_command_variables(
-        command_channel,
-        can_ask_for_credentials,
-    ));
+    env.extend(
+        compose_command_variables(command_channel, can_ask_for_credentials)
+            .into_iter()
+            .map(|(name, value)| (Cow::Borrowed(name), value)),
+    );
     ClaudeSpawnSettings {
         cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
         disable_agent_view: AgentViewOff,
@@ -395,6 +414,7 @@ pub(crate) fn compose_claude_spawn_settings(
         allowed_mcp_servers: None,
         permissions: None,
         sandbox: None,
+        account_pins: None,
     }
 }
 
@@ -435,8 +455,9 @@ pub(crate) fn compose_claude_start_permissions(
 /// editing tool, every provider's background work written plainly denied at Sandboxed and YOLO,
 /// and the session's own rules; no ask rule, so at Reviewed Claude Code's own reviewer decides
 /// every call no rule of the person's asks for. At Sandboxed the file tools are held to the working
-/// directories, the agent-memory folder one of them, with the memory folder and the working folder
-/// allowed to the editing tools and none of the session's own file-change allows. Claude Code
+/// directories, the agent-memory folder one of them, with the memory folder, the working folder and
+/// each folder the person's own settings add as a working directory allowed to the editing tools,
+/// and none of the session's own file-change allows. Claude Code
 /// replaces the document whole at each flag-settings send, so a process's start, a level move and
 /// a rule's grant or revoke each send all of it. Fails as the session's own rules fail to compose.
 pub(crate) fn compose_claude_permissions(
@@ -515,6 +536,19 @@ pub(crate) fn compose_claude_permissions(
             let folder = folder.to_string_lossy();
             allow.push(path_rule("Edit", &folder, Some("**"), path_rules));
         }
+        // Claude Code counts these as working directories, so the file tools write there as in
+        // the worktree; a folder only the sandbox's own list names stays the commands' alone, and
+        // one the daemon cannot place gets no grant that could land on another folder.
+        for added in request.added_folders {
+            if added.is_granted_file_tools() {
+                allow.push(path_rule(
+                    "Edit",
+                    added.folder.path.as_str(),
+                    Some("**"),
+                    path_rules,
+                ));
+            }
+        }
     }
     allow.extend(own.allow);
     Ok(ClaudePermissionsDocument {
@@ -563,11 +597,11 @@ pub(crate) fn compose_claude_sandbox_settings(
 // The variables the app sets on every Claude Code process, from its descriptor: in the
 // document's `env` they outrank an `env` in the person's own settings files, which would overwrite
 // them in the starting environment.
-fn compose_app_variables() -> BTreeMap<&'static str, String> {
+fn compose_app_variables() -> BTreeMap<Cow<'static, str>, String> {
     DESCRIPTOR
         .settings_environment
         .iter()
-        .map(|(name, value)| (*name, (*value).to_owned()))
+        .map(|(name, value)| (Cow::Borrowed(*name), (*value).to_owned()))
         .collect()
 }
 
@@ -628,7 +662,7 @@ mod tests {
             .mint(DESCRIPTOR.provider_id(), TelemetryHolderId::new(1))
             .expect("a token mints");
         let target = TelemetryTarget::new(43_210, bearers);
-        let mut settings = ClaudeSpawnSettings::short_process(false);
+        let mut settings = ClaudeSpawnSettings::short_process();
         settings.set_telemetry_switches(Some((&target, &bearer)));
 
         let printed = format!("{settings:?}");
@@ -658,6 +692,7 @@ mod tests {
             session_rules: &[],
             path_rules: PathRules::Posix,
             background_work: &BackgroundWorkForms::of_providers(&[&DESCRIPTOR]),
+            added_folders: &[],
         };
 
         let document = compose_claude_permissions(&request, &[], Some(PermissionLevel::Ask))

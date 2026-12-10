@@ -35,11 +35,11 @@ use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::control::ClaudeControlRequest;
+use crate::session::transport::control::{ClaudeControlRequest, ClaudePermissionMode};
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::bring_up::{
-    ClaudeBringUpRequest, ClaudeSessionSpawn, open_claude_tool_servers,
+    ClaudeBringUpRequest, ClaudeRunVisibility, ClaudeSessionSpawn, open_claude_tool_servers,
 };
 use crate::spawn::launch::control_only::{ClaudeShortProcessArrival, ForwardedArrivals};
 use crate::spawn::launch::one_turn::answer_unwatched;
@@ -417,9 +417,13 @@ impl ClaudeDriver {
                 conversation: ClaudeConversationStart::Resume { resume_handle },
                 listener,
                 turn_holds: None,
-                permission_mode: None,
+                // It runs no turn of its own and no one watches it, so a turn its tasks' notices
+                // start refuses whatever would ask, whatever the session's level.
+                permission_mode: Some(ClaudePermissionMode::DontAsk),
                 messaging_socket: None,
                 pre_approvals: ClaudePreApprovals::Kept,
+                // No one watches it, so none of the person's hooks run in it.
+                visibility: ClaudeRunVisibility::Hidden { offers_tools: true },
             })
             .await;
         let channel = match started {

@@ -1,6 +1,7 @@
 //! What a failed file or process call on macOS and Linux means, read from its system error code:
-//! out of open files, a busy entry, a volume with no hard links, a rename a held file stops, a
-//! link that loops, a name the file system cannot hold, a signal that found no process.
+//! out of open files, a busy entry, a volume with no hard links, a link the system refuses, a
+//! rename a held file stops, a link that loops, a name the file system cannot hold, a signal that
+//! found no process.
 
 use std::io::{self, ErrorKind};
 
@@ -39,6 +40,12 @@ pub fn is_hard_link_unsupported(error: &io::Error) -> bool {
             || code == libc::EOPNOTSUPP
             || (cfg!(target_os = "linux") && code == libc::EPERM)
     })
+}
+
+/// Whether `error`, from making a symbolic link, says the system refuses this process links: never
+/// on macOS and Linux, where any process makes one.
+pub fn is_link_refusal(_error: &io::Error) -> bool {
+    false
 }
 
 /// Whether `error` says a rename was refused because a program holds a file under it open; a

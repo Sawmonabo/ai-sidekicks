@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::Digest as _;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
-use sidekicks_platforms::{LeftoverSweep, Spawner, replace_file_atomically};
+use sidekicks_platforms::{LeftoverSweep, PathRules, Spawner, replace_file_atomically};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::McpServerAddressRead;
 use sidekicks_provider::driver::saved_secret::read_optional_secret;
@@ -32,13 +32,13 @@ use zeroize::Zeroizing;
 use super::{ClaudeMcpSignInSources, read_sign_in_entry};
 use crate::account::credentials::{
     CLAUDE_CREDENTIALS_FILE, ClaudeCredentialReadError, ClaudeSignInReader,
-    ClaudeStoredClientSecrets, claude_credential_folder, environment_home,
-    read_claude_credential_file,
+    ClaudeStoredClientSecrets, claude_credential_folder, read_claude_credential_file,
 };
 use crate::mcp::config::{ClaudeServerEntryReader, OAUTH_MEMBER, URL_MEMBER};
 use crate::mcp::machine_probe::variables::expand_remote_address;
 use crate::mcp::organization::MANAGED_MCP_SERVERS_SETTING;
 use crate::session::settings_file::{find_claude_setting, read_claude_managed_settings};
+use crate::spawn::environment::claude_home_places;
 
 /// The member of an entry's `oauth` naming the client its owner issued.
 const CLIENT_ID_MEMBER: &str = "clientId";
@@ -146,7 +146,8 @@ pub(crate) async fn read_claude_owner_client_secret(
             if !is_administrators_helper(sources, &request.binding, helper).await {
                 return Err(ClaudeOwnerSecretError::HelperWithoutConsent.into());
             }
-            let folder = environment_home(environment);
+            let folder = claude_home_places(environment, PathRules::NATIVE)
+                .map(|places| places.config_file_folder);
             return Ok(Some(
                 run_client_secret_helper(spawner, Path::new(helper), environment, folder).await?,
             ));

@@ -27,8 +27,10 @@ use crate::mcp::config::{
     list_claude_session_config_homes, mirror_claude_switch_offs, read_claude_session_tool_servers,
 };
 use crate::mcp::organization::has_readable_managed_mcp_file;
+use crate::session::added_folders::{
+    ClaudeAddedFolder, ClaudeAddedFolderPlaces, ClaudeAddedFoldersError, read_claude_added_folders,
+};
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, read_claude_attached_advisor};
-use crate::session::errors::ClaudeSessionError;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::ignored_settings::{ClaudeSettingsReport, read_claude_settings_report};
 use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
@@ -54,7 +56,7 @@ use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher, initialize_
 use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::spawn::settings::{
     ClaudeLaunchSettings, ClaudePermissionsRequest, ClaudePreApprovals, ClaudeSessionAdvisor,
-    ClaudeSpawnSettings, compose_claude_spawn_settings, compose_claude_start_permissions,
+    compose_claude_spawn_settings, compose_claude_start_permissions,
 };
 
 /// What every process of one session is spawned from.
@@ -99,6 +101,21 @@ pub(crate) struct ClaudeBringUpRequest<'a> {
     /// What the process may do unasked; with only deny rules, it loads none of the person's
     /// settings files.
     pub(crate) pre_approvals: ClaudePreApprovals<'a>,
+    /// Whether the person sees the process, which decides whether their hooks run in it.
+    pub(crate) visibility: ClaudeRunVisibility,
+}
+
+/// Whether the person sees a process the app starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeRunVisibility {
+    /// A process of the person's session, or a turn they asked for: their hooks run in it.
+    Seen,
+    /// A process no one watches: none of the person's hooks run in it, and where it needs no tool,
+    /// it is offered none.
+    Hidden {
+        /// Whether its model is offered any tool.
+        offers_tools: bool,
+    },
 }
 
 /// What a `get_settings` reply says the process runs with.
@@ -114,6 +131,8 @@ pub(crate) struct ClaudeSettingsReadback {
     pub(crate) resolved_advisor: ClaudeSessionAdvisor,
     /// Ultracode's state, where the build reports it.
     pub(crate) ultracode: Option<ClaudeUltracodeReading>,
+    /// The folders the person's own settings add beyond the session's working folder.
+    pub(crate) added_folders: Vec<ClaudeAddedFolder>,
 }
 
 /// A process brought up, with what it declared.
@@ -143,8 +162,16 @@ pub(crate) async fn bring_up_claude_process(
 ) -> Result<ClaudeBroughtUp, ClaudeLaunchError> {
     let spawn = request.spawn;
     let legs = spawn.legs;
-    let (mut settings, start_permissions) =
-        compose_claude_session_settings(&spawn, request.pre_approvals)?;
+    // The launch's own rules, which a process that continues a turn holds before any folder the
+    // person's settings add is read.
+    let start_permissions =
+        compose_claude_session_start_permissions(&spawn, request.pre_approvals, &[])?;
+    let mut settings = compose_claude_spawn_settings(
+        &legs.advisor,
+        legs.output_style.as_deref(),
+        legs.command_channel.as_deref(),
+        legs.can_ask_for_credentials,
+    );
     let has_managed_mcp_file =
         has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref()).await;
     let mut persons_servers = None;
@@ -167,6 +194,7 @@ pub(crate) async fn bring_up_claude_process(
         }
     };
     let launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
+    settings.disable_all_hooks = matches!(request.visibility, ClaudeRunVisibility::Hidden { .. });
     // A fork's predecessor keeps running on the session's channel until the fork is adopted, which
     // binds the channel then, so a fork that fails leaves it on the predecessor's process.
     let binds_command_channel =
@@ -184,6 +212,12 @@ pub(crate) async fn bring_up_claude_process(
         conversation: request.conversation,
         messaging_socket: request.messaging_socket,
         loads_settings_files: matches!(request.pre_approvals, ClaudePreApprovals::Kept),
+        offers_tools: !matches!(
+            request.visibility,
+            ClaudeRunVisibility::Hidden {
+                offers_tools: false
+            }
+        ),
     });
     // Under an administrator's MCP file only the daemon's own server is fronted, and Claude Code
     // loads the organization's servers itself.
@@ -222,7 +256,10 @@ pub(crate) async fn bring_up_claude_process(
         &process,
         legs.subagent_policy.as_ref(),
         in_process_servers,
-        start_permissions,
+        &ClaudeAddedFolderPlaces::of(&legs.working_folders, &legs.spawn_environment),
+        |added_folders| {
+            compose_claude_session_start_permissions(&spawn, request.pre_approvals, added_folders)
+        },
     )
     .await
     {
@@ -236,20 +273,21 @@ pub(crate) async fn bring_up_claude_process(
         }),
         Err(error) => {
             process.terminate().await;
-            Err(error.into())
+            Err(error)
         }
     }
 }
 
-/// The `--settings` document a process of `spawn`'s session starts with, from its legs, and the
-/// flag settings it is sent right after `initialize`, from its legs and the session's own rules,
+/// The flag settings a process of `spawn`'s session is sent right after `initialize`, from its
+/// legs, the session's own rules and the folders the person's settings add, `added_folders`,
 /// pre-approved what `pre_approvals` keeps. Fails as the session's own rules fail to compose.
-pub(crate) fn compose_claude_session_settings(
+pub(crate) fn compose_claude_session_start_permissions(
     spawn: &ClaudeSessionSpawn<'_>,
     pre_approvals: ClaudePreApprovals<'_>,
-) -> Result<(ClaudeSpawnSettings, ClaudeFlagSettings), ClaudeRulesError> {
+    added_folders: &[ClaudeAddedFolder],
+) -> Result<ClaudeFlagSettings, ClaudeRulesError> {
     let legs = spawn.legs;
-    let start_permissions = compose_claude_start_permissions(
+    compose_claude_start_permissions(
         &ClaudePermissionsRequest {
             credential_deny_paths: &legs.credential_deny_paths,
             memory_folders: &legs.memory_folders,
@@ -257,38 +295,40 @@ pub(crate) fn compose_claude_session_settings(
             session_rules: spawn.session_rules,
             path_rules: spawn.path_rules,
             background_work: &legs.background_work,
+            added_folders,
         },
         legs.execution_posture.as_ref(),
         legs.command_channel.as_deref(),
         pre_approvals,
-    )?;
-    let settings = compose_claude_spawn_settings(
-        &legs.advisor,
-        legs.output_style.as_deref(),
-        legs.command_channel.as_deref(),
-        legs.can_ask_for_credentials,
-    );
-    Ok((settings, start_permissions))
+    )
 }
 
-// `initialize`, the session's rules and sandbox, the thinking display and the settings readback,
-// in order: rules sent before any turn are replaced whole by each later send, where a launch value
-// would stack under it.
+// `initialize`, the settings readback, the session's rules and sandbox and the thinking display,
+// in order: the readback names the folders the person's settings add, resolved in `places`,
+// which the rules `compose_start_permissions` makes of them cover, and rules sent before any turn
+// are replaced whole by each later send, where a launch value would stack under it.
 async fn configure(
     process: &ClaudeCodeProcess,
     subagent_policy: Option<&SubagentPolicy>,
     in_process_servers: Vec<String>,
-    start_permissions: ClaudeFlagSettings,
-) -> Result<(Option<Box<RawValue>>, ClaudeSettingsReadback), ClaudeSessionError> {
+    places: &ClaudeAddedFolderPlaces<'_>,
+    compose_start_permissions: impl FnOnce(
+        &[ClaudeAddedFolder],
+    ) -> Result<ClaudeFlagSettings, ClaudeRulesError>,
+) -> Result<(Option<Box<RawValue>>, ClaudeSettingsReadback), ClaudeLaunchError> {
     let initialize = process
         .send_initialize(compose_claude_initialize_request(
             subagent_policy,
             in_process_servers,
         ))
         .await?;
+    let settings = process
+        .send_control_request(ClaudeControlRequest::GetSettings {})
+        .await?;
+    let settings_readback = read_settings_readback(settings.response.as_deref(), places)?;
     process
         .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
-            settings: start_permissions,
+            settings: compose_start_permissions(&settings_readback.added_folders)?,
         })
         .await?;
     process
@@ -296,16 +336,14 @@ async fn configure(
             thinking_display: ClaudeThinkingDisplay::Summarized,
         })
         .await?;
-    let settings = process
-        .send_control_request(ClaudeControlRequest::GetSettings {})
-        .await?;
-    Ok((
-        initialize.response,
-        read_settings_readback(settings.response.as_deref()),
-    ))
+    Ok((initialize.response, settings_readback))
 }
 
-fn read_settings_readback(reply: Option<&RawValue>) -> ClaudeSettingsReadback {
+// Fails as the folders the person's settings add cannot be read.
+fn read_settings_readback(
+    reply: Option<&RawValue>,
+    places: &ClaudeAddedFolderPlaces<'_>,
+) -> Result<ClaudeSettingsReadback, ClaudeAddedFoldersError> {
     let reply = ClaudeSettingsReply::read(reply);
     let effective = reply.effective.as_ref();
     let auto_memory_enabled = effective.and_then(|effective| {
@@ -317,13 +355,14 @@ fn read_settings_readback(reply: Option<&RawValue>) -> ClaudeSettingsReadback {
     let resolved_advisor = effective.map_or(ClaudeSessionAdvisor::Unpicked, |effective| {
         ClaudeSessionAdvisor::of(effective.get("advisorModel").and_then(Value::as_str))
     });
-    ClaudeSettingsReadback {
+    Ok(ClaudeSettingsReadback {
         settings_report: read_claude_settings_report(&reply),
         auto_memory_enabled,
         resolved_advisor,
         attached_advisor: read_claude_attached_advisor(&reply),
         ultracode: read_claude_ultracode(&reply),
-    }
+        added_folders: read_claude_added_folders(&reply, places)?,
+    })
 }
 
 /// Opens `servers`, the daemon's in-process tool servers once registered, for one spawn of
@@ -400,8 +439,8 @@ mod tests {
     use tokio::runtime::Handle;
 
     use super::{
-        ClaudeBringUpRequest, ClaudePreApprovals, ClaudeProcessAccount, ClaudeSessionSpawn,
-        ClaudeSpawnBoundLegs, bring_up_claude_process,
+        ClaudeBringUpRequest, ClaudePreApprovals, ClaudeProcessAccount, ClaudeRunVisibility,
+        ClaudeSessionSpawn, ClaudeSpawnBoundLegs, bring_up_claude_process,
     };
     use crate::DESCRIPTOR;
     use crate::delivery::commands::{ClaudeCommandChannels, ClaudeCommandPrograms};
@@ -556,6 +595,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
                 permission_mode: None,
                 messaging_socket: None,
                 pre_approvals: ClaudePreApprovals::Kept,
+                visibility: ClaudeRunVisibility::Seen,
             },
         )
         .await;
@@ -617,10 +657,6 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
                 }},
             }),
         );
-        write_json(
-            &fixture.home.join(".claude/settings.json"),
-            &json!({"disabledMcpjsonServers": ["person-json-off"]}),
-        );
         let account_folders = |name: &str| ProviderAccountFolders {
             configuration_folder: root.join(name).join("home"),
             credential_store_folder: root.join(name).join("store"),
@@ -638,10 +674,6 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
                 &json!({"projects": {&project_key: {
                     "disabledMcpServers": [format!("{name}-off")],
                 }}}),
-            );
-            write_json(
-                &folders.configuration_folder.join("settings.json"),
-                &json!({"disabledMcpjsonServers": [format!("{name}-json-off")]}),
             );
             let account = ProviderAccountId::new(format!("account-{name}")).expect("an account id");
             connection
@@ -752,6 +784,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
                 permission_mode: None,
                 messaging_socket: None,
                 pre_approvals: ClaudePreApprovals::Kept,
+                visibility: ClaudeRunVisibility::Seen,
             },
         );
         let recorded = record.path().join("recorded");
@@ -800,11 +833,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             assert_eq!(switch_offs("other"), json!(["other-off"]));
             assert_eq!(
                 settings["disabledMcpjsonServers"],
-                json!([
-                    "person-legacy-json-off",
-                    "person-json-off",
-                    "other-json-off"
-                ])
+                json!(["person-legacy-json-off"])
             );
             let allowed = settings.get("allowedMcpServers");
             if level == PermissionLevel::Sandboxed {

@@ -78,8 +78,9 @@ use crate::run::queued::AgentRunQueuedPayload;
 use crate::run::subagent::SubagentLifecyclePayload;
 use crate::session::controls::events::{
     AgentRunStepLimitReachedPayload, AgentRunTokenLimitReachedPayload,
-    ApprovalReviewerFlaggedPayload, SessionNoticePostedPayload, SessionSideQuestionAnsweredPayload,
-    SessionSpendLimitReachedPayload, SessionWaitingChangesChangedPayload,
+    ApprovalReviewerFlaggedPayload, SessionAddedFoldersChangedPayload, SessionNoticePostedPayload,
+    SessionSideQuestionAnsweredPayload, SessionSpendLimitReachedPayload,
+    SessionWaitingChangesChangedPayload,
 };
 use crate::session::convert::SessionConvertedPayload;
 use crate::session::directory::SessionPendingWorkingFolderChangedPayload;
@@ -449,6 +450,9 @@ session_events! {
     /// process's end or the daemon's start, which clear them.
     SessionWaitingChangesChanged(#[garde(dive)] SessionWaitingChangesChangedPayload) =
         "session.waitingChanges.changed",
+    /// Emitted with the folders the person's own provider settings add to the session each time a
+    /// read of its process's settings finds them changed.
+    SessionAddedFoldersChanged(SessionAddedFoldersChangedPayload) = "session.addedFolders.changed",
     /// Emitted when an agent's provider binding is switched.
     AgentProviderBindingChanged(#[garde(dive)] AgentProviderBindingChangedPayload) =
         "agent.providerBinding.changed",

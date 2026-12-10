@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use sidekicks_contracts::command::ExitCode;
 use sidekicks_contracts::run::control::{ProcessExit, ProcessExitWithCode};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -212,6 +212,10 @@ impl ClaudeProcessChannel for ScriptedChannel {
             .get_mut(&subtype)
             .and_then(VecDeque::pop_front);
         let control_subtype = request.subtype();
+        // A settings read no test scripted answers as a process whose settings add nothing.
+        let answer = answer.or_else(|| {
+            (subtype == "get_settings").then(|| ScriptedAnswer::Reply(json!({"sources": []})))
+        });
         async move {
             if let Some(hold) = hold {
                 // A dropped sender releases the answer too.

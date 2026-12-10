@@ -1,6 +1,7 @@
 //! What a failed file or process call on Windows means, read from its system error code: out of
-//! open files, a busy entry, a volume with no hard links, a rename a held file stops, a link that
-//! loops, a name the file system cannot hold, a kill that found no process.
+//! open files, a busy entry, a volume with no hard links, a link the system refuses, a rename a
+//! held file stops, a link that loops, a name the file system cannot hold, a kill that found no
+//! process.
 
 use std::io::{self, ErrorKind};
 
@@ -49,6 +50,13 @@ pub fn is_resource_busy(error: &io::Error) -> bool {
 pub fn is_hard_link_unsupported(error: &io::Error) -> bool {
     let code = win32_code(error);
     code == Some(ERROR_NOT_SUPPORTED) || code == Some(ERROR_INVALID_FUNCTION)
+}
+
+/// Whether `error`, from making a symbolic link, says the system refuses this process links
+/// (`ERROR_PRIVILEGE_NOT_HELD`): a process with neither developer mode on nor the right to make
+/// links, which an administrator holds.
+pub fn is_link_refusal(error: &io::Error) -> bool {
+    win32_code(error) == Some(ERROR_PRIVILEGE_NOT_HELD)
 }
 
 /// Whether `error` says a rename was refused because a program holds a file under it open, which

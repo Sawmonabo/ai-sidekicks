@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use jsonc_parser::ParseOptions;
-use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
+use jsonc_parser::cst::{CstObject, CstRootNode};
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use sidekicks_platforms::PathRules;
@@ -23,6 +23,7 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::missing_entry::{MissingEntry, is_gone};
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 
+use crate::session::person_files::ClaudePersonFiles;
 use crate::session::rules::{
     CLAUDE_SHARED_SETTINGS_FILE, ClaudeProjectFolder, list_claude_local_settings_files,
     settings_path,
@@ -115,8 +116,8 @@ pub(crate) enum ClaudeSettingsSource {
 }
 
 /// Where a session's Claude Code settings are read from: the administrator's managed folder, the
-/// session's working folder with what places its local file, and the account home's own settings
-/// file.
+/// session's working folder with what places its local file, and the person's own settings file,
+/// which the config folder of the home the process runs on holds a copy of.
 pub(crate) struct ClaudeSettingsSources<'a> {
     /// The folder Claude Code reads an administrator's settings from; `None` where it names none.
     pub(crate) managed_settings_folder: Option<&'a Path>,
@@ -124,10 +125,23 @@ pub(crate) struct ClaudeSettingsSources<'a> {
     pub(crate) project_folder: ClaudeProjectFolder<'a>,
     /// The person's own home folder, which places the project's local file.
     pub(crate) home_folder: &'a Path,
-    /// The account home's own settings file, `settings.json` in its config folder.
-    pub(crate) account_settings_file: &'a Path,
+    /// The person's own user settings file, the source of the copy in the process's config folder.
+    pub(crate) person_settings_file: &'a Path,
+    /// The config folder of the home the process runs on, where Claude Code reads its copies of
+    /// the person's files.
+    pub(crate) config_folder: &'a Path,
     /// How the place the session runs in spells paths.
     pub(crate) path_rules: PathRules,
+}
+
+impl ClaudeSettingsSources<'_> {
+    /// The person's own files as the process's config folder stands in for them.
+    pub(crate) fn person_files(&self) -> ClaudePersonFiles<'_> {
+        ClaudePersonFiles {
+            config_folder: self.config_folder,
+            person_settings_file: self.person_settings_file,
+        }
+    }
 }
 
 /// The managed file whose value of one key is in force, and that value.
@@ -333,8 +347,8 @@ pub(crate) async fn list_managed_settings_files(
 
 /// The first value `select` takes at `key_path` and the tier that set it, in Claude Code's own
 /// precedence: the managed settings, then the project's local files, its shared file, then the
-/// account home's own; `None` where no file sets it. Fails with every settings file that could not
-/// be read, since it may have set the key.
+/// person's own; `None` where no file sets it. Fails with every settings file that could not be
+/// read, since it may have set the key.
 pub(crate) async fn read_claude_setting<Setting>(
     sources: &ClaudeSettingsSources<'_>,
     key_path: &[&str],
@@ -371,7 +385,7 @@ pub(crate) async fn read_claude_setting<Setting>(
     ));
     files.push((
         ClaudeSettingsSource::Person,
-        sources.account_settings_file.to_path_buf(),
+        sources.person_settings_file.to_path_buf(),
     ));
     for (source, file) in files {
         let settings = read_claude_settings_file(&file).await.map_err(|failure| {
@@ -499,66 +513,4 @@ pub(crate) fn edit_settings_object(
         CstRootNode::parse(text, &ParseOptions::default()).map_err(|_parse_error| refused())?;
     let settings = root.object_value().ok_or_else(refused)?;
     Ok(edit(&settings)?.then(|| root.to_string()))
-}
-
-/// The text of a settings file, `None` where there is none, with its root object's `key` set to
-/// `value` and every other byte kept: a file that is absent is made holding only that key. `None`
-/// when the file already holds `value` there, so nothing needs writing. Refuses a file as
-/// [`edit_settings_object`] does.
-pub(crate) fn set_settings_value(
-    file: &Path,
-    text: Option<&str>,
-    key: &str,
-    value: &Value,
-) -> Result<Option<String>, ClaudeSettingsFileError> {
-    let Some(text) = text else {
-        let settings = Value::Object(Map::from_iter([(key.to_owned(), value.clone())]));
-        let mut created = serde_json::to_string_pretty(&settings)
-            .expect("an object of JSON values always serializes");
-        created.push('\n');
-        return Ok(Some(created));
-    };
-    edit_settings_object(file, text, |settings| {
-        // Claude Code reads the last of a key written twice, so that one is set.
-        let property = settings
-            .properties()
-            .into_iter()
-            .rev()
-            .find(|property| property.decoded_name().as_deref() == Some(key));
-        match property {
-            Some(property) => {
-                // The file passed the strict read, so the value's own text is strict JSON.
-                let held = property
-                    .value()
-                    .and_then(|node| serde_json::from_str::<Value>(&node.to_string()).ok());
-                if held.as_ref() == Some(value) {
-                    return Ok(false);
-                }
-                property.set_value(cst_input_value(value));
-            }
-            None => {
-                settings.append(key, cst_input_value(value));
-            }
-        }
-        Ok(true)
-    })
-}
-
-// A JSON value as the CST inserts it.
-fn cst_input_value(value: &Value) -> CstInputValue {
-    match value {
-        Value::Null => CstInputValue::Null,
-        Value::Bool(flag) => CstInputValue::Bool(*flag),
-        Value::Number(number) => CstInputValue::Number(number.to_string()),
-        Value::String(text) => CstInputValue::String(text.clone()),
-        Value::Array(elements) => {
-            CstInputValue::Array(elements.iter().map(cst_input_value).collect())
-        }
-        Value::Object(members) => CstInputValue::Object(
-            members
-                .iter()
-                .map(|(name, member)| (name.clone(), cst_input_value(member)))
-                .collect(),
-        ),
-    }
 }

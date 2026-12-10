@@ -1,12 +1,13 @@
 //! The provider account plane at the daemon's start: the account registry, the accounts reader the
 //! drivers resolve folders through, the token custody and its sweep of what a stop left, the sweep
 //! of what each provider's stopped sign-in move left, the background sweep of the homes a stop left
-//! minted for new accounts, the background observer over each provider's own legs, the sign-in
-//! broker and the sources the `provider.account.*` methods act through, the current-account switch,
-//! and the machine's wake helper where the system has one; and, once the recovery pass has run, the
-//! observer's schedule, its follow of each metered turn and each run's end, the publishing of each
-//! quota reading the window projection keeps, and the move of each session a stop left on another
-//! account than its provider's current one.
+//! minted for new accounts, the background setup of each registered account's home, the background
+//! observer over each provider's own legs, the sign-in broker and the sources the
+//! `provider.account.*` methods act through, the current-account switch, and the machine's wake
+//! helper where the system has one; and, once the recovery pass has run, the observer's schedule,
+//! its follow of each metered turn and each run's end, the publishing of each quota reading the
+//! window projection keeps, and the move of each session a stop left on another account than its
+//! provider's current one.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,8 +44,9 @@ use sidekicks_provider::account::sign_in::{
 use sidekicks_provider::account::token_custody::ProviderTokenCustody;
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, SystemWakeHelper};
 use sidekicks_provider::driver::contract::account::{
-    ProviderAccountLegs, ProviderMemoryImportLegs, ProviderObserveLegs, ProviderSignInLegs,
-    ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs, ProviderWindowTurnLegs,
+    ProviderAccountLegs, ProviderHomeSetupLegs, ProviderMemoryImportLegs, ProviderObserveLegs,
+    ProviderSignInLegs, ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs,
+    ProviderWindowTurnLegs,
 };
 use sidekicks_provider::driver::ports::RequestHeldListener;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -157,6 +159,8 @@ pub(super) struct ProviderAccountLegSet {
     pub(super) sign_in: HashMap<ProviderId, Arc<dyn ProviderSignInLegs>>,
     /// The pasted-token status reads the providers offer.
     pub(super) token_status: HashMap<ProviderId, Arc<dyn ProviderTokenStatusLegs>>,
+    /// The setups of each account's home at the start the providers offer.
+    pub(super) home_setup: HashMap<ProviderId, Arc<dyn ProviderHomeSetupLegs>>,
 }
 
 /// The background observer, and its follow of each metered turn and each quota reading once
@@ -173,14 +177,17 @@ pub(crate) struct ProviderAccountObservation {
     publisher: Arc<ProviderAccountNotifications>,
     // The start's sweep of the homes a stop left minted for new accounts, until the stop ends it.
     minted_home_sweep: Option<JoinHandle<()>>,
+    // The start's setup of each registered account's home, until it ends or the stop ends it.
+    home_setup: JoinHandle<()>,
     // The switch's follow of each current account the notices show able to run, once started.
     signed_in_follow: Option<JoinHandle<()>>,
 }
 
 /// Builds the account plane over `start` and sweeps the provider tokens a stop left, then what
 /// each provider's stopped sign-in move left, and begins in the background the sweep of the homes
-/// a stop left minted for new accounts, which the start never waits on; a failed sweep is logged,
-/// and the next start sweeps what it left. Runs inside the daemon's runtime.
+/// a stop left minted for new accounts and the setup of each registered account's home, which the
+/// start never waits on; a failed sweep or setup is logged, and the next start sweeps what it left.
+/// Runs inside the daemon's runtime.
 pub(crate) async fn build_provider_account_plane(
     start: ProviderAccountPlaneStart<'_>,
 ) -> ProviderAccountPlane {
@@ -232,6 +239,7 @@ pub(crate) async fn build_provider_account_plane(
         token_limits: token_limits_legs,
         sign_in: sign_in_legs,
         token_status: token_status_legs,
+        home_setup: home_setup_legs,
     } = collect_provider_account_legs(&providers);
     let token_custody = Arc::new(ProviderTokenCustody::new(
         Arc::clone(&registry),
@@ -245,6 +253,7 @@ pub(crate) async fn build_provider_account_plane(
         );
     }
     remove_sign_in_move_leftovers(&account_legs, &registry).await;
+    let home_setup = tokio::spawn(set_up_account_homes(Arc::clone(&registry), home_setup_legs));
     let minted_home_sweep = start_minted_home_sweep(
         &registry,
         &account_legs,
@@ -331,6 +340,7 @@ pub(crate) async fn build_provider_account_plane(
             reads,
             publisher,
             minted_home_sweep: Some(minted_home_sweep),
+            home_setup,
             signed_in_follow: None,
         },
     }
@@ -377,6 +387,9 @@ pub(super) fn collect_provider_account_legs(providers: &ProviderRegistry) -> Pro
         }
         if let Some(token_status) = Arc::clone(&legs).token_status_legs() {
             legs_set.token_status.insert(provider.clone(), token_status);
+        }
+        if let Some(home_setup) = Arc::clone(&legs).home_setup_legs() {
+            legs_set.home_setup.insert(provider.clone(), home_setup);
         }
         legs_set.account.insert(provider.clone(), legs);
     }
@@ -451,13 +464,15 @@ impl ProviderAccountObservation {
         self.publisher.subscribe()
     }
 
-    /// Ends the follows and every account's job, timer and the wake watch; a read under way
-    /// finishes, and so does a move the follow of an account able to run began.
+    /// Ends the follows, the start's setup of the homes and every account's job, timer and the
+    /// wake watch; a read under way finishes, and so does a move the follow of an account able to
+    /// run began.
     pub(crate) fn stop(&mut self) {
         self.usage_events = None;
         if let Some(follow) = self.signed_in_follow.take() {
             follow.abort();
         }
+        self.home_setup.abort();
         self.observer.stop();
     }
 }
@@ -555,6 +570,38 @@ fn hand_turn_end(
         return Ok(true);
     }
     Ok(false)
+}
+
+// Sets up each registered account's home through its provider's setup, one home after another,
+// logging each provider whose accounts could not be listed and each home not set up; that home's
+// next process start sets it up.
+async fn set_up_account_homes(
+    registry: Arc<ProviderAccountRegistry>,
+    home_setup_legs: HashMap<ProviderId, Arc<dyn ProviderHomeSetupLegs>>,
+) {
+    for (provider, legs) in home_setup_legs {
+        let accounts = match registry.list(Some(provider.clone())).await {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                tracing::warn!(
+                    provider = provider.as_str(),
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the accounts were not listed, so their homes are set up at their next start"
+                );
+                continue;
+            }
+        };
+        for account in accounts {
+            if let Err(error) = legs.set_up_home(&account.credential_home).await {
+                tracing::warn!(
+                    provider = provider.as_str(),
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "an account's home was not set up at the start; its next process start sets \
+                     it up"
+                );
+            }
+        }
+    }
 }
 
 // Removes what each provider's stopped sign-in move left beside its accounts, logging each

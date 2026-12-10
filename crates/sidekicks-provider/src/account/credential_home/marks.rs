@@ -13,7 +13,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::create_missing_private_folders;
 
-use super::{ACCOUNT_HOMES_FOLDER_NAME, CredentialHome};
+use super::{CredentialHome, account_homes_folder};
 
 // The folder of minted marks under the data folder, one file per minted account.
 const MINTED_MARKS_FOLDER_NAME: &str = "minted-accounts";
@@ -99,7 +99,7 @@ fn read_marks(marks_folder_name: &str, data_folder: &Path) -> io::Result<Vec<Mar
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let homes = data_folder.join(ACCOUNT_HOMES_FOLDER_NAME);
+    let homes = account_homes_folder(data_folder);
     let mut marked = Vec::new();
     for entry in marks {
         let entry = entry?;

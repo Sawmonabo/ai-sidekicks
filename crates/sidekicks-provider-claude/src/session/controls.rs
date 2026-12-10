@@ -30,6 +30,7 @@ use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::error_causes::side_question_refusal;
 use sidekicks_provider::driver::session_control::{
     SessionCommandAnswer, SideQuestionPurpose, UpdatePermissionLevelParams, UpdateSessionModeParams,
@@ -56,11 +57,14 @@ use crate::session::answered_commands::{
     answer_claude_output_style, read_claude_answered_command, read_claude_attached_advisor,
 };
 use crate::session::arrivals::deliver_in_session_order;
-use crate::session::errors::ClaudeSessionError;
+use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeSideQuestionHold;
 use crate::session::permission_level::{claude_permission_mode_for, move_claude_permission_level};
-use crate::session::permissions::read_claude_session_rules;
+use crate::session::permissions::{
+    ClaudePermissionSendTurn, hold_claude_permission_sends, read_claude_session_rules,
+    resend_claude_permissions,
+};
 use crate::session::resting_listing::ClaudeRestingListingReads;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
@@ -69,11 +73,14 @@ use crate::session::transport::control::{
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::ClaudeLaunchError;
-use crate::spawn::launch::bring_up::{ClaudeSessionSpawn, open_claude_tool_servers};
+use crate::spawn::launch::bring_up::{
+    ClaudeRunVisibility, ClaudeSessionSpawn, open_claude_tool_servers,
+};
 use crate::spawn::launch::installed_build::ClaudeProcessStarts;
 use crate::spawn::launch::one_turn::{
     ClaudeOneTurnOutcome, ClaudeOneTurnReply, ClaudeOneTurnRequest,
 };
+use crate::spawn::settings::launch_held::ClaudeRulesChange;
 use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 
 mod command_list;
@@ -294,16 +301,18 @@ impl ClaudeSessionControls {
     }
 
     /// Moves the live session to the level Claude Code reported running, as
-    /// [`move_claude_permission_level`] does a reported move, and tells the person when Claude
-    /// Code reported Sandboxed where the sandbox cannot start. Fails as the move fails.
+    /// [`move_claude_permission_level`] does a reported move holding `turn`, and tells the person
+    /// when Claude Code reported Sandboxed where the sandbox cannot start. Fails as the move fails.
     pub(crate) async fn follow_reported_level(
         &self,
+        turn: &ClaudePermissionSendTurn,
         live: &LiveClaudeSession,
         params: &UpdatePermissionLevelParams,
         can_run_sandbox: bool,
         session_rules: &[ProviderAskRule],
     ) -> Result<(), DriverError> {
         let moved = move_claude_permission_level(
+            turn,
             live,
             params,
             can_run_sandbox,
@@ -322,6 +331,35 @@ impl ClaudeSessionControls {
             .await;
         }
         Ok(())
+    }
+
+    /// Resends the live session's permissions with its rules in force once a settings file
+    /// changed, so the folders the person's own settings add, and the allows they get, follow the
+    /// file; a failure is recorded, since nothing waits on it.
+    pub(crate) async fn follow_settings_change(&self, live: &LiveClaudeSession) {
+        let resent = async {
+            let turn = hold_claude_permission_sends(live.session_id).await;
+            let in_force = read_claude_session_rules(&self.session_rules, live.session_id)
+                .await
+                .map_err(DriverError::Internal)?;
+            resend_claude_permissions(
+                &turn,
+                live,
+                &in_force,
+                &ClaudeRulesChange::SettingsChanged,
+                PathRules::NATIVE,
+            )
+            .await
+            .map_err(DriverError::from)
+        };
+        if let Err(error) = resent.await {
+            record_unheard_claude_failure(
+                DriverDiagnosticKind::ProcessReportFailed,
+                live.session_id,
+                "a permissions send after a settings file changed",
+                &error,
+            );
+        }
     }
 
     /// Answers typed text that is a command the daemon answers itself, for this session alone:
@@ -627,23 +665,27 @@ impl ClaudeSessionControls {
             };
             // Only a copy that acts as the session loads the person's tool servers; a question's
             // copy starts none of them.
-            let (permission_mode, pre_approvals, config_sources) = match &reach {
+            // Another session's question runs unseen, so none of the person's hooks run in it.
+            let (permission_mode, pre_approvals, config_sources, visibility) = match &reach {
                 ClaudeOneTurnReach::Session {
                     permission_mode, ..
                 } => (
                     *permission_mode,
                     ClaudePreApprovals::Kept,
                     Some(sources.as_ref()),
+                    ClaudeRunVisibility::Seen,
                 ),
                 ClaudeOneTurnReach::Plan => (
                     Some(ClaudePermissionMode::Plan),
                     ClaudePreApprovals::Kept,
                     None,
+                    ClaudeRunVisibility::Seen,
                 ),
                 ClaudeOneTurnReach::LockedDown { person_deny_rules } => (
                     Some(ClaudePermissionMode::DontAsk),
                     ClaudePreApprovals::DenyRulesOnly(person_deny_rules),
                     None,
+                    ClaudeRunVisibility::Hidden { offers_tools: true },
                 ),
             };
             starts
@@ -660,6 +702,7 @@ impl ClaudeSessionControls {
                     resume_handle,
                     permission_mode,
                     pre_approvals,
+                    visibility,
                     text: OutboundText {
                         text,
                         origin: OutboundTextOrigin::DriverCommand,

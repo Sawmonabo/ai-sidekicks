@@ -48,6 +48,9 @@ pub(crate) enum ClaudeRulesChange<'a> {
     /// The rule an answer made was kept; a rule it replaced waits once that rule's own revoke
     /// comes, which carries what the replaced rule was about.
     RuleKept,
+    /// A settings file changed, which moves only the folders the person's settings add and their
+    /// allows; no rule of the launch's leaves.
+    SettingsChanged,
 }
 
 /// A live process's launch-held rules, the stdio servers it keeps out in place, whether they owe
@@ -208,7 +211,7 @@ impl ClaudeLaunchHeld {
                 }
             }
             // Left standing until the replaced rule's revoke says what it was about.
-            ClaudeRulesChange::RuleKept => return,
+            ClaudeRulesChange::RuleKept | ClaudeRulesChange::SettingsChanged => return,
         };
         owed.waiting.push(ClaudeWaitingChange {
             change,

@@ -63,7 +63,7 @@ use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason}
 use crate::session::ignored_settings::ClaudeSettingsWatch;
 use crate::session::inspector_reads::ClaudeInspectorReads;
 use crate::session::permission_mode::{ClaudePermissionModeRecord, follow_claude_reported_levels};
-use crate::session::permissions::read_claude_session_rules;
+use crate::session::permissions::{hold_claude_permission_sends, read_claude_session_rules};
 use crate::session::slots::{ClaudeSessionSlots, ClaudeSlotClaim};
 use crate::session::state::{
     ClaudeHeldCommandChoices, ClaudeLiveSettings, ClaudeRequestedSpawn, ClaudeSessionRoutingBand,
@@ -75,7 +75,7 @@ use crate::session::ultracode::requested_claude_ultracode;
 use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::environment::claude_config_folder;
 use crate::spawn::launch::bring_up::{
-    ClaudeBringUpRequest, ClaudeSessionSpawn, claude_spawn_permission_mode,
+    ClaudeBringUpRequest, ClaudeRunVisibility, ClaudeSessionSpawn, claude_spawn_permission_mode,
     open_claude_tool_servers,
 };
 use crate::spawn::launch::installed_build::{ClaudeProcessStarts, ClaudeStartedSession};
@@ -619,6 +619,7 @@ impl ClaudeSessionEstablishment {
                 permission_mode: requested_mode,
                 messaging_socket: messaging_socket.as_deref(),
                 pre_approvals: ClaudePreApprovals::Kept,
+                visibility: ClaudeRunVisibility::Seen,
             })
             .await;
         let started = match started {
@@ -705,6 +706,7 @@ impl ClaudeSessionEstablishment {
             permission_mode,
             process_identity: started.identity,
             callback_tool_binding: callback_tools.into_shared(),
+            added_folder_reports: Arc::clone(&self.task_services.added_folder_reports),
             tool_servers,
             process_exit: OnceLock::new(),
             task_ended: SetOnce::new(),
@@ -725,6 +727,9 @@ impl ClaudeSessionEstablishment {
         // inbox after, and a message meanwhile waits for the process instead of waking a closed
         // session.
         self.task_services.inboxes.bind(session_id).await;
+        // Taken before the session goes live and kept through the start's report, so a
+        // permissions send made once it is live reports its newer reading after this one.
+        let turn = hold_claude_permission_sends(session_id).await;
         if let Err(live) = claim.install(Arc::clone(&live)) {
             self.end_unadopted_live(&started, &live).await;
             return Err(ClaudeEstablishmentError::Closed);
@@ -743,6 +748,10 @@ impl ClaudeSessionEstablishment {
             ),
             started.settings_readback.settings_report,
         );
+        (live.added_folder_reports)
+            .report(session_id, &started.settings_readback.added_folders)
+            .await;
+        drop(turn);
         self.account_servers
             .read_at_session_start(&live.admitted_provider_account_id());
         // Claude Code's own report of its servers, so the session's list reads from its start.
@@ -887,8 +896,7 @@ fn legs_failure(error: ClaudeSpawnLegsError, session_id: SessionId) -> ClaudeEst
             run_id: None,
         }
         .into(),
-        error @ (ClaudeSpawnLegsError::HomeRetention(_)
-        | ClaudeSpawnLegsError::CredentialPolicy(_)
+        error @ (ClaudeSpawnLegsError::CredentialPolicy(_)
         | ClaudeSpawnLegsError::Environment(_)) => error.into(),
     }
 }

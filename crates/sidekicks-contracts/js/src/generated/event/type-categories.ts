@@ -104,6 +104,7 @@ export const SESSION_EVENT_CATEGORY_RECORD = {
   "session.sweptToCheckout": "sessionLifecycle",
   "session.pendingWorkingFolder.changed": "sessionLifecycle",
   "session.waitingChanges.changed": "sessionLifecycle",
+  "session.addedFolders.changed": "sessionLifecycle",
   "terminal.control.changed": "sessionLifecycle",
   "cloud.task.updated": "sessionLifecycle",
   "approval.requested": "approvalFlow",

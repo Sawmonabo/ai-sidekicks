@@ -47,6 +47,7 @@ use sidekicks_store::events::session::appender::{
 };
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 
+use crate::added_folders::added_folders_change_statement;
 use crate::console_state::advisor_model_change_statement;
 use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::turns::guards::run_live_or_turn_open_statement;
@@ -704,6 +705,10 @@ fn session_row_statements(row: &SessionScopedRow) -> Vec<WriteStatement> {
         SessionScopedRow::WaitingChangesChanged(payload) => vec![waiting_changes_change_statement(
             &payload.session_id,
             &payload.waiting_changes,
+        )],
+        SessionScopedRow::AddedFoldersChanged(payload) => vec![added_folders_change_statement(
+            &payload.session_id,
+            &payload.added_folders,
         )],
         SessionScopedRow::SideQuestionAnswered(_)
         | SessionScopedRow::UsageCostUpdated(_)

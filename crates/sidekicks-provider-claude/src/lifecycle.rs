@@ -62,6 +62,7 @@ use crate::run::self_started_turns::ClaudeSelfStartedTurns;
 use crate::run::settlement::ClaudeTurnSettlement;
 use crate::run::start::ClaudeRunStart;
 use crate::session::account_servers::ClaudeAccountServerReads;
+use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::arrivals::task::ClaudeSessionTaskServices;
 use crate::session::context_reading::ClaudeContextReadings;
 use crate::session::controls::{ClaudeCommandListReader, ClaudeSessionControls};
@@ -78,8 +79,10 @@ use crate::session::restart::ended_process::{ClaudeEndedConversation, ended_conv
 use crate::session::resting_listing::ClaudeRestingListingReads;
 use crate::session::slots::ClaudeSessionSlots;
 use crate::session::waiting_changes::ClaudeWaitingChanges;
+use crate::spawn::environment::claude_config_folder;
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::installed_build::{ClaudeInstalledBuild, ClaudeProcessStarts};
+use crate::spawn::own_setup::ClaudeOwnSetup;
 use crate::telemetry::ClaudeExports;
 
 mod controls;
@@ -155,25 +158,37 @@ pub(crate) struct ClaudeSessionParts {
 
 /// The launcher every Claude Code process the driver keeps starts through, over `services`'
 /// handles: the spawner, the child records, the process table, the accounts port, the telemetry
-/// target port, the raw-message port and the data folder.
-pub(crate) fn compose_claude_launcher(services: &DriverServices) -> Arc<ClaudeProcessLauncher> {
-    Arc::new(ClaudeProcessLauncher::new(
-        services.spawner.clone(),
-        Arc::clone(&services.child_records),
-        Arc::clone(&services.processes),
-        Arc::clone(&services.ports.provider_accounts),
-        Arc::clone(&services.ports.telemetry_target),
-        Arc::clone(&services.ports.raw_provider_messages),
-        &services.data_folder,
-    ))
+/// target port, the raw-message port and the data folder, handing `own_setup` to an account's
+/// home before a process starts on it.
+pub(crate) fn compose_claude_launcher(
+    services: &DriverServices,
+    own_setup: &Arc<ClaudeOwnSetup>,
+) -> Arc<ClaudeProcessLauncher> {
+    Arc::new(
+        ClaudeProcessLauncher::new(
+            services.spawner.clone(),
+            Arc::clone(&services.child_records),
+            Arc::clone(&services.processes),
+            Arc::clone(&services.ports.provider_accounts),
+            Arc::clone(&services.ports.telemetry_target),
+            Arc::clone(&services.ports.raw_provider_messages),
+            &services.data_folder,
+        )
+        .handing_over(Arc::clone(own_setup)),
+    )
 }
 
 impl ClaudeDriver {
     /// The driver over the shared services, starting every process from the installed build the
-    /// command names, whose reported versions the Agent SDK is fetched for. Stores handles and
-    /// does no I/O.
+    /// command names, whose reported versions the Agent SDK is fetched for, and handing each
+    /// account folder the setup in the config folder the person's own environment names. Stores
+    /// handles and does no I/O.
     pub(crate) fn new(services: &DriverServices) -> Self {
-        let launcher = compose_claude_launcher(services);
+        let own_setup = Arc::new(ClaudeOwnSetup::new(claude_config_folder(
+            &services.base_environment,
+            PathRules::NATIVE,
+        )));
+        let launcher = compose_claude_launcher(services, &own_setup);
         let agent_sdk = Arc::new(ClaudeAgentSdkCalls::new(services));
         let starts = Arc::new(ClaudeInstalledBuild::new(
             Arc::clone(&launcher),
@@ -188,6 +203,7 @@ impl ClaudeDriver {
             ClaudeSignInReader::new(sign_in_move(), &services.spawner, &services.keychain_turn),
             check_claude_command_sandbox,
             agent_sdk,
+            own_setup,
         )
     }
 
@@ -204,7 +220,7 @@ impl ClaudeDriver {
 
     // The driver over the shared services, starting every process through `starts`, reading
     // keychain items through `keychain`, the test's stand-in tool, and checking the command
-    // sandbox with `command_sandbox_check`.
+    // sandbox with `command_sandbox_check`; it hands no one's own setup to an account folder.
     #[cfg(test)]
     fn with_test_sign_in(
         services: &DriverServices,
@@ -212,19 +228,22 @@ impl ClaudeDriver {
         keychain: Option<sidekicks_platforms::SignInMove>,
         command_sandbox_check: ClaudeCommandSandboxCheck,
     ) -> Self {
+        let own_setup = Arc::new(ClaudeOwnSetup::new(None));
         Self::with_sign_in(
             services,
             starts,
-            compose_claude_launcher(services),
+            compose_claude_launcher(services, &own_setup),
             ClaudeSignInReader::new(keychain, &services.spawner, &services.keychain_turn),
             command_sandbox_check,
             Arc::new(ClaudeAgentSdkCalls::new(services)),
+            own_setup,
         )
     }
 
     // The driver over the shared services, starting every process through `starts`, reading each
     // account's claude.ai sign-in through `sign_in`, checking the command sandbox with
-    // `command_sandbox_check` and calling the Agent SDK through `agent_sdk`.
+    // `command_sandbox_check`, calling the Agent SDK through `agent_sdk` and handing `own_setup`
+    // to each account folder before a process starts on it.
     fn with_sign_in(
         services: &DriverServices,
         starts: Arc<dyn ClaudeProcessStarts>,
@@ -232,6 +251,7 @@ impl ClaudeDriver {
         sign_in: ClaudeSignInReader,
         command_sandbox_check: ClaudeCommandSandboxCheck,
         agent_sdk: Arc<ClaudeAgentSdkCalls>,
+        own_setup: Arc<ClaudeOwnSetup>,
     ) -> Self {
         let usage_probe_models: Arc<ClaudeUsageProbeModels> = Arc::default();
         let link_folder = program_link_folder(&services.data_folder);
@@ -300,6 +320,7 @@ impl ClaudeDriver {
                 services,
                 Arc::clone(&launcher),
                 usage_probe_models,
+                own_setup,
             )),
             launcher,
             capability_read: tokio::sync::Mutex::default(),
@@ -437,6 +458,7 @@ impl ClaudeDriver {
             Arc::clone(dispatch),
             Arc::clone(&streams),
             Arc::clone(&inspector_reads),
+            Arc::clone(&self.sources),
         ));
         let goal_endings = Arc::new(ClaudeGoalEndings::default());
         let pricing = Arc::clone(self.exports.pricing());
@@ -597,6 +619,7 @@ impl ClaudeDriver {
                     Arc::clone(dispatch),
                     &self.sources.data_folder,
                 )),
+                added_folder_reports: Arc::new(ClaudeAddedFolderReports::new(Arc::clone(dispatch))),
                 exports: Arc::clone(&self.exports),
                 inspector_reads: Arc::clone(&inspector_reads),
             });

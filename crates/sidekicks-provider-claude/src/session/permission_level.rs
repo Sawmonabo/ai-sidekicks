@@ -28,7 +28,9 @@ use strum::VariantArray;
 use crate::DESCRIPTOR;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
-use crate::session::permissions::{ClaudePermissionsError, compose_live_claude_permissions};
+use crate::session::permissions::{
+    ClaudePermissionSendTurn, ClaudePermissionsError, compose_live_claude_permissions,
+};
 use crate::session::settings_file::{
     ClaudeSettingsReadError, ClaudeSettingsSource, ClaudeSettingsSources, read_claude_setting,
 };
@@ -193,8 +195,10 @@ pub(crate) fn can_run_claude_level(
 /// level the model or system cannot run. A move that follows a mode Claude Code reported running
 /// sends no mode and is never refused, since Claude Code runs it already; it takes that mode as
 /// the one the process runs, and at Sandboxed where the sandbox cannot start it answers
-/// `sandbox_unavailable`.
+/// `sandbox_unavailable`. Runs holding the session's turn to send its permissions, `turn`, under
+/// which `session_rules` were read.
 pub(crate) async fn move_claude_permission_level(
+    turn: &ClaudePermissionSendTurn,
     live: &LiveClaudeSession,
     params: &UpdatePermissionLevelParams,
     can_run_sandbox: bool,
@@ -229,6 +233,7 @@ pub(crate) async fn move_claude_permission_level(
         Vec::new()
     };
     let permissions = compose_live_claude_permissions(
+        turn,
         live,
         posture.writable_roots(),
         Some(level),
@@ -236,7 +241,7 @@ pub(crate) async fn move_claude_permission_level(
         session_rules,
         path_rules,
     )
-    .map_err(ClaudePermissionsError::Compose)?;
+    .await?;
     let mut mode_before = None;
     // A planning session stays in plan mode; the level's own mode returns when it builds again.
     if session_mode == SessionMode::Build && !params.is_provider_reported {

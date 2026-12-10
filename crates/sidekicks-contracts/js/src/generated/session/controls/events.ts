@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// A session's notices and flow rows: the rows its controls write, the notices about its provider and about the WSL 2 distribution it runs in, the rebuild of its worktree folder, the flag from a provider's own reviewer, the live frame of a provider's safety hold on a turn, and the changes to its level and rules its process has yet to take.
+// A session's notices and flow rows: the rows its controls write, the notices about its provider and about the WSL 2 distribution it runs in, the rebuild of its worktree folder, the flag from a provider's own reviewer, the live frame of a provider's safety hold on a turn, the changes to its level and rules its process has yet to take, and the folders the person's own provider settings add to it.
 
 import type { AgentId } from "../../agent/definition.js";
 import type { ApprovalCategory, RememberedScope } from "../../approval.js";
@@ -392,6 +392,10 @@ export type SessionWaitingChange =
        */
       since: WireInstant;
     };
+/**
+ * What writes in a folder the person's own provider settings add to a session.
+ */
+export type SessionAddedFolderReach = "filesAndCommands" | "commandsOnly";
 
 /**
  * The `session.sideQuestion.answered` payload: the person's question and the provider's answer,
@@ -538,6 +542,34 @@ export interface SessionWaitingChangesChangedPayload {
    */
   waitingChanges: SessionWaitingChange[];
 }
+/**
+ * A folder outside the session's worktree that the person's own provider settings, or their
+ * administrator's, let the session write, as the provider reports it.
+ */
+export interface SessionAddedFolder {
+  /**
+   * The folder, as the settings write it.
+   */
+  path: string;
+  /**
+   * What writes there.
+   */
+  reach: SessionAddedFolderReach;
+}
+/**
+ * The `session.addedFolders.changed` payload: the folders the person's own provider settings add
+ * to the session, as `session.read`'s `addedFolders` reads them after the change.
+ */
+export interface SessionAddedFoldersChangedPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The folders added now, empty when none is.
+   */
+  addedFolders: SessionAddedFolder[];
+}
 
 export {
   validateAgentRunStepLimitReachedPayload,
@@ -545,6 +577,9 @@ export {
   validateApprovalReviewerFlaggedPayload,
   validateModerationReviewSignal,
   validateProviderWarningSource,
+  validateSessionAddedFolder,
+  validateSessionAddedFolderReach,
+  validateSessionAddedFoldersChangedPayload,
   validateSessionNoticePostedPayload,
   validateSessionSideQuestionAnsweredPayload,
   validateSessionSpendLimitReachedPayload,

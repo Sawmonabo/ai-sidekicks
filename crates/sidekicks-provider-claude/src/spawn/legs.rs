@@ -38,10 +38,8 @@ use crate::delivery::commands::ClaudeCommandChannel;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::posture::{digest_output_schema, find_posture_divergence};
-use crate::session::settings_file::ClaudeSettingsFileError;
 use crate::session::state::{ClaudeSpawnBinding, LiveClaudeSession};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
-use crate::spawn::account_home::write_claude_home_retention;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
     compose_claude_process_environment, interrupted_turn_resume_environment,
@@ -145,9 +143,6 @@ pub(crate) struct ClaudeCallbackToolRegistry<'a> {
 /// Why a spawn's legs could not be built.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudeSpawnLegsError {
-    /// The account home's retention could not be written.
-    #[error("the Claude Code home's retention could not be set")]
-    HomeRetention(#[from] ClaudeSettingsFileError),
     /// The curated credential list could not be resolved.
     #[error("the credential list could not be resolved")]
     CredentialPolicy(#[from] CredentialPolicyResolveError),
@@ -169,17 +164,15 @@ impl ClaudeSpawnContext {
 }
 
 /// Builds the legs every spawn path starts a process from, offering no callback tools and
-/// installing no registry: the account home's retention set, and the keys that continue an
-/// interrupted turn, with the request's words where it gives them, where the request asks it. The
-/// command channel's variables travel in the process's settings document, never in its
-/// environment. Fails when the retention cannot be written, the curated credential list cannot be
-/// resolved or the environment cannot be built.
+/// installing no registry: the keys that continue an interrupted turn, with the request's words
+/// where it gives them, where the request asks it. The command channel's variables travel in the
+/// process's settings document, never in its environment. Fails when the curated credential list
+/// cannot be resolved or the environment cannot be built.
 pub(crate) async fn build_claude_spawn_bound_legs(
     request: ClaudeSpawnLegsRequest,
     services: &ClaudeSpawnLegServices<'_>,
 ) -> Result<ClaudeSpawnBoundLegs, ClaudeSpawnLegsError> {
     let context = request.context;
-    write_claude_home_retention(Path::new(&context.account_folders.config_folder)).await?;
     // The curated list is handed over on every level, a posture-less spawn included.
     let credential_policy = services
         .posture_service

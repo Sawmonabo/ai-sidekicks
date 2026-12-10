@@ -606,13 +606,46 @@ pub struct SessionWaitingChangesChangedPayload {
     pub waiting_changes: Vec<SessionWaitingChange>,
 }
 
+/// What writes in a folder the person's own provider settings add to a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionAddedFolderReach {
+    /// A working folder of the session: its file tools and its commands write there.
+    FilesAndCommands,
+    /// A folder only the session's sandboxed commands write; its file tools are refused there.
+    CommandsOnly,
+}
+
+/// A folder outside the session's worktree that the person's own provider settings, or their
+/// administrator's, let the session write, as the provider reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionAddedFolder {
+    /// The folder, as the settings write it.
+    pub path: FilesystemPath,
+    /// What writes there.
+    pub reach: SessionAddedFolderReach,
+}
+
+/// The `session.addedFolders.changed` payload: the folders the person's own provider settings add
+/// to the session, as `session.read`'s `addedFolders` reads them after the change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionAddedFoldersChangedPayload {
+    /// The session.
+    pub session_id: SessionId,
+    /// The folders added now, empty when none is.
+    pub added_folders: Vec<SessionAddedFolder>,
+}
+
 /// The module's TypeScript face.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/controls/events",
     doc: "A session's notices and flow rows: the rows its controls write, the notices about its \
           provider and about the WSL 2 distribution it runs in, the rebuild of its worktree \
           folder, the flag from a provider's own reviewer, the live frame of a provider's safety \
-          hold on a turn, and the changes to its level and rules its process has yet to take.",
+          hold on a turn, the changes to its level and rules its process has yet to take, and the \
+          folders the person's own provider settings add to it.",
     definitions: &[
         Definition::read::<SessionSideQuestionAnsweredPayload>(),
         Definition::read::<AgentRunStepLimitReachedPayload>(),
@@ -625,6 +658,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ApprovalReviewerFlaggedPayload>(),
         Definition::read::<SessionWaitingChange>(),
         Definition::read::<SessionWaitingChangesChangedPayload>(),
+        Definition::read::<SessionAddedFolderReach>(),
+        Definition::read::<SessionAddedFolder>(),
+        Definition::read::<SessionAddedFoldersChangedPayload>(),
     ],
     constants: &[],
     method_tables: &[],

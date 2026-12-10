@@ -235,6 +235,7 @@ async fn run_claude_plugin_list(
         &sources.spawner,
         &executable,
         &CLAUDE_PLUGIN_LIST_ARGUMENTS,
+        None,
         plugin_home,
         Some(&mut take_reply),
         true,

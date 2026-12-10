@@ -179,6 +179,17 @@ pub fn classify_credential_home(
     }
 }
 
+/// Whether `folder` is an account's home under `data_folder`, by where the homes are made; looks
+/// at no folder.
+pub fn is_account_home(data_folder: &Path, folder: &Path) -> bool {
+    folder.parent() == Some(&*account_homes_folder(data_folder))
+}
+
+// The folder of account homes under `data_folder`.
+fn account_homes_folder(data_folder: &Path) -> PathBuf {
+    data_folder.join(ACCOUNT_HOMES_FOLDER_NAME)
+}
+
 /// Makes `account_id`'s home under `data_folder`, readable by its owner alone from the moment it
 /// exists, with the folder of homes above it where that is missing, and the memory link and
 /// credential store folder its provider's `descriptor` names in it, none where none is given.
@@ -189,7 +200,7 @@ pub(super) fn create_credential_home(
     descriptor: Option<&ProviderDescriptor>,
     account_id: &ProviderAccountId,
 ) -> io::Result<CredentialHome> {
-    let homes = data_folder.join(ACCOUNT_HOMES_FOLDER_NAME);
+    let homes = account_homes_folder(data_folder);
     create_missing_private_folders(&homes)?;
     let home = CredentialHome(homes.join(account_id.as_str()));
     create_new_private_folder(home.path())?;

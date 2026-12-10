@@ -108,6 +108,7 @@ export type SessionEventType =
   | "session.sweptToCheckout"
   | "session.pendingWorkingFolder.changed"
   | "session.waitingChanges.changed"
+  | "session.addedFolders.changed"
   | "terminal.control.changed"
   | "cloud.task.updated"
   | "approval.requested"

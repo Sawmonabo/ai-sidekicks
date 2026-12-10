@@ -42,16 +42,13 @@ use crate::run::start::claude_session_unavailable;
 use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, record_unheard_claude_failure,
 };
-use crate::session::establishment::spawn_sources::{
-    claude_account_config_folder, claude_account_settings_file,
-};
 use crate::session::permission_level::{
     can_run_claude_level, is_offered_on_system, list_claude_modes, move_claude_permission_level,
     read_claude_sandbox_support, read_claude_starting_level,
 };
 use crate::session::permissions::{
-    ClaudeProjectRuleRemoval, read_claude_session_rules, resend_claude_permissions,
-    revoke_claude_project_rule,
+    ClaudeProjectRuleRemoval, hold_claude_permission_sends, read_claude_session_rules,
+    resend_claude_permissions, revoke_claude_project_rule,
 };
 use crate::session::restart::ClaudeSessionStanding;
 use crate::session::settings_file::read_claude_settings_file;
@@ -67,10 +64,10 @@ use crate::spawn::settings::launch_held::ClaudeRulesChange;
 
 mod mcp_sign_in;
 
-/// The key of an account home's own output style in Claude Code's settings.
+/// The key of the person's own output style in Claude Code's settings.
 const OUTPUT_STYLE_KEY: &str = "outputStyle";
 
-/// The key of an account home's own advisor in Claude Code's settings, empty for none.
+/// The key of the person's own advisor in Claude Code's settings, empty for none.
 const ADVISOR_MODEL_KEY: &str = "advisorModel";
 
 /// The folder under the daemon's data folder the capability read runs on.
@@ -135,6 +132,7 @@ impl ClaudeDriver {
             params.session_id,
             |live| async move {
                 let legs = &live.spawn_bound_legs;
+                let turn = hold_claude_permission_sends(params.session_id).await;
                 let (can_run_sandbox, session_rules) = tokio::join!(
                     read_claude_sandbox_support(
                         &self.sources,
@@ -148,7 +146,13 @@ impl ClaudeDriver {
                 if params.is_provider_reported {
                     let followed = parts
                         .session_controls
-                        .follow_reported_level(&live, params, can_run_sandbox, &session_rules)
+                        .follow_reported_level(
+                            &turn,
+                            &live,
+                            params,
+                            can_run_sandbox,
+                            &session_rules,
+                        )
                         .await;
                     if followed.is_err() {
                         // Claude Code runs a mode the session does not show, which only a relaunch
@@ -159,6 +163,7 @@ impl ClaudeDriver {
                     followed?;
                 } else {
                     let moved = move_claude_permission_level(
+                        &turn,
                         &live,
                         params,
                         can_run_sandbox,
@@ -172,6 +177,7 @@ impl ClaudeDriver {
                     }
                     moved?;
                 }
+                drop(turn);
                 parts.restarts.waiting_changes().report(&live).await;
                 parts.restarts.start_owed_relaunch(&live);
                 Ok(())
@@ -258,22 +264,12 @@ impl ClaudeDriver {
     /// without one, the rule out of the live process's permissions, resent from the rules in force
     /// on the session, asked once the revoke is recorded of every session it reached, each of the
     /// project's for a project rule. A session at rest reads its rules again when it opens, and a
-    /// relaunch is owed where the process holds the rule from its launch. A project rule is looked
-    /// for in the config folder of the home the session ran on last, else of the account its
-    /// stored leg names, else of the provider's current account. Fails as the account, the
-    /// removal, the rules' read or the resend fails.
+    /// relaunch is owed where the process holds the rule from its launch. Fails as the removal, the
+    /// rules' read or the resend fails.
     pub(crate) async fn revoke_rule(&self, params: RevokeRuleParams) -> Result<(), DriverError> {
         let parts = self.composed_parts();
         let live = parts.and_then(|parts| parts.slots().live_session(params.session_id));
         if let Some(project_folder) = &params.project_folder {
-            let spawn_environment =
-                if let Some(conversation) = self.last_conversation(params.session_id) {
-                    conversation.spawn_environment
-                } else {
-                    let account = self.resting_account(params.session_id).await?;
-                    self.sources.account_environment(&account).await?
-                };
-            let config_folder = claude_account_config_folder(&spawn_environment);
             let repository = self.sources.read_repository(project_folder).await?;
             let managed_settings_folder = DESCRIPTOR.managed_settings_folder();
             revoke_claude_project_rule(
@@ -281,7 +277,6 @@ impl ClaudeDriver {
                 &ClaudeProjectRuleRemoval {
                     project_folder: &claude_project_folder(project_folder, repository.as_ref()),
                     managed_settings_folder: managed_settings_folder.as_deref(),
-                    config_folder: &config_folder,
                     home_folder: &self.sources.home_folder,
                 },
                 PathRules::NATIVE,
@@ -292,6 +287,7 @@ impl ClaudeDriver {
         let Some(live) = live else {
             return Ok(());
         };
+        let turn = hold_claude_permission_sends(params.session_id).await;
         let in_force: Vec<_> =
             read_claude_session_rules(&self.sources.ports.session_rules, params.session_id)
                 .await
@@ -303,7 +299,8 @@ impl ClaudeDriver {
             rule: &params.rule,
             category: params.category,
         };
-        resend_claude_permissions(&live, &in_force, &revoked, PathRules::NATIVE).await?;
+        resend_claude_permissions(&turn, &live, &in_force, &revoked, PathRules::NATIVE).await?;
+        drop(turn);
         if let Some(parts) = parts {
             parts.restarts.waiting_changes().report(&live).await;
             parts.restarts.start_owed_relaunch(&live);
@@ -580,8 +577,8 @@ impl ClaudeDriver {
     /// `Output style` and `Advisor`, each with the app's pick in `app_values` or what a new
     /// session runs with, on the provider's current account: the choices read from the installed
     /// build in that account's home once per build and held, so a later read starts no process,
-    /// and Claude Code's own values from that home's settings. Fails as the account cannot be
-    /// resolved or its settings cannot be read.
+    /// and Claude Code's own values from the person's own settings, which that home holds a copy
+    /// of. Fails as the account cannot be resolved or the settings cannot be read.
     pub(crate) async fn read_rows(
         &self,
         app_values: ProviderRowValues,
@@ -595,7 +592,7 @@ impl ClaudeDriver {
             .sources
             .account_environment(&provider_account_id)
             .await?;
-        let settings_file = claude_account_settings_file(&environment);
+        let settings_file = self.sources.person_settings_file().await;
         let place = ClaudeSessionFolderReadRequest {
             spawn_environment: environment,
             working_directory: self.sources.home_folder.clone(),
@@ -742,23 +739,5 @@ impl ClaudeDriver {
     // The folder the capability read makes and removes, under the daemon's data folder.
     fn capability_read_folder(&self) -> PathBuf {
         self.sources.data_folder.join(CLAUDE_CAPABILITY_READ_FOLDER)
-    }
-
-    // The account a session with no process here runs on: the one its stored leg names, else,
-    // for a session that never ran, the provider's current account.
-    async fn resting_account(
-        &self,
-        session_id: SessionId,
-    ) -> Result<ProviderAccountId, DriverError> {
-        match self.read_session_leg(session_id).await? {
-            Some(leg) => Ok(leg.spawn_config.provider_account_id),
-            None => {
-                read_current_account(
-                    &self.sources.ports.provider_accounts,
-                    DESCRIPTOR.provider_id(),
-                )
-                .await
-            }
-        }
     }
 }

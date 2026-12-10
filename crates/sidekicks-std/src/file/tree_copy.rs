@@ -232,7 +232,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime};
 
-    use sidekicks_platforms::make_folder_link;
+    use sidekicks_platforms::make_file_link;
 
     use super::{TreeCopyError, TreeCopyFollower, TreeCopyPolicy, copy_tree};
 
@@ -271,7 +271,7 @@ mod tests {
             .expect("the file opens")
             .set_modified(an_hour_ago)
             .expect("its time is set");
-        make_folder_link(Path::new("../gone"), &source.join("nested/link"))
+        make_file_link(Path::new("../gone"), &source.join("nested/link"))
             .expect("the link is made");
         let read_only = source.join("nested/read-only.txt");
         fs::write(&read_only, b"kept").expect("the file is written");

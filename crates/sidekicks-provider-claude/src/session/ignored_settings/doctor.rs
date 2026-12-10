@@ -19,7 +19,8 @@ use sidekicks_std::output_tail::OutputTail;
 
 use super::ClaudeDroppedSetting;
 use crate::session::rules::{
-    CLAUDE_SHARED_SETTINGS_FILE, list_claude_local_settings_files, settings_path,
+    CLAUDE_SHARED_SETTINGS_FILE, CLAUDE_USER_SETTINGS_FILE, list_claude_local_settings_files,
+    settings_path,
 };
 use crate::session::settings_file::{ClaudeSettingsSources, list_managed_settings_files};
 use crate::spawn::one_shot_command::run_claude_one_shot;
@@ -118,7 +119,8 @@ impl ClaudeDoctorReadings {
     }
 
     /// The entries `claude doctor` reports for `settings`, which `session_id` reads: a content not
-    /// yet read runs `executable`'s doctor in `working_folder` in the background once the runs
+    /// yet read runs `executable`'s doctor, pinned to its account where it runs on `account_home`,
+    /// in `working_folder` in the background once the runs
     /// before it ended, unless a newer content of the same files is asked for first or no open
     /// session reads those files any longer, and every later reading of it, and every one while it
     /// waits or runs, shares that run. A run that fails or passes its time limit is logged and
@@ -128,6 +130,7 @@ impl ClaudeDoctorReadings {
         session_id: SessionId,
         settings: ClaudeSettingsContent,
         executable: &Arc<ResolvedProviderExecutable>,
+        account_home: Option<&Path>,
         working_folder: &Path,
     ) -> ClaudeDoctorReading {
         let mut newest = lock(&self.newest);
@@ -141,6 +144,7 @@ impl ClaudeDoctorReadings {
         let asked = newest.asked;
         let spawner = self.spawner.clone();
         let executable = Arc::clone(executable);
+        let account_home = account_home.map(Path::to_path_buf);
         let working_folder = working_folder.to_path_buf();
         let run_turn = Arc::clone(&self.run_turn);
         let newest_readings = Arc::clone(&self.newest);
@@ -155,7 +159,15 @@ impl ClaudeDoctorReadings {
             if is_replaced {
                 return None;
             }
-            Some(run_claude_doctor(&spawner, &executable, &working_folder).await)
+            Some(
+                run_claude_doctor(
+                    &spawner,
+                    &executable,
+                    account_home.as_deref(),
+                    &working_folder,
+                )
+                .await,
+            )
         });
         let reading = async move {
             match run.await {
@@ -193,8 +205,9 @@ impl ClaudeDoctorReadings {
 }
 
 /// The settings a session's Claude Code reads: each settings file `sources` names by its path,
-/// and as content the build that reads them, then each file by its path and bytes, a file the
-/// daemon cannot read by its path alone, as Claude Code reads it as absent. A managed drop-in
+/// the config folder's copy of the person's file in place of theirs since the doctor reads the
+/// copy, and as content the build that reads them, then each file by its path and bytes, a file
+/// the daemon cannot read by its path alone, as Claude Code reads it as absent. A managed drop-in
 /// folder that cannot be listed adds no file, as it adds none to Claude Code's settings.
 pub(crate) async fn hash_claude_settings_content(
     sources: &ClaudeSettingsSources<'_>,
@@ -213,7 +226,7 @@ pub(crate) async fn hash_claude_settings_content(
         sources.project_folder.working_folder,
         CLAUDE_SHARED_SETTINGS_FILE,
     ));
-    files.push(sources.account_settings_file.to_path_buf());
+    files.push(sources.config_folder.join(CLAUDE_USER_SETTINGS_FILE));
     let mut paths = blake3::Hasher::new();
     let mut content = blake3::Hasher::new();
     // A path holds no NUL, so one ends each path.
@@ -241,6 +254,7 @@ pub(crate) async fn hash_claude_settings_content(
 async fn run_claude_doctor(
     spawner: &Spawner,
     executable: &ResolvedProviderExecutable,
+    account_home: Option<&Path>,
     working_folder: &Path,
 ) -> Vec<ClaudeDroppedSetting> {
     let mut output = OutputTail::<CLAUDE_DOCTOR_OUTPUT_MAX_LEN>::new();
@@ -250,6 +264,7 @@ async fn run_claude_doctor(
             spawner,
             executable,
             &CLAUDE_DOCTOR_ARGUMENTS,
+            account_home,
             working_folder,
             Some(&mut |chunk: &[u8]| output.push(chunk)),
             false,

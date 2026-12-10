@@ -550,6 +550,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::SessionSweptToCheckout(_)
         | SessionEvent::SessionPendingWorkingFolderChanged(_)
         | SessionEvent::SessionWaitingChangesChanged(_)
+        | SessionEvent::SessionAddedFoldersChanged(_)
         | SessionEvent::AgentProviderBindingChanged(_)
         | SessionEvent::AgentProviderBindingChangeFailed(_)
         | SessionEvent::ApprovalRequested(_)

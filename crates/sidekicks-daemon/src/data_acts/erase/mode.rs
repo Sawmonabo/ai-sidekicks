@@ -342,7 +342,7 @@ mod tests {
             tokio::fs::create_dir_all(home)
                 .await
                 .expect("the account's home is made");
-            tokio::fs::write(home.join("settings.json"), "kept")
+            tokio::fs::write(home.join(".credentials.json"), "kept")
                 .await
                 .expect("the home holds a file");
         }
@@ -380,7 +380,7 @@ mod tests {
         write_file_atomically(
             &programs.join("claude"),
             format!(
-                "#!/bin/sh\nif [ -e \"$CLAUDE_CONFIG_DIR/settings.json\" ]; then held=whole; \
+                "#!/bin/sh\nif [ -e \"$CLAUDE_CONFIG_DIR/.credentials.json\" ]; then held=whole; \
                  else held=gone; fi\nflag=$1; shift 2\nprintf '%s|%s %s|%s\\n' \
                  \"$CLAUDE_CONFIG_DIR\" \"$flag\" \"$*\" \"$held\" >> '{}'\n\
                  case \"$CLAUDE_CONFIG_DIR\" in */account-2|*/account-3|*/account-4) exit 1;; \
@@ -397,10 +397,17 @@ mod tests {
             spawner,
             data_folder: data.clone(),
             home_folder: root.path().join("home"),
-            base_environment: Arc::from([(
-                "PATH".to_owned(),
-                format!("{}:/usr/bin:/bin", programs.display()),
-            )]),
+            // A home of the test's own, so the sign-out hands over no one's own setup.
+            base_environment: Arc::from([
+                (
+                    "PATH".to_owned(),
+                    format!("{}:/usr/bin:/bin", programs.display()),
+                ),
+                (
+                    "HOME".to_owned(),
+                    root.path().join("home").to_string_lossy().into_owned(),
+                ),
+            ]),
             reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
         };
         let lock = hold_data_folder(&data)

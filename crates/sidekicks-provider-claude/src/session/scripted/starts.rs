@@ -320,6 +320,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                     attached_advisor: ClaudeAttachedAdvisor::Unreported,
                     resolved_advisor: ClaudeSessionAdvisor::Unpicked,
                     ultracode: None,
+                    added_folders: Vec::new(),
                 },
                 launch_held_rules: ClaudeLaunchHeldRules::default(),
                 spawned_version: spawned_build(SCRIPTED_BUILD_VERSION, "/scripted/claude"),

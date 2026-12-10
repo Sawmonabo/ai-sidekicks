@@ -92,6 +92,23 @@ pub trait ProviderAccountLegs: Send + Sync {
     /// at each registration and re-supply; `None` for a provider that takes no pasted token, whose
     /// token registrations the custody refuses.
     fn token_status_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderTokenStatusLegs>>;
+
+    /// These legs as the provider's setup of each registered account's home, which the daemon's
+    /// start runs once in the background; `None` for a provider whose homes need nothing there.
+    fn home_setup_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderHomeSetupLegs>> {
+        None
+    }
+}
+
+/// A provider's setup of one account's home, so the home holds what the provider's processes read
+/// there before any starts on it.
+pub trait ProviderHomeSetupLegs: Send + Sync {
+    /// Sets up `home`, a registered account's, and no other folder. Fails with the driver's error
+    /// when the home cannot be set up.
+    fn set_up_home<'call>(
+        &'call self,
+        home: &'call CredentialHome,
+    ) -> BoxFuture<'call, Result<(), DriverError>>;
 }
 
 /// A provider's own acts on one account's home that the daemon program's helper modes run, with no

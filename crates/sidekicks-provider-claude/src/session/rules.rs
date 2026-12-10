@@ -357,17 +357,17 @@ pub(crate) async fn write_claude_project_rule(
 }
 
 /// Takes a revoked project rule out of every settings file Claude Code reads for `folders` that
-/// the person keeps, where the rule sits: the user settings of `config_folder`, each folder's
-/// shared `.claude/settings.json`, and the local settings Claude Code keeps for each folder and the
-/// one in the folder itself. A file that does not exist holds none and is not made. First searches
-/// the managed settings in `managed_settings_folder` with every drop-in, which the daemon never
-/// edits: where one keeps the rule it answers `RuleInUneditedFile` and changes nothing, since the
-/// rule would still apply. Refuses a rule no file holds with `RuleNotFound`, and fails as a file or
-/// the drop-in folder cannot be read or edited.
+/// the project keeps, where the rule sits: each folder's shared `.claude/settings.json`, and the
+/// local settings Claude Code keeps for each folder and the one in the folder itself. The person's
+/// own user settings are never edited here; a rule of theirs has its own revoke. A file that does
+/// not exist holds none and is not made. First searches the managed settings in
+/// `managed_settings_folder` with every drop-in, which the daemon never edits: where one keeps the
+/// rule it answers `RuleInUneditedFile` and changes nothing, since the rule would still apply.
+/// Refuses a rule no file holds with `RuleNotFound`, and fails as a file or the drop-in folder
+/// cannot be read or edited.
 pub(crate) async fn remove_claude_project_rule(
     folders: &[ClaudeProjectFolder<'_>],
     managed_settings_folder: Option<&Path>,
-    config_folder: &Path,
     home_folder: &Path,
     path_rules: PathRules,
     rule: &ProviderAskRule,
@@ -389,7 +389,7 @@ pub(crate) async fn remove_claude_project_rule(
             return Err(ClaudeRulesError::RuleInUneditedFile { path });
         }
     }
-    let mut files = vec![config_folder.join(CLAUDE_USER_SETTINGS_FILE)];
+    let mut files = Vec::new();
     for file in folders
         .iter()
         .map(|folder| settings_path(folder.working_folder, CLAUDE_SHARED_SETTINGS_FILE))

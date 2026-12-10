@@ -32,6 +32,7 @@ use tokio::sync::SetOnce;
 
 use crate::DESCRIPTOR;
 use crate::frame_routing::ClaudeThreadUsageTally;
+use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, ClaudeCommandChoices};
 use crate::session::mcp_server_readings::ClaudeMcpServerReadings;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
@@ -215,6 +216,8 @@ pub(crate) struct LiveClaudeSession {
     /// The spawn's callback-tool registry, released once no process of the session holds it; a
     /// rewind's fork shares its predecessor's.
     pub(crate) callback_tool_binding: Arc<CallbackToolSpawnBinding>,
+    /// Where each reading of the folders the person's own settings add is written on the record.
+    pub(crate) added_folder_reports: Arc<ClaudeAddedFolderReports>,
     /// The daemon's in-process tool servers the spawn opened, admitted while the process lives;
     /// `None` before the tool-server front registered them.
     pub(crate) tool_servers: Option<Arc<dyn SpawnInProcessToolServers>>,

@@ -96,6 +96,7 @@ async fn read_session(
         permission_level,
         session_mode,
         waiting_changes,
+        added_folders,
         tags,
     } = session;
     let addresses = sources.addresses.addresses_of(&session_id, place.as_ref());
@@ -116,6 +117,7 @@ async fn read_session(
             permission_level,
             session_mode,
             waiting_changes,
+            added_folders,
             addresses,
             tags,
         },

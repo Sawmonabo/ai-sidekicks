@@ -427,6 +427,23 @@ pub(crate) struct ClaudeSessionTitleReply {
     pub(crate) title: Option<String>,
 }
 
+/// The source Claude Code names the person's own user settings by, in a `get_settings` answer and
+/// as a listed hook's `source`.
+pub(crate) const USER_SETTINGS_SOURCE: &str = "userSettings";
+
+/// The source Claude Code names a project's shared settings by.
+pub(crate) const PROJECT_SETTINGS_SOURCE: &str = "projectSettings";
+
+/// The source Claude Code names a project's local settings by.
+pub(crate) const LOCAL_SETTINGS_SOURCE: &str = "localSettings";
+
+/// The source Claude Code names the administrator's managed settings by, the one that outranks the
+/// daemon's.
+pub(crate) const POLICY_SETTINGS_SOURCE: &str = "policySettings";
+
+/// The source Claude Code names the settings the daemon passes with `--settings` by.
+pub(crate) const FLAG_SETTINGS_SOURCE: &str = "flagSettings";
+
 /// A `get_settings` answer: the settings merged from every source, each source's own, what took
 /// effect for the session and the settings Claude Code dropped, each read by the member its reader
 /// needs; every other member is left unread.

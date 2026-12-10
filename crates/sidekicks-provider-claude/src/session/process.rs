@@ -3,6 +3,7 @@
 //! and reads its exit once both its exit and its error output have ended. The exit closes the
 //! control table and the input, then reaches the session's listener last, after every frame.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
@@ -179,7 +180,7 @@ pub(crate) struct ClaudeCodeProcess {
     startup_hooks: watch::Receiver<usize>,
     // The `env` of the settings document the process started with, which a flag-settings patch
     // replaces whole.
-    document_environment: BTreeMap<&'static str, String>,
+    document_environment: BTreeMap<Cow<'static, str>, String>,
     // The process's place in the export register while it exports for a session.
     _export: Option<ClaudeExportRegistration>,
 }
@@ -424,7 +425,7 @@ impl ClaudeCodeProcess {
 
     /// The `env` of the settings document the process started with: a flag-settings patch that
     /// sends `env` replaces it whole, so one carries it over with its own keys.
-    pub(crate) fn document_environment(&self) -> &BTreeMap<&'static str, String> {
+    pub(crate) fn document_environment(&self) -> &BTreeMap<Cow<'static, str>, String> {
         &self.document_environment
     }
 

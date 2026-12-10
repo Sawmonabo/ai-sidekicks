@@ -23,8 +23,8 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use crate::DESCRIPTOR;
 use crate::delivery::commands::ClaudeCommandChannels;
 use crate::delivery::requests::answers::{claude_project_folder, read_claude_repository};
+use crate::mcp::config::ClaudePersonConfigFiles;
 use crate::session::permission_level::ClaudeCommandSandboxCheck;
-use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
 use crate::session::settings_file::ClaudeSettingsSources;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome, claude_config_folder,
@@ -71,7 +71,8 @@ pub(crate) struct ClaudeSettingsSourcesReading {
     working_folder: PathBuf,
     repository: Option<(RepositoryReading, bool)>,
     home_folder: PathBuf,
-    account_settings_file: PathBuf,
+    person_settings_file: PathBuf,
+    config_folder: PathBuf,
 }
 
 /// The environment every process the driver starts composes from the daemon's services.
@@ -197,6 +198,14 @@ impl ClaudeSpawnSources {
         read_claude_repository(&**repositories, working_folder).await
     }
 
+    /// The person's own user settings file, where their Claude Code reads it, which every account
+    /// folder holds a copy of.
+    pub(crate) async fn person_settings_file(&self) -> PathBuf {
+        ClaudePersonConfigFiles::resolve(&self.base_environment, &self.home_folder)
+            .await
+            .user_settings
+    }
+
     /// Where the settings of a Claude Code process started with `environment` in
     /// `working_folder` are read from; a folder outside git reads with no repository. Fails as
     /// [`Self::read_repository`] does.
@@ -210,7 +219,8 @@ impl ClaudeSpawnSources {
             working_folder: working_folder.to_path_buf(),
             repository: self.read_repository(working_folder).await?,
             home_folder: self.home_folder.clone(),
-            account_settings_file: claude_account_settings_file(environment),
+            person_settings_file: self.person_settings_file().await,
+            config_folder: claude_account_config_folder(environment),
         })
     }
 }
@@ -222,7 +232,8 @@ impl ClaudeSettingsSourcesReading {
             managed_settings_folder: self.managed_settings_folder.as_deref(),
             project_folder: claude_project_folder(&self.working_folder, self.repository.as_ref()),
             home_folder: &self.home_folder,
-            account_settings_file: &self.account_settings_file,
+            person_settings_file: &self.person_settings_file,
+            config_folder: &self.config_folder,
             path_rules: PathRules::NATIVE,
         }
     }
@@ -233,10 +244,4 @@ impl ClaudeSettingsSourcesReading {
 pub(crate) fn claude_account_config_folder(environment: &[(String, String)]) -> PathBuf {
     claude_config_folder(environment, PathRules::NATIVE)
         .expect("every Claude Code home names its config folder")
-}
-
-/// The account home's own settings file a Claude Code process started with `environment` reads,
-/// in its config folder.
-pub(crate) fn claude_account_settings_file(environment: &[(String, String)]) -> PathBuf {
-    claude_account_config_folder(environment).join(CLAUDE_USER_SETTINGS_FILE)
 }

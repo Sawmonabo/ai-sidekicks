@@ -55,6 +55,7 @@ use crate::intervention::ClaudeInterventions;
 use crate::lifecycle::{ClaudeDriver, ClaudeSessionParts};
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
 use crate::run::start::ClaudeRunStart;
+use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, unreadable_claude_command_choices};
 use crate::session::frame_observation::ClaudeStreamFrameRead;
 use crate::session::permission_level::claude_permission_mode_for;
@@ -216,6 +217,9 @@ pub(crate) fn scripted_live_session(
             spawn_sequence: 0,
         },
         callback_tool_binding: test_callback_tool_binding(session_id),
+        added_folder_reports: Arc::new(ClaudeAddedFolderReports::new(Arc::new(
+            RecordingRunEngine::default(),
+        ))),
         tool_servers: None,
         process_exit: OnceLock::new(),
         task_ended: SetOnce::new(),

@@ -1,10 +1,10 @@
 //! What a session process's start hands Claude Code of the person's own tool servers, which a
 //! process on an account home never reads itself: the person's config file whole where it holds an
 //! `mcpServers` object, the working folder's own servers from it as written, and the project
-//! `.mcp.json` names kept out at start, as the person's files and every other account home's list
-//! them; and the servers the person switched off for the project, which the start mirrors into
-//! the account home the process runs on, so Claude Code starts none of them and a switch on in the
-//! session works in place. Claude Code honors the lists of the home the process runs on and of the
+//! `.mcp.json` names it keeps out at start; and the servers the person switched off for the
+//! project, which the start mirrors into the account home the process runs on, so Claude Code
+//! starts none of them and a switch on in the session works in place. Claude Code honors the lists
+//! of the home the process runs on, whose settings are the copy of the person's own, and of the
 //! project's own settings itself. A file that cannot be read or written, or is not JSON, changes
 //! nothing and is recorded as a driver diagnostic; nothing here fails the start.
 
@@ -26,11 +26,10 @@ use sidekicks_provider::driver::mcp_server::write::McpServerWriteOutcome;
 use super::edit::edit_claude_project_switch_offs;
 use super::project_key::resolve_claude_config_project_key;
 use super::{
-    ClaudePersonConfigFile, ClaudePersonConfigFiles, DISABLED_MCPJSON_SERVERS_KEY,
-    MCP_SERVERS_MEMBER, PROJECTS_MEMBER, read_json_value, read_raw_names, read_raw_setting_names,
+    ClaudePersonConfigFile, ClaudePersonConfigFiles, MCP_SERVERS_MEMBER, PROJECTS_MEMBER,
+    read_json_value, read_raw_names,
 };
 use crate::DESCRIPTOR;
-use crate::mcp::resolve_account_config_files;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 
 /// The longest the mirror of the person's switch-offs waits for Claude Code's lock on the account
@@ -38,14 +37,12 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 const SWITCH_OFF_MIRROR_WAIT: Duration = Duration::from_secs(5);
 
 /// The config a session process's start reads beside what Claude Code reads itself: the person's
-/// own files, the account home's the process runs on, and every other account home's.
+/// own files and the account home's the process runs on.
 pub(crate) struct ClaudeSessionConfigHomes {
     /// The person's own files.
     pub(crate) person: ClaudePersonConfigFiles,
     /// The files of the account home the process runs on, the person's own where it runs on none.
     pub(crate) own: ClaudePersonConfigFiles,
-    /// The files of every account home but the one the process runs on.
-    pub(crate) other_accounts: Vec<ClaudePersonConfigFiles>,
 }
 
 /// What a session process starts with of the person's tool servers. It derives no `Debug`, since
@@ -59,7 +56,7 @@ pub(crate) struct ClaudeSessionToolServers {
     /// with the project's key; `None` where the key or the person's config could not be read.
     pub(crate) switch_offs: Option<ClaudeProjectSwitchOffs>,
     /// The project `.mcp.json` names kept out, as Claude Code wrote them: the person's config's
-    /// own list for the project, then the person's and each other account home's settings'.
+    /// own list for the project.
     pub(crate) disabled_mcpjson_server_names: Vec<String>,
 }
 
@@ -84,43 +81,16 @@ impl ClaudeProjectToolServers {
     }
 }
 
-/// The person's config files, as the daemon's own environment names them, and the files of every
-/// account home of the provider's but the one a process started in `own_environment` reads. The
-/// accounts that cannot be listed or resolved are recorded and left out; an account that is gone,
-/// or whose home is, has no files.
+/// The person's config files, as the daemon's own environment names them, and the files of the
+/// account home a process started in `own_environment` reads.
 pub(crate) async fn list_claude_session_config_homes(
     sources: &ClaudeSpawnSources,
     own_environment: &[(String, String)],
 ) -> ClaudeSessionConfigHomes {
     let home = &sources.home_folder;
-    let person = ClaudePersonConfigFiles::resolve(&sources.base_environment, home).await;
-    let own = ClaudePersonConfigFiles::resolve(own_environment, home).await;
-    let mut other_accounts = Vec::new();
-    let listed = match sources.ports.provider_account_registry.require_port() {
-        Ok(registry) => registry
-            .list(Some(DESCRIPTOR.provider_id()))
-            .await
-            .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>),
-        Err(error) => Err(Box::new(error) as Box<dyn Error + Send + Sync>),
-    };
-    match listed {
-        Ok(accounts) => {
-            for account in accounts {
-                match resolve_account_config_files(sources, &account.account_id).await {
-                    Ok(Some((files, _environment))) if files.person_config != own.person_config => {
-                        other_accounts.push(files);
-                    }
-                    Ok(_own_or_gone) => {}
-                    Err(error) => record_unread("an account's home", &error),
-                }
-            }
-        }
-        Err(error) => record_unread("the provider's accounts", &*error),
-    }
     ClaudeSessionConfigHomes {
-        person,
-        own,
-        other_accounts,
+        person: ClaudePersonConfigFiles::resolve(&sources.base_environment, home).await,
+        own: ClaudePersonConfigFiles::resolve(own_environment, home).await,
     }
 }
 
@@ -193,15 +163,6 @@ pub(crate) async fn read_claude_session_tool_servers(
             });
         }
     }
-    for files in std::iter::once(&homes.person).chain(&homes.other_accounts) {
-        if let Some(Value::Object(settings)) = read_reported(&files.user_settings).await {
-            read.disabled_mcpjson_server_names
-                .extend(read_raw_setting_names(
-                    &settings,
-                    DISABLED_MCPJSON_SERVERS_KEY,
-                ));
-        }
-    }
     read
 }
 
@@ -263,15 +224,6 @@ pub(crate) async fn mirror_claude_switch_offs(
 fn switched_off_names(file: &ClaudePersonConfigFile, project_key: &str) -> Vec<String> {
     file.project(project_key)
         .map_or_default(|project| read_raw_names(&project.disabled_mcp_servers))
-}
-
-// The JSON file at `path`, `None` where it is absent, or recorded and `None` where it cannot be
-// read or is not JSON.
-async fn read_reported(path: &Path) -> Option<Value> {
-    read_json_value(path).await.unwrap_or_else(|error| {
-        record_unread(&path.to_string_lossy(), &error);
-        None
-    })
 }
 
 // Records that `source` could not be read for a session process's start, which goes on without it.

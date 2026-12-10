@@ -386,8 +386,8 @@ pub use posix::entry_identity::{entry_identity, open_file_identity};
 pub use posix::error_codes::is_illegal_byte_sequence;
 #[cfg(unix)]
 pub use posix::error_codes::{
-    is_hard_link_unsupported, is_held_file_error, is_link_loop, is_out_of_open_files,
-    is_resource_busy,
+    is_hard_link_unsupported, is_held_file_error, is_link_loop, is_link_refusal,
+    is_out_of_open_files, is_resource_busy,
 };
 #[cfg(unix)]
 pub use posix::file_facts::{entry_changed_at, file_facts, file_facts_of, file_mode_of};
@@ -396,12 +396,12 @@ pub use posix::file_system::DOES_HELD_FILE_REFUSE_RENAME;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use posix::file_system::{
     CAN_OPEN_INSIDE_UNREADABLE_FOLDER, UnreadableEntry, UnremovableFile, UnwritableEntry,
-    is_superuser, make_file_link, make_unreadable, make_unwritable,
+    is_superuser, make_unreadable, make_unwritable,
 };
 #[cfg(unix)]
 pub use posix::file_system::{
-    CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_folder_link,
-    open_regular_file, remove_tree, rename_replacing,
+    CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_file_link,
+    make_folder_link, open_regular_file, remove_link, remove_tree, rename_replacing,
 };
 #[cfg(unix)]
 pub use posix::login_shell::{login_shell, name_as_login_shell};
@@ -652,8 +652,8 @@ pub use windows::environment_value_limits::read_environment_value_limits;
 pub use windows::error_codes::is_illegal_byte_sequence;
 #[cfg(target_os = "windows")]
 pub use windows::error_codes::{
-    is_hard_link_unsupported, is_held_file_error, is_link_loop, is_out_of_open_files,
-    is_resource_busy,
+    is_hard_link_unsupported, is_held_file_error, is_link_loop, is_link_refusal,
+    is_out_of_open_files, is_resource_busy,
 };
 #[cfg(target_os = "windows")]
 pub use windows::file_facts::{entry_changed_at, file_facts, file_facts_of, file_mode_of};
@@ -662,12 +662,12 @@ pub use windows::file_system::DOES_HELD_FILE_REFUSE_RENAME;
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
 pub use windows::file_system::{
     CAN_OPEN_INSIDE_UNREADABLE_FOLDER, UnreadableEntry, UnremovableFile, UnwritableEntry,
-    is_superuser, make_file_link, make_unreadable, make_unwritable,
+    is_superuser, make_unreadable, make_unwritable,
 };
 #[cfg(target_os = "windows")]
 pub use windows::file_system::{
-    CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_folder_link,
-    open_regular_file, remove_tree, rename_replacing,
+    CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_file_link,
+    make_folder_link, open_regular_file, remove_link, remove_tree, rename_replacing,
 };
 #[cfg(target_os = "windows")]
 pub use windows::input_wait::{may_wait_for_input, read_input_wait};

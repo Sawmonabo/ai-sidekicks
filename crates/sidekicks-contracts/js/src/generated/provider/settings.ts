@@ -254,9 +254,13 @@ export type ProviderProtectedPath =
  */
 export type ProviderStandingRuleId = string & { readonly __brand: "ProviderStandingRuleId" };
 /**
- * Where a standing rule holds: one account's home, or one attached project.
+ * Where a standing rule holds: the person's own home, one account's home, or one attached
+ * project.
  */
 export type ProviderStandingRuleScope =
+  | {
+      kind: "personHome";
+    }
   | {
       kind: "accountHome";
       /**

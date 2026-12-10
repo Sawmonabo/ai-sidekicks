@@ -47,7 +47,7 @@ use crate::session::transport::inbound::{
 use crate::session::transport::user_message::{ClaudeWriteAttempt, compose_claude_user_frame};
 use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::bring_up::{
-    ClaudeBringUpRequest, ClaudeSessionSpawn, bring_up_claude_process,
+    ClaudeBringUpRequest, ClaudeRunVisibility, ClaudeSessionSpawn, bring_up_claude_process,
 };
 use crate::spawn::launch::control_only::{ClaudeShortProcessArrival, ForwardedArrivals};
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
@@ -70,6 +70,8 @@ pub(crate) struct ClaudeOneTurnRequest<'a> {
     /// What the turn may do unasked; with only deny rules, it loads none of the person's settings
     /// files.
     pub(crate) pre_approvals: ClaudePreApprovals<'a>,
+    /// Whether the person sees the turn, which decides whether their hooks run in it.
+    pub(crate) visibility: ClaudeRunVisibility,
     /// The one message.
     pub(crate) text: OutboundText,
     /// Ends the turn and its process at once when canceled.
@@ -177,6 +179,7 @@ pub(crate) async fn run_claude_one_turn(
             permission_mode: request.permission_mode,
             messaging_socket: None,
             pre_approvals: request.pre_approvals,
+            visibility: request.visibility,
         },
     )
     .await
