@@ -2,17 +2,20 @@
 //! session names, held by each and stopped by its last holder, on an account's home or the person's
 //! own Codex folder, on a socket of its own beside the home's, with the home's own switches and no
 //! record, relay or export, never the home's service. It is made while its first holder holds the
-//! home and lets the home go only once it has stopped, so at most one transient service runs on a
-//! home at a time, and it unloads a conversation as its connection drops. Every holder of the same
-//! home kind shares the one made on a home while any of them holds it, on an account's home and,
-//! for config reads, on the person's own folder, so a sign-in that holds it for minutes queues no
-//! read behind it, and sessions created at once start one process. Nothing restarts it, its retirement
-//! runs once, when its last holder lets it go or drops it, and the daemon's stop stops one still
-//! running.
+//! home under its kind and lets that go only once it has stopped, so at most one transient service
+//! of a kind runs on a home at a time, and it unloads a conversation as its connection drops. Every
+//! holder of the same home kind shares the one made on a home while any of them holds it, on an
+//! account's home and, for config reads, on the person's own folder, so a sign-in that holds it for
+//! minutes queues no read behind it, a read of the home's other kind, an API-key account's beside
+//! a browser sign-in, takes its own hold, and sessions created at once start one process. Nothing
+//! restarts it, a holder of one withdrawn from a removed account's home is refused its start, its
+//! retirement runs once, when its last holder lets it go or drops it, and the daemon's stop stops
+//! one still running.
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
@@ -24,7 +27,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::task::TaskTracker;
 
 use crate::service::command_line::compose_thread_unload_override;
-use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
+use crate::service::home::{CodexServiceHome, CodexServiceKind};
 use crate::service::registry::{
     CodexServiceRegistry, RegisteredServices, home_config_overrides, home_socket_path,
     own_socket_path,
@@ -33,15 +36,19 @@ use crate::service::supervisor::refusals::shut_down_refusal;
 use crate::service::supervisor::{CodexService, CodexServiceSocket};
 use crate::session::errors::CodexError;
 
-/// Held per home from a transient service's making until it has stopped.
-pub(super) static TRANSIENT_HOLDS: LazyLock<KeyedLock<PathBuf>> = LazyLock::new(KeyedLock::new);
+/// Held per home and home kind from a transient service's making until it has stopped: the kinds
+/// of one home share no transient service, so one never waits out another kind's hold.
+pub(super) static TRANSIENT_HOLDS: LazyLock<KeyedLock<CodexServiceHome>> =
+    LazyLock::new(KeyedLock::new);
 
 /// A transient service with its home's hold, held among the transient services; dropping it
 /// retires the service, so a holder that settles and one whose caller dropped it both stop it once.
 pub(super) struct HeldTransientService {
     service: Arc<CodexService>,
     // Taken only by the drop, which hands it to the retirement.
-    hold: Option<KeyHold<'static, PathBuf>>,
+    hold: Option<KeyHold<'static, CodexServiceHome>>,
+    // Set once it is withdrawn from a removed account's home, after which no holder starts it.
+    is_withdrawn: AtomicBool,
     services: Arc<Mutex<RegisteredServices>>,
     tasks: TaskTracker,
     // Set once the retirement has stopped and forgotten the service; dropped unset by a
@@ -53,40 +60,38 @@ pub(super) struct HeldTransientService {
 /// every caller waiting for a home's hold once one is made, which may be the one it can share.
 #[derive(Default)]
 pub(super) struct SharedTransients {
-    by_home: HashMap<PathBuf, Weak<HeldTransientService>>,
+    by_home: HashMap<CodexServiceHome, Weak<HeldTransientService>>,
     made: Arc<Notify>,
 }
 
 impl CodexServiceRegistry {
-    // Runs `read` on a transient service on the home `hold` holds, of `kind`, started for the
-    // read and stopped once the read settled or was dropped and the service is free, the hold let
-    // go only then. Fails as the service's socket cannot be named or its folder made, once the
-    // daemon is shutting down, as the start fails, and as `read` fails.
+    // Runs `read` on a transient service on the home `hold` holds, started for the read and
+    // stopped once the read settled or was dropped and the service is free, the hold let go only
+    // then. Fails as the service's socket cannot be named or its folder made, once the daemon is
+    // shutting down, as the start fails, and as `read` fails.
     pub(super) async fn read_on_transient<Answer, Failure, Reading>(
         &self,
-        hold: KeyHold<'static, PathBuf>,
-        kind: CodexHomeKind,
+        hold: KeyHold<'static, CodexServiceHome>,
         read: impl FnOnce(Arc<CodexService>) -> Reading,
     ) -> Result<Answer, Failure>
     where
         Reading: Future<Output = Result<Answer, Failure>>,
         Failure: From<CodexError>,
     {
-        let transient = self.transient_service(hold, kind)?;
+        let transient = self.transient_service(hold)?;
         self.start_transient(transient.service()).await?;
         read(Arc::clone(transient.service())).await
     }
 
-    // A transient service on the home `hold` holds, of `kind`, made but not started, held among
-    // the transient services until the returned service is dropped. Fails as its socket cannot be
-    // named, and once the daemon is shutting down, so a read that takes the home after the
-    // shutdown began starts no process; the hold is let go with the failure.
+    // A transient service on the home `hold` holds, of the kind it holds it under, made but not
+    // started, held among the transient services until the returned service is dropped. Fails as
+    // its socket cannot be named, and once the daemon is shutting down, so a read that takes the
+    // home after the shutdown began starts no process; the hold is let go with the failure.
     pub(super) fn transient_service(
         &self,
-        hold: KeyHold<'static, PathBuf>,
-        kind: CodexHomeKind,
+        hold: KeyHold<'static, CodexServiceHome>,
     ) -> Result<HeldTransientService, CodexError> {
-        let codex_home = hold.key().clone();
+        let CodexServiceHome { codex_home, kind } = hold.key().clone();
         let mut config_overrides = home_config_overrides(&kind);
         // After the shared delay, so a probe's conversation unloads as its connection drops.
         config_overrides.push(compose_thread_unload_override(Duration::ZERO));
@@ -110,45 +115,40 @@ impl CodexServiceRegistry {
         Ok(HeldTransientService {
             service,
             hold: Some(hold),
+            is_withdrawn: AtomicBool::new(false),
             services: Arc::clone(&self.services),
             tasks: self.dependencies.tasks.clone(),
             retired: Arc::new(watch::Sender::new(false)),
         })
     }
 
-    // A transient service on the home `hold` holds, of `kind`, made as
-    // [`Self::transient_service`] makes one and shared there with every caller of the same kind
-    // until its last holder lets it go, each waiting caller woken to look. Fails as that does.
+    // A transient service on the home `hold` holds, made as [`Self::transient_service`] makes
+    // one and shared there with every caller of the same kind until its last holder lets it go,
+    // each waiting caller woken to look. Fails as that does.
     pub(super) fn share_transient_service(
         &self,
-        hold: KeyHold<'static, PathBuf>,
-        kind: CodexHomeKind,
+        hold: KeyHold<'static, CodexServiceHome>,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
-        let shared = Arc::new(self.transient_service(hold, kind)?);
+        let shared = Arc::new(self.transient_service(hold)?);
         let mut services = self.lock();
-        services.shared_transients.by_home.insert(
-            shared.service.home().codex_home.clone(),
-            Arc::downgrade(&shared),
-        );
+        services
+            .shared_transients
+            .by_home
+            .insert(shared.service.home().clone(), Arc::downgrade(&shared));
         services.shared_transients.made.notify_waiters();
         Ok(shared)
     }
 
-    // The transient service shared on `codex_home`, joined, where one of `kind` is held there.
+    // The transient service shared on `home`, of its kind, joined where one is held there.
     pub(super) fn join_shared_transient(
         &self,
-        codex_home: &Path,
-        kind: &CodexHomeKind,
+        home: &CodexServiceHome,
     ) -> Option<Arc<HeldTransientService>> {
-        // Let go of the services' lock first, since a joined one dropped as of another kind may
-        // be the last hold, whose drop takes that lock.
-        let shared = self
-            .lock()
+        self.lock()
             .shared_transients
             .by_home
-            .get(codex_home)
-            .and_then(Weak::upgrade);
-        shared.filter(|shared| shared.service.home().kind == *kind)
+            .get(home)
+            .and_then(Weak::upgrade)
     }
 
     // What wakes every caller waiting for a home's hold once a transient service is shared on any
@@ -164,6 +164,24 @@ impl CodexServiceRegistry {
         service
             .ensure_started(self.dependencies.startup_timeout)
             .await
+    }
+
+    // Starts `transient`, shared on an account's home, as [`Self::start_transient`] does, unless
+    // it was withdrawn from a removed account's home, before the start or while it ran, which
+    // stops it again. Fails as that does, and with the withdrawal.
+    pub(super) async fn start_shared_transient(
+        &self,
+        transient: &HeldTransientService,
+    ) -> Result<(), CodexError> {
+        if transient.is_withdrawn() {
+            return Err(withdrawn_refusal());
+        }
+        self.start_transient(&transient.service).await?;
+        if transient.is_withdrawn() {
+            transient.service.stop().await;
+            return Err(withdrawn_refusal());
+        }
+        Ok(())
     }
 
     // Whether a transient service is on `codex_home`.
@@ -189,10 +207,14 @@ impl CodexServiceRegistry {
             .cloned()
             .collect();
         for transient in &transients {
-            services
+            let withdrawn = services
                 .shared_transients
                 .by_home
-                .remove(&transient.home().codex_home);
+                .remove(transient.home())
+                .and_then(|shared| shared.upgrade());
+            if let Some(withdrawn) = withdrawn {
+                withdrawn.is_withdrawn.store(true, Ordering::SeqCst);
+            }
         }
         transients
     }
@@ -202,6 +224,11 @@ impl HeldTransientService {
     /// The transient service itself.
     pub(super) fn service(&self) -> &Arc<CodexService> {
         &self.service
+    }
+
+    // Whether it was withdrawn from a removed account's home.
+    fn is_withdrawn(&self) -> bool {
+        self.is_withdrawn.load(Ordering::SeqCst)
     }
 
     // Lets `shared` go and answers once the service is retired: at once where this was its last
@@ -231,10 +258,10 @@ impl Drop for HeldTransientService {
             let mut registered = lock(&services);
             let shared = &mut registered.shared_transients.by_home;
             if shared
-                .get(&service.home().codex_home)
+                .get(service.home())
                 .is_some_and(|held| held.strong_count() == 0)
             {
-                shared.remove(&service.home().codex_home);
+                shared.remove(service.home());
             }
         }
         self.tasks.spawn(async move {
@@ -257,6 +284,14 @@ impl Drop for HeldTransientService {
             retired.send_replace(true);
             drop(hold);
         });
+    }
+}
+
+// The refusal of a start of a transient service withdrawn from a removed account's home.
+fn withdrawn_refusal() -> CodexError {
+    CodexError::Transport {
+        detail: "The Codex service on a removed account's home was stopped.".to_owned(),
+        cause: None,
     }
 }
 

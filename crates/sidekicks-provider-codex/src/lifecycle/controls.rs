@@ -246,12 +246,12 @@ impl CodexDriver {
 
     /// The models of the account the params name, else of Codex's current account, each with its
     /// windows from the catalog dump; once they are read, the reviewer's models are marked in use
-    /// on the price list. With a session named they are read on the account's lasting service,
-    /// started where it is not; with none, on the service the registry's read on an account's home
-    /// takes, so a read alone leaves no Codex process running. A catalog read on a lasting service
-    /// that asks for a restart starts a second service beside it on the build the program
-    /// resolves to now and reads once more there. Refused `provider.account.notRegistered` with no
-    /// account named and none to run on; fails as the service's start or the catalog read fails.
+    /// on the price list. They are read on the service the registry's read on an account's home
+    /// takes, a session named or not, so a read alone leaves no Codex process running. A catalog
+    /// read on a lasting service that asks for a restart starts a second service beside it on the
+    /// build the program resolves to now and reads once more there. Refused
+    /// `provider.account.notRegistered` with no account named and none to run on; fails as the
+    /// service's start or the catalog read fails.
     pub(crate) async fn list_models(
         &self,
         params: ListModelsParams,
@@ -284,16 +284,11 @@ impl CodexDriver {
             let windows = self.model_windows.refresh(&service).await;
             Ok::<_, DriverError>((models, windows))
         };
-        let (models, windows) = match params.session_id {
-            Some(_) => Box::pin(read(self.registry.service_for(account).await?)).await?,
-            None => {
-                Box::pin(
-                    self.registry
-                        .read_on_account_home(account, |service| Box::pin(read(service))),
-                )
-                .await?
-            }
-        };
+        let (models, windows) = Box::pin(
+            self.registry
+                .read_on_account_home(account, |service| Box::pin(read(service))),
+        )
+        .await?;
         self.pricing.mark_in_use(&CODEX_REVIEWER_MODELS).await;
         Ok(join_codex_model_windows(models, &windows))
     }
@@ -344,7 +339,8 @@ impl CodexDriver {
 
     /// The level and mode a new session starts at, as the person's own Codex settings for the
     /// folder set them, read on the person's own Codex folder since no account's home carries their
-    /// config; Read-only with Codex's words as the warning where Codex refuses the read. Fails as
+    /// config, on a service whose throwaway conversation unloads as its connection drops;
+    /// Read-only with Codex's words as the warning where Codex refuses the read. Fails as
     /// `read_on_personal_folder` fails, a service that cannot be started or reached among them,
     /// and as `read_codex_starting_level` fails.
     pub(crate) async fn read_starting_level(
@@ -354,8 +350,8 @@ impl CodexDriver {
         let working_folder = params.working_folder;
         Ok(self
             .registry
-            .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
-                read_codex_starting_level(&*service.connection()?, &working_folder).await
+            .read_on_personal_folder(PersonalFolderRead::Probe, |service| async move {
+                read_codex_starting_level(&service, &working_folder).await
             })
             .await?)
     }

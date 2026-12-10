@@ -29,7 +29,7 @@ const CONVERSATION_HOME_KEY: &str = "conversationHome";
 const SWITCHING_CONVERSATION_HOME: &str = "switching";
 
 /// What a Codex home is to the daemon.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CodexHomeKind {
     /// The home the app manages for the account it names.
     Account(ProviderAccountId),
@@ -55,7 +55,7 @@ pub(crate) enum CodexHomeKind {
 }
 
 /// The Codex home one service runs on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CodexServiceHome {
     /// The home, absolute.
     pub(crate) codex_home: PathBuf,

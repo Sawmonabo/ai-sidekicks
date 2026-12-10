@@ -318,8 +318,12 @@ pub(crate) async fn request_codex_fork(
             async move {
                 let table =
                     compose_codex_call_table(services, service, settings, route, &loaded).await?;
-                let mut fork =
-                    compose_codex_thread_fork_params(settings, table, thread_id.to_owned());
+                let mut fork = compose_codex_thread_fork_params(
+                    settings,
+                    table,
+                    loaded.is_legacy_memories_key_set(),
+                    thread_id.to_owned(),
+                );
                 fork.exclude_turns = Some(true);
                 fork.service_tier = service_tier;
                 match boundary {

@@ -232,7 +232,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         let started = connection
             .request(
                 THREAD_START_METHOD,
-                &compose_codex_thread_start_params(&settings, Map::new()),
+                &compose_codex_thread_start_params(&settings, Map::new(), false),
             )
             .await
             .expect("the session's conversation starts");

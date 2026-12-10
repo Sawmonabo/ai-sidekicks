@@ -92,7 +92,7 @@ impl CodexDriver {
         let cwd = codex_binding_folder(&binding, &self.project_rules.home_folder);
         let cwd = cwd.as_path();
         self.registry
-            .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+            .read_on_personal_folder(PersonalFolderRead::Write, |service| async move {
                 Ok(write_codex_mcp_server(&*service.connection()?, write, before, cwd).await)
             })
             .await

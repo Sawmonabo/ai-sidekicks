@@ -4,7 +4,7 @@
 //! kind shares while any of them holds it.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -70,11 +70,11 @@ impl CodexServiceRegistry {
 
     /// A started service on `home`, an account's home or the person's own Codex folder its caller
     /// names, never resolved: the home's lasting service, or the folder's terminal or joined one,
-    /// while it serves; else the transient service on the home of `home`'s
-    /// kind, joined where one runs and otherwise made once the caller holds the home, which every
-    /// caller of that kind shares while any holds it. A caller of another kind waits for the home
-    /// until the transient there is retired. Fails as the service's start fails, and once the
-    /// daemon is shutting down where it would take a transient service.
+    /// while it serves; else the transient service on the home of `home`'s kind, joined where one
+    /// runs and otherwise made once the caller holds the home under that kind, which every caller
+    /// of that kind shares while any holds it; a caller of another kind holds the home under its
+    /// own. Fails as the service's start fails, and once the daemon is shutting down where it
+    /// would take a transient service.
     pub(crate) async fn hold_service_on_home(
         &self,
         home: CodexServiceHome,
@@ -108,10 +108,10 @@ impl CodexServiceRegistry {
             if let Some(service) = self.serving_service_on(&home.codex_home) {
                 return self.hold_lasting(service).await;
             }
-            if let Some(transient) = self.join_shared_transient(&home.codex_home, &home.kind) {
+            if let Some(transient) = self.join_shared_transient(&home) {
                 return self.hold_transient(transient).await;
             }
-            let Some(hold) = take_home(&home.codex_home, &mut waiting, notified).await else {
+            let Some(hold) = take_home(&home, &mut waiting, notified).await else {
                 continue;
             };
             if let Some(provider_account_id) = provider_account_id {
@@ -128,7 +128,7 @@ impl CodexServiceRegistry {
                 drop(hold);
                 return self.hold_lasting(service).await;
             }
-            let transient = self.share_transient_service(hold, home.kind)?;
+            let transient = self.share_transient_service(hold)?;
             return self.hold_transient(transient).await;
         }
     }
@@ -158,12 +158,12 @@ impl CodexServiceRegistry {
     }
 
     // Holds `transient` once it is started, the start shared with every holder. Fails as the start
-    // fails, this hold then let go.
+    // fails, a withdrawn one's among them, this hold then let go.
     async fn hold_transient(
         &self,
         transient: Arc<HeldTransientService>,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        self.start_transient(transient.service()).await?;
+        self.start_shared_transient(&transient).await?;
         Ok(HeldServiceOnHome(HeldService::Transient(transient)))
     }
 }
@@ -193,17 +193,18 @@ impl HeldServiceOnHome {
     }
 }
 
-// The hold of `codex_home`, or `None` once a transient service is shared on any home, which the
-// caller looks at before it waits again; `waiting` keeps the caller's place in line between waits.
+// The hold of `home` under its kind, or `None` once a transient service is shared on any home,
+// which the caller looks at before it waits again; `waiting` keeps the caller's place in line
+// between waits.
 async fn take_home(
-    codex_home: &Path,
-    waiting: &mut Option<(PathBuf, KeyWait<'static, PathBuf>)>,
+    home: &CodexServiceHome,
+    waiting: &mut Option<(CodexServiceHome, KeyWait<'static, CodexServiceHome>)>,
     shared: Pin<&mut Notified<'_>>,
-) -> Option<KeyHold<'static, PathBuf>> {
+) -> Option<KeyHold<'static, CodexServiceHome>> {
     let mut wait = match waiting.take() {
-        Some((home, wait)) if home == codex_home => wait,
-        // A place kept on a home the account left is given up.
-        Some(_) | None => match TRANSIENT_HOLDS.try_acquire(codex_home.to_path_buf()) {
+        Some((waited, wait)) if waited == *home => wait,
+        // A place kept on a home the account left, or under a kind it no longer has, is given up.
+        Some(_) | None => match TRANSIENT_HOLDS.try_acquire(home.clone()) {
             Ok(hold) => return Some(hold),
             Err(wait) => wait,
         },
@@ -211,7 +212,7 @@ async fn take_home(
     tokio::select! {
         hold = &mut wait => Some(hold),
         () = shared => {
-            *waiting = Some((codex_home.to_path_buf(), wait));
+            *waiting = Some((home.clone(), wait));
             None
         }
     }

@@ -37,8 +37,7 @@ use crate::rate_limits::CodexRateLimitFiling;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::registry::transient::TRANSIENT_HOLDS;
 use crate::service::supervisor::test_service::{
-    CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, RESUMED_TURN_NAME, StandInLaunches,
-    WRITER_LET_GO_NAME,
+    CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, RESUMED_TURN_NAME, WRITER_LET_GO_NAME,
 };
 use crate::service::switching::test_sign_in::AccountHomes;
 use crate::session::errors::CodexError;
@@ -134,7 +133,7 @@ async fn a_restart_during_a_build_move_joins_the_second_account_service_and_drai
     let is_first_running_at_resume = is_running(first_process);
     let writer = std::fs::read_to_string(writers.join(UNMOVED_THREAD));
     let joined_process = joined.process_id();
-    let launches = services.launch_count();
+    let launches = services.launches().len();
     let is_first_drained =
         wait_for_end_and_record_removal(first_process, &services, startup_timeout).await;
     let is_second_running = is_running(second_process);
@@ -296,7 +295,7 @@ async fn a_read_with_no_session_leaves_no_service_but_the_lasting_one_serving(
         .expect("the read runs");
     // The home's hold is let go only once the transient service the read held has stopped.
     let retired =
-        tokio::time::timeout(CRASH_WAIT, TRANSIENT_HOLDS.acquire(codex_home.clone())).await;
+        tokio::time::timeout(CRASH_WAIT, TRANSIENT_HOLDS.acquire(services.home.clone())).await;
     let process_id = process_id.expect("the read ran on a process");
     let is_process_gone = if is_lasting_serving {
         !is_running(process_id)
@@ -306,7 +305,7 @@ async fn a_read_with_no_session_leaves_no_service_but_the_lasting_one_serving(
     let is_home_held =
         daemon.service_on(&codex_home).is_some() || daemon.has_transient_on(&codex_home);
     let is_lasting_left_serving = lasting.as_ref().is_some_and(|lasting| lasting.is_serving());
-    let launches = services.launch_count();
+    let launches = services.launches().len();
     daemon
         .shutdown(DaemonStopIntent::Stop, daemon_stop_deadline())
         .await;
@@ -374,9 +373,7 @@ async fn a_sign_in_s_own_service_is_never_the_one_a_session_starts_on() {
     let canceled = sign_in.input.cancel().await;
     // Answered only once the sign-in's own service has stopped.
     let end = tokio::time::timeout(CRASH_WAIT, sign_in.completion).await;
-    let launches = StandInLaunches::in_folder(services.folder.path())
-        .read()
-        .expect("the launches read");
+    let launches = services.launches();
     let sign_in_process = launches.first().map(|launch| launch.process.id());
     let lasting_process = lasting.process_id();
     let is_sign_in_gone = match sign_in_process {

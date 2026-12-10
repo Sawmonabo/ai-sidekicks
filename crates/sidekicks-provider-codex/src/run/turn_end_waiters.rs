@@ -2,7 +2,7 @@
 //! `Allow once` wait, after the daemon sent `turn/interrupt`, which Codex answers on acceptance,
 //! for the turn's `turn/completed`, a start also for the person's compaction to end, a fork onto a
 //! changed config for the session to go idle, and the person's compaction for a turn to take and
-//! for a taken turn to be given back.
+//! for a taken turn to be given back, and for a turn given back while it ran to end.
 //! The waits live beside the record on the session's task, which settles them after each frame.
 //! A wait given a deadline ends with it, so a turn that never ends or starts holds nothing
 //! forever; a wait for the session to go idle may go without one, and a compaction's wait for its
@@ -47,6 +47,12 @@ pub(crate) enum CodexTurnWait {
     /// back. Never answered once the compaction ended, since the session's task settles its wait
     /// before it clears the mark.
     CompactionTurnGivenBack {
+        /// The compaction's id.
+        compaction_id: u64,
+    },
+    /// No turn the person's compaction `compaction_id` gave back while it ran still running, so
+    /// its wait for a turn starts its deadline at that turn's end.
+    CompactionGivenBackTurnEnded {
         /// The compaction's id.
         compaction_id: u64,
     },
@@ -186,6 +192,24 @@ impl CodexTurnWait {
             }
             Self::CompactionTurnGivenBack { compaction_id } => {
                 !is_compaction_waiting_for_turn(record, *compaction_id)
+            }
+            Self::CompactionGivenBackTurnEnded { compaction_id } => {
+                match &record.delivery.compaction {
+                    Some(CodexCompaction::Requested {
+                        compaction_id: marked,
+                        running_given_back_turn: Some(turn_id),
+                        ..
+                    }) if marked == compaction_id => Self::End {
+                        turn_id: turn_id.clone(),
+                    }
+                    .is_owed(record),
+                    Some(
+                        CodexCompaction::Requested { .. }
+                        | CodexCompaction::Provisional { .. }
+                        | CodexCompaction::Running { .. },
+                    )
+                    | None => false,
+                }
             }
         }
     }

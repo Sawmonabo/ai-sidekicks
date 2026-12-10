@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_provider::driver::session_control::auth_probe::{
-    DriverAuthProbeResult, DriverAuthProbeStatus, build_auth_probe_result,
+    DriverAuthProbeResult, DriverAuthProbeStatus,
 };
 use sidekicks_provider::lenient_json::read_lenient;
 
@@ -37,7 +37,6 @@ struct AccountReadReply {
         reason = "an absent account and a `null` one are two different answers"
     )]
     account: Option<Option<Box<RawValue>>>,
-    requires_openai_auth: Option<bool>,
 }
 
 /// The members of an account the readers take: its sign-in kind, a closed tag, its email and its
@@ -164,44 +163,24 @@ pub(crate) async fn classify_codex_resume_recovery_condition(
     }
 }
 
-/// Reads an `account/read` reply into the probe's answer: an account names its sign-in kind as the
-/// detail; no account is signed out, worded by whether the service's provider needs an `OpenAI`
-/// sign-in at all; a reply that cannot be read is indeterminate, never a verdict on the sign-in.
+/// Reads an `account/read` reply into the sign-in read's answer: an account of a readable sign-in
+/// kind is signed in, no account is signed out, and a reply that cannot be read is indeterminate,
+/// never a verdict on the sign-in.
 fn classify_codex_auth_status(reply: &RawValue) -> DriverAuthProbeResult {
-    let Some(reply) = read_codex_object::<AccountReadReply>(reply.get()) else {
-        return build_auth_probe_result(
-            DriverAuthProbeStatus::Indeterminate,
-            "the Codex app-server \"account/read\" reply was not an object",
-        );
-    };
-    match reply.account {
-        Some(Some(account)) => {
+    let status = match read_codex_object::<AccountReadReply>(reply.get()).map(|reply| reply.account)
+    {
+        Some(Some(Some(account))) => {
             match read_codex_object::<AccountKind>(account.get()).and_then(|account| account.kind) {
-                Some(Value::String(kind)) if !kind.is_empty() => build_auth_probe_result(
-                    DriverAuthProbeStatus::Authenticated,
-                    &format!("sign-in: {kind}"),
-                ),
-                _ => build_auth_probe_result(
-                    DriverAuthProbeStatus::Indeterminate,
-                    "the Codex app-server \"account/read\" reply named an account of no readable \
-                     kind",
-                ),
+                Some(Value::String(kind)) if !kind.is_empty() => {
+                    DriverAuthProbeStatus::Authenticated
+                }
+                _ => DriverAuthProbeStatus::Indeterminate,
             }
         }
-        Some(None) => build_auth_probe_result(
-            DriverAuthProbeStatus::Unauthenticated,
-            if reply.requires_openai_auth == Some(false) {
-                "no account is signed in; the configured provider reports it requires no OpenAI \
-                 sign-in"
-            } else {
-                "no account is signed in for this Codex home"
-            },
-        ),
-        None => build_auth_probe_result(
-            DriverAuthProbeStatus::Indeterminate,
-            "the Codex app-server \"account/read\" reply carried no account member",
-        ),
-    }
+        Some(Some(None)) => DriverAuthProbeStatus::Unauthenticated,
+        Some(None) | None => DriverAuthProbeStatus::Indeterminate,
+    };
+    DriverAuthProbeResult { status }
 }
 
 // Sends `account/read`, which answers the sign-in Codex holds without touching a conversation,

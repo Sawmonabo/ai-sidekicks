@@ -22,6 +22,7 @@ use crate::app_server_protocol::{
     ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD, ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
     MCP_SERVER_ELICITATION_REQUEST_METHOD,
 };
+use crate::delivery::tool_call_action::read_codex_parsed_command;
 
 // The answer that keeps an allow for the rest of the conversation, on a command's ask.
 const CODEX_SESSION_DECISION: &str = "acceptForSession";
@@ -46,8 +47,9 @@ pub(crate) struct CodexAskReading {
 /// file itself; `called_tool` is the tool of the one tool call in flight on the ask's thread for
 /// its server, where there is exactly one, since Codex's own ask before a tool call names no tool.
 /// No other ask reads them. A command's line is read on `reader`, the ask's own, which runs on the
-/// daemon-wide shell-line bound's blocking thread, and shown without the `-lc` wrapper of any of
-/// `line_shells`, the shells Codex starts a command's line with, as well as a system shell's.
+/// daemon-wide shell-line bound's blocking thread, and shown as Codex unwraps it from its shell
+/// where its parse leaves the line whole, else without the `-lc` wrapper of any of `line_shells`,
+/// the shells Codex starts a command's line with, as well as a system shell's.
 pub(crate) fn read_codex_ask_action(
     method: &str,
     params: &Map<String, Value>,
@@ -130,10 +132,12 @@ fn read_command_ask(
     } else {
         // Never the rule words Codex proposes, which may name one command of several or a prefix.
         let reading = reader.read(command);
+        let shown = read_codex_parsed_command(params).map_or_else(
+            || unwrap_shell_command_line(command, line_shells).into_owned(),
+            str::to_owned,
+        );
         (
-            ProviderAskAction::Command {
-                command: unwrap_shell_command_line(command, line_shells).into_owned(),
-            },
+            ProviderAskAction::Command { command: shown },
             refuse_background_work(background_work, reader, &reading),
         )
     };

@@ -1,12 +1,4 @@
-//! The answer of a provider's sign-in probe: what it found and the account or plan descriptor it
-//! read, cut to its cap.
-
-use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_std::text_cut::cut_to_code_points;
-
-/// The longest account or plan descriptor an authentication probe keeps, in code points; a longer
-/// one is cut, and dropping it loses only words, never the probe's status.
-const PROVIDER_AUTH_DETAIL_MAX_LEN: usize = 512;
+//! The answer of a provider's sign-in read: whether a sign-in is held.
 
 /// What an authentication probe found. An indeterminate probe stays apart from a signed-out one,
 /// so a person can tell probe health from credential state.
@@ -20,25 +12,10 @@ pub enum DriverAuthProbeStatus {
     Indeterminate,
 }
 
-/// The answer of a zero-turn authentication probe; a turn mid-run whose credential expired is a
-/// recovery condition, not this probe.
+/// The answer of a zero-turn sign-in read; a turn mid-run whose credential expired is a recovery
+/// condition, not this answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverAuthProbeResult {
-    /// What the probe found.
+    /// What the read found.
     pub status: DriverAuthProbeStatus,
-    /// The provider's account or plan descriptor, which can hold an email address: shown to the
-    /// person and never stored or carried on an event.
-    pub(crate) detail: Option<FreeFormText<PROVIDER_AUTH_DETAIL_MAX_LEN>>,
-}
-
-/// A probe's answer with `detail` cut to its cap, and dropped where it is still not valid text,
-/// since `status` alone carries the decision.
-pub fn build_auth_probe_result(
-    status: DriverAuthProbeStatus,
-    detail: &str,
-) -> DriverAuthProbeResult {
-    // A blank or NUL-holding descriptor is dropped: it only explains the status.
-    let detail =
-        FreeFormText::new(cut_to_code_points(detail, PROVIDER_AUTH_DETAIL_MAX_LEN).to_owned()).ok();
-    DriverAuthProbeResult { status, detail }
 }

@@ -12,7 +12,7 @@ use crate::app_server_protocol::{
 use crate::session::errors::CodexError;
 use crate::tools::normalize_codex_mcp_server_status_list;
 use crate::transport::connection::{
-    CodexAppServerConnection, read_codex_object, read_next_cursor, unreadable_reply,
+    CodexAppServerConnection, CodexPageCursors, read_codex_object, unreadable_reply,
 };
 
 // The most pages one list reads, far above any server count a config holds, so a cursor that
@@ -67,6 +67,7 @@ pub(crate) async fn list_codex_mcp_server_status_pages(
     mut read_rows: impl FnMut(&Value),
 ) -> Result<bool, CodexError> {
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     for _page in 0..MAX_LIST_PAGES {
         let reply = connection
             .request(
@@ -83,11 +84,7 @@ pub(crate) async fn list_codex_mcp_server_status_pages(
         let page = read_codex_object::<StatusListPage>(reply.get())
             .ok_or_else(|| unreadable_reply(MCP_SERVER_STATUS_LIST_METHOD))?;
         read_rows(&page.data);
-        cursor = read_next_cursor(
-            MCP_SERVER_STATUS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(MCP_SERVER_STATUS_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             return Ok(true);
         }

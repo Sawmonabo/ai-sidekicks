@@ -11,7 +11,7 @@ use crate::app_server_protocol::{
     ThreadBackgroundTerminalsListParams, ThreadBackgroundTerminalsTerminateParams,
 };
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object, read_next_cursor};
+use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 use crate::transport::diagnostics::CodexTeardownStep;
 
 /// The most pages one list read follows, so a cursor that never ends cannot spin the read.
@@ -47,6 +47,7 @@ pub(crate) async fn list_codex_running_commands(
 ) -> Result<Vec<String>, CodexError> {
     let mut process_ids = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut cursors = CodexPageCursors::default();
     for _page in 0..BACKGROUND_TERMINALS_PAGE_LIMIT {
         let reply = connection
             .request(
@@ -73,11 +74,7 @@ pub(crate) async fn list_codex_running_commands(
                 .and_then(|id| serde_json::from_str::<String>(id.get()).ok())
                 .filter(|id| !id.is_empty())
         }));
-        cursor = read_next_cursor(
-            THREAD_BACKGROUND_TERMINALS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(THREAD_BACKGROUND_TERMINALS_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             return Ok(process_ids);
         }

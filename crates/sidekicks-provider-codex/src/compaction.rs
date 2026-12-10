@@ -91,7 +91,8 @@ impl<'inbound> CodexCompactionMark<'inbound> {
 
 /// Sends `thread/compact/start` on `connection`, the wait armed first, for the compaction `mark`
 /// holds, and answers `applied` only on the compaction item's completion in its proven turn. While
-/// it waits for a turn, none taken within the request deadline ends it `failed {providerError}`,
+/// it waits for a turn, none taken within the request deadline, counted from the end of a turn it
+/// gave back while that turn ran, ends it `failed {providerError}`,
 /// or in the words of the turn it last gave back where that turn failed; every other end is
 /// `failed` with its reason, reported as a diagnostic.
 pub(crate) async fn dispatch_codex_compaction(
@@ -135,6 +136,20 @@ pub(crate) async fn dispatch_codex_compaction(
     // The settle is read first: the session's task settles the wait before it clears the mark,
     // which answers the turn waits.
     let terminal = loop {
+        // A turn given back while it still ran is Codex's own to finish: the deadline starts at
+        // its end, so a compaction Codex still runs is never failed by this clock.
+        let given_back_ended = tokio::select! {
+            biased;
+            terminal = &mut settled => break terminal,
+            ended = wait_for_codex_turns(
+                mark.inbound,
+                CodexTurnWait::CompactionGivenBackTurnEnded { compaction_id },
+                None,
+            ) => ended,
+        };
+        if !matches!(given_back_ended, Ok(true)) {
+            break (&mut settled).await;
+        }
         let deadline = CodexTurnEndDeadline::for_request();
         let taken = tokio::select! {
             biased;

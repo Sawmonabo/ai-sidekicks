@@ -12,7 +12,7 @@ use crate::app_server_protocol::{
     THREAD_LIST_METHOD, ThreadListParams, ThreadSortKey, ThreadSourceKind,
 };
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object, read_next_cursor};
+use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 
 /// The threads one `thread/list` page asks for.
 const THREAD_LIST_PAGE_LIMIT: u32 = 100;
@@ -117,6 +117,7 @@ pub(crate) async fn place_codex_thread(
     }
     let mut parent_by_thread: HashMap<String, Option<String>> = HashMap::new();
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     let mut pages_read = 0;
     let mut is_listing_ended = false;
     let mut visited = HashSet::from([thread_id.to_owned()]);
@@ -153,7 +154,7 @@ pub(crate) async fn place_codex_thread(
                     "a Codex thread listing page held threads that did not read"
                 );
             }
-            cursor = read_next_cursor(THREAD_LIST_METHOD, cursor.as_deref(), page.next_cursor)?;
+            cursor = cursors.next(THREAD_LIST_METHOD, page.next_cursor)?;
             is_listing_ended = cursor.is_none();
         };
         let Some(parent) = parent else {

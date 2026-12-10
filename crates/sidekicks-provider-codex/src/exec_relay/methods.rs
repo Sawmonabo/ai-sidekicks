@@ -2,6 +2,8 @@
 //! carries specially, each with how it carries it, every other passed on for the executor to
 //! answer, and the names of the executor's own messages the relay reads.
 
+use super::message::ClientParams;
+
 /// The handshake every executor connection opens with.
 pub(super) const INITIALIZE_METHOD: &str = "initialize";
 pub(super) const INITIALIZED_METHOD: &str = "initialized";
@@ -75,7 +77,9 @@ pub(super) enum ClientMethod {
     /// `fs/watchMissing`, joined into the one watch the relay keeps on the executor and answered
     /// by the relay.
     WatchMissing,
-    /// Any other method, passed on under the relay's request id for the executor to answer.
+    /// Any other method, passed on under the relay's request id for the executor to answer, and
+    /// under the relay's id for a process, file or http request its params name that the
+    /// connection minted.
     Passed,
 }
 
@@ -115,6 +119,25 @@ impl ClientMethod {
             }
         };
         Some(NamedId { kind, mints })
+    }
+
+    /// The id the method names by the connection's own id in `params`: its own, and for a passed
+    /// method the first process, file or http request id its params carry, as one already minted,
+    /// so a method the relay does not know never reaches the executor under a connection's own id
+    /// for one the relay minted.
+    pub(super) fn named_id_in(self, params: Option<&ClientParams<'_>>) -> Option<NamedId> {
+        if self != Self::Passed {
+            return self.named_id();
+        }
+        let params = params?;
+        [
+            RelayIdKind::Process,
+            RelayIdKind::FileHandle,
+            RelayIdKind::HttpRequest,
+        ]
+        .into_iter()
+        .find(|kind| params.id_of(*kind).is_some())
+        .map(|kind| NamedId { kind, mints: false })
     }
 
     /// How the relay carries `method`: by its own name for one the relay carries specially, else

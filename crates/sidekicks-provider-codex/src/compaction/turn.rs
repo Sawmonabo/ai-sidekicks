@@ -5,7 +5,8 @@
 //! ends unproven is given back to run as a turn Codex started by itself, and the compaction waits
 //! for its turn again, while another turn's start passes the hold to that turn, since Codex runs
 //! one turn at a time. It ends on Codex's refusal, on its proven turn's end, or, with no turn
-//! taken by the request deadline, in the failure of the turn it last gave back.
+//! taken by the request deadline, in the failure of the turn it last gave back; a turn given back
+//! while it still runs holds that deadline off until its own end.
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -27,6 +28,7 @@ use crate::delivery::memory::read_codex_error_message;
 use crate::run::self_started_turns::interrupt_turns_spared_by_compaction;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::read_codex_object;
+use crate::turn_evidence::CodexTurnStatus;
 
 /// Codex's framing of its refusal to start a compaction, sent before any turn of it starts.
 const CODEX_COMPACTION_REFUSAL_LEAD_IN: &str = "Cannot start /compact. ";
@@ -56,6 +58,8 @@ pub(crate) enum CodexCompaction {
         /// The words of the final error of the turn it last gave back, which end it when no turn
         /// is taken by the request deadline.
         given_back_failure: Option<String>,
+        /// The turn it gave back while that turn still ran, whose end starts the request deadline.
+        running_given_back_turn: Option<String>,
     },
     /// Holding a turn Codex started by itself, not yet proven the compaction's.
     Provisional {
@@ -98,9 +102,18 @@ pub(crate) enum CodexCompactionWithdrawal {
 struct CompactionTurnFrame {
     thread_id: Option<String>,
     turn_id: Option<String>,
-    turn: Option<Map<String, Value>>,
+    turn: Option<CompactionFrameTurn>,
     item: Option<FrameItem>,
+    // Kept whole, as the reader of a stopping hook's words takes it.
     run: Option<Map<String, Value>>,
+}
+
+/// The members of a frame's turn the hold reads.
+#[derive(Default, Deserialize)]
+struct CompactionFrameTurn {
+    id: Option<String>,
+    status: Option<String>,
+    error: Option<Value>,
 }
 
 /// Gives the turn `turn_id`, which Codex started by itself on the session's conversation, to the
@@ -141,7 +154,7 @@ pub(crate) fn follow_codex_compaction_turn(
     let turn = frame.turn.unwrap_or_default();
     let turn_id = frame
         .turn_id
-        .or_else(|| read_non_empty_string(&turn, "id").map(str::to_owned))?;
+        .or_else(|| turn.id.filter(|id| !id.is_empty()))?;
     let pre_compact_run = frame
         .run
         .filter(|run| run.get("eventName").and_then(Value::as_str) == Some(CODEX_PRE_COMPACT_HOOK));
@@ -189,7 +202,8 @@ pub(crate) fn follow_codex_compaction_turn(
                     *call,
                     *is_applied
                         || hook_stop_words.is_some()
-                        || read_non_empty_string(&turn, "status") == Some("failed"),
+                        || turn.status.as_deref().and_then(CodexTurnStatus::read)
+                            == Some(CodexTurnStatus::Failed),
                 ),
                 Some(
                     CodexCompaction::Requested { .. }
@@ -201,8 +215,9 @@ pub(crate) fn follow_codex_compaction_turn(
             if is_proven {
                 return None;
             }
-            let failure = read_turn_failure(record, &turn_id, turn.get("error")).map(str::to_owned);
-            give_back_compaction_turn(record, call, failure);
+            let failure =
+                read_turn_failure(record, &turn_id, turn.error.as_ref()).map(str::to_owned);
+            give_back_compaction_turn(record, call, failure, None);
             Some(turn_id)
         }
         HOOK_COMPLETED_METHOD => {
@@ -247,7 +262,8 @@ pub(crate) fn follow_codex_compaction_turn(
                 });
                 return None;
             }
-            give_back_compaction_turn(record, call, None);
+            // The turn runs on as Codex's own, so the deadline waits for its end.
+            give_back_compaction_turn(record, call, None, Some(turn_id.clone()));
             Some(turn_id)
         }
         _ => None,
@@ -394,6 +410,7 @@ impl CodexFrameDelivery {
             Some(CodexCompaction::Requested {
                 compaction_id: marked,
                 given_back_failure,
+                ..
             }) if *marked == compaction_id => given_back_failure.take(),
             Some(
                 CodexCompaction::Requested { .. }
@@ -431,15 +448,18 @@ impl CodexFrameDelivery {
 }
 
 // Gives back the turn the compaction holds: the compaction waits for its turn again, with
-// `given_back_failure`, while its call waits, and its mark clears with none waiting.
+// `given_back_failure` and the turn where it still runs, while its call waits, and its mark clears
+// with none waiting.
 fn give_back_compaction_turn(
     record: &mut CodexSessionRecord,
     call: Option<u64>,
     given_back_failure: Option<String>,
+    running_given_back_turn: Option<String>,
 ) {
     record.delivery.compaction = call.map(|compaction_id| CodexCompaction::Requested {
         compaction_id,
         given_back_failure,
+        running_given_back_turn,
     });
 }
 

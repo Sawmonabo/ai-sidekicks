@@ -22,7 +22,7 @@ use crate::service::registry::{CodexServiceRegistry, switching_home};
 use crate::session::errors::CodexError;
 use crate::thread::settings::memories::CODEX_MEMORIES_FEATURE;
 use crate::transport::connection::{
-    CodexAppServerConnection, read_codex_object, read_next_cursor, unreadable_reply,
+    CodexAppServerConnection, CodexPageCursors, read_codex_object, unreadable_reply,
 };
 
 /// One of a Codex home's two memory stores: the first, `memories/`, which
@@ -189,6 +189,7 @@ async fn read_memory_feature_switch(
     connection: &CodexAppServerConnection,
 ) -> Result<bool, CodexError> {
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     loop {
         let reply = connection
             .request(
@@ -209,11 +210,7 @@ async fn read_memory_feature_switch(
         {
             return Ok(row.enabled);
         }
-        cursor = read_next_cursor(
-            EXPERIMENTAL_FEATURE_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(EXPERIMENTAL_FEATURE_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             return Ok(false);
         }

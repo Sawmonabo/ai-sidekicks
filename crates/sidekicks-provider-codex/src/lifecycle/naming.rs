@@ -46,7 +46,9 @@ use crate::session::detached_conversation::{
 use crate::session::errors::CodexError;
 use crate::session::side_questions::copy_turn::{CopyTurnMeter, SessionUsageFiling};
 use crate::thread::settings::CodexTurnStartParams;
-use crate::thread::view::{read_thread, read_turn_id, request_thread_reading};
+use crate::thread::view::{
+    read_thread, read_thread_sandbox_type, read_turn_id, request_thread_reading,
+};
 use crate::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, read_codex_object,
 };
@@ -135,17 +137,10 @@ struct TitleModel {
     effort: Option<&'static str>,
 }
 
-// The sandbox a title conversation's start answers it runs under, and the model it runs.
+// The model a title conversation's start answers it runs.
 #[derive(Deserialize)]
 struct StartedTitleThread {
-    sandbox: Option<SandboxReading>,
     model: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SandboxReading {
-    #[serde(rename = "type")]
-    sandbox_type: Option<String>,
 }
 
 impl CodexDriver {
@@ -565,19 +560,14 @@ async fn start_title_thread(
             },
         )
         .await?;
-    let started = read_codex_object::<StartedTitleThread>(reply.get());
-    let sandbox_type = started
-        .as_ref()
-        .and_then(|started| started.sandbox.as_ref())
-        .and_then(|sandbox| sandbox.sandbox_type.as_deref());
-    if sandbox_type != Some(READ_ONLY_SANDBOX_TYPE) {
+    if read_thread_sandbox_type(&reply).as_deref() != Some(READ_ONLY_SANDBOX_TYPE) {
         return Err(CodexError::Transport {
             detail: "Codex did not start the title conversation read-only.".to_owned(),
             cause: None,
         });
     }
     // Codex resolves the model from the conversation's config, so its start names what it runs.
-    let model = started
+    let model = read_codex_object::<StartedTitleThread>(reply.get())
         .and_then(|started| started.model)
         .or(title_model.model);
     let declared_tier = read_codex_declared_tier(request.session_id, &reply);

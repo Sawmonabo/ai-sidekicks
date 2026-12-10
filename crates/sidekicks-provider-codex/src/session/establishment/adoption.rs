@@ -454,8 +454,12 @@ pub(crate) async fn request_bare_thread_resume(
     thread_id: &str,
     auto_memory: Option<bool>,
 ) -> Result<Box<RawValue>, CodexError> {
-    let mut bare =
-        compose_codex_bare_thread_resume_with_memory_switch(thread_id.to_owned(), auto_memory);
+    let mut bare = compose_codex_bare_thread_resume_with_memory_switch(
+        connection,
+        thread_id.to_owned(),
+        auto_memory,
+    )
+    .await?;
     bare.initial_turns_page = Some(compose_codex_newest_turn_page());
     request_thread_resume(connection, thread_id, &bare).await
 }

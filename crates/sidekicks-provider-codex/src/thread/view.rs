@@ -69,6 +69,17 @@ struct PermissionProfileReply {
     active_permission_profile: Option<Box<RawValue>>,
 }
 
+#[derive(Deserialize)]
+struct SandboxReply {
+    sandbox: Option<SandboxMembers>,
+}
+
+#[derive(Deserialize)]
+struct SandboxMembers {
+    #[serde(rename = "type")]
+    sandbox_type: Option<String>,
+}
+
 /// The permission profile a thread runs under, as a start, resume or fork reply and a
 /// `thread/settings/updated` notice each name it.
 #[derive(Debug, Deserialize)]
@@ -297,9 +308,7 @@ pub(crate) fn assert_active_permission_profile(
     requested_profile: &str,
     method: &str,
 ) -> Result<(), CodexError> {
-    let active_profile = read_codex_object::<PermissionProfileReply>(reply.get())
-        .and_then(|reply| reply.active_permission_profile)
-        .and_then(|profile| read_active_permission_profile(&profile));
+    let active_profile = read_thread_permission_profile(reply);
     if active_profile.as_deref() == Some(requested_profile) {
         return Ok(());
     }
@@ -311,6 +320,22 @@ pub(crate) fn assert_active_permission_profile(
         ),
         cause: None,
     })
+}
+
+/// The permission profile a start, resume or fork reply names the conversation running under;
+/// `None` where it names none, as for a conversation on Codex's older sandbox keys.
+pub(crate) fn read_thread_permission_profile(reply: &RawValue) -> Option<String> {
+    read_codex_object::<PermissionProfileReply>(reply.get())
+        .and_then(|reply| reply.active_permission_profile)
+        .and_then(|profile| read_active_permission_profile(&profile))
+}
+
+/// The kind of sandbox a start, resume or fork reply names the conversation running in, as Codex
+/// words it (`readOnly`, `workspaceWrite`, `dangerFullAccess`); `None` where it names none.
+pub(crate) fn read_thread_sandbox_type(reply: &RawValue) -> Option<String> {
+    read_codex_object::<SandboxReply>(reply.get())
+        .and_then(|reply| reply.sandbox)
+        .and_then(|sandbox| sandbox.sandbox_type)
 }
 
 /// Checks that a start, resume or fork reply runs the conversation under the profile `settings`'

@@ -92,8 +92,9 @@ impl CodexDriver {
     /// ended, or whose process exited while its item is still open, is answered done, and so is
     /// one whose item ended during the stop once its process ended within the wait. Refused
     /// `agent.command.notStopped` when it still runs, or when its wrapper did not end it and its
-    /// open item names no terminal; fails as the session's live record is missing there, and as
-    /// the service's request fails.
+    /// open item names no terminal; fails as the session's live record is missing there, as the
+    /// command's item cannot be read, so Codex would not be told of its end, and as the service's
+    /// request fails.
     pub(crate) async fn stop_command(
         &self,
         params: StopCommandParams,
@@ -107,8 +108,8 @@ impl CodexDriver {
                 // whatever Codex's terminate answers for the terminal it let go, and with none
                 // where the terminal cannot be named.
                 Some((service, _relay, _command)) => {
-                    let reading = self.read_running_command(&params).await;
-                    if let Some(terminal) = take_command_terminal(reading) {
+                    let reading = self.read_running_command(&params).await?;
+                    if let Some(terminal) = reading.and_then(CommandTerminal::of) {
                         terminal.terminate(&service).await?;
                     }
                 }
@@ -142,7 +143,7 @@ impl CodexDriver {
             WrapperStop::StillRunning => return Err(not_stopped(&params.command_id).into()),
             // The command ended: the terminate only has Codex record its terminal stopped.
             WrapperStop::Ended => {
-                let Some(terminal) = take_command_terminal(reading) else {
+                let Some(terminal) = reading?.and_then(CommandTerminal::of) else {
                     return Ok(parties);
                 };
                 Some(terminal)
@@ -308,23 +309,6 @@ pub(super) async fn write_input(
     )
     .with_detail(json!({ "commandId": command_id }))
     .into())
-}
-
-// The terminal `reading` names, for a stop whose answer does not depend on it; a failed read is
-// logged and names none.
-fn take_command_terminal(
-    reading: Result<Option<CodexRunningCommandReading>, CodexError>,
-) -> Option<CommandTerminal> {
-    match reading {
-        Ok(reading) => reading.and_then(CommandTerminal::of),
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "a stopped Codex command's terminal could not be read, so Codex is not told"
-            );
-            None
-        }
-    }
 }
 
 // The refusal of a stop whose command still runs.

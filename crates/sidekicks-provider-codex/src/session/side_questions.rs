@@ -577,7 +577,12 @@ fn compose_copy_fork(
         // The copy switches every server off and starts none.
         sandbox_wrap: None,
     });
-    let mut fork = compose_codex_thread_fork_params(settings, mcp_servers, thread_id);
+    let mut fork = compose_codex_thread_fork_params(
+        settings,
+        mcp_servers,
+        loaded.is_legacy_memories_key_set(),
+        thread_id,
+    );
     fork.ephemeral = Some(true);
     fork.exclude_turns = Some(true);
     fork.permissions = Some(compose_codex_profile_name(

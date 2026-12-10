@@ -307,7 +307,11 @@ impl CodexSessionEstablishment {
                         &loaded,
                     )
                     .await?;
-                    let mut start = compose_codex_thread_start_params(start_settings, table);
+                    let mut start = compose_codex_thread_start_params(
+                        start_settings,
+                        table,
+                        loaded.is_legacy_memories_key_set(),
+                    );
                     start.service_tier = service_tier;
                     // The servers' read answered first, after every warning of `initialize`.
                     start_claim.mark_start_sent();
@@ -533,8 +537,12 @@ impl CodexSessionEstablishment {
                     let table =
                         compose_codex_call_table(services, service, settings, route, &loaded)
                             .await?;
-                    let mut resume =
-                        compose_codex_thread_resume_params(settings, table, thread_id.to_owned());
+                    let mut resume = compose_codex_thread_resume_params(
+                        settings,
+                        table,
+                        loaded.is_legacy_memories_key_set(),
+                        thread_id.to_owned(),
+                    );
                     // The history is paged afterwards instead of arriving on one reply.
                     resume.exclude_turns = Some(true);
                     resume.initial_turns_page = Some(compose_codex_newest_turn_page());

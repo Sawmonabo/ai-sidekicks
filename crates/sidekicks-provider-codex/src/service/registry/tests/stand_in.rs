@@ -21,8 +21,8 @@ use crate::service::registry::OneHome;
 use crate::service::registry::{CodexServiceRegistry, home_socket_path};
 use crate::service::supervisor::test_service::{
     CODEX_HOME_NAME, CodexServiceScript, ExitsHeard, LAUNCH_ARGUMENTS_FILE, ProgramPerHome,
-    TestCodexProgram, UnheardEvents, request_record, serve_as_codex_service_stand_in,
-    test_codex_service_dependencies, write_codex_service_script,
+    StandInLaunch, TestCodexProgram, UnheardEvents, request_record,
+    serve_as_codex_service_stand_in, test_codex_service_dependencies, write_codex_service_script,
 };
 use crate::service::supervisor::{CodexProgramResolver, CodexServiceDependencies};
 
@@ -60,13 +60,10 @@ async fn an_app_server_stand_in() {
 }
 
 impl StandInServices {
-    /// How many services the stand-in's script launched.
-    pub(super) fn launch_count(&self) -> usize {
-        self.script
-            .launches()
-            .read()
-            .expect("the launches read")
-            .len()
+    /// Every service the stand-in's script launched, in order, read through the script's own
+    /// guard, so the read ends none of them.
+    pub(super) fn launches(&self) -> Vec<StandInLaunch> {
+        self.script.launches().read().expect("the launches read")
     }
 }
 

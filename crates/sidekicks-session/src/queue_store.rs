@@ -162,14 +162,7 @@ static TURN_HOLDING_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     AND state IN ({})",
         compose_lead_run_predicate("runs"),
         sql_list_of(
-            [
-                RunState::Running,
-                RunState::WaitingForApproval,
-                RunState::WaitingForInput,
-                RunState::Pausing,
-                RunState::Paused,
-            ]
-            .map(<&'static str>::from)
+            [RunState::Running, RunState::Pausing, RunState::Paused].map(<&'static str>::from)
         )
     )
 });
@@ -639,8 +632,8 @@ pub fn no_live_lead_run_statement(session_id: &SessionId) -> WriteStatement {
     session_statement(&LIVE_LEAD_RUNS_SQL, session_id, 0)
 }
 
-/// Holds only while no lead run of the session holds its turn past `starting`; a queued or starting
-/// lead run does not count.
+/// Holds only while no lead run of the session runs, pauses or rests paused; a queued or starting
+/// lead run, and one waiting on the person, whose turn a provider's own turn takes, do not count.
 pub(crate) fn no_turn_holding_lead_run_statement(session_id: &SessionId) -> WriteStatement {
     session_statement(&TURN_HOLDING_LEAD_RUNS_SQL, session_id, 0)
 }

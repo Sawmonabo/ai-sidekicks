@@ -274,9 +274,10 @@ impl CodexServiceThreads {
     }
 
     /// Opens a claim for a start or fork whose thread is not known yet, `starting_session` naming
-    /// the session whose own `thread/start` it is; while any claim is open no held frame expires. The claim closes when it is dropped, however its caller ends; the last
-    /// one to close reports the frames held past the timeout and keeps the younger. It locks
-    /// `threads` to open and to close, so it is never dropped under that lock.
+    /// the session whose own `thread/start` it is; while any claim is open no held frame expires.
+    /// The claim closes when it is dropped, however its caller ends; the last one to close reports
+    /// the frames held past the timeout and keeps the younger. It locks `threads` to open and to
+    /// close, so it is never dropped under that lock.
     pub(crate) fn begin_claim(
         threads: &Arc<Mutex<Self>>,
         starting_session: Option<SessionId>,

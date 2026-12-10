@@ -55,7 +55,7 @@ use crate::service::telemetry_switches::{
 };
 use crate::service::trust::list_codex_hooks;
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object, read_next_cursor};
+use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 use crate::transport::socket::CodexSocketWait;
 use crate::version::{CODEX_CLIENT_NAME, CodexInitializeReply, read_reported_version};
@@ -510,6 +510,7 @@ pub(crate) async fn read_codex_loaded_threads(
 ) -> Result<Vec<String>, CodexError> {
     let mut thread_ids = Vec::new();
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     for _page in 0..LOADED_THREADS_PAGE_BOUND {
         let reply = connection
             .request(
@@ -533,11 +534,7 @@ pub(crate) async fn read_codex_loaded_threads(
                 .iter()
                 .filter_map(|id| serde_json::from_str::<String>(id.get()).ok()),
         );
-        cursor = read_next_cursor(
-            THREAD_LOADED_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(THREAD_LOADED_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             return Ok(thread_ids);
         }

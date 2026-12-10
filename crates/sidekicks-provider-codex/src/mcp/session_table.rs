@@ -16,10 +16,12 @@ use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
 use sidekicks_provider::tool_server_name::McpServerNameRefusal;
 
+use crate::config_read::CodexConfigRead;
 use crate::mcp::config::server_entry::{ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER};
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::mcp::server_name::CODEX_MCP_SERVER_NAMES;
 use crate::thread::settings::MCP_SERVERS_KEY;
+use crate::thread::settings::memories::is_codex_legacy_memories_key_set;
 use crate::thread::settings::tool_servers::{
     CODEX_DAEMON_TOOL_SERVER_NAMES, insert_codex_daemon_tool_servers,
 };
@@ -29,6 +31,8 @@ use crate::thread::settings::tool_servers::{
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CodexLoadedServers {
     servers: BTreeMap<String, McpServerEntry>,
+    // Whether one of the read's layers sets the memories feature's legacy name.
+    is_legacy_memories_key_set: bool,
 }
 
 /// Everything one call's `mcp_servers` table is composed from.
@@ -76,7 +80,26 @@ impl CodexLoadedServers {
                 (name, McpServerEntry::from_members(members))
             })
             .collect();
-        Self { servers }
+        Self {
+            servers,
+            is_legacy_memories_key_set: false,
+        }
+    }
+
+    /// The servers `read`, one call's `config/read` of a folder, loads, as [`Self::of_config`]
+    /// reads them, with whether its layers set the memories feature's legacy name.
+    pub(crate) fn of_read(read: CodexConfigRead<Value>) -> Self {
+        let is_legacy_memories_key_set = is_codex_legacy_memories_key_set(&read);
+        Self {
+            is_legacy_memories_key_set,
+            ..Self::of_config(read.config)
+        }
+    }
+
+    /// Whether one of the read's layers sets the memories feature's legacy name, which the
+    /// session's memory switch then sets too.
+    pub(crate) fn is_legacy_memories_key_set(&self) -> bool {
+        self.is_legacy_memories_key_set
     }
 
     /// Whether `other` loads exactly the names this read loads. Names alone decide, since the

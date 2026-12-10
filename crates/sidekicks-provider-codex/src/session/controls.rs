@@ -235,9 +235,11 @@ async fn send_approval(
             .request(
                 THREAD_RESUME_METHOD,
                 &compose_codex_bare_thread_resume_with_memory_switch(
+                    connection,
                     thread_id.clone(),
                     auto_memory,
-                ),
+                )
+                .await?,
             )
             .await?;
     }
@@ -286,6 +288,10 @@ mod tests {
         let script = &mut session.scripted.script;
         let flow = async {
             task.handle_next().await;
+            // On reads the person's settings first, for the memories feature's legacy name.
+            let settings = script.next_sent().await;
+            assert_eq!(settings["method"], "config/read");
+            script.answer(&settings, &json!({"config": {}, "origins": {}}));
             let resumed = script.next_sent().await;
             assert_eq!(
                 resumed["method"], "thread/resume",

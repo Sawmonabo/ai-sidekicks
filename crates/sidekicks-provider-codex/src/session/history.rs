@@ -13,7 +13,7 @@ use crate::app_server_protocol::{
     TurnItemsView, USER_MESSAGE_ITEM_TYPE,
 };
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object, read_next_cursor};
+use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 
 /// The largest page `thread/turns/list` returns.
 const CODEX_TURNS_PAGE_LIMIT: u32 = 100;
@@ -131,6 +131,7 @@ pub(crate) async fn read_codex_turns(
 ) -> Result<Vec<CodexListedTurn>, CodexError> {
     let mut newest_first = Vec::new();
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     loop {
         let Some(page) = read_turns_page(
             connection,
@@ -144,11 +145,7 @@ pub(crate) async fn read_codex_turns(
             return Ok(Vec::new());
         };
         newest_first.extend(page.data.into_iter().filter_map(read_listed_turn));
-        cursor = read_next_cursor(
-            THREAD_TURNS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             break;
         }
@@ -179,6 +176,7 @@ pub(crate) async fn find_codex_turn(
     let mut before_send = None;
     let mut is_any_turn_listed = false;
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     'pages: loop {
         let Some(page) = read_turns_page(
             connection,
@@ -214,11 +212,7 @@ pub(crate) async fn find_codex_turn(
                 None => undated.push(turn_id),
             }
         }
-        cursor = read_next_cursor(
-            THREAD_TURNS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             break;
         }
@@ -285,6 +279,7 @@ pub(crate) async fn read_codex_turn(
     turn_id: &str,
 ) -> Result<Option<CodexListedTurn>, CodexError> {
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     loop {
         let Some(page) = read_turns_page(
             connection,
@@ -301,11 +296,7 @@ pub(crate) async fn read_codex_turn(
         if let Some(turn) = turns.find(|turn| turn.id == turn_id) {
             return Ok(Some(turn));
         }
-        cursor = read_next_cursor(
-            THREAD_TURNS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             return Ok(None);
         }
@@ -328,6 +319,7 @@ pub(crate) async fn read_codex_turn_reply(
         text: Option<String>,
     }
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     loop {
         let params = ThreadItemsListParams {
             cursor: cursor.clone().map(CodexItemsCursor),
@@ -349,11 +341,7 @@ pub(crate) async fn read_codex_turn_reply(
         if newest_reply.is_some() {
             return Ok(newest_reply);
         }
-        cursor = read_next_cursor(
-            THREAD_ITEMS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(THREAD_ITEMS_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             return Ok(None);
         }
@@ -428,6 +416,7 @@ async fn find_opening_turn(
 ) -> Result<Option<String>, CodexError> {
     let mut unread: HashSet<&str> = candidates.iter().map(String::as_str).collect();
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     while !unread.is_empty() {
         let Some(page) = read_turns_page(
             connection,
@@ -455,11 +444,7 @@ async fn find_opening_turn(
                 return Ok(Some(turn_id));
             }
         }
-        cursor = read_next_cursor(
-            THREAD_TURNS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             break;
         }
@@ -476,6 +461,7 @@ async fn holds_message(
     sought: &CodexSoughtMessage<'_>,
 ) -> Result<bool, CodexError> {
     let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
     loop {
         let params = ThreadItemsListParams {
             cursor: cursor.clone().map(CodexItemsCursor),
@@ -496,11 +482,7 @@ async fn holds_message(
         if is_held {
             return Ok(true);
         }
-        cursor = read_next_cursor(
-            THREAD_ITEMS_LIST_METHOD,
-            cursor.as_deref(),
-            page.next_cursor,
-        )?;
+        cursor = cursors.next(THREAD_ITEMS_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             return Ok(false);
         }

@@ -569,6 +569,7 @@ impl CodexSessionIntake {
                         record.delivery.compaction = Some(CodexCompaction::Requested {
                             compaction_id,
                             given_back_failure: None,
+                            running_given_back_turn: None,
                         });
                     }
                     Some(reading)

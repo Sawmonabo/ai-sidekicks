@@ -2,15 +2,15 @@
 //! own run opens on the turn's `turn/started`, never before, so a goal Codex leaves alone makes no
 //! run. A goal set on a session with no process already has its run, which claimed the turn, so
 //! the turn routes to that run and none opens; a turn that starts once that run gave its claim back
-//! waits, within the request deadline, for that run to end before its own opens. The open runs on
+//! opens its own, which that still-starting run gives way to. The open runs on
 //! the session's task before that frame is delivered, so the frames behind it wait in the
 //! session's queue, in order, and none of the turn's frames reaches the run engine before its run
 //! exists. The open runs on the conversation as it stands and waits for no config fork, whose call
 //! sits behind it in the same queue. A turn whose run cannot open, as one Codex starts while a lead
 //! run of the session waits on the person, is interrupted, so no turn runs with no run, and a start
 //! waits for its end; while the person's compaction is marked no such turn is interrupted, since
-//! Codex's interrupt names no turn and one queued behind the compaction would end the compaction's
-//! own turn, so the turns spared are interrupted once the mark clears unproven. Each turn Codex
+//! Codex interrupts only the turn it runs now, which may be the compaction's own, so the turns
+//! spared are interrupted once the mark clears unproven. Each turn Codex
 //! starts by itself while the compaction waits for its turn is held by it, with no run, until
 //! proven the compaction's; one it gives back, or that Codex goes on with once it refused the
 //! compaction, has its run opened by its id before the frame that let it go, or the next one, is
@@ -43,7 +43,7 @@ use crate::session::context_reading::CodexSessionContextReadings;
 use crate::session::errors::CodexError;
 use crate::session::fork::bind_codex_first_run;
 use crate::session::state::CodexSessionRecord;
-use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, read_codex_object};
+use crate::transport::connection::read_codex_object;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
 /// What opening the run of a turn Codex started acts through beside the record's own.
@@ -56,10 +56,10 @@ pub(crate) struct CodexSelfStartedTurnDependencies {
     pub(crate) delivery: Arc<CodexFrameDelivery>,
 }
 
-/// The members of a `turn/started` the open reads.
+/// The members of a `turn/started` or `turn/completed` the open reads.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TurnStartedFrame {
+struct TurnFrame {
     thread_id: Option<String>,
     turn: Option<StartedTurn>,
 }
@@ -82,7 +82,10 @@ pub(crate) async fn open_codex_self_started_turn(
     params: &RawValue,
 ) {
     if let Some(turn_id) = task.record.delivery.self_started_turn_opening.clone() {
-        open_released_turn(task, runs, dependencies, &turn_id, false).await;
+        // A frame that is the turn's own `turn/completed` means Codex already ended it.
+        let has_turn_ended = method == TURN_COMPLETED_METHOD
+            && read_frame_turn_id(task.record, params).as_deref() == Some(turn_id.as_str());
+        open_released_turn(task, runs, dependencies, &turn_id, has_turn_ended).await;
     }
     if let Some(turn_id) = follow_codex_compaction_turn(task.record, method, params) {
         // A give-back with no call waiting cleared the mark, which frees the turns it spared.
@@ -138,14 +141,11 @@ async fn open_self_started_turn_run(
         .insert(turn_id.clone());
     record.delivery.self_started_turn_opening = Some(turn_id.clone());
     task.waiters.settle(record);
+    // A goal's run that gave its claim back is still starting, so the engine's open takes the
+    // turn from it.
     let opened = if let Some(run_id) = claimed_run_id {
         take_claimed_turn(record, task.context_readings, runs, run_id, &turn_id).await
     } else {
-        // A goal's run that gave its claim back is ending failed, and the engine takes no second
-        // lead run while it is live; past the deadline the open goes on.
-        if let Some(mut ending) = runs.run_routes.goal_run_ending(record.session_id) {
-            let _ended = tokio::time::timeout(CODEX_REQUEST_TIMEOUT, ending.changed()).await;
-        }
         open_run(record, task.context_readings, runs, dependencies, &turn_id).await
     };
     record.delivery.self_started_turn_opening = None;
@@ -361,11 +361,7 @@ fn read_self_started_turn_id(
     if method != TURN_STARTED_METHOD {
         return None;
     }
-    let frame = read_codex_object::<TurnStartedFrame>(params.get())?;
-    if frame.thread_id.as_deref() != Some(record.thread_id.as_str()) {
-        return None;
-    }
-    let turn_id = frame.turn?.id.filter(|id| !id.is_empty())?;
+    let turn_id = read_frame_turn_id(record, params)?;
     if take_codex_compaction_turn(record, &turn_id) {
         return None;
     }
@@ -373,4 +369,13 @@ fn read_self_started_turn_id(
         || record.is_turn_settled(&turn_id)
         || record.delivery.unowned_turn_ids.contains(&turn_id);
     (!is_taken).then_some(turn_id)
+}
+
+// The turn a `turn/started` or `turn/completed` on the session's own conversation names.
+fn read_frame_turn_id(record: &CodexSessionRecord, params: &RawValue) -> Option<String> {
+    let frame = read_codex_object::<TurnFrame>(params.get())?;
+    if frame.thread_id.as_deref() != Some(record.thread_id.as_str()) {
+        return None;
+    }
+    frame.turn?.id.filter(|id| !id.is_empty())
 }

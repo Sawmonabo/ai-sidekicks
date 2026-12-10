@@ -60,22 +60,36 @@ struct ListedServer {
     name: String,
 }
 
-/// The config overrides of a throwaway conversation, each a dotted key and its value, with each of
-/// `server_names` disabled under the server table, where a name may hold a dot.
+/// The config overrides of a throwaway conversation, each a dotted key and its value: those of
+/// [`compose_quiet_overrides`] and the built-in read-only profile.
 pub(crate) fn compose_lockdown_overrides(server_names: &[String]) -> Vec<(String, Value)> {
+    let mut overrides = compose_quiet_overrides(server_names);
+    let (key, value) = READ_ONLY_PERMISSIONS;
+    overrides.push((key.to_owned(), Value::String(value.to_owned())));
+    overrides
+}
+
+/// The overrides that keep a throwaway conversation from starting anything, each a dotted key and
+/// its value, and that name no permission, so the conversation keeps the settings' own: every
+/// feature and tool switch off, web search off, and each of `server_names` disabled under the
+/// server table, where a name may hold a dot.
+pub(crate) fn compose_quiet_overrides(server_names: &[String]) -> Vec<(String, Value)> {
     let switches = SWITCHES_OFF
         .iter()
         .map(|key| ((*key).to_owned(), Value::Bool(false)));
-    let choices = [WEB_SEARCH_OFF, READ_ONLY_PERMISSIONS]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())));
+    let (web_search_key, web_search_off) = WEB_SEARCH_OFF;
     let servers: Map<String, Value> = server_names
         .iter()
         .map(|name| (name.clone(), json!({ "enabled": false })))
         .collect();
     switches
-        .chain(choices)
-        .chain([(MCP_SERVERS_KEY.to_owned(), Value::Object(servers))])
+        .chain([
+            (
+                web_search_key.to_owned(),
+                Value::String(web_search_off.to_owned()),
+            ),
+            (MCP_SERVERS_KEY.to_owned(), Value::Object(servers)),
+        ])
         .collect()
 }
 
@@ -100,7 +114,7 @@ pub(super) fn read_listed_server_names(listing: &str) -> Result<Vec<String>, Cod
 }
 
 /// The MCP servers the effective config `config` names, its TOML keys at the top.
-pub(super) fn read_config_server_names(config: &Map<String, Value>) -> Vec<String> {
+pub(crate) fn read_config_server_names(config: &Map<String, Value>) -> Vec<String> {
     config
         .get(MCP_SERVERS_KEY)
         .and_then(Value::as_object)
