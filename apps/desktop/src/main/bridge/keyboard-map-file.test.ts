@@ -69,7 +69,11 @@ for (const { title, operatingSystem, canRunHere } of folderFlushAnswers()) {
           await writeFile(filePath, "{ not json", "utf8");
           const file = keyboardMapFile(operatingSystem);
 
-          const repaired = { repairedAt: REPAIRED_AT.toISOString(), cause: "unparsable" };
+          const repaired = {
+            repairedAt: REPAIRED_AT.toISOString(),
+            cause: "unparsable",
+            restoredFrom: "defaults",
+          };
           await expect(file.read()).resolves.toStrictEqual({ map: {}, repair: repaired });
           expect(JSON.parse(await readFile(filePath, "utf8"))).toStrictEqual({});
           await expect(file.read()).resolves.toStrictEqual({ map: {}, repair: repaired });

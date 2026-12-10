@@ -1,13 +1,21 @@
 //! The machine's settings file, read and written by the daemon, its only writer. Every read goes to
-//! disk, so the daemon holds no copy that could drift from the file. A missing file reads as the
-//! defaults and is written with them, with nothing for the page to say. A broken file, one that is
-//! not JSON or that the schema refuses, reads as the defaults and is rewritten with them, and the
-//! repair is carried on every reading until the next change is written, so the page can say both
-//! happened. A rewrite that fails still reads as the defaults, since the settings are known, with
-//! no repair kept; the first such reading since a write succeeded is logged at warn and announced,
-//! so every listener holds what a read answers, and later ones are logged at debug. Reads, writes
-//! and repairs run one at a time, so a change never interleaves with another and a new listener's
-//! first reading is never older than a change announced after it.
+//! disk, so the daemon holds no copy that could drift from the file, and a file broken while the
+//! daemon runs is found at its next read. Every write also writes the same bytes to the file's last
+//! good copy beside it. A missing file reads as the defaults and is written with them, with nothing
+//! for the window to say. A broken file, one that is not JSON or that the schema refuses, is kept
+//! beside it with `.bad` after its name, and the last good copy is put back in its place, or the
+//! defaults when the copy is missing or broken too; the repair, naming which, is carried on every
+//! reading until the next change is written, so the window can say it happened. The file is
+//! replaced whole, never removed, so a crash mid-repair leaves the broken file or the repaired one.
+//! A copy that is there but cannot be read is left as it stands. A repair whose writes fail still
+//! reads as the settings it would put back, since they are known, with the broken file left in
+//! place and no repair kept, and a change made meanwhile keeps the broken file's bytes before it
+//! writes over it, failing as the repair did; the first such reading since a write succeeded is
+//! logged at warn and announced, so every listener holds what a read answers, and later ones are
+//! logged at debug. A write whose bytes are in place but whose folder could not be flushed counts
+//! as made, since every read sees it. Reads, writes and repairs run one at a time, so a change
+//! never interleaves with another and a new listener's first reading is never older than a change
+//! announced after it.
 
 use std::error::Error;
 use std::io;
@@ -20,7 +28,7 @@ use sidekicks_contracts::machine::settings::{
     BranchNamePattern, MACHINE_SETTINGS_FILE_PATH_SEGMENTS, MachineSettings, MachineSettingsChange,
     MachineSettingsReading, ProjectBranchPatternRefusedDetails, ProviderCommandPathValues,
     ProviderKnobValues, ProviderSettingValues, SettingsFileRepair, SettingsFileRepairCause,
-    parse_machine_settings_file,
+    SettingsFileRepairSource, parse_machine_settings_file,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::stream::latest_value::{LatestValueOutlet, LatestValueOutlets};
@@ -34,6 +42,10 @@ use tokio::sync::watch;
 // Readable and writable by the person alone: an environment row's value can carry a proxy's
 // credentials.
 const SETTINGS_FILE_MODE: u32 = 0o600;
+// Added to the file's name: the copy of the file every successful write leaves beside it.
+const LAST_GOOD_COPY_EXTENSION: &str = "last-good";
+// Added to the file's name: the broken file a repair keeps beside it, replacing an older one.
+const BROKEN_FILE_EXTENSION: &str = "bad";
 
 /// Why the settings file could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -55,12 +67,21 @@ pub(crate) enum MachineSettingsFileError {
 /// The settings file with its read, write and repair rules.
 pub(crate) struct MachineSettingsFile {
     file_path: PathBuf,
+    /// The copy each successful write leaves beside the file, which a repair puts back.
+    last_good_copy_path: PathBuf,
+    /// Where a repair keeps the broken file.
+    broken_file_path: PathBuf,
     /// The repair made since the last change; the lock runs every operation one at a time.
     repair: tokio::sync::Mutex<Option<SettingsFileRepair>>,
     /// Every listener's outlet and in-process reader's channel.
     listeners: Mutex<Listeners>,
-    /// Whether a rewrite of the defaults failed with no write succeeding since.
-    defaults_write_failure_episode: FailureEpisode,
+    /// Whether a repair's write, or the defaults' over a missing file, failed with no write
+    /// succeeding since.
+    repair_write_failure_episode: FailureEpisode,
+    /// Whether the last good copy failed to read or write with none succeeding since.
+    last_good_copy_failure_episode: FailureEpisode,
+    /// Whether a folder flush failed with none succeeding since.
+    folder_flush_failure_episode: FailureEpisode,
 }
 
 #[derive(Default)]
@@ -86,8 +107,26 @@ pub(crate) struct ProviderSettingsMembers<'settings> {
     pub(crate) knobs: &'settings mut ProviderKnobValues,
 }
 
-// What writing the defaults over a missing or broken file did.
-enum DefaultsWrite {
+// The file as read, with the broken file's bytes when a repair could not keep them, which the next
+// change keeps before it writes over the file.
+struct DiskReading {
+    reading: MachineSettingsReading,
+    unkept_broken_file: Option<Vec<u8>>,
+}
+
+// What reading the last good copy found.
+enum LastGoodCopy {
+    // The copy parsed.
+    Settings(MachineSettings),
+    // Missing or broken, so the next write replaces it.
+    Unusable,
+    // There but unreadable, so it is left as it stands for a later read.
+    Unreadable,
+}
+
+// What writing the settings a repair puts back over a broken file, or the defaults over a missing
+// one, did.
+enum RepairWrite {
     Written,
     // The write failed; `is_first` when no failed one came before it since a write succeeded.
     Failed { is_first: bool },
@@ -106,25 +145,30 @@ impl MachineSettingsFile {
     /// The settings file at `file_path`, [`machine_settings_file_path`] in the daemon.
     pub(crate) fn new(file_path: PathBuf) -> Self {
         Self {
+            last_good_copy_path: file_path.with_added_extension(LAST_GOOD_COPY_EXTENSION),
+            broken_file_path: file_path.with_added_extension(BROKEN_FILE_EXTENSION),
             file_path,
             repair: tokio::sync::Mutex::new(None),
             listeners: Mutex::default(),
-            defaults_write_failure_episode: FailureEpisode::default(),
+            repair_write_failure_episode: FailureEpisode::default(),
+            last_good_copy_failure_episode: FailureEpisode::default(),
+            folder_flush_failure_episode: FailureEpisode::default(),
         }
     }
 
     /// The file as it stands, with the repair made since the last change, if any. Fails with
     /// [`MachineSettingsFileError::Read`] when the file cannot be read; a missing or broken file
-    /// whose rewrite fails reads as the defaults.
+    /// whose repair cannot be written reads as the settings the repair would have put back.
     pub(crate) async fn read(&self) -> Result<MachineSettingsReading, MachineSettingsFileError> {
         let mut repair = self.repair.lock().await;
-        self.read_from_disk(&mut repair).await
+        Ok(self.read_from_disk(&mut repair).await?.reading)
     }
 
     /// Writes `change` over the file as it stands, clears the repair and tells every listener.
     /// Fails with [`MachineSettingsFileError::BranchNamePattern`] for a refused pattern, with
     /// [`MachineSettingsFileError::Folder`] or [`MachineSettingsFileError::Write`] when the change
-    /// cannot be written, and as [`Self::read`] does.
+    /// cannot be written, or when a broken file a repair could not keep cannot be kept now, and as
+    /// [`Self::read`] does.
     pub(crate) async fn update(
         &self,
         change: MachineSettingsChange,
@@ -165,8 +209,9 @@ impl MachineSettingsFile {
     {
         let mut repair = self.repair.lock().await;
         let current = self.read_from_disk(&mut repair).await?;
-        let settings = change(current.settings)?;
-        self.write(&settings).await?;
+        let settings = change(current.reading.settings)?;
+        self.put_back(current.unkept_broken_file.as_deref(), &settings, true)
+            .await?;
         *repair = None;
         self.announce(&MachineSettingsReading {
             settings: settings.clone(),
@@ -182,7 +227,7 @@ impl MachineSettingsFile {
         outlet: LatestValueOutlet<MachineSettingsReading>,
     ) -> Result<impl FnOnce() + Send + use<>, MachineSettingsFileError> {
         let mut repair = self.repair.lock().await;
-        outlet.send(self.read_from_disk(&mut repair).await?);
+        outlet.send(self.read_from_disk(&mut repair).await?.reading);
         let id = self.lock_listeners().outlets.attach(outlet);
         let file: Weak<Self> = Arc::downgrade(self);
         Ok(move || {
@@ -200,7 +245,7 @@ impl MachineSettingsFile {
         &self,
     ) -> Result<watch::Receiver<MachineSettings>, MachineSettingsFileError> {
         let mut repair = self.repair.lock().await;
-        let reading = self.read_from_disk(&mut repair).await?;
+        let reading = self.read_from_disk(&mut repair).await?.reading;
         let (watcher, settings) = watch::channel(reading.settings);
         self.lock_listeners().watchers.push(watcher);
         Ok(settings)
@@ -209,67 +254,139 @@ impl MachineSettingsFile {
     async fn read_from_disk(
         &self,
         repair: &mut Option<SettingsFileRepair>,
-    ) -> Result<MachineSettingsReading, MachineSettingsFileError> {
+    ) -> Result<DiskReading, MachineSettingsFileError> {
         let file_text = match tokio::fs::read(&self.file_path).await {
             Ok(file_text) => file_text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let settings = MachineSettings::default();
-                return Ok(match self.write_defaults(&settings).await {
-                    DefaultsWrite::Written => reading_of(settings, repair.as_ref()),
-                    DefaultsWrite::Failed { is_first } => {
-                        self.unwritten_defaults(settings, repair, is_first)
+                let reading = match self.write_repair(None, &settings, true).await {
+                    RepairWrite::Written => reading_of(settings, repair.as_ref()),
+                    RepairWrite::Failed { is_first } => {
+                        self.unwritten_repair(settings, repair, is_first)
                     }
+                };
+                return Ok(DiskReading {
+                    reading,
+                    unkept_broken_file: None,
                 });
             }
             Err(error) => return Err(MachineSettingsFileError::Read(error)),
         };
-        let cause = match serde_json::from_slice(&file_text) {
-            Err(_) => SettingsFileRepairCause::Unparsable,
-            Ok(file_json) => match parse_machine_settings_file(file_json) {
-                Ok(settings) => return Ok(reading_of(settings, repair.as_ref())),
-                Err(_) => SettingsFileRepairCause::SchemaRefused,
-            },
+        let cause = match parse_settings_file(&file_text) {
+            Ok(settings) => {
+                return Ok(DiskReading {
+                    reading: reading_of(settings, repair.as_ref()),
+                    unkept_broken_file: None,
+                });
+            }
+            Err(cause) => cause,
         };
-        let settings = MachineSettings::default();
-        if let DefaultsWrite::Failed { is_first } = self.write_defaults(&settings).await {
-            return Ok(self.unwritten_defaults(settings, repair, is_first));
+        let copy = self.read_last_good_copy().await;
+        let should_write_copy = !matches!(copy, LastGoodCopy::Unreadable);
+        let (settings, restored_from) = match copy {
+            LastGoodCopy::Settings(settings) => (settings, SettingsFileRepairSource::LastGoodCopy),
+            LastGoodCopy::Unusable | LastGoodCopy::Unreadable => (
+                MachineSettings::default(),
+                SettingsFileRepairSource::Defaults,
+            ),
+        };
+        if let RepairWrite::Failed { is_first } = self
+            .write_repair(Some(&file_text), &settings, should_write_copy)
+            .await
+        {
+            return Ok(DiskReading {
+                reading: self.unwritten_repair(settings, repair, is_first),
+                unkept_broken_file: Some(file_text),
+            });
         }
         *repair = Some(SettingsFileRepair {
             repaired_at: WireInstant::now(),
             cause,
+            restored_from,
         });
         let reading = reading_of(settings, repair.as_ref());
         self.announce(&reading);
-        Ok(reading)
+        Ok(DiskReading {
+            reading,
+            unkept_broken_file: None,
+        })
     }
 
-    // Writes the defaults over a missing or broken file and answers whether it did. A failed write
-    // fails no read, since the defaults are known; the first since a write succeeded is logged at
-    // warn, later ones at debug, so a folder that keeps refusing grows the log once.
-    async fn write_defaults(&self, defaults: &MachineSettings) -> DefaultsWrite {
-        let Err(error) = self.write(defaults).await else {
-            return DefaultsWrite::Written;
+    // What the last good copy holds; a copy that cannot be read for another cause than its
+    // absence is logged.
+    async fn read_last_good_copy(&self) -> LastGoodCopy {
+        match tokio::fs::read(&self.last_good_copy_path).await {
+            Ok(copy_text) => match parse_settings_file(&copy_text) {
+                Ok(settings) => LastGoodCopy::Settings(settings),
+                Err(_) => LastGoodCopy::Unusable,
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => LastGoodCopy::Unusable,
+            Err(error) => {
+                self.log_last_good_copy_failure(
+                    &error,
+                    "the machine settings file's last good copy could not be read; the defaults \
+                     are put back and the copy is left as it stands",
+                );
+                LastGoodCopy::Unreadable
+            }
+        }
+    }
+
+    // Writes the settings a repair puts back over a broken file, or the defaults over a missing
+    // one, and answers whether it did. A failed write fails no read, since the settings are known;
+    // the first since a write succeeded is logged at warn, later ones at debug, so a folder that
+    // keeps refusing grows the log once.
+    async fn write_repair(
+        &self,
+        broken_file: Option<&[u8]>,
+        settings: &MachineSettings,
+        should_write_copy: bool,
+    ) -> RepairWrite {
+        let Err(error) = self
+            .put_back(broken_file, settings, should_write_copy)
+            .await
+        else {
+            return RepairWrite::Written;
         };
-        let is_first = self.defaults_write_failure_episode.is_first_failure();
+        let is_first = self.repair_write_failure_episode.is_first_failure();
         let error = &error as &(dyn Error + 'static);
         if is_first {
             tracing::warn!(
                 error,
-                "the machine settings file could not be written with the defaults; they are read \
-                 as the settings"
+                "the machine settings file could not be repaired; the settings it would put back \
+                 are read as they stand"
             );
         } else {
             tracing::debug!(
                 error,
-                "the machine settings file still could not be written with the defaults"
+                "the machine settings file still could not be repaired"
             );
         }
-        DefaultsWrite::Failed { is_first }
+        RepairWrite::Failed { is_first }
     }
 
-    // The reading of defaults no write put on disk, which carries no repair since none was made;
-    // the first since a write succeeded is announced, as the listeners may hold other settings.
-    fn unwritten_defaults(
+    // Keeps a broken file's bytes beside it, when there is one, then writes `settings` over it, so
+    // the broken file is never overwritten unless its bytes were kept.
+    async fn put_back(
+        &self,
+        broken_file: Option<&[u8]>,
+        settings: &MachineSettings,
+        should_write_copy: bool,
+    ) -> Result<(), MachineSettingsFileError> {
+        if let Some(folder) = self.file_path.parent() {
+            create_private_folder(folder).map_err(MachineSettingsFileError::Folder)?;
+        }
+        if let Some(broken_file) = broken_file {
+            self.write_file(&self.broken_file_path, broken_file.to_vec())
+                .await?;
+        }
+        self.write(settings, should_write_copy).await
+    }
+
+    // The reading of settings a repair could not put on disk, which carries no repair since none
+    // was made; the first since a write succeeded is announced, as the listeners may hold other
+    // settings.
+    fn unwritten_repair(
         &self,
         settings: MachineSettings,
         repair: &mut Option<SettingsFileRepair>,
@@ -283,17 +400,76 @@ impl MachineSettingsFile {
         reading
     }
 
-    // A reader sees the old file or the new one, never half of either.
-    async fn write(&self, settings: &MachineSettings) -> Result<(), MachineSettingsFileError> {
-        if let Some(folder) = self.file_path.parent() {
-            create_private_folder(folder).map_err(MachineSettingsFileError::Folder)?;
-        }
+    // A reader sees the old file or the new one, never half of either. The last good copy, when
+    // `should_write_copy`, is written after the file, so it never holds settings the file failed to
+    // take. A copy that cannot be written fails no write, since the file holds the change: the
+    // older copy stays, the most of the person's settings a later repair can put back.
+    async fn write(
+        &self,
+        settings: &MachineSettings,
+        should_write_copy: bool,
+    ) -> Result<(), MachineSettingsFileError> {
         let mut contents =
             serde_json::to_vec_pretty(settings).expect("the settings serialize as JSON");
         contents.push(b'\n');
-        write_file_atomically(&self.file_path, contents, SETTINGS_FILE_MODE).await?;
-        self.defaults_write_failure_episode.mark_succeeded();
+        self.write_file(&self.file_path, contents.clone()).await?;
+        self.repair_write_failure_episode.mark_succeeded();
+        if !should_write_copy {
+            return Ok(());
+        }
+        match self.write_file(&self.last_good_copy_path, contents).await {
+            Ok(()) => self.last_good_copy_failure_episode.mark_succeeded(),
+            Err(error) => self.log_last_good_copy_failure(
+                &error,
+                "the machine settings file's last good copy could not be written; the older copy \
+                 stays",
+            ),
+        }
         Ok(())
+    }
+
+    // Writes `contents` over `file_path` in the settings file's folder, which must exist. Bytes in
+    // place whose folder could not be flushed count as written, since every read sees them; that
+    // is logged, the first since a flush succeeded at warn and later ones at debug.
+    async fn write_file(
+        &self,
+        file_path: &Path,
+        contents: Vec<u8>,
+    ) -> Result<(), AtomicWriteError> {
+        match write_file_atomically(file_path, contents, SETTINGS_FILE_MODE).await {
+            Ok(()) => {
+                self.folder_flush_failure_episode.mark_succeeded();
+                Ok(())
+            }
+            Err(error @ AtomicWriteError::FlushFolder { .. }) => {
+                let error = &error as &(dyn Error + 'static);
+                if self.folder_flush_failure_episode.is_first_failure() {
+                    tracing::warn!(
+                        error,
+                        "a machine settings file is written, but its folder could not be flushed"
+                    );
+                } else {
+                    tracing::debug!(
+                        error,
+                        "a machine settings folder still could not be flushed"
+                    );
+                }
+                Ok(())
+            }
+            Err(
+                error @ (AtomicWriteError::Write { .. } | AtomicWriteError::Interrupted { .. }),
+            ) => Err(error),
+        }
+    }
+
+    // Logs a failed read or write of the last good copy, the first since one succeeded at warn
+    // and later ones at debug.
+    fn log_last_good_copy_failure(&self, error: &(dyn Error + 'static), message: &'static str) {
+        if self.last_good_copy_failure_episode.is_first_failure() {
+            tracing::warn!(error, "{message}");
+        } else {
+            tracing::debug!(error, "{message}");
+        }
     }
 
     fn announce(&self, reading: &MachineSettingsReading) {
@@ -322,6 +498,17 @@ impl MachineSettingsReader for MachineSettingsFile {
                 .map_err(Into::into)
         }
         .boxed()
+    }
+}
+
+// The file's bytes as settings, or why they are broken.
+fn parse_settings_file(file_text: &[u8]) -> Result<MachineSettings, SettingsFileRepairCause> {
+    match serde_json::from_slice(file_text) {
+        Err(_) => Err(SettingsFileRepairCause::Unparsable),
+        Ok(file_json) => match parse_machine_settings_file(file_json) {
+            Ok(settings) => Ok(settings),
+            Err(_) => Err(SettingsFileRepairCause::SchemaRefused),
+        },
     }
 }
 
@@ -382,15 +569,20 @@ fn apply_change(
 mod tests {
     use std::sync::Arc;
 
+    use rstest::rstest;
     use sidekicks_contracts::machine::settings::{
         MachineSettings, MachineSettingsChange, ProviderKnobs, SettingsFileRepairCause,
+        SettingsFileRepairSource,
     };
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_contracts::wire::record::Record;
     use sidekicks_platforms::make_folder_link;
 
-    use super::{MachineSettingsFile, machine_settings_file_path};
+    use super::{
+        BROKEN_FILE_EXTENSION, LAST_GOOD_COPY_EXTENSION, MachineSettingsFile,
+        machine_settings_file_path, parse_settings_file,
+    };
 
     // A missing file whose folder cannot be made, a link to a folder that is gone standing where
     // it must go, reads as the defaults with no repair claimed and nothing written. A link stops
@@ -411,44 +603,74 @@ mod tests {
         assert!(!file_path.exists());
     }
 
-    // A broken file reads as the defaults with its repair until a change is written, and a
-    // reader of the watch holds the settings and hears the change. Killed by a watch the
-    // change's announce does not reach.
+    // A broken file is kept beside it as `.bad` and the last good copy put back, or the defaults
+    // when the copy is broken too; the reading names which, its repair is carried until a change
+    // is written, a reader of the watch holds the settings and hears the change, and the change
+    // leaves its own bytes as the copy. Killed by a repair that reads the defaults over a good
+    // copy, loses the broken bytes, or leaves the copy behind the file.
+    #[rstest]
+    #[case::from_the_last_good_copy(false, SettingsFileRepairSource::LastGoodCopy)]
+    #[case::from_the_defaults(true, SettingsFileRepairSource::Defaults)]
     #[tokio::test]
-    async fn an_unparsable_file_is_repaired_and_the_repair_carried_until_the_next_write() {
+    async fn an_unparsable_file_is_repaired_and_the_repair_carried_until_the_next_write(
+        #[case] is_copy_broken: bool,
+        #[case] restored_from: SettingsFileRepairSource,
+    ) {
         let folder = tempfile::tempdir().expect("a scratch folder is made");
         let file_path = machine_settings_file_path(folder.path());
-        std::fs::create_dir_all(file_path.parent().expect("the file has a folder"))
-            .expect("the data folder is made");
-        std::fs::write(&file_path, "{ not json").expect("the broken file is written");
+        let copy_path = file_path.with_added_extension(LAST_GOOD_COPY_EXTENSION);
+        let broken_path = file_path.with_added_extension(BROKEN_FILE_EXTENSION);
         let file = Arc::new(MachineSettingsFile::new(file_path.clone()));
+        file.update(MachineSettingsChange::UpdatesAutomatic(false))
+            .await
+            .expect("the change is written");
+        std::fs::write(&file_path, "{ not json").expect("the broken file is written");
+        if is_copy_broken {
+            std::fs::write(&copy_path, "{ not json either").expect("the broken copy is written");
+        }
+        let kept = match restored_from {
+            SettingsFileRepairSource::LastGoodCopy => MachineSettings {
+                updates_automatic: false,
+                ..MachineSettings::default()
+            },
+            SettingsFileRepairSource::Defaults => MachineSettings::default(),
+        };
 
         let first = file.read().await.expect("the broken file reads");
-        assert_eq!(first.settings, MachineSettings::default());
+        assert_eq!(first.settings, kept);
         let repair = first.repair.expect("the reading carries the repair");
         assert_eq!(repair.cause, SettingsFileRepairCause::Unparsable);
+        assert_eq!(repair.restored_from, restored_from);
+        assert_eq!(
+            std::fs::read(&broken_path).expect("the broken file is kept"),
+            b"{ not json"
+        );
         let rewritten = std::fs::read(&file_path).expect("the repaired file reads");
-        assert!(serde_json::from_slice::<serde_json::Value>(&rewritten).is_ok());
+        assert_eq!(parse_settings_file(&rewritten), Ok(kept.clone()));
 
         let second = file.read().await.expect("the repaired file reads");
         assert_eq!(second.repair, Some(repair));
         let mut watched = file.watch().await.expect("the repaired file reads");
-        assert!(watched.borrow_and_update().updates_automatic);
+        assert_eq!(*watched.borrow_and_update(), kept);
 
         let settings = file
-            .update(MachineSettingsChange::UpdatesAutomatic(false))
+            .update(MachineSettingsChange::KeepCrashReports(false))
             .await
             .expect("the change is written");
-        assert!(!settings.updates_automatic);
+        assert!(!settings.keep_crash_reports);
         assert!(
             watched
                 .has_changed()
                 .expect("the file keeps the watch's sender")
         );
-        assert!(!watched.borrow_and_update().updates_automatic);
+        assert!(!watched.borrow_and_update().keep_crash_reports);
         let third = file.read().await.expect("the changed file reads");
         assert_eq!(third.repair, None);
-        assert!(!third.settings.updates_automatic);
+        assert_eq!(third.settings, settings);
+        assert_eq!(
+            std::fs::read(&copy_path).expect("the copy reads"),
+            std::fs::read(&file_path).expect("the changed file reads")
+        );
     }
 
     // A helper limit written through the provider writer leaves every other member as the file

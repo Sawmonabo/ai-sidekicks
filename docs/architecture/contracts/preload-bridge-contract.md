@@ -186,7 +186,9 @@ interface PlatformBridge {
 
   // the machine's settings file, which the background service alone writes
   machineSettings: {
-    // the service's live read of the file, with the repair it made since the last change
+    // the service's live read of the file, with the repair it made since the last change: a broken
+    // file kept beside it as `machine-settings.json.bad`, and `restoredFrom` naming what was put
+    // back, the file's last good copy (`lastGoodCopy`) or the defaults (`defaults`)
     read(): Promise<MachineSettingsReading>;
     // one change, handed to the service's `machine.settings.update`; answered with the file as
     // written

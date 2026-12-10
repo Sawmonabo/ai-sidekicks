@@ -8,8 +8,8 @@ import {
 
 /**
  * The file's parsed JSON as settings: a key the file lacks takes its default, and an unknown key or
- * a value out of shape refuses the whole file, answered as `null`, which the service reads as the
- * defaults and repairs.
+ * a value out of shape refuses the whole file, answered as `null`, which the service repairs from
+ * the file's last good copy, or with the defaults.
  */
 export function parseMachineSettingsFile(fileJson: unknown): MachineSettings | null {
   const settings = laidOverDefaults(MACHINE_SETTINGS_DEFAULTS, fileJson);

@@ -116,7 +116,7 @@ export class KeyboardMapFile {
 
   async #repairWithEmptyMap(cause: SettingsFileRepairCause): Promise<KeyboardMapReading> {
     await writeOwnerOnlyJsonFile(this.#filePath, EMPTY_MAP, this.#operatingSystem);
-    this.#repair = { repairedAt: this.#now().toISOString(), cause };
+    this.#repair = { repairedAt: this.#now().toISOString(), cause, restoredFrom: "defaults" };
     return this.#readingOf(EMPTY_MAP);
   }
 

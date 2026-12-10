@@ -201,7 +201,11 @@ describe("machine settings — a write", () => {
     const { store, service } = startedStore();
     service.deliver({
       settings: MACHINE_SETTINGS_DEFAULTS,
-      repair: { repairedAt: "2026-09-30T12:00:00.000Z", cause: "unparsable" },
+      repair: {
+        repairedAt: "2026-09-30T12:00:00.000Z",
+        cause: "unparsable",
+        restoredFrom: "defaults",
+      },
     });
 
     const chosen = store.choose("updatesAutomatic", false);

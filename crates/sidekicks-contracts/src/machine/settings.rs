@@ -613,7 +613,7 @@ pub enum MachineSettingsFileFault {
 
 /// Reads the file's parsed JSON as settings: a missing key takes its default, and an unknown key,
 /// a value out of shape or a broken rule refuses the whole file with [`MachineSettingsFileFault`],
-/// which the service then reads as the defaults and repairs.
+/// which the service then repairs from the file's last good copy, or with the defaults.
 pub fn parse_machine_settings_file(
     file: Value,
 ) -> Result<MachineSettings, MachineSettingsFileFault> {
@@ -722,9 +722,23 @@ pub enum SettingsFileRepairCause {
     SchemaRefused,
 }
 
-/// A settings file's repair: its owner found the file broken, read the defaults in its place and
-/// wrote them back. Carried until the next change is written, so the page can say both happened.
-/// The machine settings file and the keyboard map both carry one.
+/// What a repair put back in place of a broken settings file.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingsFileRepairSource {
+    /// The copy its owner keeps of the file at every successful write, so the settings are
+    /// unchanged.
+    LastGoodCopy,
+    /// The defaults, since the last good copy was missing or could not be read either.
+    Defaults,
+}
+
+/// A settings file's repair: its owner found the file broken and put back what it records, the
+/// file's last good copy or the defaults. Carried until the next change is written, so the window
+/// can say it happened. Every settings file the app keeps carries one: the machine settings file,
+/// the keyboard map and the appearance record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -734,6 +748,8 @@ pub struct SettingsFileRepair {
     pub repaired_at: WireInstant,
     /// Why it was broken.
     pub cause: SettingsFileRepairCause,
+    /// What was put back in its place.
+    pub restored_from: SettingsFileRepairSource,
 }
 
 /// The file as the service last read or wrote it, and the repair it made, if any.
@@ -834,6 +850,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<MachineSettings>().checked(),
         Definition::read::<MachineSettingsChange>().checked(),
         Definition::read::<SettingsFileRepairCause>(),
+        Definition::read::<SettingsFileRepairSource>(),
         Definition::read::<SettingsFileRepair>(),
         Definition::read::<MachineSettingsReading>(),
         Definition::read::<MachineSettingsUpdateRequest>(),
