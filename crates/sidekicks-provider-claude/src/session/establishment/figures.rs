@@ -68,14 +68,24 @@ impl ClaudeHeldFigures {
         Arc::clone(&self.lock())
     }
 
-    /// Starts an empty store when `version` names another build than the one held.
+    /// Starts an empty store when `version` names another build than the one held. The store held
+    /// before any build was noted takes `version` and keeps its figures: the daemon's first
+    /// processes, whose figures were read beside them, ran on the build they report.
     pub(crate) fn note_build(&self, version: &str) {
         let mut current = self.lock();
-        if current.build_version.as_deref() != Some(version) {
-            *current = Arc::new(ClaudeModelFigures::new(
-                Some(version.to_owned()),
-                self.rules,
-            ));
+        let is_held_build = current.build_version.get().map(|held| held == version);
+        match is_held_build {
+            Some(true) => {}
+            Some(false) => {
+                *current = Arc::new(ClaudeModelFigures::new(
+                    Some(version.to_owned()),
+                    self.rules,
+                ));
+            }
+            // Set under the lock, so no other note sets it first.
+            None => {
+                current.build_version.get_or_init(|| version.to_owned());
+            }
         }
     }
 
