@@ -66,7 +66,6 @@ function AddressableProbe(props: {
     heldDraft,
     sessionStore,
     clock,
-    readProviderName: () => undefined,
     lineCaret: NO_LINE_CARET,
     raiseRefusalBanner: () => undefined,
   });

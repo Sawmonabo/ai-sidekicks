@@ -8,12 +8,10 @@ import {
   CONNECTION_UNAVAILABLE_CODE,
   type ConnectionUnavailableReason,
 } from "@ai-sidekicks/contracts/jsonrpc/message";
-import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { formatCount } from "#renderer/lib/wire/figures.js";
 
 /** Origin of every refusal the composer itself raises. */
 export const COMPOSER_REFUSAL_ORIGIN = "composer";
@@ -41,27 +39,15 @@ export function unparsableIdentifier(): Refusal {
 
 /**
  * The line a failed send leaves in the transcript: `Send failed · <cause>`, the cause the code's
- * words, `Not connected` for a call whose connect failed, and for a message the provider refused
- * as too long, its name and the limit it named.
+ * words, and `Not connected` for a call whose connect failed.
  */
-export function sendFailedLabel(
-  refusal: ExtendedRefusal,
-  providerName: string | undefined,
-): string {
+export function sendFailedLabel(refusal: ExtendedRefusal): string {
   if (refusal.code === CONNECTION_UNAVAILABLE_CODE) {
     return `Send failed · ${
       NEVER_CONNECTED_REASONS.has(refusal.reason ?? "")
         ? "Not connected"
         : refusalCause(refusal.code, undefined, refusal.detail)
     }`;
-  }
-  if (
-    refusal.code === MESSAGE_TOO_LARGE_CODE &&
-    refusal.limit !== undefined &&
-    providerName !== undefined
-  ) {
-    const limit = formatCount(refusal.limit);
-    return `Send failed · Too long for one ${providerName} message · ${limit} characters at most`;
   }
   return `Send failed · ${refusalCause(refusal.code, refusal.reason, refusal.detail)}`;
 }
@@ -71,6 +57,3 @@ const NEVER_CONNECTED_REASONS: ReadonlySet<string> = new Set<ConnectionUnavailab
   "notListening",
   "accessDenied",
 ]);
-
-/** The refusal a provider's limit on one message's length raises. */
-const MESSAGE_TOO_LARGE_CODE = "session.message.tooLarge" satisfies RefusalCode;

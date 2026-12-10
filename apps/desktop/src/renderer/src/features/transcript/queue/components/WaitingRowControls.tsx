@@ -16,9 +16,10 @@ import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButt
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
+import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { WaitingRow } from "../placement.js";
-import { NOT_DELIVERED_WORDS, notDeliveredReasonLine, type WaitingRows } from "../waiting-rows.js";
+import { notDeliveredReasonLine, type WaitingRows } from "../waiting-rows.js";
 
 import "./WaitingRowControls.css";
 

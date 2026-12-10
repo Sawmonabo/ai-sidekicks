@@ -95,6 +95,3 @@ export function notDeliveredReasonLine(reason: QueueItemNotDeliveredReason): str
 export const WaitingRowsContext: Context<WaitingRowsChannel | undefined> = createContext<
   WaitingRowsChannel | undefined
 >(undefined);
-
-/** What a waiting row whose delivery failed says first, and is said as when it fails. */
-export const NOT_DELIVERED_WORDS = "Not delivered";

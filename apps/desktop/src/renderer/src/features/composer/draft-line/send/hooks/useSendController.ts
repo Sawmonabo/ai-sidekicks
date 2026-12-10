@@ -63,7 +63,6 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     heldDraft,
     sessionStore,
     clock,
-    readProviderName,
     lineCaret,
     raiseRefusalBanner,
     commandExecutor,
@@ -189,7 +188,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           rejection,
           CALL_REJECTED_FALLBACK,
         );
-        const label = sendFailedLabel(refusal, readProviderName());
+        const label = sendFailedLabel(refusal);
         if (undoEdit === undefined) {
           sentMessages.fail({
             key,
@@ -225,7 +224,6 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       heldDraft,
       sessionStore,
       clock,
-      readProviderName,
       lineCaret,
       raiseRefusalBanner,
       history,

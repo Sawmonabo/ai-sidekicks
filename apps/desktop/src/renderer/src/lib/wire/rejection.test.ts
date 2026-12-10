@@ -31,7 +31,7 @@ describe("normalizeWireRejection — the refusing side's own code survives", () 
   });
 
   it("takes the dotted project code off a JSON-RPC error envelope", () => {
-    // `JsonRpcRemoteError` carries the JSON-RPC numeric as `code` and the dotted code at
+    // A JSON-RPC error carries the JSON-RPC numeric as `code` and the dotted code at
     // `data.type`, which callers must discriminate on. The negative control below reads `code`.
     const remote = Object.assign(new Error("That session is not on this node."), {
       code: -32603,

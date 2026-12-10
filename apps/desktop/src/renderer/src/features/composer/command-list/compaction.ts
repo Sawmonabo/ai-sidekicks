@@ -22,11 +22,11 @@ import {
 import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { COMPOSE_COMMAND_GROUP } from "../../contributions/commands.js";
-import type { FollowedSessionContext } from "../../followed-session-context.js";
-import { SLASH_COMMAND_TRIGGER, splitFirstWord } from "../../slash-command-syntax.js";
-import type { CommandOutcome, ComposerCommandLine } from "../../types.js";
-import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "../console/recognizer.js";
+import { COMPOSE_COMMAND_GROUP } from "../contributions/commands.js";
+import type { FollowedSessionContext } from "../followed-session-context.js";
+import { SLASH_COMMAND_TRIGGER, splitFirstWord } from "../slash-command-syntax.js";
+import type { CommandOutcome, ComposerCommandLine } from "../types.js";
+import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./console/recognizer.js";
 
 /** What `/compact` needs to compact: the session it names and that session's context reading. */
 export interface CompactionInput {

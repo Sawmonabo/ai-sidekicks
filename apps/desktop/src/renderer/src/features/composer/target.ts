@@ -18,6 +18,8 @@ import {
   type StoredEntity,
   type ProjectedSessionEvent,
 } from "#renderer/store/session/entities/vocabulary.js";
+import { selectPartition, selectStandingEvents } from "#renderer/store/session/selectors.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { resolveAddressedRun } from "./addressed-run.js";
 
 /** A composer addressed at the session, while the lead has no live run. */
@@ -73,6 +75,19 @@ export function resolveComposerTarget(input: ComposerTargetInput): ComposerTarge
     };
   }
   return { kind: "session", sessionId: input.sessionId };
+}
+
+/**
+ * Where the composer of `sessionStore`'s session is addressed now, read from the store when an act
+ * runs rather than subscribed to.
+ */
+export function readComposerTarget(sessionStore: SessionStore): ComposerTarget {
+  const state = sessionStore.snapshot();
+  return resolveComposerTarget({
+    sessionId: sessionStore.sessionId,
+    standingEvents: selectStandingEvents(state),
+    runs: selectPartition(state, "run"),
+  });
 }
 
 /** The lead's current provider as the session's standing events say, `undefined` until they do. */
