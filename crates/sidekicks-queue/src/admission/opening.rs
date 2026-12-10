@@ -47,6 +47,7 @@ use super::{Placed, QueueAdmission};
 use crate::changes::{QueueChangeSignals, QueueKey};
 use crate::delivery::OpeningMessages;
 use crate::error::QueueError;
+use crate::provider_session::RunsBeingOpened;
 use crate::provider_session::errors::ProviderSessionError;
 
 /// The message each run being started or continued opens with, until the start writes its
@@ -119,6 +120,12 @@ impl RunOpenings {
     // whole table.
     fn lock(&self) -> MutexGuard<'_, OpeningsTable> {
         lock(&self.table)
+    }
+}
+
+impl RunsBeingOpened for RunOpenings {
+    fn is_being_opened(&self, run_id: RunId) -> bool {
+        self.lock().by_run.contains_key(&run_id)
     }
 }
 

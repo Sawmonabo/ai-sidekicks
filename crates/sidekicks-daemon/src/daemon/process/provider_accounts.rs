@@ -180,6 +180,9 @@ pub(crate) struct ProviderAccountObservation {
     // processes a stop left reads.
     accounts: Arc<ProviderAccountRegistry>,
     account_legs: HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
+    // That join, run beside the start once it began; a home's first use shares the join of its
+    // service, so nothing waits on this task.
+    kept_joins: Option<JoinHandle<()>>,
 }
 
 /// Builds the account plane over `start` and sweeps the provider tokens a stop left, then what
@@ -346,6 +349,7 @@ pub(crate) async fn build_provider_account_plane(
             signed_in_follow: None,
             accounts: registry,
             account_legs,
+            kept_joins: None,
         },
     }
 }
@@ -398,8 +402,9 @@ pub(super) fn collect_provider_account_legs(providers: &ProviderRegistry) -> Pro
 }
 
 impl ProviderAccountObservation {
-    /// Joins each lasting provider process a stop left running, then moves each session a stop
-    /// left on another account than its provider's current one onto it, then follows each current account the notices show able to run, schedules every
+    /// Begins beside the start the join of each lasting provider process a stop left running,
+    /// then moves each session a stop left on another account than its provider's current one onto
+    /// it, then follows each current account the notices show able to run, schedules every
     /// registered account's reads and window starts, has each turn metered on an account end that
     /// account's turn and each run's end ask the turn-end reads a live turn turned away, and
     /// publishes each quota reading a turn pushed as the window projection keeps it, the observer
@@ -410,7 +415,10 @@ impl ProviderAccountObservation {
         &mut self,
         followers: &Arc<SessionEventFollowers>,
     ) -> Result<(), DaemonStartError> {
-        join_kept_services(&self.account_legs, &self.accounts).await;
+        let (account_legs, accounts) = (self.account_legs.clone(), Arc::clone(&self.accounts));
+        self.kept_joins = Some(tokio::spawn(async move {
+            join_kept_services(&account_legs, &accounts).await;
+        }));
         // Before the start admits the runs the stop left waiting, so none begins on the old
         // account.
         self.account_switch
@@ -466,12 +474,17 @@ impl ProviderAccountObservation {
         self.publisher.subscribe()
     }
 
-    /// Ends the follows and every account's job, timer and the wake watch; a read under way
-    /// finishes, and so does a move the follow of an account able to run began.
+    /// Ends the follows, the join of the processes a stop left and every account's job, timer and
+    /// the wake watch; a read under way finishes, and so does a move the follow of an account able
+    /// to run began.
     pub(crate) fn stop(&mut self) {
         self.usage_events = None;
         if let Some(follow) = self.signed_in_follow.take() {
             follow.abort();
+        }
+        // A start the join asked for runs on its service's own supervisor, which the stop ends.
+        if let Some(joins) = self.kept_joins.take() {
+            joins.abort();
         }
         self.observer.stop();
     }

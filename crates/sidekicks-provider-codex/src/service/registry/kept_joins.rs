@@ -3,7 +3,7 @@
 //! service started, which joins that process, so this daemon owns it from its start under the
 //! same idle and crash handling as one it launched; a record whose service ended is retired; a
 //! home with nothing to join launches nothing. The person's own folder is left to the terminal
-//! reach switch, whose replay at start joins or retires its service.
+//! reach switch: off, its kept service is joined only to be retired once free.
 
 use std::path::PathBuf;
 
@@ -37,6 +37,22 @@ impl CodexServiceRegistry {
             .into_iter()
             .filter_map(Result::err)
             .collect()
+    }
+
+    /// Joins the terminal service a stopped daemon left running on the person's own folder, where
+    /// its records keep one to join, after retiring each whose service ended; launches nothing
+    /// otherwise. Run as terminal reach is off with no terminal service held, so the switch-off's
+    /// retirement then ends it once no terminal session is inside it. Fails as the records' settle
+    /// or the join fails.
+    pub(crate) async fn join_kept_terminal_service(&self) -> Result<(), DriverError> {
+        let home = self.homes.terminal_reach_home();
+        if !retire_ended_kept_services(&self.dependencies.data_folder, &home.codex_home).await? {
+            return Ok(());
+        }
+        let service = self.service_on_home(home);
+        Ok(service
+            .ensure_started(self.dependencies.startup_timeout)
+            .await?)
     }
 
     // Starts the service of `home` where its records keep one to join, after retiring each whose

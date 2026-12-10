@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -212,6 +212,16 @@ pub struct ProviderSessions {
     unclosed_forks: Mutex<HashMap<SessionId, Arc<dyn ProviderDriver>>>,
     // The account switch each start waits on and each resume failed on a removed account asks.
     account_starts: PortRegistration<Arc<dyn SessionAccountStarts>>,
+    // The runs the queue's admissions are opening, which a resume leaves to their own starts.
+    runs_being_opened: OnceLock<Arc<dyn RunsBeingOpened>>,
+}
+
+/// The runs an admission in this daemon is opening, from before its run is written starting until
+/// its admission is written: a resume that names one leaves it to that admission while it holds no
+/// binding.
+pub(crate) trait RunsBeingOpened: Send + Sync {
+    /// Whether an admission is opening `run_id`.
+    fn is_being_opened(&self, run_id: RunId) -> bool;
 }
 
 impl ProviderSessions {
@@ -223,7 +233,15 @@ impl ProviderSessions {
             handed_continues: Mutex::new(HashMap::new()),
             unclosed_forks: Mutex::new(HashMap::new()),
             account_starts: PortRegistration::new("session account starts"),
+            runs_being_opened: OnceLock::new(),
         }
+    }
+
+    /// Registers the runs the queue's admissions are opening; a later registration is ignored,
+    /// since the queue that owns them registers once.
+    pub(crate) fn register_runs_being_opened(&self, runs: Arc<dyn RunsBeingOpened>) {
+        // The first registration stands; the queue registers its one table at its build.
+        let _registered = self.runs_being_opened.set(runs).is_ok();
     }
 
     /// Registers the account switch every start waits on while a sign-in or a reset holds its

@@ -458,8 +458,9 @@ impl CodexDriver {
     /// Turns terminal reach on or off in `params.place`: on starts the terminal service on the
     /// person's own folder unless it is on already, and the switch reads on only once it started;
     /// off answers once the service left the folder, which retires it once no terminal session is
-    /// inside it. Another row is none of Codex's. Fails with `provider.place.notOffered` for a
-    /// place the computer does not have, and as the start or the home's resolve fails.
+    /// inside it, a service a stopped daemon left there joined first so it is retired too. Another
+    /// row is none of Codex's. Fails with `provider.place.notOffered` for a place the computer does
+    /// not have, and as the start, the join or the home's resolve fails.
     pub(crate) async fn apply_row_value(
         &self,
         params: ApplyRowValueParams,
@@ -475,9 +476,15 @@ impl CodexDriver {
             .into());
         }
         if !matches!(params.value, Some(ProviderValue::Switch(true))) {
-            // The retirement runs on the driver's tracked tasks once the folder is free.
+            let joined = if self.registry.terminal_home_service().is_none() {
+                self.registry.join_kept_terminal_service().await
+            } else {
+                Ok(())
+            };
+            // The retirement runs on the driver's tracked tasks once the folder is free; a join
+            // that failed is taken off the folder too.
             drop(self.registry.stop_terminal_service());
-            return Ok(());
+            return joined;
         }
         if self.registry.is_terminal_service_on() {
             return Ok(());

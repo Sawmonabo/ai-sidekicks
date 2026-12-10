@@ -32,6 +32,7 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use tokio::time::timeout;
 
 use super::{Opening, READ_STATEMENT_CAPACITY, WAIT};
+use crate::provider_session::RunsBeingOpened;
 use crate::provider_session::resumed_runs::ResumedRuns;
 
 mod answer;
@@ -39,6 +40,15 @@ mod reattach;
 
 /// The recurring job the wake's test stores for the session.
 const CRON: &str = "0 9 * * 1";
+
+/// An admission in flight opening its one run.
+struct OpeningOf(RunId);
+
+impl RunsBeingOpened for OpeningOf {
+    fn is_being_opened(&self, run_id: RunId) -> bool {
+        run_id == self.0
+    }
+}
 
 // The provider's answer for each run a resume named reaches the resumed runs' ingress before the
 // resumed binding is recorded, whether the driver answers on the binding the queue minted or a
@@ -167,7 +177,9 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
 // records it as the session's opening, so the next admission binds its run to that process and
 // resumes nothing. Killed by a resume composed without the stored fires, by the wake no longer
 // recording the opening (the open resumes a second time), and by an opening not telling the idle
-// sleep (the session is not followed awake).
+// sleep (the session is not followed awake). A run an admission is opening with no binding yet,
+// which the wake's resume names as it ran between that admission's `starting` write and its open,
+// is left to the admission; killed by its answer settled (the admission's run ends as gone).
 #[tokio::test]
 async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
     let resumes = Arc::new(Mutex::new(Vec::new()));
@@ -196,11 +208,26 @@ async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
             .expect("the test stores a kept schedule");
     }
 
+    opening
+        .sessions
+        .register_runs_being_opened(Arc::new(OpeningOf(opening.run_id)));
+
     let woken = timeout(WAIT, opening.sessions.wake_process(opening.session_id))
         .await
         .expect("the wake takes its own lock once")
         .expect("the conversation resumes");
     assert_eq!(woken, SessionSleepState::Awake);
+    assert_eq!(
+        opening.resumed_runs.taken(),
+        [ResumedRuns {
+            session_id: opening.session_id,
+            runs: vec![ResumedRunAnswer {
+                run_id: opening.earlier_run_id,
+                turn: ProviderTurnAnswer::Gone,
+            }],
+        }],
+        "the wake settles the run from before it, not the run being opened"
+    );
     timeout(
         WAIT,
         opening.sessions.open(opening.session_id, opening.run_id),
