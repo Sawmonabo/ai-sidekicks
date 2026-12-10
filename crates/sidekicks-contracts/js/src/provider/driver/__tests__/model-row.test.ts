@@ -17,6 +17,7 @@ const providerModelRowCases = readCaseTable(
             capabilities: z.array(z.string()),
             fast: z.boolean(),
             largerWindow: z.boolean(),
+            isDefault: z.boolean(),
             contextWindow: z.int().positive().optional(),
           })
           .strict(),

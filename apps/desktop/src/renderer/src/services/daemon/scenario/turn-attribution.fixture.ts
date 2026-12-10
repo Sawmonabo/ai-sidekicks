@@ -14,18 +14,18 @@ import { SESSION_EVENT_CATEGORY_BY_TYPE } from "@ai-sidekicks/contracts/event/ca
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import {
+  RUN_POSITION_EVENT_TYPES,
   RUN_START_POSITION,
   TOOL_CALL_OPENING_EVENT_TYPE,
   TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
-  TURN_STARTED_EVENT_TYPE,
   type TranscriptRunStamp,
 } from "@ai-sidekicks/contracts/transcript/row";
 import { transcriptRunIdOf } from "@ai-sidekicks/contracts/transcript/run-attribution";
 import {
   addSupersedingCut,
   stampedSourceOf,
+  standingAfterMessageTaken,
   standingAfterRollback,
-  standingAfterTurnStarted,
   transcriptRunStampAt,
   transcriptToolCallIdOf,
   type EpochPosition,
@@ -62,8 +62,8 @@ export class ScenarioTurnAttribution {
     }
     const fold = this.#foldFor(runId, event.sequence);
     const payload = event.payload ?? {};
-    if (event.kind === TURN_STARTED_EVENT_TYPE) {
-      fold.standing = standingAfterTurnStarted(fold.standing, payload);
+    if (takesRunPosition(event)) {
+      fold.standing = standingAfterMessageTaken(fold.standing, payload);
       return { runId, stamp: transcriptRunStampAt(fold.turns, fold.standing) };
     }
     const toolCallId = transcriptToolCallIdOf(categoryOf(event), payload);
@@ -150,11 +150,16 @@ function rollbackOf(event: ProjectedSessionEvent): ScenarioRollback | undefined 
     : undefined;
 }
 
+/** Whether the event is a message of the person's the run took: a turn's opening or a steer. */
+function takesRunPosition(event: ProjectedSessionEvent): boolean {
+  return (RUN_POSITION_EVENT_TYPES as readonly string[]).includes(event.kind);
+}
+
 function categoryOf(event: ProjectedSessionEvent): EventCategory | undefined {
   return SESSION_EVENT_CATEGORY_BY_TYPE.get(event.kind as SessionEventType);
 }
 
-/** Where the run stands just before `beforeSequence`: its rollbacks and turns before it. */
+/** Where the run stands just before `beforeSequence`: its rollbacks and messages before it. */
 function standingBefore(
   log: readonly ProjectedSessionEvent[],
   runId: string,
@@ -168,11 +173,8 @@ function standingBefore(
     const rollback = rollbackOf(event);
     if (rollback?.runId === runId) {
       standing = standingAfterRollback(standing, rollback.targetPosition);
-    } else if (
-      event.kind === TURN_STARTED_EVENT_TYPE &&
-      transcriptRunIdOf(event.payload) === runId
-    ) {
-      standing = standingAfterTurnStarted(standing, event.payload ?? {});
+    } else if (takesRunPosition(event) && transcriptRunIdOf(event.payload) === runId) {
+      standing = standingAfterMessageTaken(standing, event.payload ?? {});
     }
   }
   return standing;

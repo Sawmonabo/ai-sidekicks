@@ -1,10 +1,12 @@
-// Which turn of its run an event belongs to: the rules the daemon stamps every event of a run by,
-// so a reader stamping a log follows the daemon's rules. A turn boundary moves the run to its next
-// position, an accepted rollback ends the epoch it rewound and opens the next at its point, and a
-// row stamped late or belonging to a tool call takes the turn it was made in. Each accepted
-// rollback cuts the epoch it rewound; a turn above its epoch's cut is superseded, and a later cut
-// below an earlier epoch's point supersedes that epoch's turns down to it too, because the earlier
-// epoch's surviving prefix is part of the history the later cut rewound.
+// Which run position of its run an event belongs to: the rules the daemon stamps every event of a
+// run by, so a reader stamping a log follows the daemon's rules. A run position counts the
+// person's messages the run took, a turn's opening or a steer, not turns. A turn boundary or a
+// steer moves the run to its next position, an accepted rollback ends the epoch it rewound and
+// opens the next at its point, and a row stamped late or belonging to a tool call takes the
+// position it was made at. Each accepted rollback cuts the epoch it rewound; a position above its
+// epoch's cut is superseded, and a later cut below an earlier epoch's point supersedes that
+// epoch's positions down to it too, because the earlier epoch's surviving prefix is part of the
+// history the later cut rewound.
 import {
   SOURCE_EPOCH_PAYLOAD_KEY,
   SOURCE_POSITION_PAYLOAD_KEY,
@@ -15,7 +17,7 @@ import {
 import type { RunId } from "../generated/run/id.js";
 import type { TranscriptRunStamp } from "../generated/transcript/row.js";
 
-/** An execution epoch and a turn position within it. */
+/** An execution epoch and a run position within it. */
 export interface EpochPosition {
   readonly epoch: SourceEpoch;
   readonly position: SourcePosition;
@@ -59,8 +61,11 @@ export function transcriptRunStampAt(
     : { position: source.position, epoch: source.epoch };
 }
 
-/** Where a turn boundary moves its run: to the position the provider supplied, else the next. */
-export function standingAfterTurnStarted(
+/**
+ * Where a turn boundary or a steer moves its run: to the position its payload supplies, which a
+ * steer always carries, else the next.
+ */
+export function standingAfterMessageTaken(
   standing: EpochPosition,
   payload: Readonly<Record<string, unknown>>,
 ): EpochPosition {

@@ -9,8 +9,8 @@ import type { RunId } from "../../generated/run/id.js";
 import {
   addSupersedingCut,
   stampedSourceOf,
+  standingAfterMessageTaken,
   standingAfterRollback,
-  standingAfterTurnStarted,
   transcriptRunStampAt,
   transcriptToolCallIdOf,
 } from "../turn-attribution.js";
@@ -54,7 +54,7 @@ const turnAttributionCases = readCaseTable(
         .strict(),
       z
         .object({
-          step: z.literal("standingAfterTurnStarted"),
+          step: z.literal("standingAfterMessageTaken"),
           note: z.string(),
           standing: epochPosition,
           payload,
@@ -102,8 +102,8 @@ function stepAnswer(turnCase: (typeof turnAttributionCases)[number]): unknown {
       return addSupersedingCut(turnCase.turns, turnCase.point);
     case "transcriptRunStampAt":
       return transcriptRunStampAt(turnCase.turns, turnCase.source);
-    case "standingAfterTurnStarted":
-      return standingAfterTurnStarted(turnCase.standing, turnCase.payload);
+    case "standingAfterMessageTaken":
+      return standingAfterMessageTaken(turnCase.standing, turnCase.payload);
     case "standingAfterRollback":
       return standingAfterRollback(turnCase.standing, turnCase.targetPosition);
     case "stampedSourceOf":
