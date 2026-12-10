@@ -600,8 +600,7 @@ pub(super) fn read_service_version(
 // exports to the daemon. Its home's telemetry switches come first, composed against the
 // telemetry target as registered now, with their environment pairs set past the withhold; every
 // service carries the privacy choices read now from the person's own Codex folder, last, so they
-// win over any switch before them, whichever home it runs on. Fails as the token's mint or that
-// read does.
+// win over any switch before them, whichever home it runs on. Fails as the token's mint does.
 async fn compose_launch(
     service: &Arc<CodexService>,
     executable: &ResolvedProviderExecutable,
@@ -619,7 +618,7 @@ async fn compose_launch(
             error,
         )
     })?;
-    let privacy = read_codex_privacy(&service.dependencies().personal_home).await?;
+    let privacy = read_codex_privacy(&service.dependencies().personal_home).await;
     let mut config_overrides = switches.config_overrides;
     config_overrides.extend(additional_config_overrides);
     config_overrides.extend(privacy.config_overrides());

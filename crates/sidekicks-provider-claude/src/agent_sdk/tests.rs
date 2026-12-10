@@ -1,4 +1,5 @@
-//! The Agent SDK's fetch against a record and tarballs a loopback server serves.
+//! The Agent SDK's fetch against a record and tarballs a loopback server serves, and the file a
+//! delete runs on when the installed version's cannot be had.
 
 use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
@@ -13,15 +14,24 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use futures::future::BoxFuture;
 use reqwest::Url;
 use rstest::rstest;
 use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha512};
+use sidekicks_provider::driver::DriverServices;
+use sidekicks_provider::driver::test_registry::test_driver_services;
+use sidekicks_provider::port::bun_program::{BunProgram, BunUnavailable};
 use sidekicks_std::outbound_http::download::CheckedDownloadError;
+use sidekicks_store::data_folder::tools_folder;
 use tokio::sync::{Notify, watch};
 
-use super::{AgentSdkFetchError, AgentSdkModule, ClaudeAgentSdk, TAR_SIZE_CAP};
+use super::call::{AgentSdkReadyError, ClaudeAgentSdkCalls};
+use super::{
+    AGENT_SDK_FOLDER_NAME, AgentSdkFetchError, AgentSdkModule, ClaudeAgentSdk, SDK_FILE_NAME,
+    TAR_SIZE_CAP,
+};
 
 // Where the loopback server answers the record.
 const RECORD_PATH: &str = "/@anthropic-ai/claude-agent-sdk";
@@ -124,6 +134,56 @@ async fn an_sdk_tarball_the_record_does_not_vouch_for_is_refused_and_nothing_is_
     assert_eq!(server.count(RECORD_PATH), 1, "a refusal is not tried again");
     assert_eq!(server.count(&path), tarball_requests);
     assert_eq!(files_under(tools.path()), Vec::<PathBuf>::new());
+}
+
+// Killed by a delete that fails while an SDK file is held because the installed version is unread,
+// by one that runs on a lower version than the highest held, ordered as text and not as versions,
+// or on a folder a stopped fetch left with no file, or by one that answers with no file ever held.
+#[tokio::test]
+async fn a_delete_runs_on_the_newest_sdk_file_held_when_the_installed_version_is_unread() {
+    let data = tempfile::tempdir().expect("a data folder");
+    let services = DriverServices {
+        data_folder: data.path().to_path_buf(),
+        ..test_driver_services()
+    };
+    services
+        .ports
+        .bun_program
+        .register(Arc::new(HeldBun) as Arc<dyn BunProgram>)
+        .expect("a new registration takes its port");
+    let calls = ClaudeAgentSdkCalls::new(&services);
+    calls.note_version_read_failure(&io::Error::other("claude did not answer"));
+
+    let never_fetched = calls.ready_for_delete().await;
+    assert!(
+        matches!(never_fetched, Err(AgentSdkReadyError::VersionReadFailed(_))),
+        "{:?}",
+        never_fetched.map(|ready| ready.module)
+    );
+
+    let sdk_folder = tools_folder(data.path()).join(AGENT_SDK_FOLDER_NAME);
+    for held in ["2.1.9", "2.1.10"] {
+        std::fs::create_dir_all(sdk_folder.join(held)).expect("a version folder is made");
+        std::fs::write(sdk_folder.join(held).join(SDK_FILE_NAME), SDK_BYTES)
+            .expect("the SDK's file is made");
+    }
+    std::fs::create_dir_all(sdk_folder.join("2.1.11")).expect("a stopped fetch's folder is made");
+
+    let ready = calls
+        .ready_for_delete()
+        .await
+        .expect("the newest file held answers");
+
+    assert_eq!(ready.module, AgentSdkModule::at(sdk_folder.join("2.1.10")));
+}
+
+// A bun the daemon already installed.
+struct HeldBun;
+
+impl BunProgram for HeldBun {
+    fn bun_program(&self) -> BoxFuture<'_, Result<PathBuf, BunUnavailable>> {
+        Box::pin(async { Ok(PathBuf::from("bun")) })
+    }
 }
 
 impl RegistryServer {

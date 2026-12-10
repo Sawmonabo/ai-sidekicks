@@ -273,6 +273,36 @@ impl ClaudeAgentSdk {
         settled.unwrap_or_else(|| Err(Arc::new(AgentSdkFetchError::Ended)))
     }
 
+    /// The SDK's file in the highest version folder that holds one, whichever Claude Code version
+    /// asked for it, or `None` where no fetch has ever landed one; a folder named for no version
+    /// is passed over. Fails when the folder of version folders cannot be read.
+    pub(crate) async fn newest_held(&self) -> io::Result<Option<AgentSdkModule>> {
+        let Some(mut entries) = tokio::fs::read_dir(&self.sdk_folder)
+            .await
+            .none_if_missing()?
+        else {
+            return Ok(None);
+        };
+        let mut held = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if let Some(version) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| Version::parse(name).ok())
+            {
+                held.push((version, entry.path()));
+            }
+        }
+        // Highest first; a folder a stopped fetch made before its file landed holds none.
+        held.sort_unstable_by(|(left, _), (right, _)| right.cmp(left));
+        for (_version, folder) in held {
+            if tokio::fs::try_exists(folder.join(SDK_FILE_NAME)).await? {
+                return Ok(Some(AgentSdkModule { folder }));
+            }
+        }
+        Ok(None)
+    }
+
     // The live fetch for `claude_code_version`, one that fetched it, a refused one where `refusal`
     // keeps it, or a new one in place of a failed one.
     async fn fetch_for(

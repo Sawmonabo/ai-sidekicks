@@ -1,10 +1,10 @@
 //! The person's own privacy choices in their Codex configuration, which every account the app
 //! manages starts with, so a managed account never collects what the person turned off.
 
+use std::error::Error;
 use std::path::Path;
 
 use crate::config_read::{CODEX_CONFIG_FILE_NAME, CodexConfigFileError, read_codex_config_file};
-use crate::session::errors::CodexError;
 
 // The two tables the read takes, and the switch each holds; every other table and key is left
 // unread.
@@ -20,26 +20,31 @@ pub(crate) struct CodexPrivacyReading {
 }
 
 /// Reads the privacy choices in `config.toml` under `personal_home`, the person's own Codex folder;
-/// a file that is absent sets none. Fails with `CodexError::ConfigUnreadable` naming the file,
-/// never its text, when it cannot be read or does not parse, or when a privacy table or switch
-/// holds a value of a type Codex refuses there.
-pub(crate) async fn read_codex_privacy(
-    personal_home: &Path,
-) -> Result<CodexPrivacyReading, CodexError> {
+/// a file that is absent sets none. A file this read cannot take, unreadable, not TOML or with a
+/// privacy table or switch of another type, sets none either and fails nothing, so Codex starts
+/// on it as it would alone and says its own refusal; why is logged, naming the file, never its
+/// text.
+pub(crate) async fn read_codex_privacy(personal_home: &Path) -> CodexPrivacyReading {
     let path = personal_home.join(CODEX_CONFIG_FILE_NAME);
-    let Some(config) = read_codex_config_file(&path)
-        .await
-        .map_err(CodexError::ConfigUnreadable)?
-    else {
+    read_privacy_switches(&path).await.unwrap_or_else(|error| {
+        tracing::warn!(
+            error = &error as &(dyn Error + 'static),
+            "the person's Codex privacy choices were not read, so none is passed to the start"
+        );
+        CodexPrivacyReading::default()
+    })
+}
+
+// The switches the file at `path` sets, or why the file cannot be taken whole.
+async fn read_privacy_switches(path: &Path) -> Result<CodexPrivacyReading, CodexConfigFileError> {
+    let Some(config) = read_codex_config_file(path).await? else {
         return Ok(CodexPrivacyReading::default());
     };
-    let mistyped = |key: String| {
-        CodexError::ConfigUnreadable(CodexConfigFileError::Mistyped {
-            path: path.clone(),
-            key,
-        })
+    let mistyped = |key: String| CodexConfigFileError::Mistyped {
+        path: path.to_path_buf(),
+        key,
     };
-    let switch = |table_name: &str| -> Result<Option<bool>, CodexError> {
+    let switch = |table_name: &str| -> Result<Option<bool>, CodexConfigFileError> {
         let Some(table) = config.get(table_name) else {
             return Ok(None);
         };

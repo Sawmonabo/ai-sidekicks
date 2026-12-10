@@ -614,7 +614,7 @@ impl ClaudeDriver {
             &params,
             &place,
             |provider_account_id| self.account_home(session_id, provider_account_id),
-            || self.agent_sdk.ready(),
+            || self.agent_sdk.ready_for_delete(),
         )
         .await;
         drop(hold);
