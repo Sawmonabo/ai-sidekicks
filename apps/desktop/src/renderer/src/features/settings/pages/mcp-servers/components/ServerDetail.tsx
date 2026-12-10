@@ -22,6 +22,8 @@ import { ProjectSwitches } from "./ProjectSwitches.js";
 import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
 import { RemoveServerConfirm } from "./RemoveServerConfirm.js";
 import { ServerLegs } from "./ServerLegs.js";
+import { MCP_MANAGED_LAYER_WORDS } from "../managed-layer-words.js";
+import { managedLayersOf } from "../override-origins.js";
 import { toneForServerStatus } from "../status-tone.js";
 import { ToolSettingList } from "./ToolSettingList.js";
 import type {
@@ -48,11 +50,12 @@ const RECONNECTING_WORDS = "Asking for the connection again…";
 const NO_LEGS: readonly McpServerLegStatus[] = [];
 
 /**
- * The selected server: its state with the probe's reason where one decides it, its set-up read
- * back, one reading per running session under `Running sessions`, then its controls: `Reconnect`
- * first, the primary control on a server reading `Failed`, then its switches, its sign-in and, on a
- * server a person wrote, `Remove`, confirmed in place. With nothing selected it says how to pick
- * one, under how the last removal settled where the selected server was just removed.
+ * The selected server: its state with the probe's reason where one decides it, `Kept out by` each
+ * managed layer that switches it off, its set-up read back, one reading per running session under
+ * `Running sessions`, then its controls: `Reconnect` first, the primary control on a server
+ * reading `Failed`, then its switches, its sign-in and, on a server a person wrote, `Remove`,
+ * confirmed in place. With nothing selected it says how to pick one, under how the last removal
+ * settled where the selected server was just removed.
  *
  * Every control is offered and none is eligibility-gated; each disables only while its own call
  * is in flight and settles in place under itself. A control whose reading the service did not
@@ -161,6 +164,11 @@ export function ServerDetail(props: {
           <WireFigure value={entry.failureReason} />
         </p>
       )}
+      {managedLayersOf(entry.disabledIn).map((layer) => (
+        <p key={layer} className="meridian-settings-page__aside">
+          Kept out by {MCP_MANAGED_LAYER_WORDS[layer]}
+        </p>
+      ))}
 
       <ConfigReadBack config={entry.config} />
 
