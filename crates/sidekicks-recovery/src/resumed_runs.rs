@@ -536,18 +536,30 @@ mod tests {
     // Each run the answer names is finalized from its own answer: a running run whose turn is gone
     // ends `interrupted` by `daemonRestart`, one whose turn still runs stays `running`, a named run
     // the session no longer holds live is skipped, and a live run the answer leaves out is
-    // untouched. A lead a stop left `starting` before its binding was written, with its message
-    // still waiting, has the resuming driver's record read, which holds nothing of it, and ends as
-    // gone, its message left waiting.
+    // untouched. A lead the daemon's stop or crash left `starting` before its binding was written,
+    // with its message still waiting, is settled through the driver that resumed the session, never
+    // its own binding: that driver's record is read once, holds nothing of it, and the lead ends
+    // as gone, its message left waiting.
     // Killed by the finalize handed a fixed `Gone` (the still-running run ends), by a named run
-    // that has ended failing the whole ingress, by an unnamed run finalized, and by the unbound
-    // run's message ended or admitted.
+    // that has ended failing the whole ingress, by an unnamed run finalized, by the finalize
+    // reading the unbound lead's binding (no binding fails the whole resume), by its record left
+    // unread, and by its message ended or admitted.
     #[tokio::test]
     async fn each_named_run_is_finalized_from_its_own_answer() {
         let mut driver = MockProviderDriver::new();
-        driver
-            .expect_find_taken_messages()
-            .returning(|_params| async { Ok(TakenMessages { taken: Vec::new() }) }.boxed());
+        let records_read = Arc::new(Mutex::new(Vec::new()));
+        {
+            let records_read = Arc::clone(&records_read);
+            driver
+                .expect_find_taken_messages()
+                .returning(move |params| {
+                    records_read
+                        .lock()
+                        .expect("the reads are writable")
+                        .push(params.run_id);
+                    async { Ok(TakenMessages { taken: Vec::new() }) }.boxed()
+                });
+        }
         let fixture = fixture(driver).await;
         let (gone, still_running, unnamed, ended, unbound) = (
             test_run_id(),
@@ -578,8 +590,15 @@ mod tests {
                 },
             )
             .await
-            .expect("the named runs are finalized");
+            .expect("the named runs are finalized with no binding read");
 
+        let unbound_reads = records_read
+            .lock()
+            .expect("the reads are readable")
+            .iter()
+            .filter(|run_id| **run_id == unbound)
+            .count();
+        assert_eq!(unbound_reads, 1, "the unbound lead's record is read once");
         for ended_by_restart in [gone, unbound] {
             assert_eq!(
                 stored_run_state(&fixture.database, &ended_by_restart).0,
@@ -725,45 +744,6 @@ mod tests {
         assert_eq!(
             *steered.lock().expect("the steers are readable"),
             sent_again
-        );
-    }
-
-    // After a restart, a lead a crash left starting, with no binding recorded yet and a message
-    // waiting, is settled through the driver that resumed the session, never its own binding: its
-    // record is read once, its message waits and its gone turn ends. Killed by the finalize reading
-    // the run's binding (no binding fails the whole resume) and by the run left unread.
-    #[tokio::test]
-    async fn a_lead_is_settled_through_the_resuming_driver() {
-        let mut driver = MockProviderDriver::new();
-        driver.expect_message_handing().return_const(HANDS_AT_ONCE);
-        driver
-            .expect_find_taken_messages()
-            .times(1)
-            .returning(|_params| async { Ok(TakenMessages { taken: Vec::new() }) }.boxed());
-        let fixture = fixture(driver).await;
-        let run_id = test_run_id();
-        insert_run(&fixture.database, fixture.session_id, run_id, "starting");
-        let item_id = queue_message(&fixture.log.writer, fixture.session_id, run_id).await;
-
-        fixture
-            .finalize
-            .finalize(
-                fixture.driver.as_ref(),
-                ResumedRuns {
-                    session_id: fixture.session_id,
-                    runs: vec![ResumedRunAnswer {
-                        run_id,
-                        turn: ProviderTurnAnswer::Gone,
-                    }],
-                },
-            )
-            .await
-            .expect("the resumed runs are settled with no binding read");
-
-        assert_eq!(fixture.item_state(item_id), RecordedQueueItemState::Queued);
-        assert_eq!(
-            stored_run_state(&fixture.database, &run_id).0,
-            "interrupted"
         );
     }
 
