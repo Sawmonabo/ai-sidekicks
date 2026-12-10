@@ -147,8 +147,7 @@ pub(crate) mod mcp;
 mod recovery;
 mod worktree;
 
-/// What the method tables' services are built from: what the start opened, read and built before
-/// them.
+/// What the method tables' services are built from: what the start opened, read and built first.
 pub(crate) struct MethodInputsStart<'start> {
     /// The open database file.
     pub(crate) database: &'start DatabaseFile,

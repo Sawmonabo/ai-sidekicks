@@ -109,6 +109,8 @@ struct SessionMcpSwitchState {
 /// switch of the session.
 struct SessionMcpServerFeed {
     session_id: SessionId,
+    /// The session's provider, whose servers' config changes move the list.
+    provider: ProviderId,
     methods: Arc<McpServerMethods>,
     switches: Arc<SessionMcpSwitches>,
     notices: McpNoticeFeed,
@@ -176,12 +178,13 @@ async fn follow_session_servers(
     switches: Arc<SessionMcpSwitches>,
     session_id: SessionId,
 ) -> Result<SessionMcpServerFeed, HandlerError> {
-    methods.sources.resolve_driver(session_id).await?;
+    let (provider, _driver) = methods.sources.resolve_driver(session_id).await?;
     let notices = methods.statuses.notice_board().follow().await?;
     let reported = methods.statuses.follow_reported_lists();
     let switched = Some(switches.follow(session_id));
     Ok(SessionMcpServerFeed {
         session_id,
+        provider,
         methods,
         switches,
         notices,
@@ -193,10 +196,11 @@ async fn follow_session_servers(
 
 // Switches `server_name` on or off: refused `session.notFound` for a session the daemon does not
 // hold. Where the driver switches the person's own servers for the project, refused
-// `mcp.server.notRunning` for a server off for the app's runs or a session with no folder in place;
-// a chat's switch is kept in its record first, refused as that write fails and put back where the
-// driver then fails; the switch goes to the driver with the session's folder, a project's or a
-// chat's, and the session's feeds send again. Otherwise it is the session's alone:
+// `mcp.server.notRunning` for a server off for the app's runs or a session with no folder in place,
+// and in a chat for a server its list does not hold; a chat's switch is kept in its record first,
+// refused as that write fails and put back where the driver then fails; the switch goes to the
+// driver with the session's folder, a project's or a chat's, and the session's feeds send again.
+// Otherwise it is the session's alone:
 // refused `mcp.server.notRunning` for a server its stored set does not hold, or where the driver
 // switches no session's own set; the state the row shows changes nothing; another goes to the
 // driver with the whole set and the stored leg's run, and the session's feeds send again.
@@ -220,6 +224,23 @@ async fn switch_session_server(
         let folder = read_tool_server_folder(methods, session_id)
             .await?
             .ok_or_else(|| not_a_session_server(&server_name))?;
+        // A chat keeps a switch only of a server its list holds.
+        if matches!(folder, SessionToolServerFolder::Chat(_)) {
+            let kept = read_session_reported_tool_servers(&methods.sources.pool, session_id)
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+            let is_listed = project_servers
+                .read(session_id, Some(folder.clone()), kept)
+                .await?
+                .is_some_and(|servers| {
+                    servers
+                        .iter()
+                        .any(|server| server.server_name == server_name)
+                });
+            if !is_listed {
+                return Err(not_a_session_server(&server_name).into());
+            }
+        }
         // A chat's record changes only where the click changes it.
         let changes_record = matches!(
             &folder,
@@ -479,7 +500,7 @@ impl Feed for SessionMcpServerFeed {
                     .expect("the receiver is held until the feed drops");
                 let change = tokio::select! {
                     notice = self.notices.recv() => SessionMcpChange::Notice(
-                        notice?.map(|notice| concerns_session(&notice, session_id)),
+                        notice?.map(|notice| concerns_session(&notice, session_id, &self.provider)),
                     ),
                     reported = self.reported.recv() => SessionMcpChange::Reported(match reported {
                         Ok(reported) => Some(reported == session_id),
@@ -601,8 +622,10 @@ async fn compose_project_servers(
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
     let off_for_runs = read_off_for_runs(methods, project_servers, provider).await;
+    // A kept report counts as reported even where no folder is in place to list it.
+    let is_kept = kept.is_some();
     let listed = project_servers.read(session_id, folder, kept).await?;
-    let has_provider_reported = listed.is_some();
+    let has_provider_reported = is_kept || listed.is_some();
     // No report yet reads as none, and says so; the list moves once the process reports.
     let servers: Vec<SessionMcpServer> = listed
         .unwrap_or_default()
@@ -708,8 +731,12 @@ fn is_shown_enabled(tool_server: &SessionToolServer, legs: &[McpServerReading]) 
 }
 
 // Whether `notice` is a status change of one of `session_id`'s legs, a leg of it leaving, or a
-// change of a server's config.
-fn concerns_session(notice: &McpSubscribeEmission, session_id: SessionId) -> bool {
+// change of the config of one of `provider`'s servers.
+fn concerns_session(
+    notice: &McpSubscribeEmission,
+    session_id: SessionId,
+    provider: &ProviderId,
+) -> bool {
     match notice {
         McpSubscribeEmission::StatusChanged(
             McpServerStatusChangedNotice::SessionFeed {
@@ -725,8 +752,8 @@ fn concerns_session(notice: &McpSubscribeEmission, session_id: SessionId) -> boo
             ..
         })
         | McpSubscribeEmission::GovernanceEvent(_) => false,
-        // A change of a server's config or its switch for runs can change any session's list.
-        McpSubscribeEmission::ConfigChanged(_) => true,
+        // A change of a server's config or its switch for runs can change any list of its provider.
+        McpSubscribeEmission::ConfigChanged(changed) => changed.binding().provider() == provider,
     }
 }
 

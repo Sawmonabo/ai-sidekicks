@@ -10,7 +10,6 @@
 //! person's config. A server's `On for runs`, the daemon's own switch,
 //! reaches each live session as the same `mcp_toggle`.
 
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -194,13 +193,13 @@ impl ClaudeProjectServers {
             .map_or_default(|parts| parts.slots().live_sessions());
         join_all(live_sessions.iter().map(|live| async {
             let Some(reported) = live.reported_tool_servers() else {
-                // A process that has not reported its servers yet takes the switch at its next
-                // start, from the mirror.
-                record_unheard_claude_failure(
-                    DriverDiagnosticKind::ProcessReportFailed,
-                    live.session_id,
-                    "the tool server's switch for runs, before the process reported its servers",
-                    &io::Error::other("the process has not reported its tool servers yet"),
+                // Nothing failed: a process that has not reported its servers yet takes the switch
+                // at its next start, from the mirror.
+                tracing::info!(
+                    session_id = %live.session_id,
+                    server_name = server_name.as_str(),
+                    "a tool server's switch for runs waits for the process's next start, as it has \
+                     not reported its tool servers yet"
                 );
                 return;
             };
