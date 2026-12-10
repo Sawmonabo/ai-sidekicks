@@ -295,6 +295,7 @@ impl CodexSessionEstablishment {
         let reply = send_with_stale_name_resend(
             start_connection,
             &settings.working_directory,
+            false,
             move |loaded| {
                 let service_tier = service_tier.clone();
                 async move {
@@ -522,8 +523,11 @@ impl CodexSessionEstablishment {
         let route = tool_servers.map(CodexDaemonToolServers::route);
         let services = &*self.dependencies.services;
         let thread_id = record.thread_id.as_str();
-        let reply =
-            send_with_stale_name_resend(connection, &settings.working_directory, move |loaded| {
+        let reply = send_with_stale_name_resend(
+            connection,
+            &settings.working_directory,
+            false,
+            move |loaded| {
                 let service_tier = service_tier.clone();
                 async move {
                     let table =
@@ -538,8 +542,9 @@ impl CodexSessionEstablishment {
                     resume.service_tier = service_tier;
                     request_thread_resume(connection, thread_id, &resume).await
                 }
-            })
-            .await?;
+            },
+        )
+        .await?;
         assert_codex_thread_profile(&reply, settings, THREAD_RESUME_METHOD)?;
         if sends_codex_daemon_hook_rows(route)
             && let Err(error) = confirm_codex_daemon_hook_rows(connection, thread_id).await

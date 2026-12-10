@@ -312,8 +312,11 @@ pub(crate) async fn request_codex_fork(
     let services = &*dependencies.services;
     let route = tool_servers.map(CodexDaemonToolServers::route);
     let thread_id = source.thread_id.as_str();
-    let reply =
-        send_with_stale_name_resend(connection, &settings.working_directory, move |loaded| {
+    let reply = send_with_stale_name_resend(
+        connection,
+        &settings.working_directory,
+        false,
+        move |loaded| {
             let service_tier = service_tier.clone();
             async move {
                 let table =
@@ -333,8 +336,9 @@ pub(crate) async fn request_codex_fork(
                 }
                 connection.request(THREAD_FORK_METHOD, &fork).await
             }
-        })
-        .await?;
+        },
+    )
+    .await?;
     let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
     // A fork whose hook rows would not run is let go before the session moves onto it.
     if sends_codex_daemon_hook_rows(route)

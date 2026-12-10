@@ -1,7 +1,9 @@
 use serde_json::json;
 
 use crate::session::fork::establish_codex_fork;
-use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, fork_reply, no_turns};
+use crate::session::test_fixture::{
+    TEST_THREAD, TestCodexSession, answer_loaded_servers_reads, fork_reply, no_turns,
+};
 
 // Kills: pointing the binding at the fork after the conversation the session leaves is let go.
 #[tokio::test(start_paused = true)]
@@ -21,9 +23,7 @@ async fn a_fork_rebinds_before_it_lets_go_of_the_conversation_left() {
     let script = &mut session.scripted.script;
     let database = &session.database;
     let answer = async {
-        let read = script.next_sent().await;
-        assert_eq!(read["method"], "config/read");
-        script.answer(&read, &json!({"config": {}, "origins": {}}));
+        answer_loaded_servers_reads(script).await;
         let forked = script.next_sent().await;
         assert_eq!(forked["method"], "thread/fork");
         assert_eq!(forked["params"]["threadId"], TEST_THREAD);

@@ -19,7 +19,8 @@ use crate::service::supervisor::test_service::{
 };
 use crate::session::errors::CodexError;
 use crate::session::test_fixture::{
-    TEST_THREAD, TestCodexSession, create_session_params, fork_reply, no_turns,
+    TEST_THREAD, TestCodexSession, answer_loaded_servers_reads, create_session_params, fork_reply,
+    no_turns,
 };
 
 mod adoption;
@@ -50,9 +51,7 @@ async fn a_start_whose_profile_reads_back_wrong_lets_its_conversation_go_and_ins
 
     let created = tokio::spawn(async move { establishment.create(&params).await.map(|_| ()) });
     let script = &mut session.scripted.script;
-    let read = script.next_sent().await;
-    assert_eq!(read["method"], "config/read");
-    script.answer(&read, &json!({"config": {}, "origins": {}}));
+    answer_loaded_servers_reads(script).await;
     let started = script.next_sent().await;
     assert_eq!(started["method"], "thread/start");
     script.answer(
@@ -138,6 +137,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
     assert_eq!(
         methods,
         [
+            "config/read",
             "config/read",
             "thread/start",
             "hooks/list",

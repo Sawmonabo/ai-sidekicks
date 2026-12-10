@@ -548,10 +548,15 @@ async fn request_copy_fork(
         None
     };
     let canonical_folder = canonical_folder.as_deref();
-    send_with_stale_name_resend(connection, &settings.working_directory, move |loaded| {
-        let fork = compose_copy_fork(settings, thread_id.to_owned(), &loaded, canonical_folder);
-        async move { connection.request(THREAD_FORK_METHOD, &fork).await }
-    })
+    send_with_stale_name_resend(
+        connection,
+        &settings.working_directory,
+        true,
+        move |loaded| {
+            let fork = compose_copy_fork(settings, thread_id.to_owned(), &loaded, canonical_folder);
+            async move { connection.request(THREAD_FORK_METHOD, &fork).await }
+        },
+    )
     .await
 }
 

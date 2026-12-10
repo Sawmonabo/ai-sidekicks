@@ -66,6 +66,10 @@ pub(crate) const STARTUP_TIMEOUT_MS_MEMBER: &str = "startup_timeout_ms";
 pub(crate) const TOOL_TIMEOUT_SEC_MEMBER: &str = "tool_timeout_sec";
 /// The member of a server entry that sets how its tools are approved where a tool sets nothing.
 pub(crate) const DEFAULT_TOOLS_APPROVAL_MODE_MEMBER: &str = "default_tools_approval_mode";
+/// The member of a server entry that holds each tool's own settings, by the tool's name.
+const TOOLS_MEMBER: &str = "tools";
+/// The member of a tool's settings that sets how that tool is approved.
+const TOOL_APPROVAL_MODE_MEMBER: &str = "approval_mode";
 /// The member of a server entry that names the model-facing surfaces its tools are kept off.
 pub(crate) const OMIT_TOOLS_FROM_MEMBER: &str = "omit_tools_from";
 /// The member of a server entry past which Codex compacts a tool's input schema, in bytes.
@@ -354,6 +358,31 @@ pub(crate) fn read_owner_client_secret(entry: &Map<String, Value>) -> Option<Sec
         .get(OAUTH_CLIENT_SECRET_MEMBER)
         .and_then(Value::as_str)
         .map(SecretString::from)
+}
+
+/// The members of `entry` that set how its tools are approved, as Codex wrote them: the server's
+/// default and each tool's own mode, nothing else of either; empty where the entry sets neither.
+pub(crate) fn read_approval_members(entry: &Map<String, Value>) -> Map<String, Value> {
+    let mut members = Map::new();
+    if let Some(mode) = entry.get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER) {
+        members.insert(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER.to_owned(), mode.clone());
+    }
+    let tools: Map<String, Value> = entry
+        .get(TOOLS_MEMBER)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(tool, settings)| {
+            let mode = settings.get(TOOL_APPROVAL_MODE_MEMBER)?;
+            let mut approval = Map::new();
+            approval.insert(TOOL_APPROVAL_MODE_MEMBER.to_owned(), mode.clone());
+            Some((tool.clone(), Value::Object(approval)))
+        })
+        .collect();
+    if !tools.is_empty() {
+        members.insert(TOOLS_MEMBER.to_owned(), Value::Object(tools));
+    }
+    members
 }
 
 /// The names of the variables a stdio server reads, once each: each name its entry's `env` sets,

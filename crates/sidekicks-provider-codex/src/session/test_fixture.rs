@@ -709,6 +709,16 @@ pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParam
     }
 }
 
+/// Answers, as the service, the two `config/read`s a start, resume or fork sends first, of its
+/// folder and of no folder, each with an empty config.
+pub(crate) async fn answer_loaded_servers_reads(script: &mut ScriptedService) {
+    for _ in 0..2 {
+        let read = script.next_sent().await;
+        assert_eq!(read["method"], "config/read");
+        script.answer(&read, &json!({"config": {}, "origins": {}}));
+    }
+}
+
 /// Answers, as the service, a fork of [`TEST_THREAD`] onto `fork_thread_id` under `settings`
 /// and the let-go of the conversation left, answering the fork's model to the caller.
 pub(crate) async fn answer_fork(
@@ -716,9 +726,7 @@ pub(crate) async fn answer_fork(
     fork_thread_id: &str,
     settings: &CodexThreadSettings,
 ) -> Value {
-    let read = script.next_sent().await;
-    assert_eq!(read["method"], "config/read");
-    script.answer(&read, &json!({"config": {}, "origins": {}}));
+    answer_loaded_servers_reads(script).await;
     let forked = script.next_sent().await;
     assert_eq!(forked["method"], "thread/fork");
     assert_eq!(forked["params"]["threadId"], TEST_THREAD);

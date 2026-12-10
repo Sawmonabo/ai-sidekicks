@@ -1,9 +1,10 @@
 //! The read each Codex start, resume and fork that carries a tool-server table makes first: one
 //! `config/read` of the conversation's folder on the session's own service, whose servers the
-//! call's table switches by name, and the whole entry of each server the session switches on that
-//! the read does not load, read from the person's own Codex folder once per folder those servers
-//! are declared in. A call Codex refuses over a server that changed since the read is sent once
-//! more on a fresh read that loads other servers.
+//! call's table switches by name, one of no folder, whose approval values for those servers the
+//! table sends, and the whole entry of each server the session switches on that the read does not
+//! load, read from the person's own Codex folder once per folder those servers are declared in. A
+//! call Codex refuses over a server that changed since the read is sent once more on a fresh read
+//! that loads other servers.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -40,13 +41,21 @@ const CODEX_TRANSPORT_MEMBER_REFUSALS: [&str; 2] = [
 ];
 
 /// The servers Codex loads for `worktree`, the conversation's folder, read on `connection`, the
-/// session's own service. Fails as the read fails.
+/// session's own service, with the approval values the service's config for no folder, which
+/// leaves every project's own file out, sets for them; a side question's copy, which switches
+/// every server off, reads none. Fails as either read fails.
 pub(crate) async fn read_codex_loaded_servers(
     connection: &CodexAppServerConnection,
     worktree: &Path,
+    is_copy_fork: bool,
 ) -> Result<CodexLoadedServers, CodexError> {
     let read = read_codex_config::<Value>(connection, Some(worktree), false).await?;
-    Ok(CodexLoadedServers::of_config(read.config))
+    let loaded = CodexLoadedServers::of_config(read.config);
+    if is_copy_fork {
+        return Ok(loaded);
+    }
+    let without_project = read_codex_config::<Value>(connection, None, false).await?;
+    Ok(loaded.with_home_approvals(without_project.config))
 }
 
 /// The `mcp_servers` table one start, resume or fork of `settings`' session carries over
@@ -110,7 +119,8 @@ pub(crate) async fn compose_codex_call_table(
     }))
 }
 
-/// Reads what Codex loads for `worktree` on `connection`, then runs `compose_and_send`, which
+/// Reads what Codex loads for `worktree` on `connection`, as [`read_codex_loaded_servers`] reads
+/// it for a side question's copy where `is_copy_fork`, then runs `compose_and_send`, which
 /// composes the call's table and params over that read and sends the call. Where Codex refuses
 /// the call, with no `data`, because it could not load the configuration or a server's entry
 /// holds a member its transport does not take, the servers are read again, and the call is sent
@@ -119,17 +129,18 @@ pub(crate) async fn compose_codex_call_table(
 pub(crate) async fn send_with_stale_name_resend<Reply, Sending>(
     connection: &CodexAppServerConnection,
     worktree: &Path,
+    is_copy_fork: bool,
     mut compose_and_send: impl FnMut(CodexLoadedServers) -> Sending,
 ) -> Result<Reply, CodexError>
 where
     Sending: Future<Output = Result<Reply, CodexError>>,
 {
-    let loaded = read_codex_loaded_servers(connection, worktree).await?;
+    let loaded = read_codex_loaded_servers(connection, worktree, is_copy_fork).await?;
     let refusal = match compose_and_send(loaded.clone()).await {
         Err(refusal) if is_stale_configuration_refusal(&refusal) => refusal,
         sent => return sent,
     };
-    let reread = read_codex_loaded_servers(connection, worktree).await?;
+    let reread = read_codex_loaded_servers(connection, worktree, is_copy_fork).await?;
     if reread.has_same_names(&loaded) {
         return Err(refusal);
     }

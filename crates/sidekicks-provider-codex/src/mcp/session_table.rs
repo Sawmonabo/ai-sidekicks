@@ -2,9 +2,10 @@
 //! that call's own `config/read` loads. Codex merges the table into its own config by name and by
 //! member, so a server of the person's the session leaves out is switched off by name, never
 //! dropped: each loaded server is switched off unless the session switches it on here, a `local`
-//! or `project` binding only in its own repository; a server the session switches on that the
-//! read does not load is sent whole, its values read for this call from the person's own Codex
-//! folder; and the daemon's own server goes on its route, its secret in a header.
+//! or `project` binding only in its own repository, carrying each approval value the service's
+//! home layers set for it, which a project's file then cannot change; a server the session
+//! switches on that the read does not load is sent whole, its values read for this call from the
+//! person's own Codex folder; and the daemon's own server goes on its route, its secret in a header.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,7 +17,9 @@ use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
 use sidekicks_provider::tool_server_name::McpServerNameRefusal;
 
-use crate::mcp::config::server_entry::{ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER};
+use crate::mcp::config::server_entry::{
+    ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER, read_approval_members,
+};
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::mcp::server_name::CODEX_MCP_SERVER_NAMES;
 use crate::thread::settings::MCP_SERVERS_KEY;
@@ -25,10 +28,13 @@ use crate::thread::settings::tool_servers::{
 };
 
 /// The servers one call's `config/read` loads, by name, each with its entry's members, values
-/// included. It lives in memory for that call alone and is written nowhere.
+/// included, and the approval members each server carries in the service's config for no folder,
+/// where no project's own file joins. It lives in memory for that call alone and is written
+/// nowhere.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CodexLoadedServers {
     servers: BTreeMap<String, McpServerEntry>,
+    home_approvals: BTreeMap<String, Map<String, Value>>,
 }
 
 /// Everything one call's `mcp_servers` table is composed from.
@@ -56,27 +62,28 @@ impl CodexLoadedServers {
     /// The servers `config`, Codex's effective config for a folder, loads: each member of its
     /// `mcp_servers` table, an entry that is no table read with no members.
     pub(crate) fn of_config(config: Value) -> Self {
-        let Value::Object(mut config) = config else {
-            return Self::default();
-        };
-        let Some(Value::Object(servers)) = config.remove(MCP_SERVERS_KEY) else {
-            return Self::default();
-        };
-        let servers = servers
-            .into_iter()
-            .map(|(name, entry)| {
-                let members = match entry {
-                    Value::Object(members) => members,
-                    Value::Null
-                    | Value::Bool(_)
-                    | Value::Number(_)
-                    | Value::String(_)
-                    | Value::Array(_) => Map::new(),
-                };
-                (name, McpServerEntry::from_members(members))
-            })
+        let servers = read_server_tables(config)
+            .map(|(name, members)| (name, McpServerEntry::from_members(members)))
             .collect();
-        Self { servers }
+        Self {
+            servers,
+            home_approvals: BTreeMap::new(),
+        }
+    }
+
+    /// These servers with the approval members each server sets in `config`, the service's
+    /// effective config for no folder, which only its home's, the machine's and the organization's
+    /// layers make up, so a server the session switches on is sent each value those layers set and
+    /// a project's file cannot change it.
+    pub(crate) fn with_home_approvals(self, config: Value) -> Self {
+        let home_approvals = read_server_tables(config)
+            .map(|(name, members)| (name, read_approval_members(&members)))
+            .filter(|(_, approvals)| !approvals.is_empty())
+            .collect();
+        Self {
+            home_approvals,
+            ..self
+        }
     }
 
     /// Whether `other` loads exactly the names this read loads. Names alone decide, since the
@@ -100,10 +107,11 @@ impl CodexLoadedServers {
 }
 
 /// The `mcp_servers` table of one call: each loaded server `{"enabled": false}` unless the
-/// session switches it on here, then `{"enabled": true}`; each server the session switches on
-/// that the read does not load sent whole with `"enabled": true`; and the daemon's own server on
-/// its route, none without one. With a sandbox wrap, each stdio server switched on runs inside it:
-/// a loaded one carries its wrapped `command`, `args` and `env`, an unloaded one is sent wrapped.
+/// session switches it on here, then `{"enabled": true}` with the approval members the service's
+/// home layers set for it; each server the session switches on that the read does not load sent
+/// whole with `"enabled": true`; and the daemon's own server on its route, none without one. With
+/// a sandbox wrap, each stdio server switched on runs inside it: a loaded one carries its wrapped
+/// `command`, `args` and `env`, an unloaded one is sent wrapped.
 /// A copy fork's table switches every loaded server off and holds nothing else. A name Codex
 /// keeps for its own server is never sent.
 pub(crate) fn compose_codex_session_table(table: CodexSessionTableInput<'_>) -> Map<String, Value> {
@@ -133,6 +141,11 @@ pub(crate) fn compose_codex_session_table(table: CodexSessionTableInput<'_>) -> 
                         members.insert(member.to_owned(), value);
                     }
                 }
+            }
+            // The home's own approval values outrank a project's file, which Codex merges by
+            // member into the same server.
+            if let Some(approvals) = table.loaded.home_approvals.get(name) {
+                members.extend(approvals.clone());
             }
             members.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));
             servers.insert(name.to_owned(), Value::Object(members));
@@ -205,6 +218,27 @@ fn switched_on_here<'servers>(
             | McpServerBindingRef::Connector { .. }
             | McpServerBindingRef::Managed { .. } => true,
         })
+}
+
+// Each member of `config`'s `mcp_servers` table with its entry's members, an entry that is no table
+// read with no members; none where the config holds no such table.
+fn read_server_tables(config: Value) -> impl Iterator<Item = (String, Map<String, Value>)> {
+    let servers = into_members(config)
+        .remove(MCP_SERVERS_KEY)
+        .map_or_else(Map::new, into_members);
+    servers
+        .into_iter()
+        .map(|(name, entry)| (name, into_members(entry)))
+}
+
+// The members of `value` where it is a table, none where it is any other value.
+fn into_members(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(members) => members,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            Map::new()
+        }
+    }
 }
 
 // Whether Codex keeps `name` for a server of its own; a name no server name can hold is not one.
