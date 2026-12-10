@@ -26,7 +26,7 @@ use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::sync::{oneshot, watch};
 
 use super::openings::{
-    SessionProcessFollower as _, SessionProcessWaker, SessionStartTurn, StartTurnTake,
+    SessionProcessFollower as _, SessionProcessWaker, SessionStartTurn, take_start_turn,
 };
 use super::{SessionIdleSleep, SessionIdleSleepDeps};
 use crate::run::start_request::DaemonStopRefusal;
@@ -193,18 +193,16 @@ impl SessionProcessWaker for DriverWake {
         start_turn: Option<&'a dyn SessionStartTurn>,
     ) -> BoxFuture<'a, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
         async move {
-            // Takes the turn as the place a process opens does, with no account to hold.
+            // Takes the turn as the place a process opens does, with an account always free.
             if let Some(turn) = start_turn {
-                loop {
-                    match turn.try_take() {
-                        StartTurnTake::Taken => break,
-                        StartTurnTake::NotDue => return Ok(SessionSleepState::Asleep),
-                        StartTurnTake::Busy => {
-                            if !turn.wait_until_free().await {
-                                return Err(DaemonStopRefusal.into());
-                            }
-                        }
-                    }
+                let taken = take_start_turn(
+                    turn,
+                    || async { Ok::<(), Box<dyn Error + Send + Sync>>(()) },
+                    || DaemonStopRefusal.into(),
+                )
+                .await?;
+                if taken.is_none() {
+                    return Ok(SessionSleepState::Asleep);
                 }
             }
             Ok(self.driver.wake_session(session_id).await?)

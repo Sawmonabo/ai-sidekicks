@@ -81,6 +81,8 @@ pub(crate) enum ClaudeReplyReserveReads {
 /// of each catalog model it was not told to skip.
 #[derive(Debug)]
 pub(crate) struct ClaudeCreationFiguresReading {
+    /// The build the reading process ran, as its `get_binary_version` reply reports it.
+    pub(crate) build_version: String,
     /// The style names the `initialize` reply gave.
     pub(crate) output_style_names: Vec<String>,
     /// What `/output-style` printed.

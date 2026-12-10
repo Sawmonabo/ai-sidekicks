@@ -35,6 +35,7 @@ use crate::spawn::launch::control_only::{ClaudeShortProcess, ClaudeShortProcessA
 use crate::spawn::launch::initialize_reply::{
     read_claude_initialize_declaration, read_claude_listed_commands,
 };
+use crate::spawn::launch::installed_build::read_version_text;
 use crate::spawn::launch::one_turn::compose_unwatched_answer;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::turn_evidence::classify_claude_turn_evidence;
@@ -73,6 +74,7 @@ pub(crate) async fn read_claude_creation_figures(
     .await?;
     let read = async {
         let initialize = short.initialize().await?;
+        let build_version = read_version_text(&*short.process).await?;
         let listed = read_claude_listed_commands(initialize.as_deref());
         // One at a time: each command is answered by its own `result`.
         let output_style = print_local_command(&short, "output-style", &listed).await?;
@@ -80,6 +82,7 @@ pub(crate) async fn read_claude_creation_figures(
         let declaration = read_claude_initialize_declaration(initialize.as_deref());
         let reply_reserve_reads = read_reply_reserve(&short).await?;
         Ok::<_, ClaudeLaunchError>(ClaudeCreationFiguresReading {
+            build_version,
             output_style_names: declaration.output_styles,
             output_style,
             advisor,
