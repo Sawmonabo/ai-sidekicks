@@ -1,10 +1,11 @@
 // One shell on screen: its emulator fed with its live output, reading `Loading…` until the first
-// frame arrives unless a refusal stands, then its lease line above the emulator, the line saying
-// its program exited, and the line saying why its stream, a write or a size was refused. A shell
-// that did not start draws only its cause with `Try again`; that cause is the daemon's own words
-// for why, which carry no code. A shell this pane opened takes the focus. A body whose tab is not
-// the active one draws nothing but keeps its emulator and its output stream, so its screen is
-// whole when its tab is shown again.
+// frame arrives unless a refusal stands, then its lease line above the emulator, under it the line
+// saying the service ended this pane's paste, the line saying its program exited, and the line
+// saying why its stream, another write or a size was refused. A shell that did not start draws
+// only its cause with `Try again`; that cause is the daemon's own words for why, which carry no
+// code. A shell this pane opened takes the focus. A body whose tab is not the active one draws
+// nothing but keeps its emulator and its output stream, so its screen is whole when its tab is
+// shown again.
 //
 // The write gate opens on the lease folded from the shell list's holder and the session's standing
 // events against this device's id, once the pane's own output feed is followed, since every write
@@ -20,6 +21,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { TerminalListEntry } from "@ai-sidekicks/contracts/terminal";
 
 import { processEndLine } from "#shared/signal-words.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
@@ -42,6 +44,7 @@ import {
   type TerminalLeaseState,
 } from "../../lease/state.js";
 import { useOpenOutputFocused } from "../hooks/useOpenOutputFocused.js";
+import { usePasteEndedLine } from "../hooks/usePasteEndedLine.js";
 import { useShellOutput } from "../hooks/useShellOutput.js";
 
 /** The shell body's accessible name. */
@@ -101,6 +104,7 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
   const openOutput = useOpenOutputFocused(output.openOutput, isFocusedOnOpen);
   const isHeldHere = lease.holder === "held-by-this-device";
   const hasExited = status.state === "exited";
+  const pasteEndedLine = usePasteEndedLine(output.refusal, isHeldHere);
 
   // A take moves the hold here, so the size goes again then even if the grid did not change.
   useEffect(() => {
@@ -123,6 +127,14 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
           lease={lease}
         />
       )}
+      {!isShown || !pasteEndedLine.isShown ? null : (
+        <AnnouncedLine
+          element="p"
+          className="meridian-terminal-pane__paste-line"
+          words="Couldn't finish paste · Terminal taken"
+          politeness="polite"
+        />
+      )}
       <XtermMountPoint
         terminalId={terminalId}
         isWriteEnabled={canTypeIntoShell(lease.holder) && output.isFollowing && !hasExited}
@@ -140,7 +152,7 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
           {processEndLine({ kind: "exitCode", exitCode: status.exitCode })}
         </p>
       ) : null}
-      {!isShown || output.refusal === undefined ? null : (
+      {!isShown || output.refusal === undefined || pasteEndedLine.isPasteEnded ? null : (
         <InlineRefusal
           code={output.refusal.code}
           detail={refusalCause(output.refusal.code, undefined, output.refusal.detail)}

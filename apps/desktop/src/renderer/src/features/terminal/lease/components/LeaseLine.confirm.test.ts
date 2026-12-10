@@ -1,4 +1,4 @@
-// `Take the terminal` asks once, in place on the line: `<device> holds the terminal. Take it?`
+// `Take the terminal` asks once, in place on the line: `<device> holds the terminal · Take it?`
 // under `Cancel` and `Take it`, which takes focus, and Escape cancels. Only `Take it` sends, one
 // forced take of this shell bound to the pane's output subscription, and the line never derives
 // the holder from it: a served take closes the confirm and the line moves only when the change
@@ -23,7 +23,7 @@ const HELD_BY_THE_MAC_MINI = leaseState({
   holderDeviceId: OTHER_DEVICE_ID,
 });
 
-const QUESTION = "Mac mini holds the terminal. Take it?";
+const QUESTION = "Mac mini holds the terminal · Take it?";
 
 /** Open the confirm on a line held by the Mac mini, over the given takes. */
 function openConfirm(takes: HeldTakes): RenderedLease {
@@ -52,7 +52,7 @@ describe("taking the shell from another device", () => {
     expect(screen.queryByRole("group", { name: QUESTION })).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Take the terminal" }));
     expect(screen.getByRole("group", { name: "Terminal lease" }).textContent).toBe(
-      "Mac mini holds the terminal.Take the terminal",
+      "Mac mini holds the terminalTake the terminal",
     );
     expect(takes.takes).toStrictEqual([]);
   });
@@ -89,7 +89,7 @@ describe("taking the shell from another device", () => {
     // Served is not held: the line still names the Mac mini until the change reaches the fold.
     expect(screen.queryByRole("group", { name: QUESTION })).toBeNull();
     expect(screen.getByRole("group", { name: "Terminal lease" }).textContent).toBe(
-      "Mac mini holds the terminal.Take the terminal",
+      "Mac mini holds the terminalTake the terminal",
     );
     expect(takes.takes).toHaveLength(1);
   });
@@ -143,7 +143,7 @@ describe("taking the shell from another device", () => {
       ),
     );
     expect(screen.getByRole("group", { name: "Terminal lease" }).textContent).toBe(
-      "iPad holds the terminal.Take the terminal",
+      "iPad holds the terminalTake the terminal",
     );
     expect(document.activeElement).not.toBe(screen.queryByRole("button", { name: "Take it" }));
     expect(takes.takes).toStrictEqual([]);

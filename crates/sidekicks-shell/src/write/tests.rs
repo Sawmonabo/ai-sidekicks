@@ -76,7 +76,6 @@ fn write(
         None => ShellWriteInput::Keys(data),
         Some(is_last_part) => ShellWriteInput::Paste(ShellPastePart {
             paste_id: ClientUuid::new(PASTE.to_owned()).expect("the paste id is a UUID"),
-            output_subscription_id: caller.output_subscription_id,
             data,
             is_last_part,
         }),
@@ -255,4 +254,61 @@ async fn writes_from_two_connections_and_the_screen_s_answers_reach_the_program_
         written == expected,
         "the input arrived in admission order, the paste whole"
     );
+}
+
+#[tokio::test]
+async fn keys_from_another_connection_mid_paste_go_in_after_its_one_end_mark() {
+    let terminal_id = TerminalId::new("terminal-1".to_owned()).expect("a terminal id");
+    let lease = Arc::new(ShellControlLease::new(
+        SessionId::new(SESSION).expect("a session id"),
+        terminal_id.clone(),
+        DeviceId::new("device-machine".to_owned()).expect("a device id"),
+        Arc::new(|_change| async { Ok(()) }.boxed()),
+        Arc::new(|_caller: &ShellLeaseCaller| Ok(())),
+    ));
+    let input_bytes: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+    let input = ShellInput::new(
+        terminal_id,
+        Arc::clone(&lease),
+        ShellInputHooks {
+            queue_write: Box::new({
+                let input_bytes = Arc::clone(&input_bytes);
+                move |bytes| {
+                    input_bytes
+                        .lock()
+                        .expect("no test panics holding the input")
+                        .extend_from_slice(&bytes);
+                    async { Ok(()) }.boxed()
+                }
+            }),
+            queue_answer: Box::new(|_answer| {}),
+            is_bracketed_paste_requested: Box::new(|| true),
+        },
+        Handle::current(),
+    );
+    for (transport, pane) in [(1, FIRST_PANE), (2, SECOND_PANE)] {
+        lease
+            .take(&caller(transport, pane), false)
+            .await
+            .expect("the device takes the shell");
+    }
+
+    // The second connection types between the paste's two parts.
+    let writes = [
+        write(&input, 1, FIRST_PANE, "first ", Some(false)),
+        write(&input, 2, SECOND_PANE, "typed", None),
+        write(&input, 1, FIRST_PANE, "last", Some(true)),
+    ];
+    for admitted in writes {
+        tokio::time::timeout(OUTPUT_BOUND, admitted.answered())
+            .await
+            .expect("each write is taken in time")
+            .expect("each write is answered");
+    }
+
+    let written = input_bytes
+        .lock()
+        .expect("no test panics holding the input")
+        .clone();
+    assert_eq!(written, b"\x1b[200~first last\x1b[201~typed");
 }

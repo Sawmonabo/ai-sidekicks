@@ -39,6 +39,13 @@
   font-size: var(--meridian-text-xs);
 }
 
+/* The line under the lease line when the service ended this pane's paste, in the failure ink. */
+.meridian-terminal-pane__paste-line {
+  margin: 0;
+  color: var(--meridian-red-text);
+  font-size: var(--meridian-text-xs);
+}
+
 /* The line under the strip: the session's project and tree, in quiet mono. */
 .meridian-terminal-pane__tree-line {
   margin: 0;

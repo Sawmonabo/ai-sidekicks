@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::command::ExitCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::terminal::control::TerminalControlChangedPayload;
 use sidekicks_contracts::terminal::{
     TerminalColors, TerminalCommandEnd, TerminalId, TerminalShellStatus,
 };
@@ -43,6 +44,7 @@ use crate::output::screen::{
     ShellScreenAppearance, ShellScreenHooks, ShellScreenListener, is_bracketed_paste_requested,
 };
 use crate::output::stream::{ShellOutputEnd, ShellOutputSource};
+use crate::paste::HolderAfterChange;
 use crate::refusals::{output_subscription_not_found, terminal_not_found};
 use crate::resize::{ResizeTerminal, ShellResizeError, ShellResizeQueue, ShellSize};
 use crate::start::INITIAL_SHELL_SIZE;
@@ -350,9 +352,14 @@ impl ShellRecord {
 
     /// Ends the open output subscriptions of the ended connection `transport_id` as their own ends
     /// would, but for their bindings, before they end, so those ends find nothing left; answers
-    /// whether the connection had any.
+    /// whether the connection had any. The paste that connection sent, even one whose own stream
+    /// ended before, ends too, its end mark written under the lease's lock before the writes that
+    /// waited behind it.
     pub(crate) fn end_connection_streams(&self, transport_id: TransportId) -> bool {
-        !self.end_streams(transport_id, |_| true).is_empty()
+        let has_ended_streams = !self.end_streams(transport_id, |_| true).is_empty();
+        self.lease
+            .run_between_writes(|| self.input.close_paste_of_connection(transport_id));
+        has_ended_streams
     }
 
     /// The output offset the shell's output has reached, its exit's cursor.
@@ -361,13 +368,12 @@ impl ShellRecord {
         screen.map_or(0, |screen| lock_screen(&screen).scrollback().output_offset)
     }
 
-    // Takes out the open output subscriptions of `transport_id` that `is_ended` picks and leaves
-    // open the paste each of those panes had open, for its next subscription, before the hold's
-    // release closes every paste not left open. Both run under the lease's lock, so a paste part
-    // checked while its pane's subscription was open is handed over before the leave, and none
-    // opens or continues a paste past it; a shell where it picks none is left without taking that
-    // lock, since no write there rides a subscription it would end. Stops counting the connection
-    // as a watcher once none of its own is left; answers the subscriptions it took out.
+    // Takes out the open output subscriptions of `transport_id` that `is_ended` picks, under the
+    // lease's lock, so a paste part checked while its pane's subscription was open is handed over
+    // first; a pane's own stream end leaves its paste open for the pane's next subscription. A
+    // shell where it picks none is left without taking that lock, since no write there rides a
+    // subscription it would end. Stops counting the connection as a watcher once none of its own
+    // is left; answers the subscriptions it took out.
     fn end_streams(
         &self,
         transport_id: TransportId,
@@ -385,24 +391,17 @@ impl ShellRecord {
             return Vec::new();
         }
         let (ended, is_last_of_connection) = self.lease.run_between_writes(|| {
-            let (ended, is_last_of_connection) = {
-                let mut state = self.lock_state();
-                let ended: Vec<SubscriptionId> = state
-                    .streams
-                    .iter()
-                    .filter(|&(subscription_id, bound)| is_picked(*subscription_id, *bound))
-                    .map(|(subscription_id, _)| *subscription_id)
-                    .collect();
-                for subscription_id in &ended {
-                    state.streams.remove(subscription_id);
-                }
-                let is_last_of_connection =
-                    !state.streams.values().any(|other| *other == transport_id);
-                (ended, is_last_of_connection)
-            };
+            let mut state = self.lock_state();
+            let ended: Vec<SubscriptionId> = state
+                .streams
+                .iter()
+                .filter(|&(subscription_id, bound)| is_picked(*subscription_id, *bound))
+                .map(|(subscription_id, _)| *subscription_id)
+                .collect();
             for subscription_id in &ended {
-                self.input.leave_paste_of(*subscription_id);
+                state.streams.remove(subscription_id);
             }
+            let is_last_of_connection = !state.streams.values().any(|other| *other == transport_id);
             (ended, is_last_of_connection)
         });
         if ended.is_empty() {
@@ -614,15 +613,15 @@ fn lock_screen(screen: &ShellScreen) -> MutexGuard<'_, TerminalScreen<ShellScree
         .expect("no panic holds a shell's screen, since a panic ends the daemon")
 }
 
-// Each change of holder forgets the last holder's pane appearance and closes a paste the shell
-// had open, but one left open across its stream's end, then is appended, and the session's list is
-// sent again either way.
+// Each change of holder forgets the last holder's pane appearance and ends a paste the shell had
+// open, but where nobody or the paste's own device holds after it, then is appended, and the
+// session's list is sent again either way.
 fn broadcast_change(record: Weak<ShellRecord>, append: LeaseBroadcast) -> LeaseBroadcast {
     Arc::new(move |change| {
         let record = record.upgrade();
         if let Some(record) = &record {
             record.lock_state().pane_appearance = None;
-            record.input.close_open_paste();
+            record.input.close_open_paste(&holder_after(&change));
         }
         let appended = append(change);
         async move {
@@ -634,6 +633,36 @@ fn broadcast_change(record: Weak<ShellRecord>, append: LeaseBroadcast) -> LeaseB
         }
         .boxed()
     })
+}
+
+// Who holds the shell after `change`, as an open paste reads it.
+fn holder_after(change: &TerminalControlChangedPayload) -> HolderAfterChange<'_> {
+    match change {
+        TerminalControlChangedPayload::Taken {
+            holder_device_id,
+            holder_run_id,
+            ..
+        } => {
+            if holder_run_id.is_some() {
+                HolderAfterChange::Run
+            } else {
+                HolderAfterChange::Device(holder_device_id)
+            }
+        }
+        TerminalControlChangedPayload::TakenByForce {
+            holder_device_id, ..
+        } => HolderAfterChange::Device(holder_device_id),
+        TerminalControlChangedPayload::AutoReleasedDisconnect { .. }
+        | TerminalControlChangedPayload::AutoReleasedPaneClosed { .. } => HolderAfterChange::Nobody,
+        TerminalControlChangedPayload::AutoReleasedCommandEnded {
+            holder_device_id, ..
+        }
+        | TerminalControlChangedPayload::AutoReleasedRunIdle {
+            holder_device_id, ..
+        } => holder_device_id
+            .as_ref()
+            .map_or(HolderAfterChange::Nobody, HolderAfterChange::Device),
+    }
 }
 
 // Refuses a caller whose shell left its session, or whose pane subscription is not its own open

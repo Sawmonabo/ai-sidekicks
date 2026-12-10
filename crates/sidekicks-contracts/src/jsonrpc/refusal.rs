@@ -702,6 +702,10 @@ refusal_codes! {
     /// such subscription, another connection's, or one to another shell, which the refusal never
     /// tells apart.
     TerminalOutputSubscriptionNotFound = "terminal.output.subscriptionNotFound" (NotFound, 404);
+    /// A part of a paste that ended before its last part, at a change of the shell's holder or at
+    /// a part refused because its connection no longer held the shell: the paste's end mark is
+    /// written and the rest of it is not.
+    TerminalPasteEnded = "terminal.paste.ended" (FailedPrecondition, 409);
     /// A terminal write that found its connection's writes to that shell at their waiting limit.
     TerminalWriteLimitReached = "terminal.write.limitReached" (ResourceExhausted);
     /// A `transcript.body.read` offset that is no place to resume from: inside a character or past

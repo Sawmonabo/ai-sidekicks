@@ -1,20 +1,30 @@
 //! A shell's pastes on their way in, each sent in parts. Whether a paste is marked as pasted is
 //! fixed at its first part, by whether the program in the shell asked for bracketed paste then. A
-//! shell has at most one paste open, which belongs to the pane output subscription its newest part
-//! came through: a paste another part starts closes the open one first, and so do typed keys, so
-//! nothing else is written inside a paste. A paste whose subscription ends before its last part is
-//! left open, and its next part, sent again through the pane's next subscription, continues it, so
-//! the program reads one paste. An answer to the program that comes while a marked paste is open
+//! shell has at most one paste open, which belongs to the connection its first part came through.
+//! Any other write that comes while a paste is open, typed keys or a part of another paste, waits
+//! behind it in the order it came and goes in after its end mark, so the program reads one start
+//! mark, the whole text and one end mark. A paste ends at its last part or at an event: its
+//! connection's end, a change of holder to another device or a run, a part of it refused because
+//! its connection no longer holds the shell, or the shell's end. A paste whose subscription ends
+//! before its last part stays open, and its next part, sent again through the pane's next
+//! subscription, continues it. An answer to the program that comes while a marked paste is open
 //! waits for its end mark, so it never lands inside the pasted text. Once the shell has ended, no
 //! paste opens and no answer waits.
 
+use std::collections::VecDeque;
 use std::mem;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use memchr::{memchr, memrchr};
-use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_terminal::ANSWER_BYTES_LIMIT;
+use sidekicks_ipc::registry::TransportId;
+use sidekicks_terminal::{ANSWER_BYTES_LIMIT, TerminalWriteError};
+use tokio::sync::oneshot;
+
+use crate::control_lease::ShellConnection;
+use crate::write::{ShellWriteInput, WaitingWrite};
 
 /// The mark before a bracketed paste.
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -37,8 +47,6 @@ pub(crate) struct PasteInput {
 pub struct ShellPastePart {
     /// The paste the part belongs to, minted by the client.
     pub paste_id: ClientUuid,
-    /// The pane output subscription the part came through.
-    pub output_subscription_id: SubscriptionId,
     /// The part's text.
     pub data: String,
     /// Whether this is the paste's last part.
@@ -62,78 +70,212 @@ struct ShellPaste {
     has_logged_drop: bool,
 }
 
-/// The paste a shell has open and the pane it belongs to.
+/// Where the caller of a held write waits for the terminal's take of its bytes, sent once the
+/// write goes in after the paste it waited behind.
+pub(crate) type HeldWriteTake = oneshot::Sender<BoxFuture<'static, Result<(), TerminalWriteError>>>;
+
+/// A write that came while a paste was open and is not that paste's next part, waiting to go in
+/// after the paste's end mark.
+pub(crate) struct HeldWrite {
+    /// What the write puts on the shell's input.
+    pub(crate) input: ShellWriteInput,
+    /// Whether the program asked for bracketed paste when the write came, read for a first part.
+    pub(crate) is_bracketed: bool,
+    /// The device connection that wrote it; none for a run's write.
+    pub(crate) writer: Option<ShellConnection>,
+    /// Its count among its connection's waiting writes, kept until its bytes go in.
+    pub(crate) waiting: Option<WaitingWrite>,
+    /// Where its caller waits for the terminal's take.
+    pub(crate) taken: HeldWriteTake,
+}
+
+/// Who holds a shell once its holder has changed, as an open paste reads it.
+pub(crate) enum HolderAfterChange<'a> {
+    /// Nobody: the holding pane closed, its connection ended or a run let go.
+    Nobody,
+    /// A device, with no run holding through it.
+    Device(&'a DeviceId),
+    /// An agent's run.
+    Run,
+}
+
+/// A held write going in now: the bytes it puts on the shell's input and where its caller waits.
+pub(crate) struct ReleasedWrite {
+    /// What the write puts on the shell's input.
+    pub(crate) input: PasteInput,
+    /// Where its caller waits for the terminal's take of `input`.
+    pub(crate) taken: HeldWriteTake,
+}
+
+/// The paste a shell has open and the device connection that sent it.
 struct OpenPaste {
     paste_id: ClientUuid,
-    owner: SubscriptionId,
-    /// Whether the owner's subscription ended before the paste's last part came.
-    is_left: bool,
+    owner: Option<ShellConnection>,
     paste: ShellPaste,
 }
 
-/// A shell's pastes, at most one of them open at a time.
+/// A shell's pastes, at most one of them open at a time, and the writes waiting behind it.
 #[derive(Default)]
 pub(crate) struct ShellPastes {
     open: Option<OpenPaste>,
+    /// The writes that came while a paste was open, oldest first; empty whenever none is open.
+    held: VecDeque<HeldWrite>,
+    /// The newest paste ended without its last part by a change of holder or a refused part,
+    /// whose later parts are refused as ended.
+    ended_paste: Option<ClientUuid>,
     /// Set once the shell takes no more input, after which no paste is kept open.
     is_shell_ended: bool,
 }
 
 impl ShellPastes {
-    /// What one part puts on the shell's input, in order: the close of the open paste when this
-    /// part starts another, then the part itself. `is_bracketed`, whether the program asked for
-    /// bracketed paste, is read only for a first part; the caller reads it from the screen before
-    /// it takes the lock it keeps these pastes under, since the screen's answers reach
-    /// [`Self::hold_answer`] under the screen's lock.
-    pub(crate) fn encode_part(
+    /// Whether `input` goes in now: no paste is open, or it is the open paste's next part. Any
+    /// other write waits behind the open paste through [`Self::hold`].
+    pub(crate) fn goes_now(&self, input: &ShellWriteInput) -> bool {
+        match (&self.open, input) {
+            (None, _) => true,
+            (Some(open), ShellWriteInput::Paste(part)) => open.paste_id == part.paste_id,
+            (Some(_), ShellWriteInput::Keys(_)) => false,
+        }
+    }
+
+    /// Keeps `write` behind the open paste, after every write already waiting there.
+    pub(crate) fn hold(&mut self, write: HeldWrite) {
+        self.held.push_back(write);
+    }
+
+    /// What one write that goes now puts on the shell's input. `is_bracketed`, whether the program
+    /// asked for bracketed paste, is read only for a first part; the caller reads it from the
+    /// screen before it takes the lock it keeps these pastes under, since the screen's answers
+    /// reach [`Self::hold_answer`] under the screen's lock. `writer` names the device connection
+    /// that wrote it, none for a run.
+    pub(crate) fn encode(
+        &mut self,
+        input: ShellWriteInput,
+        is_bracketed: bool,
+        writer: Option<ShellConnection>,
+    ) -> PasteInput {
+        match input {
+            ShellWriteInput::Keys(text) => PasteInput {
+                bytes: Bytes::from(text),
+                held_answers: Vec::new(),
+            },
+            ShellWriteInput::Paste(part) => self.encode_part(part, is_bracketed, writer),
+        }
+    }
+
+    /// The held writes that go in now, in order: once the open paste has ended, each in the order
+    /// it came, until one opens a paste of its own, after which only that paste's own parts go.
+    pub(crate) fn release_held(&mut self) -> Vec<ReleasedWrite> {
+        let mut released = Vec::new();
+        while let Some(index) = self.held.iter().position(|held| self.goes_now(&held.input)) {
+            let held = self
+                .held
+                .remove(index)
+                .expect("the position was found among the held writes");
+            // Its count ends here: its bytes go to the terminal, whose own bound holds them.
+            drop(held.waiting);
+            released.push(ReleasedWrite {
+                input: self.encode(held.input, held.is_bracketed, held.writer),
+                taken: held.taken,
+            });
+        }
+        released
+    }
+
+    /// What closes the open paste, whichever pane it came through, then the held writes that go
+    /// in after its end mark; no close when none is open or it has no marks.
+    pub(crate) fn close(&mut self) -> (Option<PasteInput>, Vec<ReleasedWrite>) {
+        let closing = self.open.take().and_then(|open| open.paste.close());
+        (closing, self.release_held())
+    }
+
+    /// What closes the open paste when the connection `transport_id`, which sent it, ended, then
+    /// the held writes that go in after it.
+    pub(crate) fn close_for(
+        &mut self,
+        transport_id: TransportId,
+    ) -> (Option<PasteInput>, Vec<ReleasedWrite>) {
+        if self.open.as_ref().is_some_and(|open| {
+            open.owner
+                .as_ref()
+                .is_some_and(|owner| owner.transport_id == transport_id)
+        }) {
+            return self.end_open();
+        }
+        (None, Vec::new())
+    }
+
+    /// What closes the open paste at a change of holder, then the held writes that go in after
+    /// its end mark: any change ends it but a release to nobody, after which its pane's next
+    /// subscription continues it, and a take back by the device that sent it; a part of it the
+    /// lease then refuses ends it through [`Self::end_refused`].
+    pub(crate) fn close_at_holder_change(
+        &mut self,
+        after: &HolderAfterChange<'_>,
+    ) -> (Option<PasteInput>, Vec<ReleasedWrite>) {
+        let is_kept = self.open.as_ref().is_some_and(|open| match after {
+            HolderAfterChange::Nobody => true,
+            HolderAfterChange::Device(device_id) => open
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.device_id == **device_id),
+            HolderAfterChange::Run => false,
+        });
+        if is_kept {
+            return (None, Vec::new());
+        }
+        self.end_open()
+    }
+
+    /// What closes the open paste when it is `paste_id`, a part of which the lease refused because
+    /// its connection no longer holds the shell, then the held writes that go in after it; none
+    /// when another paste or none is open.
+    pub(crate) fn end_refused(
+        &mut self,
+        paste_id: &ClientUuid,
+    ) -> Option<(Option<PasteInput>, Vec<ReleasedWrite>)> {
+        let is_open = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.paste_id == *paste_id);
+        is_open.then(|| self.end_open())
+    }
+
+    /// Whether the paste `paste_id` ended without its last part, so any later part of it is
+    /// refused as ended.
+    pub(crate) fn has_ended(&self, paste_id: &ClientUuid) -> bool {
+        self.ended_paste.as_ref() == Some(paste_id)
+    }
+
+    // Ends the open paste before its last part, so its later parts are refused as ended.
+    fn end_open(&mut self) -> (Option<PasteInput>, Vec<ReleasedWrite>) {
+        if let Some(open) = &self.open {
+            self.ended_paste = Some(open.paste_id.clone());
+        }
+        self.close()
+    }
+
+    // What one part puts on the shell's input. The caller hands over a part only when no paste is
+    // open or it is the open paste's next part.
+    fn encode_part(
         &mut self,
         part: ShellPastePart,
         is_bracketed: bool,
-    ) -> Vec<PasteInput> {
-        let mut inputs = Vec::with_capacity(2);
-        let open = match self.open.take() {
-            Some(open) if open.paste_id == part.paste_id => Some(open),
-            displaced => {
-                inputs.extend(displaced.and_then(|displaced| displaced.paste.close()));
-                None
-            }
+        writer: Option<ShellConnection>,
+    ) -> PasteInput {
+        let (mut paste, owner) = match self.open.take() {
+            Some(open) => (open.paste, open.owner),
+            None => (ShellPaste::new(is_bracketed), writer),
         };
-        let mut paste = open.map_or_else(|| ShellPaste::new(is_bracketed), |open| open.paste);
-        inputs.push(paste.encode_part(part.data, part.is_last_part));
+        let input = paste.encode_part(part.data, part.is_last_part);
         if !part.is_last_part && !self.is_shell_ended {
             self.open = Some(OpenPaste {
                 paste_id: part.paste_id,
-                owner: part.output_subscription_id,
-                is_left: false,
+                owner,
                 paste,
             });
         }
-        inputs
-    }
-
-    /// Leaves open the paste open through the pane `output_subscription_id`, whose subscription
-    /// ended, for the pane's next subscription to continue.
-    pub(crate) fn leave(&mut self, output_subscription_id: SubscriptionId) {
-        if let Some(open) = &mut self.open
-            && open.owner == output_subscription_id
-        {
-            open.is_left = true;
-        }
-    }
-
-    /// What closes the open paste, whichever pane it came through; none when none is open or it
-    /// has no marks.
-    pub(crate) fn close_all(&mut self) -> Option<PasteInput> {
-        self.open.take().and_then(|open| open.paste.close())
-    }
-
-    /// What closes the open paste unless it was left open for its pane's next subscription; none
-    /// when that one is kept, none is open, or it has no marks.
-    pub(crate) fn close_unless_left(&mut self) -> Option<PasteInput> {
-        if self.open.as_ref().is_some_and(|open| open.is_left) {
-            return None;
-        }
-        self.close_all()
+        input
     }
 
     /// Holds an answer to the program until the open paste's end mark when that paste is marked
@@ -148,10 +290,12 @@ impl ShellPastes {
 
     /// Forgets the open paste and the answers it held, for a shell that takes no more input, and
     /// keeps no paste open after: a later part's bytes still go to the write, which finds the shell
-    /// ended, and every answer is handed back.
-    pub(crate) fn clear(&mut self) {
+    /// ended, and every answer is handed back. Answers every held write, to be handed over in
+    /// order, so the terminal answers each as it answers any write after the shell's end.
+    pub(crate) fn clear(&mut self) -> Vec<ReleasedWrite> {
         self.open = None;
         self.is_shell_ended = true;
+        self.release_held()
     }
 
     /// Whether a paste is open.
@@ -283,29 +427,26 @@ fn pending_end_marks_length(pasted: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
     use sidekicks_contracts::wire::id::ClientUuid;
     use sidekicks_terminal::ANSWER_BYTES_LIMIT;
 
     use super::{PasteInput, ShellPastePart, ShellPastes};
 
     const PASTE_ID: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abcd";
-    const PANE: &str = "0192f3a4-5b6c-7d8e-8f01-23456789abce";
 
     fn part(data: &str, is_last_part: bool) -> ShellPastePart {
         ShellPastePart {
             paste_id: ClientUuid::new(PASTE_ID.to_owned()).expect("the paste id is a UUID"),
-            output_subscription_id: SubscriptionId::new(PANE).expect("the pane is a UUID"),
             data: data.to_owned(),
             is_last_part,
         }
     }
 
-    /// Every input's bytes, then its held answers, in the order the table queues them.
-    fn queued(inputs: Vec<PasteInput>) -> Vec<u8> {
-        inputs
+    /// The input's bytes, then its held answers, in the order the table queues them.
+    fn queued(input: PasteInput) -> Vec<u8> {
+        [input.bytes]
             .into_iter()
-            .flat_map(|input| [input.bytes].into_iter().chain(input.held_answers))
+            .chain(input.held_answers)
             .flat_map(|bytes| bytes.to_vec())
             .collect()
     }
@@ -316,10 +457,10 @@ mod tests {
         let answer = Bytes::from_static(b"\x1b[1;1R");
         assert_eq!(pastes.hold_answer(answer.clone()), Some(answer.clone()));
 
-        let first = queued(pastes.encode_part(part("a\x1b[20\x1b[2", false), true));
-        let middle = queued(pastes.encode_part(part("01~1~", false), true));
+        let first = queued(pastes.encode_part(part("a\x1b[20\x1b[2", false), true, None));
+        let middle = queued(pastes.encode_part(part("01~1~", false), true, None));
         assert_eq!(pastes.hold_answer(answer.clone()), None);
-        let last = queued(pastes.encode_part(part("b\x1b[201~c\x1b[20x", true), true));
+        let last = queued(pastes.encode_part(part("b\x1b[201~c\x1b[20x", true), true, None));
 
         assert_eq!(first, b"\x1b[200~a");
         assert_eq!(middle, b"");
@@ -332,13 +473,14 @@ mod tests {
         let mut pastes = ShellPastes::default();
         let answer = Bytes::from_static(b"\x1b[?1;2c");
         let fitting = ANSWER_BYTES_LIMIT / answer.len();
-        pastes.encode_part(part("a", false), true);
+        pastes.encode_part(part("a", false), true, None);
 
         for _ in 0..fitting + 10 {
             assert_eq!(pastes.hold_answer(answer.clone()), None);
         }
         let closing = pastes
-            .close_all()
+            .close()
+            .0
             .expect("a marked paste closes with its end mark");
 
         assert_eq!(closing.bytes, Bytes::from_static(b"\x1b[201~"));

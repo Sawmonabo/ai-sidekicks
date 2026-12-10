@@ -525,6 +525,7 @@ methods! {
                 TerminalNotFound,
                 TerminalControlNotHeld,
                 TerminalOutputSubscriptionNotFound,
+                TerminalPasteEnded,
                 TerminalWriteLimitReached,
             ],
         },

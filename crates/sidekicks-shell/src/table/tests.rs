@@ -249,8 +249,8 @@ async fn a_connection_s_end_releases_a_hold_as_a_disconnect_once_no_other_bindin
     );
 }
 
-// Fails when a paste part checked while its pane's subscription was open opens its paste after that
-// subscription's end, as a paste not left open, which the end's release of the hold then closes.
+// Fails when a pane's end does not wait for a paste part checked before it, or when the end's
+// release of the hold to nobody closes the paste the pane's next subscription continues.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paste_part_admitted_before_its_pane_s_end_is_handed_over_first_and_left_open() {
     // How long the pane's end is given to finish while the part is held before its hand-over.
@@ -285,7 +285,6 @@ async fn a_paste_part_admitted_before_its_pane_s_end_is_handed_over_first_and_le
         move || {
             let part = ShellPastePart {
                 paste_id: ClientUuid::new(PASTE.to_owned()).expect("the paste id is a UUID"),
-                output_subscription_id: subscription_id,
                 data: "first part".to_owned(),
                 is_last_part: false,
             };

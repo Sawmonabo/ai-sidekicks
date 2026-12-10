@@ -222,7 +222,6 @@ fn admit_write(
             *output_subscription_id,
             ShellWriteInput::Paste(ShellPastePart {
                 paste_id: paste_id.clone(),
-                output_subscription_id: *output_subscription_id,
                 data: data.clone(),
                 is_last_part: *is_last_part,
             }),

@@ -5,11 +5,12 @@
 //! or suspend key goes at once, with every write queued before it, while fewer than
 //! `TERMINAL_WRITES_WAITING_LIMIT` wait, so order holds and the daemon decides whether the key is
 //! a signal. A paste waits as its one text and goes in parts of at most the byte cap, each cut as
-//! the one before leaves, whole and never joined with keys. What the daemon answers a write is
-//! told to the pane that typed it. A pane's handle closed hands back, once each write it sent is
-//! answered, those the daemon refused because the pane's subscription had ended and then what it
-//! had not sent, for the pane to send again on its next handle; a handle finished sends it all,
-//! and is done once each write it sent is answered.
+//! the one before leaves, whole and never joined with keys; once the daemon refuses a part as
+//! `terminal.paste.ended`, that paste having ended there, its unsent rest is dropped. What the
+//! daemon answers a write is told to the pane that typed it. A pane's handle closed hands back,
+//! once each write it sent is answered, those the daemon refused because the pane's subscription
+//! had ended and then what it had not sent, for the pane to send again on its next handle; a
+//! handle finished sends it all, and is done once each write it sent is answered.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::error::Error;
@@ -395,6 +396,10 @@ impl ShellQueue {
                 is_last_part,
             },
         };
+        let paste_id = match &sent {
+            PaneWrite::PastePart { paste_id, .. } => Some(paste_id.clone()),
+            PaneWrite::Keys(_) => None,
+        };
         lock(&pane.sent).unanswered.insert(sequence, sent);
         let queue = Arc::clone(self);
         let pane = Arc::downgrade(pane);
@@ -404,6 +409,18 @@ impl ShellQueue {
             let is_kept = {
                 let mut state = queue.lock();
                 state.waiting -= 1;
+                // The paste ended on the daemon, so its unsent rest goes.
+                if let Some(paste_id) = &paste_id
+                    && matches!(
+                        &failure,
+                        Some(ClientError::Remote(refusal))
+                            if refusal.is_refusal(RefusalCode::TerminalPasteEnded)
+                    )
+                {
+                    state
+                        .queued
+                        .retain(|queued| !queued.text.is_part_of(paste_id));
+                }
                 let is_kept = pane
                     .as_ref()
                     .is_some_and(|pane| pane.note_answer(sequence, failure.as_ref()));
@@ -486,6 +503,16 @@ impl QueuedWrite {
 }
 
 impl QueuedText {
+    /// Whether this is text of the paste `paste_id`.
+    fn is_part_of(&self, paste_id: &ClientUuid) -> bool {
+        match self {
+            Self::Paste {
+                paste_id: queued, ..
+            } => queued == paste_id,
+            Self::Keys(_) => false,
+        }
+    }
+
     /// Cuts the next write off the front, at most the byte cap at a character boundary: keys up
     /// to and through their last signal key when `is_urgent`, otherwise as many as fit, or a
     /// paste's next part. Answers the write and whether nothing is left.
