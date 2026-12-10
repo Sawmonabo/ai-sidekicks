@@ -444,6 +444,8 @@ ts_constants! {
     /// The sign-in could not be started for a passing reason; retry under a new key. A failure
     /// after it started arrives as an event.
     MCP_SERVER_SIGN_IN_FAILED_CODE = RefusalCode::McpServerSignInFailed;
+    /// The daemon cannot sign in to the server, or sign out of it; `data.fields.reason` says why.
+    MCP_SERVER_SIGN_IN_UNSUPPORTED_CODE = RefusalCode::McpServerSignInUnsupported;
     /// The keychain refused to delete the sign-in, so the server stays signed in; the refusal
     /// carries the keychain's cause.
     MCP_SERVER_SIGN_OUT_FAILED_CODE = RefusalCode::McpServerSignOutFailed;

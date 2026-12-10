@@ -30,6 +30,7 @@ import type {
   McpServerBindingRef,
   McpServerConfigInput,
   McpServerInventoryEntry,
+  McpRootReadFailure,
   McpServerLegStatus,
   McpToolOverrideFacet,
   McpWritableBindingRef,
@@ -78,7 +79,7 @@ import {
   type SendMcpToolOverride,
   type SendMcpUpsert,
 } from "./mutation.js";
-import type { ProjectListReading } from "./components/ProjectListStatus.js";
+import { attachedProjectsOf, type ProjectListReading } from "./components/ProjectListStatus.js";
 import { ServerAdding } from "./components/ServerAdding.js";
 import { ServerDetail } from "./components/ServerDetail.js";
 import { FailedProviderRow } from "./components/FailedProviderRow.js";
@@ -329,6 +330,13 @@ export function McpServersPage(props: {
   const providerSections = useProviderSections();
   const servers = state.kind === "loaded" ? state.value.servers : NO_SERVERS;
   const failedProviders = state.kind === "loaded" ? state.value.failedProviders : NO_FAILURES;
+  const failedRoots = state.kind === "loaded" ? state.value.failedRoots : NO_ROOT_FAILURES;
+  // Where the app's own re-reads of a reply that named a failed part stand; `Try again` waits on
+  // them being spent.
+  const retryStanding = state.kind === "loaded" ? state.retryStanding : undefined;
+  const readAgain = (): void => {
+    inventoryRead.refresh("user-request");
+  };
   const observedStamps = observedStampsOf(servers);
   const nowMilliseconds = useRelativeTimesNow(clock, observedStamps);
   // How the removal of the server last selected settled, which stands where that server stood.
@@ -336,16 +344,15 @@ export function McpServersPage(props: {
     selectedKey === undefined
       ? IDLE_MCP_MUTATION
       : (outcomes.get(removalOutcomeKeyOf(selectedKey)) ?? IDLE_MCP_MUTATION);
-  // A provider whose list the service could not read is a row of the list, and its `Try again` asks
-  // for the whole list again. A provider with no tool servers set up says so in words, never as an
-  // empty list, in place of the list when no server was read and at its foot otherwise.
+  // A provider whose list the service could not read is a row of the list, and its `Try again`,
+  // once the app's own re-reads are spent, asks for the whole list again. A provider with no tool
+  // servers set up says so in words, never as an empty list, in place of the list when no server
+  // was read and at its foot otherwise.
   const failedRows = failedProviders.map((failure) => (
     <FailedProviderRow
       key={failure.provider}
       provider={failure.provider}
-      onTryAgain={() => {
-        inventoryRead.refresh("user-request");
-      }}
+      onTryAgain={retryStanding === "spent" ? readAgain : undefined}
     />
   ));
   const providersWithNone = providerSections.filter(
@@ -368,9 +375,14 @@ export function McpServersPage(props: {
         <InlineRefusal
           code={state.refusal.code}
           detail="Couldn't load MCP servers"
-          onTryAgain={() => {
-            setOpeningOrdinal((held) => held + 1);
-          }}
+          isQuiet
+          onTryAgain={
+            state.retryStanding === "spent"
+              ? () => {
+                  setOpeningOrdinal((held) => held + 1);
+                }
+              : undefined
+          }
         />
       ) : servers.length === 0 ? (
         <>
@@ -407,6 +419,7 @@ export function McpServersPage(props: {
                     onSelect={() => {
                       setSelectedKey(key);
                     }}
+                    attachedProjects={attachedProjectsOf(projects.state)}
                     nowMilliseconds={nowMilliseconds}
                   />
                 );
@@ -435,6 +448,9 @@ export function McpServersPage(props: {
             }
             onSetEnabled={setEnabled}
             projects={projects}
+            failedRoots={failedRoots}
+            retryStanding={retryStanding}
+            onReadAgain={readAgain}
             projectSwitchOutcomeFor={(project) =>
               selected === undefined
                 ? IDLE_MCP_MUTATION
@@ -504,6 +520,9 @@ const NO_SERVERS: readonly McpServerInventoryEntry[] = [];
 
 /** The providers whose list failed, before the inventory is served. */
 const NO_FAILURES: readonly McpProviderReadFailure[] = [];
+
+/** The project roots a provider could not read, before the inventory is served. */
+const NO_ROOT_FAILURES: readonly McpRootReadFailure[] = [];
 
 /** Every reading time the page draws an age for: each server's own and each of its sessions'. */
 function observedStampsOf(servers: readonly McpServerInventoryEntry[]): readonly string[] {

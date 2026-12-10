@@ -143,7 +143,8 @@ export function operationsServing(
   overrides: Partial<McpServerOperations> = {},
 ): McpServerOperations {
   return {
-    listInventory: async () => await Promise.resolve({ servers, failedProviders: [] }),
+    listInventory: async () =>
+      await Promise.resolve({ servers, failedProviders: [], failedRoots: [] }),
     subscribeInventoryChanges: () => () => undefined,
     sendEnabled: async () => await Promise.resolve(PARTIAL_APPLICATION),
     sendToolOverride: async () => await Promise.resolve(TOOL_SWITCHED_OFF),

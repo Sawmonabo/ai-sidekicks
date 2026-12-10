@@ -17,7 +17,8 @@ const PROJECT_LIST_UNREAD_CODE = "project-list-unread";
 
 /**
  * Where the project list stands while it is not served: its loading line while it is read, its
- * failure with `Try again` once a read failed, and nothing once it is served.
+ * failure in the quiet gray look once a read failed, with `Try again` only once the feed's own
+ * re-opens are spent, and nothing once it is served.
  */
 export function ProjectListStatus(props: {
   readonly projects: ProjectListReading;
@@ -32,7 +33,8 @@ export function ProjectListStatus(props: {
       <InlineRefusal
         code={PROJECT_LIST_UNREAD_CODE}
         detail="Couldn't load projects"
-        onTryAgain={projects.readAgain}
+        isQuiet
+        onTryAgain={projects.state.retryStanding === "spent" ? projects.readAgain : undefined}
       />
     );
   }

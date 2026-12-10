@@ -1,15 +1,18 @@
-// The inventory read the MCP servers page is built on: one reply, three refresh signals.
+// The inventory read the MCP servers page is built on: one reply, three refresh signals, and the
+// timed retries of a read that failed or named a provider or a project root it could not read.
 //
 // One unified read across both providers and every scope, as the daemon already decided that
 // `(claude, user, filesystem)` and `(codex, project, …, filesystem)` are two rows. It refreshes
 // on live status (the subscription passed in), window focus (installed beside the read by the
 // component that owns its lifetime) and reconnect (the console's transport signal). There is no
-// timer: the live-status subscription is the update channel.
+// timer: the live-status subscription is the update channel; the retries' waits are bounded and
+// stop once a reply names no failed part or they are spent.
 
 import type { Clock } from "#renderer/lib/clock.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import type {
   McpProviderReadFailure,
+  McpRootReadFailure,
   McpServerInventoryEntry,
 } from "@ai-sidekicks/contracts/mcp/server";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
@@ -17,10 +20,14 @@ import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 /** Names this read in a refusal, so a failure says which read failed. */
 export const MCP_INVENTORY_READ_ORIGIN = "mcp-servers";
 
-/** What the inventory read answers with: the servers, and each provider whose list failed. */
+/**
+ * What the inventory read answers with: the servers, each provider whose list failed, and each
+ * project root part of whose config a provider could not read.
+ */
 export interface McpInventory {
   readonly servers: readonly McpServerInventoryEntry[];
   readonly failedProviders: readonly McpProviderReadFailure[];
+  readonly failedRoots: readonly McpRootReadFailure[];
 }
 
 /** The read the MCP servers page is built on. */
@@ -52,5 +59,9 @@ export function createMcpInventoryRead(options: {
     // it on every focus would spend a probe per window switch.
     read: listInventory,
     subscribe: subscribeInventoryChanges,
+    shouldRetryFailedReads: true,
+    // A reply naming a failed provider or root is drawn and still read again by itself.
+    isPartlyFailed: (inventory) =>
+      inventory.failedProviders.length > 0 || inventory.failedRoots.length > 0,
   });
 }

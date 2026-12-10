@@ -15,7 +15,8 @@ import type { DistroName } from "@ai-sidekicks/contracts/place";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { LOADING_NOTICE_DELAY_MS } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { settleScheduledRead } from "#test/helpers/scheduled-read.js";
+import { RETRY_WAITS_MS } from "#renderer/lib/reads/refresh/retries.js";
+import { frozenClockOf, settleScheduledRead } from "#test/helpers/scheduled-read.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { drawnText } from "#test/helpers/live-region.js";
 import type { McpServerOperations } from "./McpServersPage.js";
@@ -285,6 +286,41 @@ describe("McpServersPage — a server switched per project", () => {
         clientIdempotencyKey: "project-press",
       },
     ]);
+  });
+});
+
+describe("McpServersPage — a project whose root was not read", () => {
+  it("leaves its switch out, says nothing while the app reads again, then counts it", async () => {
+    // A switch shown for a root that was not read would write a state the person never saw.
+    const listInventory = vi.fn(
+      async () =>
+        await Promise.resolve({
+          servers: [LINEAR],
+          failedProviders: [],
+          failedRoots: [{ provider: CLAUDE, root: { path: "/work/atlas" } }],
+        }),
+    );
+    const { container, clock } = await renderSettledMcpPage(
+      operationsServing([LINEAR], { listInventory }),
+    );
+    const detail = selectServer(container, "linear") as HTMLElement;
+    expect(drawnText(detail)).toContain("On in each project");
+    expect(detail.querySelectorAll('[role="switch"]')).toHaveLength(1);
+    expect(drawnText(detail)).toContain("beacon");
+    expect(drawnText(detail)).not.toContain("atlas");
+    expect(within(detail).queryByRole("button", { name: "Try again" })).toBeNull();
+
+    for (const waitMs of RETRY_WAITS_MS.slice(1)) {
+      expect(drawnText(container)).not.toContain("Couldn't load");
+      await act(async () => {
+        frozenClockOf(clock).advance(waitMs);
+        await settleScheduledRead(clock);
+      });
+    }
+
+    expect(listInventory).toHaveBeenCalledTimes(RETRY_WAITS_MS.length);
+    expect(drawnText(detail)).toContain("Couldn't load 1 project");
+    expect(within(detail).getByRole("button", { name: "Try again" })).toBeDefined();
   });
 });
 

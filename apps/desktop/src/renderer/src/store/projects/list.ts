@@ -3,21 +3,26 @@
 
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 
+import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { SharedFeeds, type Feed, type FeedFold } from "../shared-feed.js";
 
 /**
  * What a view knows about the service's projects at one moment. `failed` carries no cause: the
- * cause goes to diagnostic capture, and the screen says only that the list could not be read.
+ * cause goes to diagnostic capture, and the screen says only that the list could not be read, and
+ * whether the feed still opens it again by itself.
  */
 export type ProjectListState =
   | { readonly status: "reading" }
   | { readonly status: "served"; readonly projects: readonly ProjectListEntry[] }
-  | { readonly status: "failed" };
+  | { readonly status: "failed"; readonly retryStanding: RetryStanding };
 
-/** One delivery on the project feed: the whole list as it now stands, or word it was lost. */
+/**
+ * One delivery on the project feed: the whole list as it now stands, or word it was lost, with
+ * where the feed's own re-opens stand.
+ */
 export type ProjectListFrame =
   | { readonly kind: "list"; readonly projects: readonly ProjectListEntry[] }
-  | { readonly kind: "lost" };
+  | { readonly kind: "lost"; readonly retryStanding: RetryStanding };
 
 /**
  * Open the service's project feed, handing each frame on, until the handle releases it. The
@@ -29,7 +34,9 @@ export type ProjectListFeed = Feed<ProjectListFrame>;
 const PROJECT_LIST_FOLD: FeedFold<ProjectListFrame, ProjectListState> = {
   initial: { status: "reading" },
   open: () => (_state, frame) =>
-    frame.kind === "list" ? { status: "served", projects: frame.projects } : { status: "failed" },
+    frame.kind === "list"
+      ? { status: "served", projects: frame.projects }
+      : { status: "failed", retryStanding: frame.retryStanding },
 };
 
 /** The app's project lists, one per window's feed, each shared by the views reading it. */

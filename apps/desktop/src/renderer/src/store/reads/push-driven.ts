@@ -22,7 +22,8 @@
 // A read built to retry its failures by itself takes its timed retries (`ReadRetries`) through the
 // scheduler, and its `failed` arm says whether it is still retrying or its retries are spent. A
 // value that was read but is partly failed is shown as read and counts as a failed read all the
-// same, so its retries go on until a read comes back whole or they are spent.
+// same, so its retries go on until a read comes back whole or they are spent, and its `loaded` arm
+// says where they stand.
 import type { Unsubscribe } from "#shared/preload-api.js";
 
 import { Emitter } from "#renderer/lib/emitter.js";
@@ -37,11 +38,12 @@ import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 
 /**
  * What a push-driven read has to show. Total; every arm renders something. `retryStanding` is
- * present only on a read built to retry its failures by itself.
+ * present only on a read built to retry its failures by itself, and on `loaded` only while its
+ * value is partly failed.
  */
 export type PushDrivenReadState<TValue> =
   | { readonly kind: "not-loaded" }
-  | { readonly kind: "loaded"; readonly value: TValue }
+  | { readonly kind: "loaded"; readonly value: TValue; readonly retryStanding?: RetryStanding }
   | {
       readonly kind: "failed";
       readonly refusal: ExtendedRefusal;
@@ -238,14 +240,19 @@ export class PushDrivenRead<TValue> {
       if (round.signal.aborted) {
         return;
       }
+      let retryStanding: RetryStanding | undefined;
       if (this.#options.isPartlyFailed?.(value) === true) {
-        this.#retries?.noteFailed(() => {
+        retryStanding = this.#retries?.noteFailed(() => {
           this.refresh("timed-retry");
         });
       } else {
         this.#retries?.noteRead();
       }
-      this.#settle({ kind: "loaded", value });
+      this.#settle(
+        retryStanding === undefined
+          ? { kind: "loaded", value }
+          : { kind: "loaded", value, retryStanding },
+      );
     } catch (error) {
       if (round.signal.aborted) {
         // An abandoned read has no failure to report; its view is gone or already rendering a

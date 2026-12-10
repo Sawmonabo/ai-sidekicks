@@ -7,7 +7,9 @@ import { Switch } from "#renderer/components/Switch/Switch.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp-server-status-words.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type {
+  McpRootReadFailure,
   McpServerBindingRef,
   McpServerInventoryEntry,
   McpServerLegStatus,
@@ -26,11 +28,13 @@ import { MCP_MANAGED_LAYER_WORDS } from "../managed-layer-words.js";
 import { managedLayersOf } from "../override-origins.js";
 import { toneForServerStatus } from "../status-tone.js";
 import { ToolSettingList } from "./ToolSettingList.js";
-import type {
-  McpMutationOutcome,
-  McpProjectScopedBindingRef,
-  McpSwitchableBindingRef,
-  McpToolFacetChange,
+import {
+  isSignInAddressNotHttps,
+  signInRefusalLine,
+  type McpMutationOutcome,
+  type McpProjectScopedBindingRef,
+  type McpSwitchableBindingRef,
+  type McpToolFacetChange,
 } from "../mutation.js";
 
 // What the degraded server says when the per-tool readings are missing, and when the binding's
@@ -61,7 +65,7 @@ const NO_LEGS: readonly McpServerLegStatus[] = [];
  * is in flight and settles in place under itself. A control whose reading the service did not
  * send is not drawn: `On for runs` without an `enabled`, and the per-tool rows while the binding
  * store is unreachable, where the pane names each one missing. A connector's or an
- * organization's server carries `On for runs` once per attached project.
+ * organization's server carries a switch per attached project under `On in each project`.
  */
 export function ServerDetail(props: {
   readonly entry: McpServerInventoryEntry | undefined;
@@ -69,9 +73,15 @@ export function ServerDetail(props: {
   readonly outcome: McpMutationOutcome;
   readonly toolOutcomeFor: (toolName: string, facet: McpToolOverrideFacet) => McpMutationOutcome;
   readonly onSetEnabled: (binding: McpSwitchableBindingRef, enabled: boolean) => void;
-  /** The service's projects, one `On for runs` switch each on a project-scoped server. */
+  /** The service's projects, one switch each on a project-scoped server. */
   readonly projects: ProjectListReading;
-  /** The outcome of one project's `On for runs` switch. */
+  /** Each project root part of whose config a provider could not read. */
+  readonly failedRoots: readonly McpRootReadFailure[];
+  /** Where the inventory's own re-reads stand, absent while its reply names no failed part. */
+  readonly retryStanding: RetryStanding | undefined;
+  /** Reads the whole inventory again. */
+  readonly onReadAgain: () => void;
+  /** The outcome of one project's switch. */
   readonly projectSwitchOutcomeFor: (project: ProjectListEntry) => McpMutationOutcome;
   readonly onSetEnabledIn: (
     binding: McpProjectScopedBindingRef,
@@ -109,6 +119,9 @@ export function ServerDetail(props: {
     toolOutcomeFor,
     onSetEnabled,
     projects,
+    failedRoots,
+    retryStanding,
+    onReadAgain,
     projectSwitchOutcomeFor,
     onSetEnabledIn,
     signInOutcome,
@@ -227,6 +240,9 @@ export function ServerDetail(props: {
         <ProjectSwitches
           entry={entry}
           projects={projects}
+          failedRoots={failedRoots}
+          retryStanding={retryStanding}
+          onReadAgain={onReadAgain}
           outcomeFor={projectSwitchOutcomeFor}
           onSetEnabledIn={(project, checked) => {
             onSetEnabledIn(binding, project, checked);
@@ -262,13 +278,19 @@ export function ServerDetail(props: {
         >
           Sign in to this server
         </button>
+        {/* A sign-in address that is not https fails again until the server's settings change. */}
         <MutationOutcomeLine
           outcome={signInOutcome}
           sessionDirectory={sessionDirectory}
           clock={clock}
-          onTryAgain={() => {
-            onSignIn(binding);
-          }}
+          refusalLineFor={signInRefusalLine}
+          onTryAgain={
+            signInOutcome.kind === "refused" && isSignInAddressNotHttps(signInOutcome.refusal)
+              ? undefined
+              : () => {
+                  onSignIn(binding);
+                }
+          }
         />
       </div>
 

@@ -30,7 +30,12 @@ import type {
   McpToolOverrideMutationResponse,
   McpToolOverrideUpdateRequest,
 } from "@ai-sidekicks/contracts/mcp/server";
+import {
+  MCP_SERVER_SIGN_IN_UNSUPPORTED_CODE,
+  type McpServerSignInUnsupportedReason,
+} from "@ai-sidekicks/contracts/mcp/governance";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 
 /**
@@ -65,7 +70,7 @@ export type McpMutationOutcome =
   | {
       readonly kind: "refused";
       readonly binding: McpServerBindingRef;
-      readonly refusal: Refusal;
+      readonly refusal: ExtendedRefusal;
     };
 
 /** The outcome a row starts in and returns to. Shared so it has one spelling. */
@@ -89,11 +94,14 @@ export type McpProjectScopedBindingRef = Extract<
 /** The code a sign-in reads under when the system browser would not open its page. */
 export const SIGN_IN_PAGE_UNOPENED_CODE = "mcp-sign-in-page-unopened";
 
-/**
- * What a sign-in that did not finish reads: one the service could not start, or whose page the
- * system browser would not open.
- */
+/** What a sign-in whose page the system browser would not open reads. */
 export const SIGN_IN_UNFINISHED_WORDS = "Sign-in did not finish.";
+
+/** The code a refusal under `Sign in to this server` is drawn under, in the app's own words. */
+const SIGN_IN_REFUSED_CODE = "mcp-sign-in-refused";
+
+/** The reason a sign-in is refused for a sign-in address that is not `https:`. */
+const SIGN_IN_ADDRESS_NOT_HTTPS: McpServerSignInUnsupportedReason = "metadataAddressNotHttps";
 
 /** Mints the key one press carries. Injected so a test can drive a retry. */
 export type IdempotencyKeyMinter = () => string;
@@ -149,6 +157,33 @@ export type McpToolFacetChange =
         | { readonly idempotencyClass: McpAssignableIdempotencyClass };
     }
   | { readonly kind: "clear" };
+
+/**
+ * Whether a sign-in was refused for a sign-in address that is not `https:`, which pressing again
+ * cannot pass until the server's settings change.
+ */
+export function isSignInAddressNotHttps(refusal: ExtendedRefusal): boolean {
+  return (
+    refusal.code === MCP_SERVER_SIGN_IN_UNSUPPORTED_CODE &&
+    refusal.reason === SIGN_IN_ADDRESS_NOT_HTTPS
+  );
+}
+
+/**
+ * The line a refused sign-in reads under its control: `Couldn't sign in`, with the cause after
+ * ` · ` where it is known in plain words; a page the browser would not open keeps its own line.
+ */
+export function signInRefusalLine(refusal: ExtendedRefusal): Pick<Refusal, "code" | "detail"> {
+  if (refusal.code === SIGN_IN_PAGE_UNOPENED_CODE) {
+    return refusal;
+  }
+  return {
+    code: SIGN_IN_REFUSED_CODE,
+    detail: isSignInAddressNotHttps(refusal)
+      ? "Couldn't sign in · Sign-in address isn't https"
+      : "Couldn't sign in",
+  };
+}
 
 /** The default minter: the platform's own identifier source. */
 export function mintIdempotencyKey(): string {

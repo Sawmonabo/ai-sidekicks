@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 
-import { MCP_SERVER_SIGN_IN_FAILED_CODE } from "@ai-sidekicks/contracts/mcp/governance";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -8,6 +7,8 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import {
   listedSessionOf,
   type SessionDirectoryState,
@@ -16,7 +17,7 @@ import { useProviderSections } from "#renderer/store/providers/hooks/useProvider
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { settleLineFor } from "../change-settle-words.js";
 import { mcpLiveLegKeyOf } from "../live-leg-key.js";
-import { SIGN_IN_UNFINISHED_WORDS, type McpMutationOutcome } from "../mutation.js";
+import type { McpMutationOutcome } from "../mutation.js";
 import { SessionName, sessionNameWords } from "./SessionName.js";
 
 /**
@@ -42,9 +43,11 @@ export function MutationOutcomeLine(props: {
   /** What the control reads while its change is on its way, `Sending…` unless given. */
   readonly sendingWords?: string;
   /** Sends the refused change again, drawing a refusal as the strip ending in `Try again`. */
-  readonly onTryAgain?: () => void;
+  readonly onTryAgain?: (() => void) | undefined;
+  /** The line a refusal reads, worded for the control's own act; the refusal's own unless given. */
+  readonly refusalLineFor?: (refusal: ExtendedRefusal) => Pick<Refusal, "code" | "detail">;
 }): ReactNode {
-  const { outcome, sessionDirectory, clock, onTryAgain } = props;
+  const { outcome, sessionDirectory, clock, onTryAgain, refusalLineFor } = props;
   const providerSections = useProviderSections();
   if (outcome.kind === "idle" || outcome.kind === "reconnected") {
     return null;
@@ -55,14 +58,8 @@ export function MutationOutcomeLine(props: {
     );
   }
   if (outcome.kind === "refused") {
-    const { code, detail } = outcome.refusal;
-    return (
-      <InlineRefusal
-        code={code}
-        detail={code === MCP_SERVER_SIGN_IN_FAILED_CODE ? SIGN_IN_UNFINISHED_WORDS : detail}
-        onTryAgain={onTryAgain}
-      />
-    );
+    const { code, detail } = refusalLineFor?.(outcome.refusal) ?? outcome.refusal;
+    return <InlineRefusal code={code} detail={detail} onTryAgain={onTryAgain} />;
   }
   if (outcome.kind === "signInPageOpened") {
     return (
