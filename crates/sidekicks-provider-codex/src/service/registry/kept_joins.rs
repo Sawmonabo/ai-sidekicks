@@ -2,8 +2,10 @@
 //! home and on each account's home: a home whose records keep a service a start may join has its
 //! service started, which joins that process, so this daemon owns it from its start under the
 //! same idle and crash handling as one it launched; a record whose service ended is retired; a
-//! home with nothing to join launches nothing. The person's own folder is left to the terminal
-//! reach switch: off, its kept service is joined only to be retired once free.
+//! home with nothing to join launches nothing. A kept process that ends between the records' read
+//! and the join is no longer joined: that start launches the home's service, which the idle stop
+//! ends as any other. The person's own folder is left to the terminal reach switch: off, its kept
+//! service is joined only to be retired once free.
 
 use std::path::PathBuf;
 
@@ -22,8 +24,8 @@ enum KeptServiceHome<'accounts> {
 
 impl CodexServiceRegistry {
     /// Joins each lasting service a stopped daemon left running on the switching home and on the
-    /// homes of `accounts`, and retires each record whose service ended, every home at once;
-    /// launches nothing. Answers each home's failure, for the caller to log.
+    /// homes of `accounts`, and retires each record whose service ended, every home at once; a home
+    /// with nothing to join launches nothing. Answers each home's failure, for the caller to log.
     pub(crate) async fn join_kept_services(
         &self,
         accounts: &[ProviderAccountId],
@@ -41,9 +43,10 @@ impl CodexServiceRegistry {
 
     /// Joins the terminal service a stopped daemon left running on the person's own folder, where
     /// its records keep one to join, after retiring each whose service ended; launches nothing
-    /// otherwise. Run as terminal reach is off with no terminal service held, so the switch-off's
-    /// retirement then ends it once no terminal session is inside it. Fails as the records' settle
-    /// or the join fails.
+    /// otherwise. A kept process that ends before the join has the start launch the service. Run
+    /// as terminal reach is off with no terminal service held, so the switch-off's retirement then
+    /// ends it once no terminal session is inside it. Fails as the records' settle or the join
+    /// fails.
     pub(crate) async fn join_kept_terminal_service(&self) -> Result<(), DriverError> {
         let home = self.homes.terminal_reach_home();
         if !retire_ended_kept_services(&self.dependencies.data_folder, &home.codex_home).await? {

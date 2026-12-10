@@ -349,12 +349,13 @@ impl CodexExecutor {
     /// relay's id in its place, a passed method's as [`ClientMethod::named_id_in`] reads it: minted
     /// for a method that mints one, and for any other the one minted for it, or [`UNKNOWN_ID`] for
     /// an id the connection never minted, which a passed method sends as it named it unless the
-    /// relay minted it for another. Both are slices of `line` its parse read. The connection and its
-    /// id are kept under the relay id until the executor answers it, the connection goes or the
-    /// executor's end answers it. Answers the line with whether it minted a new relay id, which
-    /// only its refusal then forgets. Fails with the answer the connection gets instead, nothing
-    /// then kept: the error naming the end once the executor ended, and a refusal for a mint under
-    /// an own id whose earlier mint is unanswered, as the executor refuses an id already in use.
+    /// relay minted it for another. Both are slices of `line` its parse read. The connection and
+    /// its id are kept under the relay id until the executor answers it, the connection goes or
+    /// the executor's end answers it. Answers the line with whether it minted a new relay id,
+    /// which only its refusal then forgets. Fails with the answer the connection gets instead,
+    /// nothing then kept: the error naming the end once the executor ended, and a refusal for a
+    /// mint under an own id whose earlier mint is unanswered, as the executor refuses an id
+    /// already in use.
     pub(super) fn relay_client_request(
         &self,
         connection: RelayConnectionId,
