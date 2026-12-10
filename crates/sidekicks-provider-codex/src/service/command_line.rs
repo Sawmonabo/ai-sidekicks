@@ -192,6 +192,21 @@ pub(crate) fn compare_daemon_hook_commands(
     }
 }
 
+/// The daemon's command hooks a running service's command line set, read from `listed`: the
+/// command listed on each of the daemon's events; `None` where either event lists none.
+pub(crate) fn read_listed_hook_commands(listed: &[CodexListedHook]) -> Option<CodexHookCommands> {
+    let command_on = |event_name: &str| {
+        listed
+            .iter()
+            .find(|hook| hook.event_name == event_name)
+            .map(|hook| hook.command.clone())
+    };
+    Some(CodexHookCommands {
+        pre_tool_use: command_on(PRE_TOOL_USE_EVENT)?,
+        post_tool_use: command_on(POST_TOOL_USE_EVENT)?,
+    })
+}
+
 /// The arguments after the Codex command for one service the daemon starts: the switches every
 /// service shares, Codex's own browser tool off on a service of a kind that turns it off, then
 /// the input's. A conversation on a managed account home gets its hooks from its own start, so no

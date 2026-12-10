@@ -6,15 +6,16 @@
 //! to confirm before any conversation; a conversation's rows carry their trust in its config, so
 //! they are only listed before its first turn.
 
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sidekicks_provider::inbound_json::decode_inbound_json;
 
 use crate::app_server_protocol::{
-    CONFIG_VALUE_WRITE_METHOD, ConfigValueWriteParams, HOOKS_LIST_METHOD, HooksListParams,
-    MergeStrategy,
+    CONFIG_VALUE_WRITE_METHOD, ConfigValueWriteParams, MergeStrategy,
 };
 use crate::service::command_line::{CodexHookCommands, CodexListedHook};
+use crate::service::hook_listing::{
+    CodexHookListTarget, HooksListReply, HooksListRow, SESSION_FLAGS_HOOK_SOURCE, is_daemon_hook,
+    list_hooks,
+};
 use crate::session::errors::CodexError;
 use crate::thread::settings::hook_rows::{codex_daemon_hook_rows, codex_hook_row_keys};
 use crate::transport::connection::CodexAppServerConnection;
@@ -22,48 +23,10 @@ use crate::transport::connection::CodexAppServerConnection;
 /// Where Codex keeps each hook's trusted hash, by the hook's key.
 const HOOK_STATE_KEY_PATH: &str = "hooks.state";
 
-/// The source `hooks/list` names for a hook the service's command line set.
-const SESSION_FLAGS_HOOK_SOURCE: &str = "sessionFlags";
-
-// The members of a `hooks/list` reply the trust reads.
-#[derive(Deserialize)]
-struct HooksListReply {
-    #[serde(default)]
-    data: Vec<HooksListEntry>,
-}
-
-#[derive(Deserialize)]
-struct HooksListEntry {
-    #[serde(default)]
-    hooks: Vec<ListedHook>,
-    #[serde(default)]
-    warnings: Vec<String>,
-    #[serde(default)]
-    errors: Vec<HookLoadError>,
-}
-
-#[derive(Deserialize)]
-struct HookLoadError {
-    message: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ListedHook {
-    source: Option<String>,
-    event_name: Option<String>,
-    command: Option<String>,
-    timeout_sec: Option<u64>,
-    key: Option<String>,
-    current_hash: Option<String>,
-    trust_status: Option<String>,
-    enabled: Option<bool>,
-}
-
 // One of the daemon's hooks as the service lists it.
-struct DaemonHook<'reply> {
-    key: &'reply str,
-    current_hash: &'reply str,
+struct DaemonHook {
+    key: String,
+    current_hash: String,
     is_trusted: bool,
 }
 
@@ -76,17 +39,12 @@ pub(crate) async fn trust_codex_daemon_hooks(
     connection: &CodexAppServerConnection,
     hook_commands: &CodexHookCommands,
 ) -> Result<(), CodexError> {
-    let reply = list_hooks(connection, None).await?;
+    let reply = list_hooks(connection, CodexHookListTarget::ServiceFolder).await?;
     // Each untrusted hook's key, naming its trusted hash, merged into what the config holds.
     let untrusted: Map<String, Value> = read_daemon_hooks(&reply, hook_commands)?
         .into_iter()
         .filter(|hook| !hook.is_trusted)
-        .map(|hook| {
-            (
-                hook.key.to_owned(),
-                json!({ "trusted_hash": hook.current_hash }),
-            )
-        })
+        .map(|hook| (hook.key, json!({ "trusted_hash": hook.current_hash })))
         .collect();
     if untrusted.is_empty() {
         return Ok(());
@@ -103,7 +61,7 @@ pub(crate) async fn trust_codex_daemon_hooks(
             },
         )
         .await?;
-    let relisted = list_hooks(connection, None).await?;
+    let relisted = list_hooks(connection, CodexHookListTarget::ServiceFolder).await?;
     if read_daemon_hooks(&relisted, hook_commands)?
         .iter()
         .any(|hook| !hook.is_trusted)
@@ -125,11 +83,11 @@ pub(crate) async fn trust_codex_daemon_hooks(
 pub(crate) async fn list_codex_hooks(
     connection: &CodexAppServerConnection,
 ) -> Result<Vec<CodexListedHook>, CodexError> {
-    let reply = list_hooks(connection, None).await?;
+    let reply = list_hooks(connection, CodexHookListTarget::ServiceFolder).await?;
     Ok(reply
         .data
-        .into_iter()
-        .flat_map(|entry| entry.hooks)
+        .iter()
+        .flat_map(|entry| entry.listed_hooks())
         .filter(|hook| hook.source.as_deref() == Some(SESSION_FLAGS_HOOK_SOURCE))
         .map(|hook| CodexListedHook {
             event_name: hook_event_name(&hook.event_name.unwrap_or_default()),
@@ -157,11 +115,15 @@ pub(crate) async fn confirm_codex_daemon_hook_rows(
     connection: &CodexAppServerConnection,
     thread_id: &str,
 ) -> Result<(), CodexError> {
-    let reply = list_hooks(connection, Some(thread_id)).await?;
-    let listed = reply.data.iter().flat_map(|entry| &entry.hooks);
+    let reply = list_hooks(connection, CodexHookListTarget::Conversation(thread_id)).await?;
+    let listed: Vec<HooksListRow> = reply
+        .data
+        .iter()
+        .flat_map(|entry| entry.listed_hooks())
+        .collect();
     for key in codex_hook_row_keys(&codex_daemon_hook_rows()) {
         let status = listed
-            .clone()
+            .iter()
             .find(|hook| {
                 hook.source.as_deref() == Some(SESSION_FLAGS_HOOK_SOURCE)
                     && hook.key.as_deref() == Some(key.as_str())
@@ -205,41 +167,18 @@ pub(crate) async fn confirm_codex_daemon_hook_rows(
     Ok(())
 }
 
-// The service's `hooks/list` reply, for the conversation `thread_id` when named, read for the
-// members trust needs.
-async fn list_hooks(
-    connection: &CodexAppServerConnection,
-    thread_id: Option<&str>,
-) -> Result<HooksListReply, CodexError> {
-    let reply = connection
-        .request(
-            HOOKS_LIST_METHOD,
-            &HooksListParams {
-                cwds: Vec::new(),
-                thread_id: thread_id.map(str::to_owned),
-            },
-        )
-        .await?;
-    serde_json::from_str(&decode_inbound_json(reply.get().as_bytes())).map_err(|error| {
-        CodexError::Transport {
-            detail: format!("The Codex service's \"{HOOKS_LIST_METHOD}\" reply is unreadable"),
-            cause: Some(Box::new(error)),
-        }
-    })
-}
-
 // The daemon's two hooks in `reply`, the pre-tool one first; fails when either is not listed as
 // a command-line hook with its key and hash.
-fn read_daemon_hooks<'reply>(
-    reply: &'reply HooksListReply,
+fn read_daemon_hooks(
+    reply: &HooksListReply,
     hook_commands: &CodexHookCommands,
-) -> Result<[DaemonHook<'reply>; 2], CodexError> {
+) -> Result<[DaemonHook; 2], CodexError> {
     let find = |command: &str| {
         reply
             .data
             .iter()
-            .flat_map(|entry| &entry.hooks)
-            .find_map(|hook| read_daemon_hook(hook, command))
+            .flat_map(|entry| entry.listed_hooks())
+            .find_map(|hook| read_daemon_hook(hook, hook_commands, command))
             .ok_or_else(|| CodexError::Transport {
                 detail: "The Codex service does not list a hook the daemon started it with, so it \
                          cannot be trusted and would never run."
@@ -253,24 +192,25 @@ fn read_daemon_hooks<'reply>(
     ])
 }
 
-// `hook` read as the daemon's hook running `command`, when it is one with a key and a hash. Codex
-// runs a `managed` hook as it runs a trusted one, so both count, though a hook from the session's
-// flags, the only source read here, is never managed.
-fn read_daemon_hook<'reply>(hook: &'reply ListedHook, command: &str) -> Option<DaemonHook<'reply>> {
-    if hook.source.as_deref() != Some(SESSION_FLAGS_HOOK_SOURCE)
-        || hook.command.as_deref() != Some(command)
-    {
+// `hook` read as the daemon's hook running `command`, one of `hook_commands`, when the listing's
+// own test names it the daemon's, which needs its `handlerType` to read `command`, and it has a
+// key and a hash. Codex runs a `managed` hook as it runs a trusted one, so both count, though a
+// hook from the session's flags is never managed.
+fn read_daemon_hook(
+    hook: HooksListRow,
+    hook_commands: &CodexHookCommands,
+    command: &str,
+) -> Option<DaemonHook> {
+    if !is_daemon_hook(&hook, Some(hook_commands)) || hook.command.as_deref() != Some(command) {
         return None;
     }
-    let key = hook.key.as_deref().filter(|key| !key.is_empty())?;
-    let current_hash = hook
-        .current_hash
-        .as_deref()
-        .filter(|current_hash| !current_hash.is_empty())?;
+    let is_trusted = matches!(hook.trust_status.as_deref(), Some("trusted" | "managed"));
     Some(DaemonHook {
-        key,
-        current_hash,
-        is_trusted: matches!(hook.trust_status.as_deref(), Some("trusted" | "managed")),
+        key: hook.key.filter(|key| !key.is_empty())?,
+        current_hash: hook
+            .current_hash
+            .filter(|current_hash| !current_hash.is_empty())?,
+        is_trusted,
     })
 }
 

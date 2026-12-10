@@ -256,6 +256,7 @@ pub(super) async fn launch_terminal_service(
             }));
         }
     };
+    service.set_hook_commands(hook_commands.clone());
     let mut overrides = service.launch_config_overrides();
     if let Some(hook_commands) = &hook_commands {
         overrides.extend(hook_commands.config_overrides());

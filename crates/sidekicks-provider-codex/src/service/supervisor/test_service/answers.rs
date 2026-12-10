@@ -331,6 +331,6 @@ pub(crate) fn listed_daemon_hook_rows() -> impl Iterator<Item = Value> {
 }
 
 fn listed_hook(event_name: &str, command: &str) -> Value {
-    json!({"source": "sessionFlags", "eventName": event_name, "command": command,
-        "key": event_name, "currentHash": "hash", "trustStatus": "trusted"})
+    json!({"source": "sessionFlags", "handlerType": "command", "eventName": event_name,
+        "command": command, "key": event_name, "currentHash": "hash", "trustStatus": "trusted"})
 }

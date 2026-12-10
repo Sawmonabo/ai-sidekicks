@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::account::record::{ProviderAccountId, Provider
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::session_control::SessionAccountPin;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
@@ -132,6 +133,16 @@ impl CodexConversationHome {
             | CodexHomeKind::CapabilityRead
             | CodexHomeKind::McpSignIn
             | CodexHomeKind::TokenStatusRead => Self::Account,
+        }
+    }
+
+    /// The home a session pinned as `account_pin` opens a conversation in: a session following
+    /// the current account runs on the switching home, which moves it with each switch; a pinned
+    /// one on its account's own.
+    pub(crate) fn for_pin(account_pin: SessionAccountPin) -> Self {
+        match account_pin {
+            SessionAccountPin::FollowsCurrent => Self::Switching,
+            SessionAccountPin::Pinned => Self::Account,
         }
     }
 

@@ -34,8 +34,9 @@ use crate::exec_relay::{CodexExecRelay, RelayedThread, compose_codex_executor_ar
 use crate::native_program::{CodexNativeCommand, CodexNativeProgram, resolve_codex_native_program};
 use crate::privacy::read_codex_privacy;
 use crate::service::command_line::{
-    CodexServiceCommandLineInput, LastingServiceVerdict, compare_daemon_hook_commands,
-    compose_codex_service_arguments, read_terminal_service_hooks,
+    CodexServiceCommandLineInput, LastingServiceVerdict, TerminalServiceHooks,
+    compare_daemon_hook_commands, compose_codex_service_arguments, read_listed_hook_commands,
+    read_terminal_service_hooks,
 };
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{
@@ -472,7 +473,20 @@ pub(super) async fn join_former_service(
         let is_restart_owed = match &hooks {
             Some(hooks) => {
                 let listed = list_codex_hooks(&connection).await?;
-                compare_daemon_hook_commands(&listed, hooks) == LastingServiceVerdict::Restart
+                let verdict = compare_daemon_hook_commands(&listed, hooks);
+                // The commands the running process runs until any restart: the composed ones where
+                // they match, else the ones it lists.
+                service.set_hook_commands(match (verdict, hooks) {
+                    (LastingServiceVerdict::Adopt, TerminalServiceHooks::Daemon(hook_commands)) => {
+                        Some(hook_commands.clone())
+                    }
+                    (
+                        LastingServiceVerdict::Adopt,
+                        TerminalServiceHooks::NoHooks | TerminalServiceHooks::ProgramReplaced,
+                    ) => None,
+                    (LastingServiceVerdict::Restart, _) => read_listed_hook_commands(&listed),
+                });
+                verdict == LastingServiceVerdict::Restart
             }
             None => false,
         };

@@ -39,6 +39,7 @@ use crate::exec_relay::{CodexExecRelay, CodexExecRelayDependencies};
 use crate::native_program::CodexNativeCommand;
 use crate::server_requests::{CodexServerRequestResponder, CodexTokenRefresher};
 use crate::service::asks::CodexServiceAsks;
+use crate::service::command_line::CodexHookCommands;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::record::LastingServiceRecordFile;
 use crate::service::supervisor::connection_events::ServiceConnectionEvents;
@@ -218,6 +219,8 @@ pub(crate) struct CodexService {
     lasting_log_file: Mutex<Option<PathBuf>>,
     // Codex's native command the last start launched or, for a service only joined, resolved.
     native_command: Mutex<Option<CodexNativeCommand>>,
+    // The daemon's command hooks the last start ran the service with; `None` where it runs none.
+    hook_commands: Mutex<Option<CodexHookCommands>>,
     // Whether the home's link was moved onto this service's own socket and it still holds it.
     holds_home_link: AtomicBool,
     // The ticket of the connection whose frames are routed; an older one's are not.
@@ -277,6 +280,7 @@ impl CodexService {
             process_record_file: Mutex::default(),
             lasting_log_file: Mutex::default(),
             native_command: Mutex::default(),
+            hook_commands: Mutex::default(),
             holds_home_link: AtomicBool::new(false),
             routed_dial: AtomicU64::new(0),
             threads: Arc::new(Mutex::new(CodexServiceThreads::new(

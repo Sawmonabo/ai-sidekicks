@@ -92,6 +92,7 @@ use crate::telemetry::exports::CodexExports;
 pub(super) mod account_move;
 mod controls;
 mod effects;
+mod inspector;
 pub(super) mod intake;
 pub(crate) mod kept_turns;
 pub(super) mod naming;

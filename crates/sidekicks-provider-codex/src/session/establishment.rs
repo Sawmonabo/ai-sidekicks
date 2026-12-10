@@ -19,7 +19,6 @@ use sidekicks_provider::driver::error_causes::{
 };
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResumeSessionParams,
-    SessionAccountPin,
 };
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::tool_server_route::ToolServerRoute;
@@ -221,12 +220,7 @@ impl CodexSessionEstablishment {
             .await?
             .thread_settings;
         let execution_posture = require_execution_posture(params.execution_posture.as_ref())?;
-        // A session following the current account runs on the switching service, which moves it
-        // with each switch; a pinned one on its account's own.
-        let home = match params.account_pin {
-            SessionAccountPin::FollowsCurrent => CodexConversationHome::Switching,
-            SessionAccountPin::Pinned => CodexConversationHome::Account,
-        };
+        let home = CodexConversationHome::for_pin(params.account_pin);
         let service = self
             .start_service(&params.provider_account_id, home)
             .await?;

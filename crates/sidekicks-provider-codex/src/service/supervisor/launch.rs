@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::native_program::CodexNativeCommand;
+use crate::service::command_line::CodexHookCommands;
 use crate::service::supervisor::CodexService;
 
 impl CodexService {
@@ -29,6 +30,17 @@ impl CodexService {
     /// Records `command` as the native command the service runs, `None` where none is known.
     pub(crate) fn set_native_command(&self, command: Option<CodexNativeCommand>) {
         *lock(&self.native_command) = command;
+    }
+
+    /// The daemon's command hooks the last start ran the service with; `None` before any start
+    /// and where it runs none.
+    pub(crate) fn hook_commands(&self) -> Option<CodexHookCommands> {
+        lock(&self.hook_commands).clone()
+    }
+
+    /// Records `hook_commands` as the daemon's command hooks the service runs with.
+    pub(crate) fn set_hook_commands(&self, hook_commands: Option<CodexHookCommands>) {
+        *lock(&self.hook_commands) = hook_commands;
     }
 
     /// The log of the lasting process a start named; `None` before any such start.
