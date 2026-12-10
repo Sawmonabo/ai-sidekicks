@@ -18,9 +18,8 @@ use sidekicks_std::mutex_lock::lock;
 use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
-use crate::session::test_fixture::{
-    TEST_THREAD, TestCodexSession, create_session_params, fork_reply, no_turns,
-};
+use crate::session::test_fixture::messages::{fork_reply, no_turns};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, create_session_params};
 
 mod adoption;
 mod answered;

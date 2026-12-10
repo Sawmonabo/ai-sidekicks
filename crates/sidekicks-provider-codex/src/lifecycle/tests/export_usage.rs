@@ -19,7 +19,8 @@ use tokio::sync::watch;
 
 use super::usage::{GatedUsage, answer_region_read, token_usage_frame};
 use super::{LiveCodexSession, TEST_TURN};
-use crate::session::test_fixture::{TEST_THREAD, turn_completed, turn_started};
+use crate::session::test_fixture::TEST_THREAD;
+use crate::session::test_fixture::messages::{turn_completed, turn_started};
 use crate::telemetry::completed_response::tests::{codex_record, completed_response_attributes};
 use crate::telemetry::exports::tests::export_tagged;
 use crate::telemetry::exports::{CodexExportTag, CodexExports};

@@ -15,7 +15,8 @@ use sidekicks_provider::port::running_command_publisher::{
 };
 
 use super::{LiveCodexSession, TEST_TURN};
-use crate::session::test_fixture::{TEST_THREAD, turn_completed};
+use crate::session::test_fixture::TEST_THREAD;
+use crate::session::test_fixture::messages::turn_completed;
 
 const CALL: &str = "call-1";
 

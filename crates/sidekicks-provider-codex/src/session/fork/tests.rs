@@ -1,7 +1,8 @@
 use serde_json::json;
 
 use crate::session::fork::establish_codex_fork;
-use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, fork_reply, no_turns};
+use crate::session::test_fixture::messages::{fork_reply, no_turns};
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 // Kills: pointing the binding at the fork after the conversation the session leaves is let go.
 #[tokio::test(start_paused = true)]

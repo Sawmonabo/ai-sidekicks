@@ -414,9 +414,8 @@ mod tests {
     use crate::run::routes::CodexRunBinding;
     use crate::session::inbound::{CodexSessionCall, CodexSessionInbound};
     use crate::session::state::{CodexTurnInput, CodexTurnMessage};
-    use crate::session::test_fixture::{
-        TEST_THREAD, TestCodexSession, answer_fork, turn_completed, turn_reply,
-    };
+    use crate::session::test_fixture::messages::{answer_fork, turn_completed, turn_reply};
+    use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
     /// How the turn sent again on the fork goes.
     #[derive(Clone, Copy, PartialEq, Eq)]

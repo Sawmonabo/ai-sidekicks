@@ -20,7 +20,8 @@ use crate::session::errors::CodexError;
 use crate::session::inbound::codex_session_inbound;
 use crate::session::slots::no_live_session_refusal;
 use crate::session::state::CodexTurnMessage;
-use crate::session::test_fixture::{TEST_THREAD, turn_completed, turn_reply};
+use crate::session::test_fixture::TEST_THREAD;
+use crate::session::test_fixture::messages::{turn_completed, turn_reply};
 
 /// How long a close may take before the test counts it as stuck.
 const CLOSE_BOUND: Duration = Duration::from_secs(10);

@@ -9,7 +9,8 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::{DEADLOCK_BOUND, live_run};
 use crate::session::establishment::continuation::CODEX_CONTINUATION_TEXT;
-use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, turn_reply};
+use crate::session::test_fixture::messages::turn_reply;
+use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 // A continue owed its continuation starts the run's next turn with Codex's continuation words, then
 // the waiting message, under that message's id; Codex's echo of the turn's input tells the queue

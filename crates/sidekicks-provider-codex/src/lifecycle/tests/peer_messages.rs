@@ -17,7 +17,8 @@ use sidekicks_provider::port::session_message_reading_publisher::SessionMessageR
 use sidekicks_std::mutex_lock::lock;
 
 use super::{LiveCodexSession, TEST_TURN, answer_stopping_request};
-use crate::session::test_fixture::{TEST_THREAD, turn_completed};
+use crate::session::test_fixture::TEST_THREAD;
+use crate::session::test_fixture::messages::turn_completed;
 
 /// How long a step of the exchange may take before the test fails.
 const PATIENCE: Duration = Duration::from_secs(10);

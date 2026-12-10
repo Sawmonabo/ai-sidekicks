@@ -9,7 +9,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::artifacts::attachment_reference::{
@@ -69,7 +69,7 @@ use crate::lifecycle::account_move::CodexBindingMove;
 use crate::lifecycle::intake::observe_codex_session_frame;
 use crate::lifecycle::intake::routed_frames::{CodexRoutedFramesIntake, apply_codex_routed_frames};
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
-use crate::permission_level::{CodexProfileFolders, compose_codex_profile_name};
+use crate::permission_level::CodexProfileFolders;
 use crate::pricing::compose_codex_live_pricing;
 use crate::rate_limits::CodexRateLimitFiling;
 use crate::run::control::{CodexRunControl, CodexRunControlDependencies};
@@ -113,9 +113,9 @@ use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
 use crate::telemetry::exported_response::CodexExportedResponse;
 use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::CodexForgottenRequest;
-use crate::transport::connection::scripted_service::ScriptedService;
 
 mod daemon_turns;
+pub(crate) mod messages;
 pub(crate) mod one_folder;
 pub(crate) mod relaunches;
 pub(crate) mod status_sink;
@@ -675,16 +675,6 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
     }
 }
 
-/// A `thread/fork` reply naming `thread_id` under the profile `settings` asks for.
-pub(crate) fn fork_reply(thread_id: &str, settings: &CodexThreadSettings) -> Value {
-    json!({
-        "thread": {"id": thread_id, "sessionId": "codex-session"},
-        "activePermissionProfile": {
-            "id": compose_codex_profile_name(settings.level, &settings.profile_folders),
-        },
-    })
-}
-
 /// A create of `session_id` on `gpt-5` at Ask over the whole disk, in Build, on the person's own
 /// sign-in.
 pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParams {
@@ -711,70 +701,6 @@ pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParam
         account_pin: SessionAccountPin::Pinned,
         on_mcp_server_status: None,
     }
-}
-
-/// Answers, as the service, a fork of [`TEST_THREAD`] onto `fork_thread_id` under `settings`
-/// and the let-go of the conversation left, answering the fork's model to the caller.
-pub(crate) async fn answer_fork(
-    script: &mut ScriptedService,
-    fork_thread_id: &str,
-    settings: &CodexThreadSettings,
-) -> Value {
-    let read = script.next_sent().await;
-    assert_eq!(read["method"], "config/read");
-    script.answer(&read, &json!({"config": {}, "origins": {}}));
-    let forked = script.next_sent().await;
-    assert_eq!(forked["method"], "thread/fork");
-    assert_eq!(forked["params"]["threadId"], TEST_THREAD);
-    script.answer(&forked, &fork_reply(fork_thread_id, settings));
-    let mode = script.next_sent().await;
-    assert_eq!(mode["method"], "thread/settings/update");
-    script.answer(&mode, &json!({}));
-    let turns = script.next_sent().await;
-    assert_eq!(turns["method"], "thread/turns/list");
-    script.answer(&turns, &no_turns());
-    let listed = script.next_sent().await;
-    assert_eq!(listed["method"], "thread/backgroundTerminals/list");
-    script.answer(&listed, &json!({"data": []}));
-    let unsubscribed = script.next_sent().await;
-    assert_eq!(unsubscribed["method"], "thread/unsubscribe");
-    assert_eq!(unsubscribed["params"]["threadId"], TEST_THREAD);
-    script.answer(&unsubscribed, &json!({"status": "unsubscribed"}));
-    forked["params"]["model"].clone()
-}
-
-/// A `thread/turns/list` page with no turns on it.
-pub(crate) fn no_turns() -> Value {
-    json!({"data": [], "nextCursor": null})
-}
-
-/// A `turn/started` of `turn_id` on [`TEST_THREAD`], as the service sends it.
-pub(crate) fn turn_started(turn_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "turn/started",
-        "params": {
-            "threadId": TEST_THREAD,
-            "turn": {"id": turn_id, "items": [], "status": "inProgress"},
-        },
-    })
-}
-
-/// A `turn/completed` of `turn_id` on `thread_id` ending `status`, as the service sends it.
-pub(crate) fn turn_completed(thread_id: &str, turn_id: &str, status: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "turn/completed",
-        "params": {
-            "threadId": thread_id,
-            "turn": {"id": turn_id, "items": [], "status": status},
-        },
-    })
-}
-
-/// A `turn/start` reply naming `turn_id`.
-pub(crate) fn turn_reply(turn_id: &str) -> Value {
-    json!({"turn": {"id": turn_id, "items": [], "status": "inProgress"}})
 }
 
 impl CodexSessionDisposal for NoDisposal {

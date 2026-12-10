@@ -29,7 +29,8 @@ use crate::service::supervisor::{
     test_service::start_scripted_account_service_reporting_to,
 };
 use crate::session::errors::CodexError;
-use crate::session::test_fixture::{TEST_THREAD, turn_completed, turn_reply, turn_started};
+use crate::session::test_fixture::TEST_THREAD;
+use crate::session::test_fixture::messages::{turn_completed, turn_reply, turn_started};
 
 /// The turn Codex runs a compaction in.
 const COMPACTION_TURN: &str = "turn-compaction";
