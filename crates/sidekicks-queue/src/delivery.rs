@@ -414,10 +414,10 @@ impl QueueDelivery {
         }
     }
 
-    /// A receiver whose `changed` answers at the next hand of any message forgotten: taken,
-    /// settled, given back or withdrawn.
-    pub(crate) fn follow_forgotten_hands(&self) -> watch::Receiver<u64> {
-        self.lock_state().follow_forgotten_hands()
+    /// A receiver whose `changed` answers once the hand of `item_id` is forgotten: taken,
+    /// settled, given back or withdrawn. Its `changed` never fails while it lives.
+    pub(crate) fn follow_hand_end(&self, item_id: QueueItemId) -> watch::Receiver<()> {
+        self.lock_state().follow_hand_end(item_id)
     }
 
     /// Settles once every job pushed on the session's chain before it has settled.
