@@ -11,9 +11,9 @@ import type {
 import {
   accountPlaneRemedySentence,
   PROVIDER_READINESS_STATE_WORDS,
-} from "#renderer/lib/provider-accounts/sentences.js";
-import { formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
-import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
+} from "../../provider-accounts/sentences.js";
+import { formatDateTime, formatZonedDateTime } from "../../wire/figures.js";
+import type { FigureSentencePart } from "../../figure-sentence.js";
 import { advisoryChoiceIn, type AccountAxisReading, type AccountChoice } from "./axis.js";
 
 /**

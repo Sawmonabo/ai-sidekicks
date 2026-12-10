@@ -7,7 +7,7 @@
 // evicts, however many entries are held. A value whose size changes while kept, such as one packed
 // after it was stored, is charged its new size when its owner says so.
 
-import { measureUtf8ByteLength } from "#renderer/lib/text/utf8-byte-length.js";
+import { measureUtf8ByteLength } from "./text/utf8-byte-length.js";
 
 /** Content-addressed LRU cache with a byte cap; an entry larger than the cap is not stored. */
 export class ByteBoundedCache<TValue> {

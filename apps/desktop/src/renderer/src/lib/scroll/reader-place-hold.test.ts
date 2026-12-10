@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { ManualClock } from "#renderer/lib/clock.js";
+import { ManualClock } from "../clock.js";
 import { ScrollController } from "./chokepoint.js";
 import { createCountingScrollContainer } from "./container.test-support.js";
 import { ReaderPlaceHold } from "./reader-place-hold.js";

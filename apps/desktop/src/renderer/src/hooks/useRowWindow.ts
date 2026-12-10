@@ -6,7 +6,7 @@
 import { useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef } from "react";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 
-import { useStopObservingRemovedItems } from "#renderer/hooks/useStopObservingRemovedItems.js";
+import { useStopObservingRemovedItems } from "./useStopObservingRemovedItems.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import { type ScrollCaller } from "#renderer/lib/scroll/callers.js";

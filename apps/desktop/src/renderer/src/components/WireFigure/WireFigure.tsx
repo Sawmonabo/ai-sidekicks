@@ -10,7 +10,7 @@
 // what kind of value it is or whose claim, where nothing beside it says so.
 
 import { formatWireString } from "#renderer/lib/wire/figures.js";
-import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 
 /** Props for `WireFigure`. */
 export interface WireFigureProps {

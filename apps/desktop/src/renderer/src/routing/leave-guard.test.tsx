@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { SESSIONS_HASH } from "#test/helpers/mount-app.js";
 import { useHashRouteBinding } from "#renderer/app/hooks/useHashRouteBinding.js";
-import { useLocationHash } from "#renderer/routing/hooks/useLocationHash.js";
+import { useLocationHash } from "./hooks/useLocationHash.js";
 import { WindowStore } from "#renderer/store/window/store.js";
 import { routeAgentDefinitionId, routeSkillId, skillRoute } from "./readers.js";
 import type { AppRoute } from "./routes.js";

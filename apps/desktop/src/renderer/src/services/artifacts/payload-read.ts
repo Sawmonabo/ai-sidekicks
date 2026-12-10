@@ -14,7 +14,7 @@ import type {
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 
 import { refuse } from "#renderer/lib/refusal/contract.js";
-import type { DaemonReply } from "#renderer/services/daemon/reply.js";
+import type { DaemonReply } from "../daemon/reply.js";
 
 /** One `artifact.read` call, made the way its caller makes calls. */
 export type ArtifactReadCall = (

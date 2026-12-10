@@ -11,8 +11,8 @@ import type {
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
-import { providerSectionOf } from "#renderer/store/providers/name.js";
-import { providerSectionsFixture } from "#renderer/store/providers/sections.test-support.js";
+import { providerSectionOf } from "../providers/name.js";
+import { providerSectionsFixture } from "../providers/sections.test-support.js";
 import { ProviderAccountFold } from "./fold.js";
 
 const ACCOUNT_ID = "acct-team" as ProviderAccountId;

@@ -20,7 +20,7 @@ import type { TranscriptReadRow, TranscriptRunStamp } from "@ai-sidekicks/contra
 import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import type { TranscriptWindowPage } from "#renderer/store/session/transcript-window.js";
-import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { type PlatformBridge } from "../../platform/bridge.js";
 import { callDaemon, type DaemonCallOptions, type DaemonReply } from "../reply.js";
 
 /**

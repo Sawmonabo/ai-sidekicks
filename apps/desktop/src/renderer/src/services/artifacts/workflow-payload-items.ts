@@ -8,8 +8,8 @@ import {
 } from "@ai-sidekicks/contracts/workflow/definition/item";
 
 import { refuse } from "#renderer/lib/refusal/contract.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { callDaemon, type DaemonReply } from "../daemon/reply.js";
+import type { PlatformBridge } from "../platform/bridge.js";
 import { readArtifactPayload } from "./payload-read.js";
 
 /**

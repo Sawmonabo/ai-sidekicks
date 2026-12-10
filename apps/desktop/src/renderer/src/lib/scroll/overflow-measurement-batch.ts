@@ -6,9 +6,9 @@
 // vocabulary back would be a cycle. The pass is a `() => void` the caller closes over.
 
 import type { Unsubscribe } from "#shared/preload-api.js";
-import { type Clock, type ScheduledHandle } from "#renderer/lib/clock.js";
-import { observeElementResize } from "#renderer/lib/element-resize.js";
-import { type FontLoadingDocument } from "#renderer/lib/font-loading-document.js";
+import { type Clock, type ScheduledHandle } from "../clock.js";
+import { observeElementResize } from "../element-resize.js";
+import { type FontLoadingDocument } from "../font-loading-document.js";
 
 /** Dependencies of an `OverflowMeasurementBatch`: the clock and the callbacks it drives. */
 export interface OverflowMeasurementBatchOptions {

@@ -13,8 +13,8 @@ import {
   diagnosticStampAt,
   windowDiagnosticCapture,
 } from "#renderer/lib/diagnostic-capture/capture.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { callDaemon } from "../daemon/reply.js";
+import type { PlatformBridge } from "../platform/bridge.js";
 import { codeSpanCacheByteCap } from "./code-span-cache-cap.js";
 
 /** A window's code-span reader: one daemon read per block, kept in the window's one cache. */

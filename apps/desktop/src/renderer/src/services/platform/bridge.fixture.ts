@@ -22,13 +22,10 @@ import type {
 import type { PlatformBridge } from "./bridge.js";
 import { ClockLocale } from "./clock-locale.js";
 import { PendingClipboardCopies } from "./clipboard/pending-copies.js";
-import {
-  FixtureBridgeError,
-  refuseAbsentCapability,
-} from "#renderer/services/daemon/refusal.fixture.js";
-import { TransportReconnectSignal } from "#renderer/services/transport/reconnect.js";
-import { ScenarioEngine } from "#renderer/services/daemon/engine.fixture.js";
-import { createFixtureDaemon } from "#renderer/services/daemon/scenario/wire.fixture.js";
+import { FixtureBridgeError, refuseAbsentCapability } from "../daemon/refusal.fixture.js";
+import { TransportReconnectSignal } from "../transport/reconnect.js";
+import { ScenarioEngine } from "../daemon/engine.fixture.js";
+import { createFixtureDaemon } from "../daemon/scenario/wire.fixture.js";
 import { INSTALLED_EDITOR_IDS } from "#fixtures/data/installed-editors.js";
 import type { Scenario } from "#fixtures/scenario.js";
 

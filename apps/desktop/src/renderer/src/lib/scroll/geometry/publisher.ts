@@ -4,7 +4,7 @@
 // numbers alone.
 
 import type { Unsubscribe } from "#shared/preload-api.js";
-import { Emitter } from "#renderer/lib/emitter.js";
+import { Emitter } from "../../emitter.js";
 import {
   SCROLL_GEOMETRY_EPSILON_PX,
   sameSampledGeometry,

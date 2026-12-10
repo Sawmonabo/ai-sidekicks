@@ -5,7 +5,7 @@
 
 import "./MissingTargetLine.css";
 
-import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { AnnouncedLine } from "../AnnouncedLine/AnnouncedLine.js";
 
 /**
  * What a pointer named that is gone: a row of the conversation, a session a pointer inside the app

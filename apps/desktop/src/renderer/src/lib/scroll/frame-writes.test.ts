@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { ManualClock } from "#renderer/lib/clock.js";
+import { ManualClock } from "../clock.js";
 import { AnimationFrameScheduler } from "#renderer/features/transcript/animation-frame-scheduler.js";
 import { type ScrollGeometry } from "./geometry/sample.js";
 import { type ScrollCaller } from "./callers.js";

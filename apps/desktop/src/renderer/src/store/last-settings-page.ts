@@ -7,8 +7,8 @@
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
-import { DurableViewState } from "#renderer/store/persistence/durable-view-state.js";
-import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
+import { DurableViewState } from "./persistence/durable-view-state.js";
+import type { UiStateStore } from "./persistence/ui-state-store.js";
 
 /** The record key, inside the durable store's global partition. */
 const LAST_SETTINGS_PAGE_KEY = "settings-last-page";
