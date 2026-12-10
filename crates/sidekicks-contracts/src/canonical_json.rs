@@ -20,6 +20,12 @@ impl CanonicalBytes {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// The lower-case hex SHA-256 of the bytes.
+    pub fn digest(&self) -> Sha256Hex {
+        let digest = base16ct::lower::encode_string(&Sha256::digest(&self.0));
+        Sha256Hex::new(digest).expect("a SHA-256 in lower-case hex matches its pattern")
+    }
 }
 
 /// Why a value has no canonical bytes. Each guard refuses on its own variant, and none quotes the
@@ -44,9 +50,7 @@ pub fn canonicalize_json(value: &Value) -> Result<CanonicalBytes, Canonicalizati
 /// The lower-case hex SHA-256 of `value`'s RFC 8785 bytes: key order does not change it, array
 /// order does. Refuses what [`canonicalize_json`] refuses.
 pub fn digest_canonical_json(value: &Value) -> Result<Sha256Hex, CanonicalizationRefusal> {
-    let bytes = canonicalize_json(value)?;
-    let digest = base16ct::lower::encode_string(&Sha256::digest(bytes.as_bytes()));
-    Ok(Sha256Hex::new(digest).expect("a SHA-256 in lower-case hex matches its pattern"))
+    Ok(canonicalize_json(value)?.digest())
 }
 
 /// Refuses `value` when it nests containers deeper than [`CANONICAL_JSON_MAX_DEPTH`], walking it

@@ -5,7 +5,7 @@
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::canonical_json::{CanonicalBytes, canonicalize_json, digest_canonical_json};
+use crate::canonical_json::{CanonicalBytes, canonicalize_json};
 use crate::trust_statement::{ChainStatement, TrustStatementHash};
 use crate::webauthn::ceremony::WebAuthnChallenge;
 
@@ -21,9 +21,13 @@ pub fn canonical_bytes<S: ChainStatement>(statement: &S) -> CanonicalBytes {
 
 /// The SHA-256 of `statement`'s canonical bytes, the hash the next statement names it by.
 pub fn statement_hash<S: ChainStatement>(statement: &S) -> TrustStatementHash {
-    let digest = digest_canonical_json(&unsigned_members(statement))
-        .expect("a statement nests a few levels and canonicalizes");
-    TrustStatementHash::new(digest.as_str().to_owned())
+    hash_canonical_bytes(&canonical_bytes(statement))
+}
+
+/// The statement hash of `bytes`, a statement's canonical bytes already made, so a check that
+/// holds them hashes without canonicalizing the statement again.
+pub fn hash_canonical_bytes(bytes: &CanonicalBytes) -> TrustStatementHash {
+    TrustStatementHash::new(bytes.digest().as_str().to_owned())
         .expect("a SHA-256 in lowercase hex is a statement hash")
 }
 

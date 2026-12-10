@@ -3,5 +3,6 @@
 //! that signed it are trusted.
 
 pub mod canonical;
+pub mod chain;
 pub mod passkey;
 pub mod signature;
