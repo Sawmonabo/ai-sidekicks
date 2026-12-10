@@ -50,10 +50,10 @@ enum LimitsRead {
 /// limits to read, so it answers out of scope with no process started and no request sent. The
 /// sign-in reads as gone when the home's account read finds none signed in, or on the second read
 /// in a row that needed a renewal, had the sign-in refused by the usage server and left the home's
-/// `auth.json` unchanged. Fails when the
-/// account cannot be read from the registry, the home's `auth.json` cannot be read, the service
-/// cannot start, the read gets no answer, its reset credits cannot be kept, or the switching
-/// service carrying the account refuses or never answers the renewed sign-in handed to it.
+/// `auth.json` unchanged. Fails when the account cannot be read from the registry, the home's
+/// `auth.json` cannot be read, the service cannot start, the read gets no answer, its reset
+/// credits cannot be kept, or the switching service carrying the account refuses or never answers
+/// the renewed sign-in handed to it.
 pub(super) async fn observe_codex_limits(
     legs: &CodexAccountLegs,
     provider_account_id: ProviderAccountId,
