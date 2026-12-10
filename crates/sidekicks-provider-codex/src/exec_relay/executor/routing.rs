@@ -13,11 +13,16 @@ use super::connection_ids::UNKNOWN_ID;
 use super::policy_requests::deny_answer;
 use super::{ClientRequest, CodexExecutor, RELAY_REQUEST_PREFIX, WatchedAnswer, record_end};
 use crate::exec_relay::executor_end::ProcessEventKind;
-use crate::exec_relay::message::{RoutedMessage, RoutedParams, splice, text_of};
+use crate::exec_relay::message::{
+    ClientParams, ExecutorParams, MessageHead, RoutedMessage, splice, text_of,
+};
 use crate::exec_relay::methods::{
     ClientMethod, FS_MISSING_CHANGED_METHOD, HTTP_REQUEST_BODY_DELTA_METHOD,
     NETWORK_POLICY_REQUEST_METHOD, PROCESS_CLOSED_METHOD, RelayIdKind, is_process_notification,
 };
+
+/// A line the executor wrote, read for the members the relay routes it by.
+type ExecutorMessage<'line> = RoutedMessage<'line, ExecutorParams<'line>>;
 
 /// What an answer began that no connection holds any more, by its relay id, for the relay to end.
 enum UnownedEnd {
@@ -30,7 +35,7 @@ enum UnownedEnd {
 impl CodexExecutor {
     // Routes one line the executor wrote.
     pub(super) fn take_line(&self, line: &str) {
-        let Some(message) = RoutedMessage::read(line) else {
+        let Some(message) = read_executor_message(line) else {
             tracing::warn!(
                 length = line.len(),
                 "the Codex executor wrote a line that is no message"
@@ -43,10 +48,10 @@ impl CodexExecutor {
                 .and_then(|id| serde_json::from_str::<String>(id.get()).ok())
                 .filter(|id| id.starts_with(RELAY_REQUEST_PREFIX))
         {
-            let answer = match (message.result, message.error) {
-                (Some(result), _) => Ok(result.to_owned()),
-                (None, error) => Err(error
-                    .and_then(|error| error.message)
+            let answer = match message.result {
+                Some(result) => Ok(result.to_owned()),
+                None => Err(message
+                    .refusal_words()
                     .unwrap_or_else(|| "no reason given".to_owned())),
             };
             if let Some(waiting) = lock(&self.pending).remove(&id)
@@ -154,7 +159,7 @@ impl CodexExecutor {
     fn client_answer(
         &self,
         line: &str,
-        message: &RoutedMessage<'_>,
+        message: &ExecutorMessage<'_>,
         id: &RawValue,
         request: &ClientRequest,
     ) -> (String, Option<UnownedEnd>) {
@@ -213,7 +218,7 @@ impl CodexExecutor {
         &self,
         kind: RelayIdKind,
         line: &str,
-        message: &RoutedMessage<'_>,
+        message: &ExecutorMessage<'_>,
         id: &RawValue,
         request: &ClientRequest,
     ) -> (String, Option<String>) {
@@ -226,7 +231,7 @@ impl CodexExecutor {
         let mut unowned = None;
         let named = message
             .result
-            .and_then(|result| serde_json::from_str::<RoutedParams<'_>>(result.get()).ok())
+            .and_then(|result| serde_json::from_str::<ClientParams<'_>>(result.get()).ok())
             .and_then(|result| result.id_of(kind))
             .and_then(|raw| {
                 let relay_id = text_of(raw)?;
@@ -250,7 +255,7 @@ impl CodexExecutor {
     // Hands `line`, the executor's policy ask `id` about the process `params` names by its relay
     // id, to the connection that started it under its own id, keeping the ask until that
     // connection answers it or goes; an ask no connection can answer is denied at once.
-    fn take_policy_request(&self, line: &str, id: &RawValue, params: &RoutedParams<'_>) {
+    fn take_policy_request(&self, line: &str, id: &RawValue, params: &ExecutorParams<'_>) {
         let owner = params
             .process_id
             .and_then(text_of)
@@ -281,7 +286,7 @@ impl CodexExecutor {
     // Hands `line`, the executor's `method` about the process `params` names by its relay id, to
     // the connection that started it under its own id, recording the process's end; a process no
     // connection owns has its message reach no one.
-    fn take_process_notification(&self, line: &str, method: &str, params: &RoutedParams<'_>) {
+    fn take_process_notification(&self, line: &str, method: &str, params: &ExecutorParams<'_>) {
         let relay_id = params.process_id.and_then(text_of);
         if let Some(relay_id) = &relay_id
             && let Some(kind) = ProcessEventKind::from_method(method)
@@ -321,7 +326,7 @@ impl CodexExecutor {
     // Hands `line`, a body delta of the http request `params` names by its relay id, to the
     // connection that sent it under its own id, forgetting the id at its last delta; a delta no
     // connection owns reaches no one, as Codex drops one.
-    fn take_body_delta(&self, line: &str, params: &RoutedParams<'_>) {
+    fn take_body_delta(&self, line: &str, params: &ExecutorParams<'_>) {
         let relay_id = params.request_id.and_then(text_of);
         let owned = relay_id.as_ref().and_then(|relay_id| {
             let mut ids = lock(&self.http_requests);
@@ -345,4 +350,18 @@ impl CodexExecutor {
         let routed = splice(line, [(raw, own_id.as_str())]);
         self.answer_connection(owner.connection, routed);
     }
+}
+
+// `line` read as the executor's message; `None` for a line that is no message. Where its params do
+// not read as the members the relay routes by, it is read without them, which is logged, so an
+// answer still reaches its caller by its id.
+fn read_executor_message(line: &str) -> Option<ExecutorMessage<'_>> {
+    RoutedMessage::read(line).or_else(|| {
+        let message = MessageHead::read(line)?;
+        tracing::warn!(
+            method = message.method.as_deref(),
+            "the Codex executor wrote params the relay cannot read"
+        );
+        Some(message.without_params())
+    })
 }

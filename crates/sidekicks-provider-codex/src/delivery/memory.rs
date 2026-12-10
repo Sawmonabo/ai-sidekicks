@@ -145,6 +145,9 @@ pub(crate) struct CodexDeliveryMemory {
     pub(crate) turn_opening_by_turn_id: HashMap<String, CodexTurnOpening>,
     /// The last error per turn Codex will not retry, by turn id.
     pub(crate) final_error_by_turn_id: HashMap<String, CodexTurnErrorReading>,
+    /// The words of each config warning the session was told on its current reading, which Codex
+    /// sends its conversation again as a `warning` that posts nothing a second time.
+    pub(crate) config_warning_summaries: HashSet<String>,
     /// Turns Codex retried after an error, so a final error on one means its retries ran out.
     pub(crate) retried_turn_ids: HashSet<String>,
     /// Runs whose turn a faster-model retry stopped, by that turn's id: its end is the retry's,
@@ -232,6 +235,7 @@ impl CodexDeliveryMemory {
             starting_turns: VecDeque::new(),
             turn_opening_by_turn_id: HashMap::new(),
             final_error_by_turn_id: HashMap::new(),
+            config_warning_summaries: HashSet::new(),
             retried_turn_ids: HashSet::new(),
             retried_run_id_by_turn_id: HashMap::new(),
             tool_row_event_id_by_item_id: HashMap::new(),

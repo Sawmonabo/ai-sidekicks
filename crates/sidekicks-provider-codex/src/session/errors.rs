@@ -204,8 +204,8 @@ pub(crate) enum CodexError {
         /// Where the policy failed to read, and why.
         detail: String,
     },
-    /// A `config.toml` of the person's Codex cannot be read as Codex reads it, so Codex would not
-    /// start on it.
+    /// The folder of a `config.toml` of the person's Codex cannot be resolved through its links,
+    /// so the layer Codex reports for that file cannot be matched to it.
     #[error(transparent)]
     ConfigUnreadable(CodexConfigFileError),
     /// The driver's configuration lacks the shape the driver needs: a wiring defect.
@@ -488,7 +488,7 @@ impl From<CodexError> for DriverError {
             )),
             CodexError::ConfigUnreadable(_) => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
-                "Codex's configuration cannot be read, so Codex would not start",
+                "Codex's configuration folder cannot be read",
                 RefusalCode::ProviderUnavailable,
                 error,
             )),

@@ -98,6 +98,7 @@ mod file_facts;
 mod file_watch;
 #[cfg(any(test, feature = "test-support"))]
 mod footprint;
+pub mod hang_up;
 mod held_file;
 mod held_folder;
 mod hidden_entry;

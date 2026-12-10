@@ -55,7 +55,7 @@ use crate::service::telemetry_switches::{
 };
 use crate::service::trust::list_codex_hooks;
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object, read_next_cursor};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 use crate::transport::socket::CodexSocketWait;
 use crate::version::{CODEX_CLIENT_NAME, CodexInitializeReply, read_reported_version};
@@ -503,7 +503,8 @@ pub(super) async fn join_former_service(
 }
 
 /// Every conversation the service has loaded, read page by page. Fails as a page's request does,
-/// and with `CodexError::Transport` for a reply that is not a page or a cursor past the bound.
+/// and with `CodexError::Transport` for a reply that is not a page, that names the cursor it was
+/// sent again, or a cursor past the bound.
 pub(crate) async fn read_codex_loaded_threads(
     connection: &CodexAppServerConnection,
 ) -> Result<Vec<String>, CodexError> {
@@ -514,7 +515,7 @@ pub(crate) async fn read_codex_loaded_threads(
             .request(
                 THREAD_LOADED_LIST_METHOD,
                 &ThreadLoadedListParams {
-                    cursor,
+                    cursor: cursor.clone(),
                     limit: Some(LOADED_THREADS_PAGE_LIMIT),
                 },
             )
@@ -532,9 +533,13 @@ pub(crate) async fn read_codex_loaded_threads(
                 .iter()
                 .filter_map(|id| serde_json::from_str::<String>(id.get()).ok()),
         );
-        match page.next_cursor.filter(|next| !next.is_empty()) {
-            Some(next) => cursor = Some(next),
-            None => return Ok(thread_ids),
+        cursor = read_next_cursor(
+            THREAD_LOADED_LIST_METHOD,
+            cursor.as_deref(),
+            page.next_cursor,
+        )?;
+        if cursor.is_none() {
+            return Ok(thread_ids);
         }
     }
     Err(CodexError::Transport {

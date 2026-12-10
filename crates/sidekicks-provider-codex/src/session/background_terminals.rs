@@ -11,7 +11,7 @@ use crate::app_server_protocol::{
     ThreadBackgroundTerminalsListParams, ThreadBackgroundTerminalsTerminateParams,
 };
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object, read_next_cursor};
 use crate::transport::diagnostics::CodexTeardownStep;
 
 /// The most pages one list read follows, so a cursor that never ends cannot spin the read.
@@ -39,7 +39,8 @@ struct TerminateReply {
 
 /// The process id of every command `thread_id` still runs, as Codex's schema types it, text,
 /// read page by page within twenty pages. Fails as a page's request fails, and with
-/// `CodexError::Transport` for a reply that is not a page or a cursor past the page bound.
+/// `CodexError::Transport` for a reply that is not a page, that names the cursor it was sent
+/// again, or a cursor past the page bound.
 pub(crate) async fn list_codex_running_commands(
     connection: &CodexAppServerConnection,
     thread_id: &str,
@@ -51,7 +52,7 @@ pub(crate) async fn list_codex_running_commands(
             .request(
                 THREAD_BACKGROUND_TERMINALS_LIST_METHOD,
                 &ThreadBackgroundTerminalsListParams {
-                    cursor: cursor.take(),
+                    cursor: cursor.clone(),
                     limit: None,
                     thread_id: thread_id.to_owned(),
                 },
@@ -72,9 +73,13 @@ pub(crate) async fn list_codex_running_commands(
                 .and_then(|id| serde_json::from_str::<String>(id.get()).ok())
                 .filter(|id| !id.is_empty())
         }));
-        match page.next_cursor.filter(|next| !next.is_empty()) {
-            Some(next) => cursor = Some(next),
-            None => return Ok(process_ids),
+        cursor = read_next_cursor(
+            THREAD_BACKGROUND_TERMINALS_LIST_METHOD,
+            cursor.as_deref(),
+            page.next_cursor,
+        )?;
+        if cursor.is_none() {
+            return Ok(process_ids);
         }
     }
     Err(CodexError::Transport {

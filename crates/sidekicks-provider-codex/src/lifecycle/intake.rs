@@ -754,7 +754,7 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
     fn settings_reading_began(&mut self) -> BoxFuture<'_, ()> {
         async move {
             // A record let go has no session to post on.
-            if let Some(record) = &self.record {
+            if let Some(record) = &mut self.record {
                 self.parts
                     .delivery
                     .deliver_settings_reading_began(record)

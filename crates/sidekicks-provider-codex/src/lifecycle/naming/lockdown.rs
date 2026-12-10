@@ -11,10 +11,13 @@ use crate::config_read::permission_profiles::{CODEX_READ_ONLY_PROFILE, DEFAULT_P
 use crate::service::command_line::write_config_override;
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
-use crate::thread::settings::memories::CODEX_MEMORIES_FEATURE_KEY;
+use crate::thread::settings::memories::{
+    CODEX_GENERATE_MEMORIES_KEY, CODEX_MEMORIES_FEATURE_KEY, CODEX_USE_MEMORIES_KEY,
+};
 
-/// The switches a throwaway conversation turns off.
-const SWITCHES_OFF: [&str; 26] = [
+/// The switches a throwaway conversation turns off. Both memory keys go off beside the feature,
+/// since a person's legacy `features.memory_tool` sorts after `features.memories` and outranks it.
+const SWITCHES_OFF: [&str; 28] = [
     "features.apps",
     "features.code_mode",
     "features.code_mode_only",
@@ -26,6 +29,8 @@ const SWITCHES_OFF: [&str; 26] = [
     "features.hooks",
     "features.image_generation",
     CODEX_MEMORIES_FEATURE_KEY,
+    CODEX_USE_MEMORIES_KEY,
+    CODEX_GENERATE_MEMORIES_KEY,
     "features.multi_agent",
     "features.multi_agent_v2",
     "features.plugins",

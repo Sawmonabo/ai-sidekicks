@@ -490,18 +490,20 @@ impl CodexDriver {
     }
 
     // Every entry of the session's command list, from the live session's list or a fresh read on
-    // its account's service over the folder its runs work in.
+    // a service on its account's home over the folder its runs work in.
     async fn read_command_entries(
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
     ) -> Result<Vec<ProviderCommandEntry>, DriverError> {
-        let source = self
-            .resolve_command_source(session_id, provider_account_id)
-            .await?;
         let listed = self
-            .provider_commands
-            .compose_provider_command_list(&source)
+            .read_with_command_source(session_id, provider_account_id, |source| async move {
+                Ok::<_, DriverError>(
+                    self.provider_commands
+                        .compose_provider_command_list(&source)
+                        .await?,
+                )
+            })
             .await?;
         Ok(listed
             .bindings

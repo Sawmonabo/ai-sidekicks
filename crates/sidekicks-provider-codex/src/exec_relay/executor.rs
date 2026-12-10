@@ -41,7 +41,7 @@ use self::policy_requests::{PolicyRequests, deny_answer};
 use crate::exec_relay::executor_end::{
     ProcessLedger, compose_executor_ended_answer, compose_executor_ended_body_delta,
 };
-use crate::exec_relay::message::{RoutedParams, splice, text_of};
+use crate::exec_relay::message::{ClientParams, splice, text_of};
 use crate::exec_relay::methods::{
     ClientMethod, FS_CLOSE_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD, PROCESS_TERMINATE_METHOD,
     RelayIdKind,
@@ -360,7 +360,7 @@ impl CodexExecutor {
         line: &str,
         id: &RawValue,
         method: ClientMethod,
-        params: Option<&RoutedParams<'_>>,
+        params: Option<&ClientParams<'_>>,
     ) -> Result<(String, bool), String> {
         let relay_request_id = format!(
             "\"{CLIENT_REQUEST_PREFIX}{}\"",
@@ -428,7 +428,10 @@ impl CodexExecutor {
                 method,
                 relay_id: kept_id,
                 streams: method == ClientMethod::HttpRequest
-                    && params.is_some_and(|params| params.stream_response),
+                    && params
+                        .and_then(|params| params.stream_response)
+                        .and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok())
+                        .unwrap_or(false),
             },
         );
         Ok((relayed, is_minted))

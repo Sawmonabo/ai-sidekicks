@@ -68,8 +68,9 @@ impl CodexServiceRegistry {
         read(Arc::clone(held.service())).await
     }
 
-    /// A started service on `home`, an account's home its caller names, never resolved: the
-    /// home's lasting service while it serves; else the transient service on the home of `home`'s
+    /// A started service on `home`, an account's home or the person's own Codex folder its caller
+    /// names, never resolved: the home's lasting service, or the folder's terminal or joined one,
+    /// while it serves; else the transient service on the home of `home`'s
     /// kind, joined where one runs and otherwise made once the caller holds the home, which every
     /// caller of that kind shares while any holds it. A caller of another kind waits for the home
     /// until the transient there is retired. Fails as the service's start fails, and once the

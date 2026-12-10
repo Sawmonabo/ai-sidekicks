@@ -1,6 +1,7 @@
 //! A Codex run's calls: its session's settle, its interrupt, the answer to an ask it raised, the
 //! skills a person picked for its message, and the source its session's command list is read from.
 
+use std::future::Future;
 use std::path::Path;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -74,29 +75,38 @@ impl CodexDriver {
             .await
     }
 
-    /// What `session_id`'s command list is read from: the live session's own source, else the
-    /// service of `provider_account_id`, the account the session's runs are admitted against,
-    /// started if it is not, over the folder the session's runs work in, with no run. Fails as the
-    /// folder cannot be resolved and as the service cannot start.
-    pub(super) async fn resolve_command_source(
+    /// Runs `read` with `session_id`'s command source: the live session's own, else one at rest
+    /// over the folder the session's runs work in, with no run, on a service on the home of
+    /// `provider_account_id`, the account the session's runs are admitted against, held as the
+    /// registry's `read_on_account_home` holds one, so an idle session's read leaves no Codex
+    /// process behind. Fails as the folder cannot be resolved, as the service cannot be
+    /// held and as `read` fails.
+    pub(super) async fn read_with_command_source<Answer, Reading>(
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
-    ) -> Result<CodexCommandSource, DriverError> {
+        read: impl FnOnce(CodexCommandSource) -> Reading,
+    ) -> Result<Answer, DriverError>
+    where
+        Reading: Future<Output = Result<Answer, DriverError>>,
+    {
         if let Some(source) = self.views.command_source(session_id) {
-            return Ok(source);
+            return read(source).await;
         }
         let run_folder = resolve_run_folder(&self.spawn_contexts, session_id).await?;
-        let service = self.registry.service_for(&provider_account_id).await?;
-        service
-            .ensure_started(service.dependencies().startup_timeout)
-            .await?;
-        Ok(CodexCommandSource::at_rest(
-            session_id,
-            service,
-            provider_account_id,
-            &run_folder,
-        ))
+        let account = provider_account_id.clone();
+        Box::pin(
+            self.registry
+                .read_on_account_home(&provider_account_id, |service| {
+                    read(CodexCommandSource::at_rest(
+                        session_id,
+                        service,
+                        account,
+                        &run_folder,
+                    ))
+                }),
+        )
+        .await
     }
 
     /// The skills `picks` names as Codex lists them for the session, each by its name and the
@@ -109,10 +119,11 @@ impl CodexDriver {
         provider_account_id: ProviderAccountId,
         picks: Vec<QueuedSkillPick>,
     ) -> Result<Vec<PickedSkill>, DriverError> {
-        let source = self
-            .resolve_command_source(session_id, provider_account_id)
+        let listed = self
+            .read_with_command_source(session_id, provider_account_id, |source| async move {
+                Ok::<_, DriverError>(self.provider_commands.read_skill_files(&source).await?)
+            })
             .await?;
-        let listed = self.provider_commands.read_skill_files(&source).await?;
         picks
             .iter()
             .map(|pick| {

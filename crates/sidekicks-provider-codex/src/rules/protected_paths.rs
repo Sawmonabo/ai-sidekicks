@@ -104,9 +104,9 @@ async fn read_home(
     })
 }
 
-// Adds the rows `replies` give: each deny the home's own settings set, from its reply for no folder,
-// as the home's row, and each deny a project's reply brings in beyond those as that project's row,
-// each row once.
+// Adds the rows `replies` give: each deny the home's own settings set, from its reply for no
+// folder, as the home's row, and each deny a project's reply brings in beyond those as that
+// project's row, each row once.
 fn list_home_rows(
     rows: &mut Vec<ProviderProtectedPath>,
     sources: &CodexRuleListingSources<'_>,

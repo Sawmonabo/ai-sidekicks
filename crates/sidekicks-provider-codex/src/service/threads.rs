@@ -79,6 +79,9 @@ pub(crate) struct CodexServiceThreads {
     /// The bytes of the held frames' params.
     held_bytes: usize,
     claims_in_flight: usize,
+    /// Each open claim of a session's own `thread/start`, with the config warnings Codex sent
+    /// while it was in flight.
+    starts: Vec<CodexThreadStart>,
     /// When the oldest held frame falls due, `None` while nothing is held or a claim is open.
     expiry: watch::Sender<Option<Instant>>,
     /// Bumped at every registration, so a reader waiting on a thread's owner wakes to look again.
@@ -92,6 +95,17 @@ pub(crate) struct CodexServiceThreads {
 pub(crate) struct ThreadClaim {
     threads: Arc<Mutex<CodexServiceThreads>>,
     report_unclaimed: UnclaimedThreadFrameReport,
+    starting_session: Option<SessionId>,
+}
+
+// A session's own `thread/start` and the config warnings of its reading, which Codex sends on the
+// starting connection alone, naming no conversation, before its reply and the session's attach.
+struct CodexThreadStart {
+    session_id: SessionId,
+    // Whether the start is being sent: only then is a warning its own, since an earlier one is
+    // still the reading Codex sends at `initialize`.
+    is_sent: bool,
+    warnings: Vec<Box<RawValue>>,
 }
 
 impl CodexServiceThreads {
@@ -115,6 +129,7 @@ impl CodexServiceThreads {
             held_frames: VecDeque::new(),
             held_bytes: 0,
             claims_in_flight: 0,
+            starts: Vec::new(),
             expiry: watch::Sender::new(None),
             registrations: watch::Sender::new(0),
         }
@@ -167,6 +182,28 @@ impl CodexServiceThreads {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .copied()
+            .collect()
+    }
+
+    /// Keeps a config warning for every session's own `thread/start` being sent, each warning
+    /// once; answers whether any was, so the warning is that start's and not the service's.
+    pub(crate) fn record_start_warning(&mut self, params: &RawValue) -> bool {
+        let mut is_kept = false;
+        for start in self.starts.iter_mut().filter(|start| start.is_sent) {
+            is_kept = true;
+            if !start.warnings.iter().any(|kept| kept.get() == params.get()) {
+                start.warnings.push(params.to_owned());
+            }
+        }
+        is_kept
+    }
+
+    /// Takes the config warnings kept for `session_id`'s own starts, in arrival order.
+    pub(crate) fn take_start_warnings(&mut self, session_id: SessionId) -> Vec<Box<RawValue>> {
+        self.starts
+            .iter_mut()
+            .filter(|start| start.session_id == session_id)
+            .flat_map(|start| std::mem::take(&mut start.warnings))
             .collect()
     }
 
@@ -236,20 +273,31 @@ impl CodexServiceThreads {
             .map(|former| former.session)
     }
 
-    /// Opens a claim for a start or fork whose thread is not known yet; while any claim is open no
-    /// held frame expires. The claim closes when it is dropped, however its caller ends; the last
+    /// Opens a claim for a start or fork whose thread is not known yet, `starting_session` naming
+    /// the session whose own `thread/start` it is; while any claim is open no held frame expires. The claim closes when it is dropped, however its caller ends; the last
     /// one to close reports the frames held past the timeout and keeps the younger. It locks
     /// `threads` to open and to close, so it is never dropped under that lock.
-    pub(crate) fn begin_claim(threads: &Arc<Mutex<Self>>) -> ThreadClaim {
+    pub(crate) fn begin_claim(
+        threads: &Arc<Mutex<Self>>,
+        starting_session: Option<SessionId>,
+    ) -> ThreadClaim {
         let report_unclaimed = {
             let mut index = lock(threads);
             index.claims_in_flight += 1;
+            if let Some(session_id) = starting_session {
+                index.starts.push(CodexThreadStart {
+                    session_id,
+                    is_sent: false,
+                    warnings: Vec::new(),
+                });
+            }
             index.rearm_expiry();
             Arc::clone(&index.report_unclaimed)
         };
         ThreadClaim {
             threads: Arc::clone(threads),
             report_unclaimed,
+            starting_session,
         }
     }
 
@@ -331,11 +379,39 @@ impl PartialEq for CodexHeldThreadFrame {
     }
 }
 
+impl ThreadClaim {
+    /// Marks the session's own `thread/start` this claim holds as being sent, so the config
+    /// warnings read from now on are its own. Called once a reply on the connection proved the
+    /// reading Codex sends at `initialize` read, and never under the index's lock.
+    pub(crate) fn mark_start_sent(&self) {
+        let Some(session_id) = self.starting_session else {
+            return;
+        };
+        let mut index = lock(&self.threads);
+        if let Some(start) = index
+            .starts
+            .iter_mut()
+            .find(|start| start.session_id == session_id)
+        {
+            start.is_sent = true;
+        }
+    }
+}
+
 impl Drop for ThreadClaim {
     fn drop(&mut self) {
         let expired = {
             let mut index = lock(&self.threads);
             index.claims_in_flight -= 1;
+            // A start that ended before its session attached takes its warnings with it.
+            if let Some(session_id) = self.starting_session
+                && let Some(position) = index
+                    .starts
+                    .iter()
+                    .position(|start| start.session_id == session_id)
+            {
+                index.starts.swap_remove(position);
+            }
             if index.claims_in_flight > 0 {
                 return;
             }

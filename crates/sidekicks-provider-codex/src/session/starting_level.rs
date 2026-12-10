@@ -123,7 +123,8 @@ fn compose_starting_level(
 fn compose_workspace_level(values: &ConfigValues) -> PermissionLevel {
     match values.approval_policy.as_ref().and_then(Value::as_str) {
         Some("never") => PermissionLevel::Sandboxed,
-        // Asking on every untrusted command is more careful than any level that writes.
+        // `config/read` still reports `untrusted`, which Codex refuses when it loads a
+        // conversation, so it starts at the most careful level.
         Some("untrusted") => PermissionLevel::Readonly,
         // On request, or a granular table of the asks it lets through.
         _ if values.approvals_reviewer.as_deref() == Some("auto_review") => {

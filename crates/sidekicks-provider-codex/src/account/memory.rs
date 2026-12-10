@@ -242,10 +242,10 @@ mod tests {
     use crate::service::supervisor::test_service::{
         ScriptedCodexService, start_scripted_terminal_service,
     };
-    // Codex's own memories land in the account's home and in the switching home, each file counted
-    // once, a file the switching home already holds kept, and the person's own folder left as it was.
-    // Killed by the switching home left out, by a file counted per home, by an overwrite there, by a
-    // config read sent with a folder, and by a feature list read for a conversation.
+    // Codex's own memories land in the account's home and in the switching home, each file
+    // counted once, a file the switching home already holds kept, and the person's own folder left
+    // as it was. Killed by the switching home left out, by a file counted per home, by an overwrite
+    // there, by a config read sent with a folder, and by a feature list read for a conversation.
     #[tokio::test(flavor = "multi_thread")]
     async fn codex_memories_land_in_the_account_and_switching_homes_and_count_once() {
         let fixture = Fixture::new(Arc::new(find_codex_descriptor)).await;
@@ -277,9 +277,9 @@ mod tests {
         );
     }
 
-    // The memory import's legs over a registry holding the scripted terminal service on the person's
-    // own Codex folder, which is that service's own home; answers the legs, the switching home, and
-    // the scripted service, whose connection the test answers.
+    // The memory import's legs over a registry holding the scripted terminal service on the
+    // person's own Codex folder, which is that service's own home; answers the legs, the switching
+    // home, and the scripted service, whose connection the test answers.
     async fn codex_legs(
         fixture: &Fixture,
     ) -> (
@@ -313,8 +313,8 @@ mod tests {
     }
 
     // Answers the import's config read on `scripted` with `config`, asserting it is Codex's config
-    // read for no project folder, then its feature list, asserting it names no conversation, with the
-    // memory feature off.
+    // read for no project folder, then its feature list, asserting it names no conversation, with
+    // the memory feature off.
     async fn answer_memory_reads(scripted: &mut ScriptedCodexService, config: &Value) {
         let config_read = scripted.script.next_sent().await;
         assert_eq!(config_read["method"], "config/read", "{config_read}");

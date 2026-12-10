@@ -279,7 +279,7 @@ impl CodexSessionEstablishment {
         )
         .await
         .map_err(CodexError::Driver)?;
-        let claim = service.begin_thread_claim();
+        let claim = service.begin_thread_start_claim(params.session_id);
         let service_tier =
             compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
         // Opened once, so a start sent again carries the same secret.
@@ -290,8 +290,8 @@ impl CodexSessionEstablishment {
         )?;
         let route = tool_servers.as_ref().map(CodexDaemonToolServers::route);
         let services = &*self.dependencies.services;
-        let (start_settings, start_connection, start_service) =
-            (&settings, &*connection, &*service);
+        let (start_settings, start_connection, start_service, start_claim) =
+            (&settings, &*connection, &*service, &claim);
         let reply = send_with_stale_name_resend(
             start_connection,
             &settings.working_directory,
@@ -308,6 +308,8 @@ impl CodexSessionEstablishment {
                     .await?;
                     let mut start = compose_codex_thread_start_params(start_settings, table);
                     start.service_tier = service_tier;
+                    // The servers' read answered first, after every warning of `initialize`.
+                    start_claim.mark_start_sent();
                     start_connection.request(THREAD_START_METHOD, &start).await
                 }
             },

@@ -172,10 +172,11 @@ pub(crate) fn walk_profile_chain<'profiles>(
     })
 }
 
-/// The filesystem entries in force for the profile `selected`: the chain [`walk_profile_chain`]
-/// walks, folded from the root parent down, each child's entry replacing its parent's and two
-/// scoped entries merging sub-path by sub-path. No entry where `profiles` does not define
-/// `selected`. Fails as [`walk_profile_chain`] fails, and with [`unreadable_config_reply`]'s
+/// The filesystem entries the config's own profiles set for the profile `selected`: the chain
+/// [`walk_profile_chain`] walks, folded from the root parent down, each child's entry replacing its
+/// parent's and two scoped entries merging sub-path by sub-path. A built-in parent's own entries
+/// are left out: they read or write, and none denies, so no deny in force is missed. No entry where
+/// `profiles` does not define `selected`. Fails as [`walk_profile_chain`] fails, and with [`unreadable_config_reply`]'s
 /// failure where a filesystem table of the chain does not read as Codex serializes one.
 pub(crate) fn resolve_filesystem_entries(
     selected: &str,

@@ -3,9 +3,10 @@
 //! own Codex folder, on a socket of its own beside the home's, with the home's own switches and no
 //! record, relay or export, never the home's service. It is made while its first holder holds the
 //! home and lets the home go only once it has stopped, so at most one transient service runs on a
-//! home at a time, and it unloads a conversation as its connection drops. On an account's home
-//! every holder of the same home kind shares the one made there while any of them holds it, so a
-//! sign-in that holds it for minutes queues no read behind it. Nothing restarts it, its retirement
+//! home at a time, and it unloads a conversation as its connection drops. Every holder of the same
+//! home kind shares the one made on a home while any of them holds it, on an account's home and,
+//! for config reads, on the person's own folder, so a sign-in that holds it for minutes queues no
+//! read behind it, and sessions created at once start one process. Nothing restarts it, its retirement
 //! runs once, when its last holder lets it go or drops it, and the daemon's stop stops one still
 //! running.
 

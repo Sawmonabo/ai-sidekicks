@@ -168,8 +168,7 @@ impl CodexServiceRegistry {
     /// The switching service while it serves, never made or started here; `None` while it does
     /// not.
     pub(crate) fn serving_switching_service(&self) -> Option<Arc<CodexService>> {
-        self.service_on(&switching_home(&self.dependencies.data_folder))
-            .filter(|service| service.is_serving())
+        self.serving_service_on(&switching_home(&self.dependencies.data_folder))
     }
 
     /// The service of the home that holds a conversation of `provider_account_id`'s, as `home`

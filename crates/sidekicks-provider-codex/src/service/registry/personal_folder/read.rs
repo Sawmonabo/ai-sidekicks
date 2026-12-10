@@ -1,6 +1,7 @@
 //! Codex's config read and the machine probe on the person's own Codex folder. Each runs on the
-//! daemon's service there where one fits; otherwise on a read's transient service on the folder,
-//! never the folder's service, which stops once the read settles. A transient service unloads a
+//! daemon's service there where one fits; otherwise on a transient service on the folder, never
+//! the folder's service, which stops once the read settles: config reads share the one running
+//! there while any of them holds it, as reads on an account's home do. A transient service unloads a
 //! conversation as its connection drops, so a probe that follows a config read runs on the
 //! service the read started. The probe never runs on a joined service, whose unload delay the
 //! daemon does not set, so its throwaway conversation would outlive it. A stored turn is read only
@@ -8,7 +9,6 @@
 //! transient service.
 
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
@@ -30,11 +30,12 @@ pub(crate) enum PersonalFolderRead {
 
 impl CodexServiceRegistry {
     /// Runs `read` on a started service on the person's own Codex folder: for a config read the
-    /// daemon's service there, the terminal or a joined one, while it serves; for a probe the
-    /// terminal service while it serves; otherwise a read's transient service on the folder,
-    /// started once the read holds the folder and stopped once the read settled and the service is
-    /// free. Fails as the transient service's socket cannot be named or its folder made, once the
-    /// daemon is shutting down, as the start fails, and as `read` fails.
+    /// daemon's service there, the terminal or a joined one, while it serves, else the transient
+    /// service on the folder every config read shares while any holds it; for a probe the
+    /// terminal service while it serves, else a transient service of its own, since a joined
+    /// service may serve the folder. A transient service is stopped once its last read settled and
+    /// it is free. Fails as the transient service's socket cannot be named or its folder made,
+    /// once the daemon is shutting down, as the start fails, and as `read` fails.
     pub(crate) async fn read_on_personal_folder<Answer, Reading>(
         &self,
         purpose: PersonalFolderRead,
@@ -43,14 +44,20 @@ impl CodexServiceRegistry {
     where
         Reading: Future<Output = Result<Answer, CodexError>>,
     {
-        let folder = self.homes.terminal_reach_home().codex_home;
-        if let Some(service) = self.fitting_service(purpose, &folder) {
+        let home = self.homes.terminal_reach_home();
+        if purpose == PersonalFolderRead::Config {
+            return self.read_on_home(home, read).await;
+        }
+        if let Some(service) = self
+            .daemon_terminal_service()
+            .filter(|service| service.is_serving())
+        {
             service
                 .ensure_started(self.dependencies.startup_timeout)
                 .await?;
             return read(service).await;
         }
-        let hold = TRANSIENT_HOLDS.acquire(folder).await;
+        let hold = TRANSIENT_HOLDS.acquire(home.codex_home).await;
         self.read_on_transient(hold, CodexHomeKind::PersonalFolder, read)
             .await
     }
@@ -77,20 +84,6 @@ impl CodexServiceRegistry {
         }
         self.read_on_personal_folder(PersonalFolderRead::Probe, probe)
             .await
-    }
-
-    // The service of the daemon's on `folder` that `purpose` fits and that serves; `None` where
-    // the read takes a transient one.
-    pub(in crate::service::registry) fn fitting_service(
-        &self,
-        purpose: PersonalFolderRead,
-        folder: &Path,
-    ) -> Option<Arc<CodexService>> {
-        match purpose {
-            PersonalFolderRead::Config => self.service_on(folder),
-            PersonalFolderRead::Probe => self.daemon_terminal_service(),
-        }
-        .filter(|service| service.is_serving())
     }
 
     // The daemon's own terminal service on the person's own folder, serving or not; `None` where

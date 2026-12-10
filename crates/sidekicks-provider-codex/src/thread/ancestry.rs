@@ -12,7 +12,7 @@ use crate::app_server_protocol::{
     THREAD_LIST_METHOD, ThreadListParams, ThreadSortKey, ThreadSourceKind,
 };
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object, read_next_cursor};
 
 /// The threads one `thread/list` page asks for.
 const THREAD_LIST_PAGE_LIMIT: u32 = 100;
@@ -106,7 +106,7 @@ pub(crate) async fn list_recent_helper_threads(
 /// Where `thread_id` sits under the threads `session_of` says a session holds on `connection`'s
 /// service, read from `thread/list` only when no session holds the thread itself. `session_of` is
 /// called between the walk's requests, never across one. Fails as a request fails, and with
-/// `CodexError::Transport` for a reply that is not a page.
+/// `CodexError::Transport` for a reply that is not a page or names the cursor it was sent again.
 pub(crate) async fn place_codex_thread(
     connection: &CodexAppServerConnection,
     thread_id: &str,
@@ -131,7 +131,7 @@ pub(crate) async fn place_codex_thread(
                     CodexUnplacedThread::NotListed,
                 ));
             }
-            let page = read_thread_list_page(connection, cursor.take()).await?;
+            let page = read_thread_list_page(connection, cursor.clone()).await?;
             pages_read += 1;
             let mut unread_threads = 0_usize;
             for entry in page.data {
@@ -153,7 +153,7 @@ pub(crate) async fn place_codex_thread(
                     "a Codex thread listing page held threads that did not read"
                 );
             }
-            cursor = page.next_cursor.filter(|next| !next.is_empty());
+            cursor = read_next_cursor(THREAD_LIST_METHOD, cursor.as_deref(), page.next_cursor)?;
             is_listing_ended = cursor.is_none();
         };
         let Some(parent) = parent else {
