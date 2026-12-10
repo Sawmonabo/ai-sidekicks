@@ -26,5 +26,5 @@ export function misaddressedBuilderPane(addressedKind: EntityRef["kind"]): Refus
 
 /** The state of a pane opened with no definition to author. */
 export function unaddressedBuilderPane(): WorkflowStripState {
-  return { kind: "empty", title: "This pane was opened without a definition to author." };
+  return { kind: "empty", title: "This pane was opened without a definition to author" };
 }

@@ -16,6 +16,7 @@ export function SecretAnswerField(props: SecretAnswerFieldProps): React.JSX.Elem
       type="password"
       className="meridian-input-ask__field meridian-form__input"
       aria-label={props.questionText}
+      placeholder="Kept out of the transcript"
       autoComplete="off"
       spellCheck={false}
       value={props.value}

@@ -37,7 +37,7 @@ function renderPayloadArm(payload: ArtifactPayloadReading): React.JSX.Element {
     case "text":
       return (
         <>
-          <p className="meridian-artifact-payload__note">The whole payload.</p>
+          <p className="meridian-artifact-payload__note">The whole payload</p>
           <ArtifactPayloadPreview text={payload.text} />
         </>
       );

@@ -108,14 +108,14 @@ function renderPanelBody(
     return <Nothing kind="not-loaded" placement="block" title="Loading…" />;
   }
   if (props.state.rows.length === 0) {
-    return <Nothing kind="empty" placement="block" title="Nothing made here yet." />;
+    return <Nothing kind="empty" placement="block" title="Nothing made here yet" />;
   }
   if (visibleRows.length === 0) {
     return (
       <Nothing
         kind="empty"
         placement="block"
-        title="No artifacts of the type this filter is set to."
+        title="No artifacts of the type this filter is set to"
         detail={
           `This session holds ${formatCount(props.state.rows.length)} of other types. Every ` +
           "type is on the filter above with its own count."

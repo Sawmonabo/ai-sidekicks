@@ -133,7 +133,7 @@ const SERVER_SENT_WORDS =
   "The server was sent to the background service. Every value typed here was cleared on submit.";
 
 /** What a sign-in whose page reached the browser settles with. */
-const SIGN_IN_PAGE_OPENED_WORDS = "The sign-in for that server opened in the default browser.";
+const SIGN_IN_PAGE_OPENED_WORDS = "The sign-in for that server opened in the default browser";
 
 /** What a running session the change could not reach reads after its name. */
-const OLD_SETTING_WORDS = "is still running with the old setting.";
+const OLD_SETTING_WORDS = "is still running with the old setting";

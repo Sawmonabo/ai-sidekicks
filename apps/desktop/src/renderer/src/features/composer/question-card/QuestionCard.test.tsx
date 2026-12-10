@@ -217,12 +217,12 @@ describe("a number question", () => {
 
     type(container, 0, "about ten");
     fireEvent.click(answerButton(container));
-    expect(container.textContent).toContain("That is not a number.");
+    expect(container.textContent).toContain("That is not a number");
     expect(sent).toStrictEqual([]);
 
     type(container, 0, "12");
     fireEvent.click(answerButton(container));
-    expect(container.textContent).not.toContain("That is not a number.");
+    expect(container.textContent).not.toContain("That is not a number");
     expect(sent).toStrictEqual([[{ kind: "typed", text: "12" }]]);
   });
 });

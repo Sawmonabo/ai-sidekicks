@@ -88,7 +88,7 @@ export function ArtifactRow(props: ArtifactRowProps): React.JSX.Element {
             <dt>Run</dt>
             <dd>
               {row.runId === undefined ? (
-                <Nothing kind="empty" placement="inline" title="No run produced this." />
+                <Nothing kind="empty" placement="inline" title="No run produced this" />
               ) : (
                 <WireFigure value={row.runId} />
               )}
@@ -112,7 +112,7 @@ function renderStringMap(
       <dt>{label}</dt>
       <dd>
         {entryPairs.length === 0 ? (
-          <Nothing kind="empty" placement="inline" title="None." />
+          <Nothing kind="empty" placement="inline" title="None" />
         ) : (
           <ul className="meridian-artifact-row__map">
             {entryPairs.map(([entryKey, entryValue]) => (

@@ -15,7 +15,7 @@
   padding: var(--meridian-space-3);
 }
 
-/* The `+` that opens a shell, at the strip's end and under `No active terminal.`. */
+/* The `+` that opens a shell, at the strip's end and under `No active terminal`. */
 .meridian-terminal-pane__open-shell {
   display: inline-flex;
   align-items: center;

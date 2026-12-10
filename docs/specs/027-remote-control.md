@@ -46,7 +46,7 @@ A session has exactly one owner, and that owner is the user. Every device is a c
 - **Where a device starts.** A device opens on the machine it last had in view; the desktop app on a machine opens on its own machine.
 - **A new session runs on the machine in view.** The new-session picker offers no machine, because the switch above it already chose one.
 - **One bell across machines.** The bell's count is the sum of what is waiting on every machine, as last read for one that is not reachable, so it always equals the lines the bell holds, and with two or more machines each line ends with its machine's name.
-- **A session's address on several machines.** A device asks each machine it can reach whether it holds the session and opens it there; if none does, it says `That session is not here.`
+- **A session's address on several machines.** A device asks each machine it can reach whether it holds the session and opens it there; if none does, it says `That session is not here`.
 - **Usage and spend are the machine's.** Settings › Providers shows the accounts, windows and spend of the machine in view; no figure is summed across machines.
 
 A device holds one encrypted channel to every machine it can reach while its app is open, reads each machine's waiting items for the bell and sends its presence on each; only the machine in view serves the screens. Each machine runs its own Claude Code and Codex, signed in to the accounts on its own Providers page, and a provider never learns that another machine exists.

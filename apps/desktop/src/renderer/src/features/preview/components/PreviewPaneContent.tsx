@@ -41,8 +41,8 @@ const OPEN_EXTERNAL_FALLBACK: PreviewPaneRejectionFallback = {
 };
 
 // Why Back or Forward is grayed, read from the page's own history.
-const NO_EARLIER_PAGE = "No earlier page to go back to.";
-const NO_LATER_PAGE = "No later page to go forward to.";
+const NO_EARLIER_PAGE = "No earlier page to go back to";
+const NO_LATER_PAGE = "No later page to go forward to";
 
 /** The page acts the pane's controls dispatch. */
 export interface PreviewChromeActs {
@@ -124,7 +124,7 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
       if (isFileAddress(submitted)) {
         // The draft is kept so the person can correct it; returning to following would replace
         // what they typed with the location they are still on.
-        refuseLocally("file-address", "The address field takes web destinations only.");
+        refuseLocally("file-address", "The address field takes web destinations only");
         return;
       }
       setAddressField(FOLLOWING_ADDRESS_FIELD);
@@ -212,7 +212,7 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             <Nothing
               kind="not-checked"
               placement="block"
-              title="No page is shown here."
+              title="No page is shown here"
               detail={geometry.outcome.refusal.detail}
             />
           ) : null}

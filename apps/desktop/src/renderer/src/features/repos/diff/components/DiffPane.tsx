@@ -35,13 +35,13 @@ const EMPTY_STATE_COPY: Readonly<
   Record<DiffCheckoutKind, { readonly title: string; readonly detail: string }>
 > = {
   workspace: {
-    title: "No diff has been asked for.",
+    title: "No diff has been asked for",
     detail:
       "None has been requested for this workspace, so the app is not " +
       "reporting that nothing changed.",
   },
   worktree: {
-    title: "No diff has been asked for.",
+    title: "No diff has been asked for",
     detail:
       "None has been requested for this execution root, so the app is " +
       "not reporting that nothing changed.",

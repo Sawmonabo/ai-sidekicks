@@ -23,7 +23,7 @@ export function WorktreeEntityDetail(props: EntityDetailProps): React.JSX.Elemen
       degradedConsequence={
         "a worktree that has since been merged or retired could still read as ready."
       }
-      absentTitle="No worktree with this identifier is in the session."
+      absentTitle="No worktree with this identifier is in the session"
       absentDetail={
         "A worktree joins the record when the session provisions a " +
         "checkout for it. Worktrees are created by the workspace they " +

@@ -48,11 +48,11 @@ describe("a form built from WorkflowParamSpec refuses an invalid answer", () => 
     expect(checkParamAnswers(FIELDS, answers)).toEqual({
       kind: "invalid",
       issues: {
-        summary: "Fill in this field.",
-        count: "Enter a number.",
-        tone: "Choose one of the listed options.",
+        summary: "Fill in this field",
+        count: "Enter a number",
+        tone: "Choose one of the listed options",
         payload: "This is not valid JSON. Check line 3, column 12.",
-        "reviewers.0.name": "Fill in this field.",
+        "reviewers.0.name": "Fill in this field",
       },
     });
   });
@@ -65,7 +65,7 @@ describe("a form built from WorkflowParamSpec refuses an invalid answer", () => 
 
     expect(checkParamAnswers(fields, { retries: " 3 ", reason: "" })).toEqual({
       kind: "invalid",
-      issues: { reason: "Fill in this field." },
+      issues: { reason: "Fill in this field" },
     });
     expect(isParamFieldShown(fields[1]!, { retries: "2" }, fields)).toBe(false);
   });
@@ -75,7 +75,7 @@ describe("a form built from WorkflowParamSpec refuses an invalid answer", () => 
       { id: "where", label: "Where", type: "path", required: true },
     ];
     const picked = (ref: string) => ({ where: { ref: ref as FilePathRef, name: "app" } });
-    const unfilled = { kind: "invalid", issues: { where: "Fill in this field." } };
+    const unfilled = { kind: "invalid", issues: { where: "Fill in this field" } };
 
     expect(checkParamAnswers(fields, picked(""))).toEqual(unfilled);
     expect(checkParamAnswers(fields, picked("ref\u0000"))).toEqual(unfilled);

@@ -79,7 +79,7 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
   if (projected === undefined) {
     // The window moved under the viewport between its reconcile and this paint. Named rather
     // than left blank: a vanished row is a fact about the cap, not the session.
-    return <Nothing kind="not-loaded" placement="inline" title="This entry is no longer loaded." />;
+    return <Nothing kind="not-loaded" placement="inline" title="This entry is no longer loaded" />;
   }
   const agentHue = projected.actor === undefined ? undefined : hueForAgent(projected.actor);
   const isSuperseded = transcriptWindow.supersededRowIds.has(projected.id);

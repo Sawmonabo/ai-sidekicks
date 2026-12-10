@@ -51,7 +51,7 @@ export function InlineDiffCard(props: InlineDiffCardProps): React.JSX.Element {
         <Nothing
           kind="not-checked"
           placement="block"
-          title="This diff has not been read."
+          title="This diff has not been read"
           detail={unreadDiffDetail(comparedStatesOf(props.card))}
         />
       ) : flowHeightPx === undefined ? null : (

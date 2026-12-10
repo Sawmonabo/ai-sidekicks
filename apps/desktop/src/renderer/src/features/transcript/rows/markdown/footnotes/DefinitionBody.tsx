@@ -27,7 +27,7 @@ export function DefinitionBody(props: DefinitionBodyProps): React.JSX.Element {
       <Nothing
         kind="empty"
         placement="inline"
-        title="This footnote's definition is no longer held."
+        title="This footnote's definition is no longer held"
       />
     );
   }

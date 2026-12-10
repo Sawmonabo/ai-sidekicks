@@ -34,7 +34,7 @@ function daemonAnsweringTheCall(): RepoOperations {
   });
 }
 
-/** The confirmation under an announcer on `clock`, so a case can let "Sending." stand down. */
+/** The confirmation under an announcer on `clock`, so a case can let "Sending" stand down. */
 function renderConfirmation(
   operations: RepoOperations,
   clock = new ManualClock(0),
@@ -63,7 +63,7 @@ describe("RootRemovalConfirmation — the confirm press keeps its settlement", (
     await pressOpen();
     await pressConfirm();
 
-    expect(drawnText(container)).toContain("Sending.");
+    expect(drawnText(container)).toContain("Sending");
     expect(trigger()?.disabled).toBe(true);
   });
 });

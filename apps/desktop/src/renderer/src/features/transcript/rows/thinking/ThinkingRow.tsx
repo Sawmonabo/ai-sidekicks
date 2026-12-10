@@ -109,7 +109,7 @@ function renderAvailabilityArm(response: TranscriptReasoningReadResponse): React
           <Nothing
             kind="not-checked"
             placement="inline"
-            title="More reasoning follows this page."
+            title="More reasoning follows this page"
             detail="This page is bounded and the continuation has not been asked for."
           />
         ) : null}

@@ -196,7 +196,7 @@ export function ProvidersPage(props: {
           <Nothing
             kind="empty"
             placement="block"
-            title="No provider accounts yet."
+            title="No provider accounts yet"
             detail="A run will refuse until one is registered. Register one below."
           />
         ) : (

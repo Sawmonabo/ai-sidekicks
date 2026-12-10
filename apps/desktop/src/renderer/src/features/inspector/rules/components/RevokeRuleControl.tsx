@@ -16,7 +16,7 @@ export function RevokeRuleControl(props: {
   readonly onConfirm: () => void;
 }): React.JSX.Element {
   if (props.isRevoking) {
-    return <Nothing kind="computing" placement="inline" title="Revoking this permission." />;
+    return <Nothing kind="computing" placement="inline" title="Revoking this permission" />;
   }
   if (!props.isConfirming) {
     return (

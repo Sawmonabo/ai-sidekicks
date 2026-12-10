@@ -81,14 +81,14 @@ describe("AppRouter — the workflows screen across a run's page", () => {
     screenRegistry.unregister("workflows");
   });
 
-  it("opens the list with `That run is not here.` for a run the daemon does not have", async () => {
+  it("opens the list with `That run is not here` for a run the daemon does not have", async () => {
     const mounted = await mountWorkflowsScreen({
       route: workflowRunsRoute(UNKNOWN_RUN_ID),
       mount: routedThroughRouter,
     });
 
     await advanceScenarioUntil(mounted.engine, () => {
-      expect(screen.getByText("That run is not here.")).toBeTruthy();
+      expect(screen.getByText("That run is not here")).toBeTruthy();
     });
     expect(openRunId(mounted)).toBeUndefined();
   });

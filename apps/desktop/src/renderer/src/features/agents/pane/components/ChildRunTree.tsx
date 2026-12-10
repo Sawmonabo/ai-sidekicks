@@ -52,7 +52,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
   }
   if (rows.length === 0) {
     return (
-      <Nothing kind="empty" placement="block" title="No sidekicks dispatched from this session." />
+      <Nothing kind="empty" placement="block" title="No sidekicks dispatched from this session" />
     );
   }
   return (

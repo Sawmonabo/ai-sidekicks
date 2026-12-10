@@ -1,5 +1,5 @@
 // The one line a pointer to something gone draws: `Message not found`, `Session not found`, or
-// `That session is not here.` for an address naming a session this install does not hold. Each
+// `That session is not here` for an address naming a session this install does not hold. Each
 // screen puts it in its own place; it is said politely without taking focus and drawn without
 // motion.
 
@@ -36,5 +36,5 @@ export function MissingTargetLine(props: MissingTargetLineProps): React.JSX.Elem
 const MISSING_TARGET_WORDS: Readonly<Record<MissingTarget, string>> = {
   message: "Message not found",
   session: "Session not found",
-  "session-not-here": "That session is not here.",
+  "session-not-here": "That session is not here",
 };

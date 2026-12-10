@@ -21,7 +21,7 @@ export function SessionRowFacts(props: {
         <Nothing
           kind="not-checked"
           title="No state"
-          detail="The wire named none for this session."
+          detail="The wire named none for this session"
         />
       ) : (
         <Chip label={codeWords(row.state)} />

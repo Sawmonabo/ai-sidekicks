@@ -7,7 +7,7 @@
 // Split from `TerminalPane.tsx` because the store hooks may only be called when there is a store.
 // Until the list is read, and while the first shell is being opened for a session with none, the
 // pane reads `Loading…` under its header after the short delay, since no tab strip is drawn before
-// the list says which shells there are; once the last tab is closed it reads `No active terminal.`
+// the list says which shells there are; once the last tab is closed it reads `No active terminal`
 // above the `+`, which takes the focus when this pane closed that tab.
 
 import { useMemo } from "react";
@@ -88,7 +88,7 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
         <Nothing
           kind="empty"
           placement="block"
-          title="No active terminal."
+          title="No active terminal"
           action={<OpenShellButton onOpen={openShell} isFocusedOnMount={shells.hasClosedHere} />}
         />
         {refusalLine}
@@ -158,7 +158,7 @@ function closeRowsOf(
       onPress: () => {
         closeShells(others);
       },
-      disabledReason: others.length === 0 ? "This is the only terminal." : undefined,
+      disabledReason: others.length === 0 ? "This is the only terminal" : undefined,
     },
     {
       label: "Close to the right",

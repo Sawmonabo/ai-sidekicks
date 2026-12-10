@@ -259,7 +259,7 @@ function checkLeaf(field: LeafParamSpec, answer: unknown): LeafOutcome {
   const isFilled = field.type === "path" ? isPickedPath(answer) : !isEmptyAnswer(answer);
   if (!isFilled) {
     return field.required === true
-      ? { kind: "refused", issue: "Fill in this field." }
+      ? { kind: "refused", issue: "Fill in this field" }
       : { kind: "empty" };
   }
   switch (field.type) {
@@ -268,11 +268,11 @@ function checkLeaf(field: LeafParamSpec, answer: unknown): LeafOutcome {
     case "select":
       return isListedOption(field, answer)
         ? { kind: "answered", value: answer }
-        : { kind: "refused", issue: "Choose one of the listed options." };
+        : { kind: "refused", issue: "Choose one of the listed options" };
     case "multiselect":
       return Array.isArray(answer) && answer.every((value) => isListedOption(field, value))
         ? { kind: "answered", value: answer }
-        : { kind: "refused", issue: "Choose only from the listed options." };
+        : { kind: "refused", issue: "Choose only from the listed options" };
     case "json":
       return readJson(answer);
     default:
@@ -319,7 +319,7 @@ function readNumber(answer: unknown): LeafOutcome {
         : Number.NaN;
   return Number.isFinite(parsed)
     ? { kind: "answered", value: parsed }
-    : { kind: "refused", issue: "Enter a number." };
+    : { kind: "refused", issue: "Enter a number" };
 }
 
 function isListedOption(field: LeafParamSpec, value: unknown): boolean {

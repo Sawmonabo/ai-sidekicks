@@ -120,9 +120,9 @@ describe("MutationOutcomeLine", () => {
     );
     expect(linesOf(container)).toStrictEqual([
       "Saved to Codex's settings. New sessions use it.",
-      "Refresh-token expiry is still running with the old setting.",
-      "New chat is still running with the old setting.",
-      "New session is still running with the old setting.",
+      "Refresh-token expiry is still running with the old setting",
+      "New chat is still running with the old setting",
+      "New session is still running with the old setting",
     ]);
     const untitledNames = [...container.querySelectorAll(".meridian-mcp__untitled-session")].map(
       (name) => name.textContent,
@@ -131,9 +131,9 @@ describe("MutationOutcomeLine", () => {
     // Read out as drawn, line by line, the names included.
     expect(spoken()).toStrictEqual([
       "Saved to Codex's settings. New sessions use it.",
-      "Refresh-token expiry is still running with the old setting.",
-      "New chat is still running with the old setting.",
-      "New session is still running with the old setting.",
+      "Refresh-token expiry is still running with the old setting",
+      "New chat is still running with the old setting",
+      "New session is still running with the old setting",
     ]);
     for (const hidden of [TITLED_SESSION, "mcp.server.configWriteConflict", "failed", "applied"]) {
       expect(container.textContent).not.toContain(hidden);
@@ -185,12 +185,12 @@ describe("MutationOutcomeLine", () => {
     );
     expect(linesOf(container)).toStrictEqual([
       "Saved to Codex's settings. New sessions use it.",
-      "Fix login is still running with the old setting.",
+      "Fix login is still running with the old setting",
     ]);
     // The session's line is said when it is drawn; the grade's line is not said again.
     expect(spoken()).toStrictEqual([
       "Saved to Codex's settings. New sessions use it.",
-      "Fix login is still running with the old setting.",
+      "Fix login is still running with the old setting",
     ]);
   });
 
@@ -221,7 +221,7 @@ describe("MutationOutcomeLine", () => {
         </ServedProviderSections>
       ),
     });
-    const sessionLine = "Refresh-token expiry is still running with the old setting.";
+    const sessionLine = "Refresh-token expiry is still running with the old setting";
     expect(linesOf(container)).toContain(sessionLine);
 
     // The feed lost its place, then restated the same list: a re-read, not a new outcome.

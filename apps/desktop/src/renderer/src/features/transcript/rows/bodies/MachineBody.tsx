@@ -53,7 +53,7 @@ export interface MachineBodyProps {
 }
 
 /** What a body not yet asked for says in its place, and a copy of it carries. */
-export const UNREAD_BODY_TITLE = "This body has not been read.";
+export const UNREAD_BODY_TITLE = "This body has not been read";
 
 /** A machine-authored body: markdown, plain text or command output, as `readOutputKind` says. */
 export function MachineBody(props: MachineBodyProps): React.JSX.Element {

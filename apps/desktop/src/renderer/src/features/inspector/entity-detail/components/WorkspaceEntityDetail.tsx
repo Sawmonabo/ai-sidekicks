@@ -18,7 +18,7 @@ export function WorkspaceEntityDetail(props: EntityDetailProps): React.JSX.Eleme
       hasRecord={props.entity !== undefined}
       degradedCause={props.degradedCause}
       degradedConsequence="the state below may predate the preparation that finished it."
-      absentTitle="No workspace with this identifier is in the session."
+      absentTitle="No workspace with this identifier is in the session"
       absentDetail={
         "A workspace joins the record when a repo is attached and " +
         "preparation begins. Attach a repo and the workspace appears " +

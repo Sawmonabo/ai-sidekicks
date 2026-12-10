@@ -135,7 +135,7 @@ it("opens a grayed control's label on a press and a live one's on a held touch, 
           Reload
         </button>
       </HoverLabel>
-      <HoverLabel text="No earlier page to go back to." textRole="description">
+      <HoverLabel text="No earlier page to go back to" textRole="description">
         <button
           type="button"
           aria-disabled="true"
@@ -155,7 +155,7 @@ it("opens a grayed control's label on a press and a live one's on a held touch, 
     grayed.click();
   });
   await waitFor(() => {
-    expect(shownLabel()?.textContent).toBe("No earlier page to go back to.");
+    expect(shownLabel()?.textContent).toBe("No earlier page to go back to");
   });
   await act(async () => {
     grayed.focus();

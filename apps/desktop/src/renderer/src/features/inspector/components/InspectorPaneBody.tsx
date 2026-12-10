@@ -22,7 +22,7 @@ export function InspectorPaneBody(props: {
       <Nothing
         kind="not-checked"
         placement="block"
-        title="This pane was opened outside a session."
+        title="This pane was opened outside a session"
         detail={
           "Every entity the inspector reads belongs to a session, and a " +
           "bare route holds none. Open the session this entity belongs to " +

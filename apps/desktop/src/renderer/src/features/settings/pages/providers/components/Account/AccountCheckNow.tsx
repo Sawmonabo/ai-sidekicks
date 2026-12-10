@@ -49,7 +49,7 @@ export function AccountCheckNow(props: {
         Check now
       </button>
       {check.kind === "checked" ? (
-        <AnnouncedLine element="p" words="That account was checked again." politeness="polite" />
+        <AnnouncedLine element="p" words="That account was checked again" politeness="polite" />
       ) : null}
       {check.kind === "refused" ? (
         // No live role: the refusal announces itself through the app's announcer.

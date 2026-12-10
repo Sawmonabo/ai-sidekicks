@@ -25,7 +25,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
  * optional on the wire, because only a run can derive one; a prepare without it is refused with
  * `workspace.branch_name_required`. Git's own rule judges the name, so the form sets no length.
  */
-const BRANCH_REQUIRED_COPY = "Name the branch this root should check out.";
+const BRANCH_REQUIRED_COPY = "Name the branch this root should check out";
 
 /** What the prepare form is bound to: the workspace, its mode, and the call it makes. */
 export interface PrepareExecutionRootProps {
@@ -153,7 +153,7 @@ function renderSettlement(
     case "idle":
       return null;
     case "sending":
-      return <Nothing kind="computing" title="Preparing." />;
+      return <Nothing kind="computing" title="Preparing" />;
     case "refused":
       return <InlineRefusal {...reading.refusal} />;
     case "prepared":

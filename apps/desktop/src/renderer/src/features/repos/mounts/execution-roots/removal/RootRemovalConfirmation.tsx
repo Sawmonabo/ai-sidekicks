@@ -88,7 +88,7 @@ function renderSettlement(reading: RootRemovalReading): React.JSX.Element | null
     case "idle":
       return null;
     case "sending":
-      return <Nothing kind="computing" title="Sending." />;
+      return <Nothing kind="computing" title="Sending" />;
     case "refused":
       return <InlineRefusal {...reading.refusal} />;
     case "settled":

@@ -193,7 +193,7 @@ export function useWorkflowsScreen(
   );
 
   const openRunId = workflowsRunId(route);
-  // `That run is not here.` stands on the list the missing run's address fell back to, and goes
+  // `That run is not here` stands on the list the missing run's address fell back to, and goes
   // as soon as the screen moves anywhere else: a run opened by any route, or another tab.
   const [missingRun, setMissingRun] = useState(false);
   const routePlace = `${String(isOnRunsTab)}/${openRunId ?? ""}`;

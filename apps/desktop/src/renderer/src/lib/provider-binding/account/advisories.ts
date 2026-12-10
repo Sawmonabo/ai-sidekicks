@@ -54,7 +54,7 @@ const OBSERVED_HEALTH_ADVISORIES: Readonly<
  * never-observed account and an undecided probe both project `indeterminate` and only the
  * timestamp tells them apart.
  */
-const NEVER_OBSERVED_ADVISORY = "This account has never been observed.";
+const NEVER_OBSERVED_ADVISORY = "This account has never been observed";
 
 /**
  * Every advisory line this account carries: what was stored, then its state and the one remedy

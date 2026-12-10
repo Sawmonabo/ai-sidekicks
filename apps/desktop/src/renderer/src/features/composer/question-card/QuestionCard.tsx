@@ -131,4 +131,4 @@ export function QuestionCard(props: QuestionCardProps): React.JSX.Element | null
 }
 
 /** What a number question's field says under typed text that is not a number. */
-const NOT_A_NUMBER_SENTENCE = "That is not a number.";
+const NOT_A_NUMBER_SENTENCE = "That is not a number";

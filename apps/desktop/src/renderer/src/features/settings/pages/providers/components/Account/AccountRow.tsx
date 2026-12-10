@@ -69,7 +69,7 @@ export function AccountRow(props: {
         </span>
         <span className="meridian-accounts__row-observed">
           {account.healthObservedAt === null ? (
-            <span className="meridian-settings-page__aside">Never observed.</span>
+            <span className="meridian-settings-page__aside">Never observed</span>
           ) : (
             <>
               <span className="meridian-settings-page__aside">Observed </span>

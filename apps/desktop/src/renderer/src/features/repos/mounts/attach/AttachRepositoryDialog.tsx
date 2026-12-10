@@ -81,7 +81,7 @@ export function AttachRepositoryDialog(props: AttachRepositoryDialogProps): Reac
       <OverlayDialogPopup backdropClassName="meridian-dialog__backdrop" className="meridian-dialog">
         <Dialog.Title className="meridian-dialog__title">Attach a repository</Dialog.Title>
         <Dialog.Description className="meridian-dialog__description">
-          Attaching adds the repository to this computer.
+          Attaching adds the repository to this computer
         </Dialog.Description>
 
         <label className="meridian-form__field">
@@ -139,7 +139,7 @@ function renderSettlement(reading: AttachRequestReading): React.JSX.Element | nu
     case "idle":
       return null;
     case "sending":
-      return <Nothing kind="computing" title="Attaching." />;
+      return <Nothing kind="computing" title="Attaching" />;
     case "refused":
       return <InlineRefusal {...reading.refusal} />;
     case "attached":
@@ -148,10 +148,10 @@ function renderSettlement(reading: AttachRequestReading): React.JSX.Element | nu
         <AnnouncedLine
           element="div"
           className="meridian-form__settlement"
-          words="Attached."
+          words="Attached"
           politeness="polite"
         >
-          <p>Attached.</p>
+          <p>Attached</p>
           <dl className="meridian-repo-attach__minted">
             <dt>Mount</dt>
             <dd>

@@ -54,8 +54,8 @@ export function MathBlock(props: MathBlockProps): React.JSX.Element {
         <Nothing
           kind="error"
           placement="inline"
-          title="This formula could not be typeset."
-          detail="The source is shown exactly as it was written."
+          title="This formula could not be typeset"
+          detail="The source is shown exactly as it was written"
         />
       ) : null}
     </span>

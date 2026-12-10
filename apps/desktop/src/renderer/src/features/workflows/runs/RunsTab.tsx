@@ -91,7 +91,7 @@ export function RunsTab(props: RunsTabProps): React.JSX.Element {
     <div className="meridian-workflows-runs">
       {/* Drawn as the address opens, so it is read by browsing rather than said. */}
       {props.isRunMissing ? (
-        <p className="meridian-workflows-runs__missing">That run is not here.</p>
+        <p className="meridian-workflows-runs__missing">That run is not here</p>
       ) : null}
       <RunAttentionSection
         state={attentionState}
@@ -217,7 +217,7 @@ function renderAnsweredRuns(
         kind="empty"
         placement="block"
         title="No runs yet"
-        detail="A run appears here the moment a workflow starts."
+        detail="A run appears here the moment a workflow starts"
       />
     );
   }

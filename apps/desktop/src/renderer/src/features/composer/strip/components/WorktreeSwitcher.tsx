@@ -264,7 +264,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                     <span>
                       {discards
                         ? `${removalRisks(row) ?? ""} A copy is kept until you delete it.`.trim()
-                        : "Clean and unused."}
+                        : "Clean and unused"}
                     </span>
                     <button
                       type="button"
@@ -326,7 +326,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                       text={
                         row.runningSessionId === undefined
                           ? "Remove"
-                          : `Busy: ${props.sessionNameOf(row.runningSessionId)} is running in it.`
+                          : `Busy: ${props.sessionNameOf(row.runningSessionId)} is running in it`
                       }
                       textRole="description"
                     >

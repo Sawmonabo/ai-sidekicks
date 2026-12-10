@@ -60,7 +60,7 @@ export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null
             className="meridian-axis-field__input meridian-form__input"
             aria-label={`Filter ${props.label.toLowerCase()}`}
           />
-          <Combobox.Empty className="meridian-axis-field__empty">No value matches.</Combobox.Empty>
+          <Combobox.Empty className="meridian-axis-field__empty">No value matches</Combobox.Empty>
           <Combobox.List className="meridian-axis-field__list">
             {options.map((option) => (
               <Combobox.Item key={option} value={option} className="meridian-axis-field__option">

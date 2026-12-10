@@ -54,7 +54,7 @@ export function ReadinessRow(props: {
         />
         {readiness.observedAt === undefined ? (
           <span className="meridian-settings-page__aside">
-            No stored observation backs this entry.
+            No stored observation backs this entry
           </span>
         ) : (
           <>

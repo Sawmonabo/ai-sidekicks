@@ -52,7 +52,7 @@ export function AccountChoiceList(props: AccountChoiceListProps): React.JSX.Elem
           className="meridian-axis-field__input meridian-form__input"
           aria-label="Filter provider accounts"
         />
-        <Combobox.Empty className="meridian-axis-field__empty">No account matches.</Combobox.Empty>
+        <Combobox.Empty className="meridian-axis-field__empty">No account matches</Combobox.Empty>
         <Combobox.List className="meridian-axis-field__list">
           {reading.choices.map((choice) => (
             <Combobox.Item

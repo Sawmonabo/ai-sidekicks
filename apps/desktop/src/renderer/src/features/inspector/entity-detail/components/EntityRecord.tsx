@@ -63,7 +63,7 @@ export function EntityRecord(props: EntityRecordProps): React.JSX.Element {
       <Nothing
         kind="error"
         placement="block"
-        title={`The ${subject} record is incomplete.`}
+        title={`The ${subject} record is incomplete`}
         // No Retry: nothing reachable from an inspector re-pulls a session.
         detail={
           // Lower case, as the cause's words stand mid-sentence.

@@ -45,7 +45,7 @@ export function AccountDetail(props: { readonly account: ProviderAccount }): Rea
       definition: (
         <span>
           {account.probeEnabled
-            ? "The observer refreshes this account's reading on its own."
+            ? "The observer refreshes this account's reading on its own"
             : "Silenced for this account. Its reading moves only when something asks."}
         </span>
       ),

@@ -41,8 +41,8 @@ export function TranscriptPaneBody(props: TranscriptPaneBodyProps): React.JSX.El
       <Nothing
         kind="not-loaded"
         placement="block"
-        title="No session is open in this pane."
-        detail="Open a session and its log appears here."
+        title="No session is open in this pane"
+        detail="Open a session and its log appears here"
       />
     );
   }

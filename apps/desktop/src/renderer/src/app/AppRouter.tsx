@@ -86,8 +86,8 @@ function AddressNamesNothing(): React.JSX.Element {
     <ScreenNotice>
       <Nothing
         kind="error"
-        title="That address does not name anything in the app."
-        detail="The Sessions list is the way back."
+        title="That address does not name anything in the app"
+        detail="The Sessions list is the way back"
       />
     </ScreenNotice>
   );

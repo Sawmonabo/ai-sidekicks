@@ -107,10 +107,10 @@ describe("a window opened at a session the background service does not hold", ()
       document.querySelector(".meridian-session-empty-view .meridian-missing-target-line");
 
     await advanceScenarioUntil(runningScenario(), () => {
-      expect(goneLine()?.textContent).toBe("That session is not here.");
+      expect(goneLine()?.textContent).toBe("That session is not here");
     });
     expect(ownerWindow.location.hash).toBe(SESSIONS_HASH);
-    expect(politeText(document.body)).toBe("That session is not here.");
+    expect(politeText(document.body)).toBe("That session is not here");
     const mark = document.querySelector(".meridian-session-empty-view .meridian-logo-mark");
     expect(mark?.getAttribute("aria-hidden")).toBe("true");
     expect(mark?.getAttribute("role")).toBeNull();

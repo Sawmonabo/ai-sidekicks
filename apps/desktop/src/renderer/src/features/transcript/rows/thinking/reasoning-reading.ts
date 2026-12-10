@@ -80,11 +80,11 @@ export const REASONING_AVAILABILITY_COPY: Readonly<
 > = {
   available: {
     title: "This turn's reasoning was captured and this page of it is empty.",
-    detail: "The read succeeded and served no entries at this position.",
+    detail: "The read succeeded and served no entries at this position",
   },
   unavailable: {
-    title: "No reasoning was captured for this turn.",
-    detail: "The provider recorded none.",
+    title: "No reasoning was captured for this turn",
+    detail: "The provider recorded none",
   },
 };
 

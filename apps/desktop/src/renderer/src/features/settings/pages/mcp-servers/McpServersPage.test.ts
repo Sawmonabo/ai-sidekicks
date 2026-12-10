@@ -191,7 +191,7 @@ describe("McpServersPage", () => {
     );
     expect(lines).toStrictEqual([
       "Saved to Claude Code's settings. New sessions use it.",
-      "Tidy the docs is still running with the old setting.",
+      "Tidy the docs is still running with the old setting",
     ]);
   });
 
@@ -310,7 +310,7 @@ describe("McpServersPage — signing in to a server", () => {
     });
     expect(
       container.querySelector(".meridian-mcp__detail .meridian-mcp__outcome")?.textContent,
-    ).toBe("The sign-in for that server opened in the default browser.");
+    ).toBe("The sign-in for that server opened in the default browser");
   });
 });
 

@@ -41,7 +41,7 @@ export function readSpeedChip(
     fastLevel === undefined ||
     fastLevel === standardLevel
   ) {
-    return { kind: "grayed", reason: `${model.name} has no fast output.` };
+    return { kind: "grayed", reason: `${model.name} has no fast output` };
   }
   return {
     kind: "live",

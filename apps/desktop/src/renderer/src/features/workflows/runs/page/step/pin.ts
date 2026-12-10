@@ -34,7 +34,7 @@ export function pinAvailability(
       .map((handle) => handle.index),
   );
   if (mainOutputs.size > 1) {
-    return { kind: "refused", reason: "Only a step with one main output can be pinned." };
+    return { kind: "refused", reason: "Only a step with one main output can be pinned" };
   }
   if (step.outputRef.kind === "inline" && pinnedItemsOf(step.outputRef.items) === undefined) {
     return { kind: "refused", reason: PIN_CARRIES_FILE_REFUSAL.detail };

@@ -74,7 +74,7 @@ function renderPaneBody(props: SettingsPaneProps): React.JSX.Element {
       <Nothing
         kind="error"
         placement="block"
-        title="That settings address does not name a page."
+        title="That settings address does not name a page"
         detail={`Nothing in settings is called “${props.attempted}”. The page list names every page.`}
       />
     );
@@ -83,7 +83,7 @@ function renderPaneBody(props: SettingsPaneProps): React.JSX.Element {
     <Nothing
       kind="empty"
       placement="block"
-      title="Choose a page."
+      title="Choose a page"
       detail="Settings are grouped by what they govern. Search above to jump straight to one."
     />
   );

@@ -177,7 +177,7 @@ describe("the step panel", () => {
       })),
     };
     renderPanel(withOutput({ kind: "inline", items }), { document: twoOutputs });
-    expect(screen.getByText("Only a step with one main output can be pinned.")).toBeDefined();
+    expect(screen.getByText("Only a step with one main output can be pinned")).toBeDefined();
   });
 
   it("opens the run's fix session again rather than making a second one", () => {

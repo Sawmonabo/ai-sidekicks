@@ -495,7 +495,7 @@ refusal_codes! {
     /// machine, one per canonical root.
     RepoMountAlreadyAttached = "repoMount.alreadyAttached" (AlreadyExists, 409);
     /// Detach refused while an agent runs anywhere in the project, naming the running session
-    /// (drawn `Busy: <session> is running in it.`).
+    /// (drawn `Busy: <session> is running in it`).
     RepoMountDetachConflict = "repoMount.detachConflict" (FailedPrecondition, 409);
     /// `repoMount.attach`, `machine.folder.list` or `project.clone.start` refused because the
     /// folder's WSL distribution runs on WSL 1, naming the distribution (`data.fields`: `distro`).

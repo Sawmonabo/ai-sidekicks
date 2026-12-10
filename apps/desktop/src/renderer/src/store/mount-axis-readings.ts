@@ -29,7 +29,7 @@ const HEALTH_READINGS: Readonly<
 > = {
   healthy: {
     tone: "neutral",
-    sentence: "The root was reachable when it was last probed.",
+    sentence: "The root was reachable when it was last probed",
   },
   unreachable: {
     tone: "failure",
@@ -46,7 +46,7 @@ const HEALTH_READINGS: Readonly<
 const LIFECYCLE_READINGS: Readonly<Record<RepoMountState, MountAxisPresentation>> = {
   attached: {
     tone: "neutral",
-    sentence: "This mount is live in the session.",
+    sentence: "This mount is live in the session",
   },
   detached: {
     tone: "neutral",
@@ -57,7 +57,7 @@ const LIFECYCLE_READINGS: Readonly<Record<RepoMountState, MountAxisPresentation>
   },
   archived: {
     tone: "neutral",
-    sentence: "This mount was archived and is kept as history.",
+    sentence: "This mount was archived and is kept as history",
   },
 };
 

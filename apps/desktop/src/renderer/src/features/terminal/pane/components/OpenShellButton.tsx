@@ -1,4 +1,4 @@
-// The `+` that opens another shell: at the tab strip's end, and under `No active terminal.` once
+// The `+` that opens another shell: at the tab strip's end, and under `No active terminal` once
 // the last tab is closed, where it takes the focus when this pane closed that tab.
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";

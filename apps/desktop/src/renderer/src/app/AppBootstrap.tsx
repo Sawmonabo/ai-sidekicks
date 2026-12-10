@@ -60,7 +60,7 @@ function BridgeUnavailableWindow(props: {
       <div className="meridian-frame meridian-frame--bare">
         <Nothing
           kind="error"
-          title="This window cannot reach the app."
+          title="This window cannot reach the app"
           detail={props.unavailable.detail}
         />
       </div>

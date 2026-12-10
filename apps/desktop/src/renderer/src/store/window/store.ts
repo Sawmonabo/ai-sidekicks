@@ -270,7 +270,7 @@ export class WindowStore {
    * whose press led in where one did: back over the entry a press made, else in place of the entry
    * Back or Forward led into, so that press does not lead into it again. With nothing else to
    * step back to, the window moves in place to its start screen with the sessions list open beside
-   * it and raises its line there. The words follow the cause: `That session is not here.` for the
+   * it and raises its line there. The words follow the cause: `That session is not here` for the
    * session an address opened the window at, and `Session not found` for any other. Either way the
    * gone session is no longer the one in hand. Nothing moves when the route has left that session
    * already. The leave guard is not asked: a session that never read holds no edits.

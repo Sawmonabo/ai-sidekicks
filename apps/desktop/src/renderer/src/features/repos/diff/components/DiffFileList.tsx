@@ -137,7 +137,7 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
         </ul>
       </div>
       {matchCount === 0 ? (
-        <p className="meridian-diff-files__no-match">No changed file matches that filter.</p>
+        <p className="meridian-diff-files__no-match">No changed file matches that filter</p>
       ) : null}
       {selectedRow.kind === "hidden-by-filter" ? (
         // Said aloud: the rows shown are still the narrowed file's, and a list with nothing

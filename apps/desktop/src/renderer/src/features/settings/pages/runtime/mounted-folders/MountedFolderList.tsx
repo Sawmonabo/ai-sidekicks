@@ -119,7 +119,7 @@ export function MountedFolderList(props: {
   }
   if (state.value.readings.length === 0) {
     return (
-      <Nothing kind="empty" placement="block" title="This session has mounted no repositories." />
+      <Nothing kind="empty" placement="block" title="This session has mounted no repositories" />
     );
   }
   return (

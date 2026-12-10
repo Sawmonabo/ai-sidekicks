@@ -34,7 +34,7 @@ export type AttachFormVerdict =
  */
 export function resolveAttachForm(form: AttachFormState): AttachFormVerdict {
   if (form.localPath.trim().length === 0) {
-    return { status: "incomplete", because: "Name the repository's path." };
+    return { status: "incomplete", because: "Name the repository's path" };
   }
   if (form.localPath.length > FILE_PATH_MAX_LEN) {
     return {

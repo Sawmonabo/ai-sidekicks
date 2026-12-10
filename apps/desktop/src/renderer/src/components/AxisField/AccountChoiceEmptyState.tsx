@@ -25,7 +25,7 @@ export function AccountChoiceEmptyState(props: AccountChoiceEmptyStateProps): Re
     return (
       <Nothing
         kind="not-checked"
-        title="Choose a provider first."
+        title="Choose a provider first"
         detail={
           "An account belongs to one provider, so which accounts may be " +
           "pinned follows from the provider."
@@ -50,7 +50,7 @@ export function AccountChoiceEmptyState(props: AccountChoiceEmptyStateProps): Re
     return (
       <Nothing
         kind="not-checked"
-        title="No provider the account registry knows."
+        title="No provider the account registry knows"
         detail={
           "Nothing is offered rather than another provider's accounts, " +
           "which would pin a run to an account nobody chose for it."

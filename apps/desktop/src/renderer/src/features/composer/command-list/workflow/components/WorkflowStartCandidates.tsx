@@ -50,7 +50,7 @@ function renderReading(
       <Nothing
         kind="empty"
         title={`No workflow matches “${typedPrefix ?? ""}”`}
-        detail="Clear the name to see every workflow."
+        detail="Clear the name to see every workflow"
       />
     ) : null;
   }

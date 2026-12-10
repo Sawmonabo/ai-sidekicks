@@ -81,7 +81,7 @@ export const WORKTREE_DETAIL_COLUMNS: readonly WorktreeColumnKey[] = [
 export const WORKTREE_ABSENT_COLUMN_COPY: Readonly<
   Record<OptionalColumnKey<Pick<AppMadeWorktree, WorktreeColumnKey>>, string>
 > = {
-  createdByRunId: "No run — this root was prepared explicitly.",
+  createdByRunId: "No run · this root was prepared explicitly",
 };
 
 /**
@@ -97,7 +97,7 @@ export type ColumnCell =
  * What an absent column says when the wire omitted one it declares required. A payload that
  * skipped the response schema can carry such a hole; saying so beats rendering `undefined`.
  */
-export const COLUMN_ABSENT_FALLBACK = "The background service sent no value for this column.";
+export const COLUMN_ABSENT_FALLBACK = "The background service sent no value for this column";
 
 /** The optional-keyed copy table widened to a lookup over every column (assignment, no cast). */
 const WORKTREE_ABSENT_COPY_BY_COLUMN: Readonly<Partial<Record<WorktreeColumnKey, string>>> =

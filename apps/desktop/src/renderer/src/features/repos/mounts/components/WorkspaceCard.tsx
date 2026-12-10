@@ -67,7 +67,7 @@ export function WorkspaceCard(props: WorkspaceCardProps): React.JSX.Element {
           // The root does not exist yet; it is filled when preparation completes.
           <Nothing kind="computing" title="Root pending" />
         ) : (
-          <Nothing kind="not-checked" title="This workspace reported no root." />
+          <Nothing kind="not-checked" title="This workspace reported no root" />
         )}
       </p>
 
