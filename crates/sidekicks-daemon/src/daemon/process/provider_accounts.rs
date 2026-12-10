@@ -304,6 +304,7 @@ pub(crate) async fn build_provider_account_plane(
         appender,
         reads: Arc::clone(&reads),
         read_damaged_from_sequence,
+        observer: Arc::clone(&observer),
     }));
     let account_move_record = Arc::new(SessionAccountMoveRecord::new(
         &account_switch,

@@ -12,7 +12,9 @@
 //!   its binding stands on as the one it leaves, which a refused login hands back.
 //! - A dead target refuses before the mark moves or any session is sent anything: an account not
 //!   registered or being removed, a home that is gone, or a sign-in its stored reading says is
-//!   gone. The switch puts the account in flight in the same step that finds it free and holds it
+//!   gone and that the provider, asked again through `Check now`'s read before the account is put
+//!   in flight, still reads gone; where that read cannot run now or fails, the stored reading
+//!   stands. The switch puts the account in flight in the same step that finds it free and holds it
 //!   there until every move has landed, so no sign-in or reset starts in the home meanwhile; a
 //!   second switch onto the same account shares that hold. An account a sign-in or a reset holds
 //!   takes the mark at the press all the same, and its sessions move once that act lets it go: the
@@ -58,31 +60,24 @@ use std::sync::{Arc, Mutex, Weak};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all};
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::account::methods::ProviderAccountRemedyDetails;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::account::record::readiness::ProviderReadiness;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
-use sidekicks_provider::account::readiness::{credential_remedy, derive_account_readiness};
+use sidekicks_provider::account::observer::ProviderAccountObserver;
 use sidekicks_provider::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use sidekicks_provider::account::sign_in::{AccountsInFlight, InFlightGuard};
 use sidekicks_provider::driver::contract::account::{
     ProviderSwitchLegs, SessionAccountMoveOutcome, SessionToMove,
 };
-use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ListModesParams;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::driver::{
-    AccountFoldersError, CurrentProviderAccount, ProviderAccountReader,
-};
+use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountReader};
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::permission_level::read_session_permission_level;
 use sidekicks_session::run::agent::{SessionLead, read_provider_session_leads};
@@ -98,6 +93,7 @@ use tokio::task::JoinHandle;
 
 use self::landing::append_settlement;
 
+mod dead_target;
 mod follow;
 mod landing;
 pub(crate) mod move_record;
@@ -136,6 +132,9 @@ pub(crate) struct AccountSwitchDeps {
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// The last good point of each session whose history is damaged.
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
+    /// The background observer, which reads an account's sign-in again before a switch refuses
+    /// it.
+    pub(crate) observer: Arc<ProviderAccountObserver>,
 }
 
 /// The current-account switch, one for the daemon; see the module doc.
@@ -257,8 +256,9 @@ impl AccountSwitch {
     /// once that act has let it go. Refused `provider.account.notFound` for an account not
     /// registered or being removed, and, each with the account's remedy,
     /// `provider.account.credentialHome.unavailable` for a home that is gone and
-    /// `provider.account.notAuthenticated` for a sign-in its stored reading says is gone, each
-    /// with the mark unmoved and no session sent anything.
+    /// `provider.account.notAuthenticated` for a sign-in its stored reading says is gone, read
+    /// again from the provider first and refused only where that answer still says so or no read
+    /// could run, each with the mark unmoved and no session sent anything.
     pub(crate) async fn make_current(
         self: &Arc<Self>,
         account_id: ProviderAccountId,
@@ -339,6 +339,8 @@ impl AccountSwitch {
         account_id: ProviderAccountId,
     ) -> Result<(SwitchPlan, MarkPlaced, Option<Arc<InFlightGuard>>), HandlerError> {
         let account = self.deps.accounts.read(account_id.clone()).await?;
+        // Read before the account is put in flight, since the observer reads no account in flight.
+        let account = self.read_sign_in_again(account).await?;
         self.refuse_dead_target(&account).await?;
         let in_flight_guard = self.hold_in_flight(&account_id);
         // An account already current keeps the mark, and its sessions still on another move.
@@ -504,41 +506,6 @@ impl AccountSwitch {
             is_following_current,
         )
         .await
-    }
-
-    // Refuses `account` as a target that cannot run: `provider.account.credentialHome.unavailable`
-    // for a home that cannot be used and `provider.account.notAuthenticated` for a sign-in its
-    // stored reading says is gone, each naming the account's own remedy, and as the folders' read
-    // answers otherwise.
-    async fn refuse_dead_target(&self, account: &RegisteredAccount) -> Result<(), HandlerError> {
-        let folders = self
-            .deps
-            .account_reader
-            .resolve_account_folders(account.account_id.clone())
-            .await;
-        if let Err(error) = folders {
-            // A home that cannot be used names the account's own way back, as a lost sign-in does.
-            let is_home_unavailable =
-                matches!(error, AccountFoldersError::CredentialHomeUnavailable);
-            let mut refused = HandlerError::from(DriverError::from(error));
-            if is_home_unavailable && let HandlerError::Refused(refusal) = refused {
-                let remedy = credential_remedy(account);
-                refused = refusal
-                    .with_detail(ProviderAccountRemedyDetails { remedy })
-                    .into();
-            }
-            return Err(refused);
-        }
-        if let ProviderReadiness::ReauthRequired { remedy, .. } = derive_account_readiness(account)
-        {
-            return Err(DomainError::new(
-                "The provider account's sign-in is gone",
-                RefusalCode::ProviderAccountNotAuthenticated,
-            )
-            .with_detail(ProviderAccountRemedyDetails { remedy })
-            .into());
-        }
-        Ok(())
     }
 
     // The leads to move onto `to` where it still holds its provider's mark and, unless

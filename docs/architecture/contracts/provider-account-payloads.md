@@ -436,12 +436,14 @@ interface ProviderAccountDeleteResponse {
 //
 // REFUSES IN PLACE where the named account fails the fail-closed spawn validation
 // (`provider.account.notFound`, `provider.account.credentialHome.unavailable`), or where its last
-// limits read showed a dead login (Claude Code's read answering `rate_limits_available: false`,
-// `provider.account.notAuthenticated`): the current mark does not move, no session moves, and the
-// refusal carries that account's own remedy. A sign-in open on the named account refuses nothing:
-// the mark moves at the press, and the move of running sessions onto the account starts once that
-// sign-in settles, since until then the sign-in is using its home; a newer move asked meanwhile
-// takes its place. A registration whose `makeDefault` names such an account moves the same way.
+// limits read showed a dead login (Claude Code's read answering `rate_limits_available: false`)
+// and the provider, asked again at the press through `Check now`'s read, still answers it dead
+// (`provider.account.notAuthenticated`), or where that read cannot run then or fails, the last
+// reading standing. The current mark does not move, no session moves, and the refusal carries
+// that account's own remedy. A sign-in open on the named account refuses nothing: the mark moves
+// at the press, and the move of running sessions onto the account starts once that sign-in
+// settles, since until then the sign-in is using its home; a newer move asked meanwhile takes its
+// place. A registration whose `makeDefault` names such an account moves the same way.
 interface ProviderAccountCurrentUpdateRequest {
   accountId: ProviderAccountId;
 }

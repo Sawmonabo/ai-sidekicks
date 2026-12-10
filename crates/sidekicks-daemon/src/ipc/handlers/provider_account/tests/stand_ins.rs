@@ -1,5 +1,5 @@
-//! The stand-ins the method inputs are built from: a status read that accepts every token, a
-//! usage record no test reads, no live session and a sign-in that never ends.
+//! The stand-ins the method inputs are built from: a status read that accepts every token, no
+//! session to move a level of and a sign-in that never ends.
 
 use std::error::Error;
 
@@ -11,36 +11,25 @@ use sidekicks_contracts::provider::account::record::{ProviderAccountId, Provider
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm,
 };
-use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::web_address::HttpsAddress;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::credential_home::CredentialHome;
-use sidekicks_provider::account::observer::AccountLiveTurns;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInHandle, ProviderSignInInput, ProviderSignInLegs, ProviderSignInObservation,
     ProviderTokenStatusLegs,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::port::usage_sink::{
-    MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
-};
-use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
 use crate::orchestration::account_switch::SessionLevelMoves;
 
 // A provider's status read that accepts every pasted token as an OAuth token.
 pub(super) struct AcceptingStatusRead;
 
-// A usage record no test reads: no provider here has a limits read or a window turn.
-pub(super) struct UnreadUsage;
-
-// No session holds a turn or a running process here.
+// No session runs here, so none has a level to move.
 pub(super) struct NoSessions;
 
 // A sign-in whose flow starts and never ends, so its account stays signing in.
@@ -63,70 +52,6 @@ impl ProviderTokenStatusLegs for AcceptingStatusRead {
         _token: &'call SecretString,
     ) -> BoxFuture<'call, Result<(), DriverError>> {
         async { Ok(()) }.boxed()
-    }
-}
-
-impl UsageSink for UnreadUsage {
-    fn record_metered(
-        &self,
-        _metered: MeteredUsage,
-    ) -> BoxFuture<'_, Result<Option<RecordedUsage>, Box<dyn Error + Send + Sync>>> {
-        async { Err("no turn is metered here".into()) }.boxed()
-    }
-
-    fn record_cost(
-        &self,
-        _request: PricedRequest,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async { Err("no request is priced here".into()) }.boxed()
-    }
-
-    fn record_quota_windows(
-        &self,
-        _provider: ProviderId,
-        _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async { Err("no window is read here".into()) }.boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        _provider: ProviderId,
-        _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async { Err("no window is read here".into()) }.boxed()
-    }
-
-    fn read_prior_emitted(
-        &self,
-        _session_id: SessionId,
-        _thread_id: String,
-    ) -> BoxFuture<'_, Result<UsageAxisCounts, Box<dyn Error + Send + Sync>>> {
-        async { Err("no thread resumes here".into()) }.boxed()
-    }
-
-    fn read_thread_speed_at(
-        &self,
-        _session_id: SessionId,
-        _at: WireInstant,
-    ) -> BoxFuture<'_, Result<Option<String>, Box<dyn Error + Send + Sync>>> {
-        async { Ok(None) }.boxed()
-    }
-
-    fn read_run_at(
-        &self,
-        _session_id: SessionId,
-        _at: WireInstant,
-    ) -> BoxFuture<'_, Result<Option<RunId>, Box<dyn Error + Send + Sync>>> {
-        async { Ok(None) }.boxed()
-    }
-}
-
-impl AccountLiveTurns for NoSessions {
-    fn sessions_with_live_turns(&self, _provider_account_id: &ProviderAccountId) -> Vec<SessionId> {
-        Vec::new()
     }
 }
 

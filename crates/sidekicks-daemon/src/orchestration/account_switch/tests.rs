@@ -1,21 +1,18 @@
 //! The current-account switch over a test database, the real account registry and folder reader,
-//! a driver whose level list the test names, and switch legs and a level control that record what
-//! they were asked and answer as the test scripts; beside it, the record of a move no switch waits
-//! on, landing through the same switch.
+//! a driver whose level list the test names, switch legs and a level control that record what they
+//! were asked and answer as the test scripts, and an observer over no provider's limits read, so a
+//! read of an account's sign-in fails and its stored reading stands; beside it, the record of a
+//! move no switch waits on, landing through the same switch.
 
 use std::collections::HashMap;
-use std::error::Error;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use rstest::rstest;
 use rusqlite::params;
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, ProviderAccountHealthState, ProviderAccountId,
 };
@@ -27,20 +24,20 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_platforms::WallClock;
+use sidekicks_provider::account::home_lock::AccountHomeLock;
+use sidekicks_provider::account::observer::test_ports::{NoLiveTurns, UnreadUsage};
+use sidekicks_provider::account::observer::{ProviderAccountObserver, ProviderAccountObserverDeps};
 use sidekicks_provider::account::registry::{
     AccountAdmission, HealthObservation, HealthObserver, ProviderAccountRegistry,
 };
 use sidekicks_provider::account::resolver::ProviderAccounts;
 use sidekicks_provider::account::sign_in::AccountsInFlight;
-use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::account::token_custody::ProviderTokenCustody;
+use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::MockProviderDriver;
-use sidekicks_provider::driver::contract::account::{
-    FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
-    SwitchMovesAccepted,
-};
-use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::account::{FirstRequestAfterMove, ProviderSwitchLegs};
 use sidekicks_provider::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
 use sidekicks_provider::runtime_binding::store::{CreateRuntimeBindingInput, RuntimeBindingStore};
@@ -49,7 +46,9 @@ use sidekicks_provider::runtime_binding::test_store::{
 };
 use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
+use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_std::scheduler::Scheduler;
+use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -57,150 +56,21 @@ use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use tempfile::TempDir;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
+use self::stand_ins::{NoTokens, RecordedLevelMoves, RecordedSwitchLegs, ScriptedMove};
 use super::move_record::SessionAccountMoveRecord;
 use super::{AccountSwitch, AccountSwitchDeps, SessionLevelMoves};
 use crate::daemon::schema::schema_parts;
+use crate::ipc::handlers::provider_account::notifications::ProviderAccountNotifications;
 
 mod in_flight;
 mod landing;
 mod replaced;
+mod stand_ins;
 
 // The statements the tests' read pool prepares, every reader's together.
 const READ_STATEMENT_CAPACITY: usize = 64;
-
-// A keychain holding no token, which no account the tests register reads.
-struct NoTokens;
-
-impl SecretKeychain for NoTokens {
-    fn write<'call>(
-        &'call self,
-        _account: &'call str,
-        _value: &'call SecretString,
-    ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
-        async {
-            Err(KeychainRefusal::of_test_keychain(
-                KeychainRefusalCause::Unavailable,
-            ))
-        }
-        .boxed()
-    }
-
-    fn read<'call>(
-        &'call self,
-        _account: &'call str,
-    ) -> BoxFuture<'call, Result<Option<SecretString>, KeychainRefusal>> {
-        async { Ok(None) }.boxed()
-    }
-
-    fn remove<'call>(
-        &'call self,
-        _account: &'call str,
-    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        async { Ok(false) }.boxed()
-    }
-
-    fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
-        async { Ok(Vec::new()) }.boxed()
-    }
-}
-
-// How a scripted move of one session goes: it lands and its first request reads as given, it lands
-// and the hand-back its first request asks for cannot be made, it lands and its first request never
-// comes, or the provider refuses it.
-#[derive(Clone, Copy)]
-enum ScriptedMove {
-    Lands(FirstRequestAfterMove),
-    HandBackFails,
-    FirstRequestNeverComes,
-    Refused,
-}
-
-// Switch legs recording each call, whether its target was in flight while it ran, and each home
-// kept for a removal, and answering each session as scripted once a gate the test set, if any,
-// opens; a session not scripted lands with its first request run.
-#[derive(Default)]
-struct RecordedSwitchLegs {
-    script: Mutex<HashMap<SessionId, ScriptedMove>>,
-    calls: Mutex<Vec<(ProviderAccountId, ProviderAccountId, Vec<SessionToMove>)>>,
-    kept_homes: Mutex<Vec<(ProviderAccountFolders, Vec<SessionToMove>)>>,
-    accounts_in_flight: Arc<AccountsInFlight>,
-    is_target_in_flight: Mutex<Vec<bool>>,
-    gate: Mutex<Option<oneshot::Receiver<()>>>,
-}
-
-impl ProviderSwitchLegs for RecordedSwitchLegs {
-    fn move_sessions(
-        &self,
-        from: ProviderAccountId,
-        to: ProviderAccountId,
-        sessions: Vec<SessionToMove>,
-        _actor: DeviceId,
-        accepted: SwitchMovesAccepted,
-    ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
-        lock(&self.is_target_in_flight).push(self.accounts_in_flight.is_in_flight(&to));
-        lock(&self.calls).push((from, to.clone(), sessions.clone()));
-        let script = lock(&self.script).clone();
-        let gate = lock(&self.gate).take();
-        async move {
-            // Told only as the moves land, as a driver whose moves never wait.
-            let _accepted = accepted;
-            if let Some(gate) = gate {
-                gate.await.expect("the test opens the gate");
-            }
-            sessions
-                .into_iter()
-                .map(|session| {
-                    let scripted = script
-                        .get(&session.session_id)
-                        .copied()
-                        .unwrap_or(ScriptedMove::Lands(FirstRequestAfterMove::Ran));
-                    let first_request = match scripted {
-                        ScriptedMove::Lands(first) => futures::future::ready(Ok(first)).boxed(),
-                        ScriptedMove::HandBackFails => {
-                            futures::future::ready(Err(refused_login())).boxed()
-                        }
-                        ScriptedMove::FirstRequestNeverComes => futures::future::pending().boxed(),
-                        ScriptedMove::Refused => {
-                            return Err((session.session_id, refused_login()));
-                        }
-                    };
-                    Ok(SessionAccountMove::landed(
-                        session.session_id,
-                        to.clone(),
-                        first_request,
-                    ))
-                })
-                .collect()
-        }
-        .boxed()
-    }
-
-    fn keep_conversation_homes(
-        &self,
-        folders: ProviderAccountFolders,
-        sessions: Vec<SessionToMove>,
-    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>> {
-        lock(&self.kept_homes).push((folders, sessions));
-        futures::future::ready(Vec::new()).boxed()
-    }
-}
-
-// The level control's move, recorded.
-#[derive(Default)]
-struct RecordedLevelMoves(Mutex<Vec<(SessionId, PermissionLevel)>>);
-
-impl SessionLevelMoves for RecordedLevelMoves {
-    fn change_level(
-        &self,
-        session_id: SessionId,
-        level: PermissionLevel,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.0).push((session_id, level));
-        async { Ok(()) }.boxed()
-    }
-}
 
 struct Fixture {
     database: TestDatabase,
@@ -225,9 +95,10 @@ enum DeadTarget {
 
 // A target that cannot be realized is refused before the mark moves or any session is sent a
 // move, each with its own code, a registered target's home gone or sign-in gone naming that
-// account's own remedy. Killed by a refusal checked after the mark moved (the current account
-// reads the target) or after the moves (the legs record a call), by the dead-login check dropped,
-// and by either refusal sent with no remedy.
+// account's own remedy; the sign-in's read again fails here, so its stored reading refuses. Killed
+// by a failed read again let through, by a refusal checked after the mark moved (the current
+// account reads the target) or after the moves (the legs record a call), by the dead-login check
+// dropped, and by either refusal sent with no remedy.
 #[rstest]
 #[case::unregistered(DeadTarget::Unregistered, RefusalCode::ProviderAccountNotFound, false)]
 #[case::home_gone(
@@ -687,15 +558,46 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         Arc::clone(&reads),
         Arc::clone(&log.writer),
     ));
+    let account_reader: Arc<dyn ProviderAccountReader> = Arc::new(ProviderAccounts::new(
+        Arc::clone(&reads),
+        Arc::new(NoTokens),
+        accounts.observed_auth_modes(),
+        Arc::new(stand_in_descriptor_of),
+    ));
+    let clock: Arc<dyn WallClock> = Arc::new(TestWallClock::default());
+    // No provider here has a limits read, so a switch's read of a sign-in fails.
+    let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {
+        registry: Arc::clone(&accounts),
+        account_reader: Arc::clone(&account_reader),
+        legs: HashMap::new(),
+        window_turn_legs: HashMap::new(),
+        token_limits_legs: HashMap::new(),
+        token_custody: Arc::new(ProviderTokenCustody::new(
+            Arc::clone(&accounts),
+            Arc::new(NoTokens),
+            HashMap::new(),
+        )),
+        database_reads: Arc::clone(&reads),
+        database_writer: Arc::clone(&log.writer),
+        usage: Arc::new(UnreadUsage),
+        live_turns: Arc::new(NoLiveTurns),
+        accounts_in_flight: Arc::clone(&accounts_in_flight),
+        home_lock: Arc::new(AccountHomeLock::default()),
+        scheduler: Arc::new(Scheduler::start(
+            Arc::clone(&clock),
+            None,
+            watch::channel(0).1,
+        )),
+        wall_clock: clock,
+        wake_helper: None,
+        publisher: Arc::new(ProviderAccountNotifications::new()),
+        request_held: Arc::new(PortRegistration::new("request held")),
+        daemon_started_at: WireInstant::now(),
+    }));
     let switch = Arc::new(AccountSwitch::new(AccountSwitchDeps {
         accounts: Arc::clone(&accounts),
         accounts_in_flight: Arc::clone(&accounts_in_flight),
-        account_reader: Arc::new(ProviderAccounts::new(
-            Arc::clone(&reads),
-            Arc::new(NoTokens),
-            accounts.observed_auth_modes(),
-            Arc::new(stand_in_descriptor_of),
-        )),
+        account_reader,
         switch_legs: HashMap::from([(
             first_provider(),
             switch_legs.unwrap_or_else(|| Arc::clone(&legs) as Arc<dyn ProviderSwitchLegs>),
@@ -705,6 +607,7 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         appender,
         reads: Arc::clone(&reads),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None::<i64>),
+        observer,
     }));
     let move_record = SessionAccountMoveRecord::new(&switch, machine_device_id.clone());
     Fixture {
@@ -870,11 +773,4 @@ impl Fixture {
             .map(|account| account.account_id)
             .collect()
     }
-}
-
-fn refused_login() -> DriverError {
-    DriverError::from(DomainError::new(
-        "The provider refused the login",
-        RefusalCode::ProviderAccountNotAuthenticated,
-    ))
 }

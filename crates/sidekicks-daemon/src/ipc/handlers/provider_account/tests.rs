@@ -50,6 +50,7 @@ use sidekicks_platforms::{
     ParentProcess, ResponsibleProcess, WakeHelperStatus, WallClock, this_process,
 };
 use sidekicks_provider::account::home_lock::AccountHomeLock;
+use sidekicks_provider::account::observer::test_ports::{NoLiveTurns, UnreadUsage};
 use sidekicks_provider::account::observer::{ProviderAccountObserver, ProviderAccountObserverDeps};
 use sidekicks_provider::account::registry::{AccountAdmission, ProviderAccountRegistry};
 use sidekicks_provider::account::resolver::ProviderAccounts;
@@ -77,7 +78,7 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use tempfile::TempDir;
 use tokio::sync::watch;
 
-use self::stand_ins::{AcceptingStatusRead, EndlessSignIn, NoSessions, UnreadUsage};
+use self::stand_ins::{AcceptingStatusRead, EndlessSignIn, NoSessions};
 use super::notifications::ProviderAccountNotifications;
 use super::{ProviderAccountMethodSources, register_provider_account_methods};
 use crate::daemon::schema::schema_parts;
@@ -492,7 +493,7 @@ impl MethodInputs {
             database_reads: Arc::clone(&reads),
             database_writer: Arc::clone(&log.writer),
             usage: Arc::new(UnreadUsage),
-            live_turns: Arc::new(NoSessions),
+            live_turns: Arc::new(NoLiveTurns),
             accounts_in_flight: Arc::clone(&accounts_in_flight),
             home_lock: Arc::clone(&home_lock),
             scheduler: Arc::new(Scheduler::start(
@@ -522,6 +523,7 @@ impl MethodInputs {
             )),
             reads: Arc::clone(&reads),
             read_damaged_from_sequence: Arc::new(|_: &SessionId| None::<i64>),
+            observer: Arc::clone(&observer),
         }));
         let sign_in = Arc::new(ProviderSignInBroker::new(
             Arc::clone(&accounts),
@@ -548,7 +550,7 @@ impl MethodInputs {
                 account_legs: HashMap::new(),
                 memory_import_legs: HashMap::new(),
                 home_lock,
-                live_turns: Arc::new(NoSessions),
+                live_turns: Arc::new(NoLiveTurns),
                 publisher,
                 database_reads: reads,
                 machine_device_id: DeviceId::new("device".to_owned())
