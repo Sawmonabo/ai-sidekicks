@@ -31,14 +31,12 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::standing_rule_id::mint_standing_rule_id;
 
+use super::file_holds::hold_codex_rule_file;
 use super::loading::{
     CodexRuleFolder, RuleFileOrigin, codex_rule_folders, evaluate_rule_files, read_rule_file_texts,
 };
 use super::removal::{RuleFileEdit, remove_rule_calls};
-use super::{
-    CodexRuleSources, CodexRulesError, ListingSource, RULE_FILE_LOCK, read_if_present,
-    resolve_lock_key,
-};
+use super::{CodexRuleSources, CodexRulesError, ListingSource, read_if_present};
 use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
@@ -167,9 +165,7 @@ async fn revoke_listed_rule(
     if found.origin == RuleFileOrigin::System {
         return Err(CodexRulesError::RuleInUneditedFile { path: found.file });
     }
-    let _hold = RULE_FILE_LOCK
-        .acquire(resolve_lock_key(&found.file).await?)
-        .await;
+    let hold = hold_codex_rule_file(&found.file).await?;
     // Only the one file is read again under the hold; the rules are listed again only where it
     // changed since the listing, so the places taken out are those of the file as it stands.
     let current = read_if_present(&found.file).await?;
@@ -183,7 +179,7 @@ async fn revoke_listed_rule(
     };
     let revoked = listed.rule.text.as_str();
     let edit = RuleFileEdit {
-        path: listed.file.clone(),
+        hold,
         text: listed.file_text.to_string(),
         spans: listed.spans.clone(),
     };

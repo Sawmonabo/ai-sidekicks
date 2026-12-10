@@ -4,20 +4,20 @@
 //! an approval's, edit files this way.
 
 use std::ops::Range;
-use std::path::PathBuf;
 
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_std::file::atomic_write::rewrite_file_in_place;
 
 use super::evaluator::EvaluatedRuleFile;
+use super::file_holds::CodexRuleFileHold;
 use super::loading::{evaluate_rule_files, read_rule_file_texts};
 use super::{CODEX_RULE_FILE_MODE, CodexRuleSources, CodexRulesError, rule_lines};
 
-/// One rule file's edit: the file, its text as read under its hold, and the places of the calls
-/// taken out of it.
+/// One rule file's edit: the hold on the file, which names it, its text as read under that hold,
+/// and the places of the calls taken out of it.
 pub(super) struct RuleFileEdit {
-    /// The rule file.
-    pub(super) path: PathBuf,
+    /// The hold on the rule file, kept until every file of the removal is written.
+    pub(super) hold: CodexRuleFileHold,
     /// Its text as read under its hold.
     pub(super) text: String,
     /// The places of the calls taken out.
@@ -34,21 +34,26 @@ pub(super) async fn remove_rule_calls(
     edits: Vec<RuleFileEdit>,
     still_makes_rule: impl Fn(&EvaluatedRuleFile, &str) -> bool,
 ) -> Result<(), CodexRulesError> {
-    let edited: Vec<(PathBuf, String)> = edits
+    let mut edited: Vec<(CodexRuleFileHold, String)> = edits
         .into_iter()
         .map(|edit| {
             let kept = take_out_calls(edit.text, edit.spans);
-            (edit.path, kept)
+            (edit.hold, kept)
         })
         .collect();
     check_edited_files(sources, &edited, still_makes_rule).await?;
-    for (path, kept) in edited {
-        if rule_lines(&kept).next().is_none() {
-            tokio::fs::remove_file(&path)
+    // Each hold stays in `edited` until every file is written.
+    for (hold, kept) in &mut edited {
+        let path = hold.file();
+        if rule_lines(kept).next().is_none() {
+            tokio::fs::remove_file(path)
                 .await
-                .map_err(|failure| CodexRulesError::Delete { path, failure })?;
+                .map_err(|failure| CodexRulesError::Delete {
+                    path: path.to_path_buf(),
+                    failure,
+                })?;
         } else {
-            rewrite_file_in_place(&path, kept, CODEX_RULE_FILE_MODE)
+            rewrite_file_in_place(path, std::mem::take(kept), CODEX_RULE_FILE_MODE)
                 .await
                 .map_err(CodexRulesError::Write)?;
         }
@@ -73,17 +78,17 @@ fn take_out_calls(mut text: String, mut spans: Vec<Range<usize>>) -> String {
 // file does not load.
 async fn check_edited_files(
     sources: &CodexRuleSources<'_>,
-    edited: &[(PathBuf, String)],
+    edited: &[(CodexRuleFileHold, String)],
     still_makes_rule: impl Fn(&EvaluatedRuleFile, &str) -> bool,
 ) -> Result<(), CodexRulesError> {
     let mut files = read_rule_file_texts(sources).await?;
     for file in &mut files {
-        if let Some((_, kept)) = edited.iter().find(|(path, _)| *path == file.path) {
+        if let Some((_, kept)) = edited.iter().find(|(hold, _)| hold.file() == file.path) {
             kept.clone_into(&mut file.text);
         }
     }
     for (file, evaluated) in evaluate_rule_files(files, sources).await? {
-        let is_edited = edited.iter().any(|(path, _)| *path == file.path);
+        let is_edited = edited.iter().any(|(hold, _)| hold.file() == file.path);
         let evaluated = match evaluated {
             Ok(evaluated) => evaluated,
             Err(reason) if is_edited => {

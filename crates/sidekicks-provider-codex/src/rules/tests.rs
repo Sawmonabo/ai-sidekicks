@@ -13,12 +13,12 @@ use sidekicks_provider::project_rule_folders::write_into_project_folders;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::Notify;
 
+use super::file_holds::hold_codex_project_rule_files;
 use super::loading::{CodexRuleFolder, RuleFileOrigin};
 use super::{
     CodexProjectRule, CodexProjectRuleFiles, CodexProjectRuleWrite, CodexRuleSources,
-    CodexRulesError, RULE_EVALUATION_TIME_LIMIT, RULE_FILE_LOCK, hold_codex_project_rule_files,
-    read_codex_project_rules, remove_codex_project_rule, resolve_lock_key,
-    write_codex_project_rule,
+    CodexRulesError, RULE_EVALUATION_TIME_LIMIT, RULE_FILE_LOCK, read_codex_project_rules,
+    remove_codex_project_rule, resolve_lock_key, write_codex_project_rule,
 };
 use crate::delivery::asks::CodexProjectRules as _;
 
@@ -153,7 +153,7 @@ async fn a_failed_writes_rollback_brings_back_the_rule_it_replaced_before_anothe
                 |project_folder, rule| {
                     let project_rules = Arc::clone(&project_rules);
                     let codex_home = codex_home.clone();
-                    let hold = holds.hold(project_folder);
+                    let hold = holds.hold_project_rule_file(project_folder);
                     let is_second = project_folder == folders[1];
                     let (began, fails) = (Arc::clone(&began), Arc::clone(&fails));
                     async move {
@@ -170,9 +170,8 @@ async fn a_failed_writes_rollback_brings_back_the_rule_it_replaced_before_anothe
                 },
                 |project_folder, _rule, change| {
                     let project_rules = Arc::clone(&project_rules);
-                    let hold = holds.hold(project_folder);
-                    async move { project_rules.take_back(project_folder, change, &hold).await }
-                        .boxed()
+                    let hold = holds.hold_project_rule_file(project_folder);
+                    async move { project_rules.take_back(change, &hold).await }.boxed()
                 },
                 Vec::new(),
             )
@@ -193,7 +192,7 @@ async fn a_failed_writes_rollback_brings_back_the_rule_it_replaced_before_anothe
                     &codex_home,
                     &project,
                     &allow_command("ls"),
-                    &holds.hold(&project),
+                    &holds.hold_project_rule_file(&project),
                 )
                 .await
         }
@@ -415,7 +414,7 @@ impl Places {
     ) -> Result<CodexProjectRuleWrite, CodexRulesError> {
         let (codex_home, project, _) = self.paths();
         let holds = hold_codex_project_rule_files(std::slice::from_ref(&project)).await?;
-        let hold = holds.hold(&project);
+        let hold = holds.hold_project_rule_file(&project);
         write_codex_project_rule(&codex_home, &project, git_folder, rule, &hold).await
     }
 

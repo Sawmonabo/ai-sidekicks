@@ -29,22 +29,23 @@ use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_provider::port::repository_reader::RepositoryReader;
-use sidekicks_provider::project_rule_folders::RuleFileHolds;
 use sidekicks_provider::record_readers::is_digits;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, rewrite_file_in_place};
 use sidekicks_std::file::real_location::resolve_real_location;
-use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_workspace::git::exclude::{ExcludeError, add_repository_exclude};
 
 use crate::delivery::asks::CodexProjectRules;
+use crate::rules::file_holds::{CodexRuleFileHold, hold_codex_rule_files};
 use crate::rules::loading::{
     CodexRuleFolder, RuleFileOrigin, RuleFileText, evaluate_rule_files, read_rule_file_texts,
 };
 use crate::session::errors::CodexError;
 
 mod evaluator;
+pub(crate) mod file_holds;
 mod listing;
 mod loading;
 mod protected_paths;
@@ -274,33 +275,20 @@ impl CodexProjectRuleFiles {
     }
 }
 
-/// Holds the edit lock of the project's own rule file in each of `project_folders`, every file in
-/// one order, for a write into all of them and any take-back. Fails with `Read` where a file's
-/// location cannot be resolved.
-pub(crate) async fn hold_codex_project_rule_files(
-    project_folders: &[PathBuf],
-) -> Result<RuleFileHolds, CodexRulesError> {
-    let mut files = Vec::with_capacity(project_folders.len());
-    for project_folder in project_folders {
-        let lock_key = resolve_lock_key(&project_rule_file(project_folder)).await?;
-        files.push((project_folder.clone(), lock_key));
-    }
-    Ok(RuleFileHolds::acquire(&RULE_FILE_LOCK, files).await)
-}
-
-/// Writes `rule` into `project_folder`'s own rule file, replacing a rule of the other sense over
-/// the same subject; a file the daemon creates is first listed in the exclude list of
-/// `common_git_folder`, the repository the project folder belongs to, where it is one, under
-/// `_hold`, the file's edit lock. Refuses, with nothing written, a kind Codex keeps no project rule
-/// on, a command with no word, a host Codex would refuse and a project whose `.codex` is
-/// `codex_home`, the session's. Answers what it changed, for a take-back.
+/// Writes `rule` into `project_folder`'s own rule file, the file `hold` holds, replacing a rule of
+/// the other sense over the same subject; a file the daemon creates is first listed in the exclude
+/// list of `common_git_folder`, the repository the project folder belongs to, where it is one.
+/// Refuses, with nothing written, a kind Codex keeps no project rule on, a command with no word, a
+/// host Codex would refuse and a project whose `.codex` is `codex_home`, the session's. Answers
+/// what it changed, for a take-back.
 pub(crate) async fn write_codex_project_rule(
     codex_home: &Path,
     project_folder: &Path,
     common_git_folder: Option<&Path>,
     rule: &ProviderAskRule,
-    _hold: &KeyHold<'_, PathBuf>,
+    hold: &CodexRuleFileHold,
 ) -> Result<CodexProjectRuleWrite, CodexRulesError> {
+    debug_assert_eq!(hold.file(), project_rule_file(project_folder));
     let written = compose_rule_lines(rule)?;
     if written.is_empty() {
         return Ok(CodexProjectRuleWrite::Unchanged);
@@ -312,8 +300,7 @@ pub(crate) async fn write_codex_project_rule(
     if is_codex_home_project(project_folder, codex_home).await {
         return Err(CodexRulesError::ProjectIsCodexHome);
     }
-    let file_path = project_rule_file(project_folder);
-    let text_before = read_if_present(&file_path).await?;
+    let text_before = read_if_present(hold.file()).await?;
     if text_before.is_none()
         && let Some(common_git_folder) = common_git_folder
     {
@@ -330,35 +317,34 @@ pub(crate) async fn write_codex_project_rule(
         })
         .collect();
     lines.extend(written.iter().map(String::as_str));
-    write_rule_file(&file_path, &lines).await?;
+    write_rule_file(hold, &lines).await?;
     Ok(CodexProjectRuleWrite::Written { text_before })
 }
 
-/// Puts the project's own rule file back as it was before [`write_codex_project_rule`] made
-/// `change`, where a write into another of the project's folders failed: the text it held written
-/// back, or the file deleted where the write made it, so a rule the write replaced stands again,
-/// under `_hold`, the file's edit lock held since the write. No other rule file is read or touched.
-/// Fails as the file cannot be written or deleted.
+/// Puts the project's own rule file, the file `hold` holds since the write, back as it was before
+/// [`write_codex_project_rule`] made `change`, where a write into another of the project's folders
+/// failed: the text it held written back, or the file deleted where the write made it, so a rule
+/// the write replaced stands again. No other rule file is read or touched. Fails as the file cannot
+/// be written or deleted.
 pub(crate) async fn take_back_codex_project_rule(
-    project_folder: &Path,
     change: &CodexProjectRuleWrite,
-    _hold: &KeyHold<'_, PathBuf>,
+    hold: &CodexRuleFileHold,
 ) -> Result<(), CodexRulesError> {
     let text_before = match change {
         CodexProjectRuleWrite::Unchanged => return Ok(()),
         CodexProjectRuleWrite::Written { text_before } => text_before,
     };
-    let file_path = project_rule_file(project_folder);
+    let file_path = hold.file();
     match text_before {
-        Some(text) => rewrite_file_in_place(&file_path, text.clone(), CODEX_RULE_FILE_MODE)
+        Some(text) => rewrite_file_in_place(file_path, text.clone(), CODEX_RULE_FILE_MODE)
             .await
             .map_err(CodexRulesError::Write),
-        None => tokio::fs::remove_file(&file_path)
+        None => tokio::fs::remove_file(file_path)
             .await
             .none_if_missing()
             .map(|_was_there| ())
             .map_err(|failure| CodexRulesError::Delete {
-                path: file_path.clone(),
+                path: file_path.to_path_buf(),
                 failure,
             }),
     }
@@ -398,11 +384,8 @@ pub(crate) async fn remove_codex_project_rule(
             });
         }
         // Every file is held in one order, so two revokes never wait on each other.
-        let mut lock_keys = Vec::with_capacity(making.len());
-        for (file, _) in &making {
-            lock_keys.push(resolve_lock_key(&file.path).await?);
-        }
-        let _holds = RULE_FILE_LOCK.acquire_all(lock_keys).await;
+        let paths: Vec<PathBuf> = making.iter().map(|(file, _)| file.path.clone()).collect();
+        let holds = hold_codex_rule_files(&paths).await?;
         // Each file is read again under the holds; where one changed since, the files are read
         // and evaluated again.
         let mut is_unchanged = true;
@@ -418,7 +401,7 @@ pub(crate) async fn remove_codex_project_rule(
         let edits = making
             .into_iter()
             .map(|(file, spans)| removal::RuleFileEdit {
-                path: file.path,
+                hold: holds.hold(&file.path),
                 text: file.text,
                 spans,
             })
@@ -468,7 +451,7 @@ impl CodexProjectRules for CodexProjectRuleFiles {
         codex_home: &'call Path,
         project_folder: &'call Path,
         rule: &'call ProviderAskRule,
-        hold: &'call KeyHold<'static, PathBuf>,
+        hold: &'call CodexRuleFileHold,
     ) -> BoxFuture<'call, Result<CodexProjectRuleWrite, CodexRulesError>> {
         async move {
             let repository = match self.repositories.port() {
@@ -493,11 +476,10 @@ impl CodexProjectRules for CodexProjectRuleFiles {
 
     fn take_back<'call>(
         &'call self,
-        project_folder: &'call Path,
         change: &'call CodexProjectRuleWrite,
-        hold: &'call KeyHold<'static, PathBuf>,
+        hold: &'call CodexRuleFileHold,
     ) -> BoxFuture<'call, Result<(), CodexRulesError>> {
-        take_back_codex_project_rule(project_folder, change, hold).boxed()
+        take_back_codex_project_rule(change, hold).boxed()
     }
 }
 
@@ -719,7 +701,8 @@ async fn read_if_present(file_path: &Path) -> Result<Option<String>, CodexRulesE
         })
 }
 
-async fn write_rule_file(file_path: &Path, lines: &[&str]) -> Result<(), CodexRulesError> {
+async fn write_rule_file(hold: &CodexRuleFileHold, lines: &[&str]) -> Result<(), CodexRulesError> {
+    let file_path = hold.file();
     if let Some(folder) = file_path.parent() {
         tokio::fs::create_dir_all(folder).await.map_err(|failure| {
             CodexRulesError::CreateFolder {

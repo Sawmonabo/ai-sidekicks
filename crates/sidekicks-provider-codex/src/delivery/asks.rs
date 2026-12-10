@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
@@ -52,7 +52,6 @@ use sidekicks_provider::project_rule_folders::write_into_project_folders;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::DeliveryOperation;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, InboundOutcome};
-use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::sync::CancellationToken;
@@ -63,7 +62,8 @@ use crate::attachments::compose_codex_text_input;
 use crate::delivery::ask_action::read_codex_ask_action;
 use crate::delivery::asks::questions::read_codex_question_prompts;
 use crate::delivery::frames::CodexFrameDelivery;
-use crate::rules::{CodexProjectRuleWrite, CodexRulesError, hold_codex_project_rule_files};
+use crate::rules::file_holds::{CodexRuleFileHold, hold_codex_project_rule_files};
+use crate::rules::{CodexProjectRuleWrite, CodexRulesError};
 use crate::run::steer::steer_codex_run;
 use crate::server_requests::{
     CodexAskKind, CodexAskOwner, CodexInboundServerRequest, CodexRoutedMethod,
@@ -87,25 +87,24 @@ pub(crate) struct CodexAskOwners {
 
 /// Writes a project's rule into one of the project's working folders, or takes back what it wrote.
 pub(crate) trait CodexProjectRules: Send + Sync {
-    /// Writes `rule` into `project_folder`'s own rule file, whose edit lock `hold` holds, answering
-    /// what the write changed. Fails as the write fails, as Codex would refuse the rule, and where
+    /// Writes `rule` into `project_folder`'s own rule file, the file `hold` holds, answering what
+    /// the write changed. Fails as the write fails, as Codex would refuse the rule, and where
     /// the project's `.codex` folder is `codex_home`, the session's.
     fn write<'call>(
         &'call self,
         codex_home: &'call Path,
         project_folder: &'call Path,
         rule: &'call ProviderAskRule,
-        hold: &'call KeyHold<'static, PathBuf>,
+        hold: &'call CodexRuleFileHold,
     ) -> BoxFuture<'call, Result<CodexProjectRuleWrite, CodexRulesError>>;
 
-    /// Puts `project_folder`'s own rule file back as it was before `write` made `change`, under
-    /// `hold`, the edit lock held since the write, so a rule the write replaced stands again,
-    /// leaving every other rule file as it is. Fails as the file cannot be written or deleted.
+    /// Puts the project rule file `hold` holds since the write back as it was before `write` made
+    /// `change`, so a rule the write replaced stands again, leaving every other rule file as it
+    /// is. Fails as the file cannot be written or deleted.
     fn take_back<'call>(
         &'call self,
-        project_folder: &'call Path,
         change: &'call CodexProjectRuleWrite,
-        hold: &'call KeyHold<'static, PathBuf>,
+        hold: &'call CodexRuleFileHold,
     ) -> BoxFuture<'call, Result<(), CodexRulesError>>;
 }
 
@@ -303,7 +302,7 @@ impl CodexAskHandOff {
                 |project_folder, rule| {
                     let project_rules = Arc::clone(project_rules);
                     let codex_home = codex_home.clone();
-                    let hold = holds.hold(project_folder);
+                    let hold = holds.hold_project_rule_file(project_folder);
                     async move {
                         project_rules
                             .write(&codex_home, project_folder, rule, &hold)
@@ -313,9 +312,8 @@ impl CodexAskHandOff {
                 },
                 |project_folder, _rule, change| {
                     let project_rules = Arc::clone(project_rules);
-                    let hold = holds.hold(project_folder);
-                    async move { project_rules.take_back(project_folder, change, &hold).await }
-                        .boxed()
+                    let hold = holds.hold_project_rule_file(project_folder);
+                    async move { project_rules.take_back(change, &hold).await }.boxed()
                 },
                 Vec::new(),
             )
