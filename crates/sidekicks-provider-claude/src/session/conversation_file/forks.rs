@@ -24,23 +24,28 @@ pub(crate) enum ClaudeForkPoint {
     FileGone,
 }
 
-/// The uuid of the entry of conversation `conversation_id` that holds the person's message
-/// `message_id`: the entry itself, or the copy each fork made of it, followed down the
-/// conversations each one forked from. `None` where a conversation's file is gone, the forks loop,
-/// no conversation holds the message or a fork was cut before it. Fails with `InvalidInput` for a
-/// conversation id that is not one plain path component, and as a file cannot be listed or read.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the undo's cut of a forked Claude Code conversation runs it"
-    )
-)]
+/// The entry of a conversation that holds a person's message, as [`resolve_claude_message`]
+/// traces it.
+pub(crate) struct ClaudeMessageEntry {
+    /// The entry's uuid.
+    pub(crate) uuid: String,
+    /// Whether the entry is a fork's copy of an entry of a conversation it forked from, rather
+    /// than one the conversation wrote itself.
+    pub(crate) is_fork_copy: bool,
+}
+
+/// The entry of conversation `conversation_id` that holds the person's message `message_id`: the
+/// entry itself, or the copy each fork made of it, followed down the conversations each one forked
+/// from. `None` where a conversation's file is gone, the forks loop, a fork names a source that is
+/// not one plain path component, no conversation holds the message or a fork was cut before it.
+/// Fails with `InvalidInput` for a `conversation_id` that is not one plain path component, and as
+/// a file cannot be listed or read.
 pub(crate) async fn resolve_claude_message(
     config_folder: &Path,
     conversation_id: &str,
     message_id: &str,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<ClaudeMessageEntry>> {
+    check_session_id(conversation_id)?;
     // Listed once, so each fork walked past is looked up without listing the folders again.
     let project_folders = list_project_folders(config_folder).await?;
     // The conversations walked past, each a fork of the next, with their files.
@@ -48,7 +53,6 @@ pub(crate) async fn resolve_claude_message(
     let mut visited = HashSet::new();
     let mut conversation = conversation_id.to_owned();
     let mut found = loop {
-        check_session_id(&conversation)?;
         let Some(file) = find_conversation_file_in(&project_folders, &conversation).await? else {
             return Ok(None);
         };
@@ -75,18 +79,44 @@ pub(crate) async fn resolve_claude_message(
             break uuid;
         }
         visited.insert(conversation.clone());
-        let Some(source) = source.filter(|source| !visited.contains(source)) else {
+        // A source read from a file is joined onto a folder only as one plain path component.
+        let Some(source) =
+            source.filter(|source| !visited.contains(source) && check_session_id(source).is_ok())
+        else {
             return Ok(None);
         };
         forks.push((std::mem::replace(&mut conversation, source), file));
     };
+    let is_fork_copy = !forks.is_empty();
     for (fork, file) in forks.into_iter().rev() {
         let Some(copy) = find_fork_copy(&file, &conversation, &found).await? else {
             return Ok(None);
         };
         (conversation, found) = (fork, copy);
     }
-    Ok(Some(found))
+    Ok(Some(ClaudeMessageEntry {
+        uuid: found,
+        is_fork_copy,
+    }))
+}
+
+/// Whether the conversation `file` is a fork of another: its first entry that carries
+/// `forkedFrom` or is a turn's `user` or `assistant` entry carries `forkedFrom`, since a fork
+/// writes its copies first. Reads only up to that entry; fails as the file cannot be opened or
+/// read.
+pub(crate) async fn is_claude_fork(file: &Path) -> io::Result<bool> {
+    let mut is_fork = false;
+    read_entries(file, |entry| {
+        is_fork = entry.forked_from.is_some();
+        let is_turn_entry = matches!(entry.entry_type.as_deref(), Some("user" | "assistant"));
+        if is_fork || is_turn_entry {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .await?;
+    Ok(is_fork)
 }
 
 /// Where a fork keeps conversation `conversation_id` up to so it ends before entry `entry_id`, as

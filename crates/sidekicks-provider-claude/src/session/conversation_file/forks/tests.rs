@@ -84,8 +84,8 @@ async fn a_message_is_found_through_each_fork_and_a_queued_prompt_by_its_source_
     write_forks(config.path());
 
     for (conversation, message, expected) in [
-        ("c", "m2", Some("c2")),
-        ("a", "s", Some("q")),
+        ("c", "m2", Some(("c2", true))),
+        ("a", "s", Some(("q", false))),
         ("d", "m2", None),
         ("e", "m2", None),
         ("f", "m2", None),
@@ -98,6 +98,9 @@ async fn a_message_is_found_through_each_fork_and_a_queued_prompt_by_its_source_
         .expect("the walk ends")
         .expect("the files read");
 
-        assert_eq!(found.as_deref(), expected, "{conversation}/{message}");
+        let found = found
+            .as_ref()
+            .map(|entry| (entry.uuid.as_str(), entry.is_fork_copy));
+        assert_eq!(found, expected, "{conversation}/{message}");
     }
 }

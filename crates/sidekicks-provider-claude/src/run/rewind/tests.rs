@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rstest::rstest;
@@ -27,6 +28,18 @@ enum MergedMember {
     Middle,
     // The member whose uuid the command's entry carries.
     Last,
+}
+
+// What the live conversation's file holds for the target in the forked-target test.
+#[derive(Clone, Copy, Debug)]
+enum LiveConversation {
+    // A fork of the source conversation, its copy of the target `forked-target`.
+    Fork,
+    // A fork of the source conversation, whose command `u-3` held the target with `u-1` before
+    // `u-3`'s own message; the fork's copy of the command is `forked-command`.
+    ForkOfMergedCommand,
+    // The target's own entry, under its own id.
+    Own,
 }
 
 // How the undo's cut settles in the run-end test.
@@ -79,15 +92,13 @@ async fn a_refusal_claude_code_marks_sendable_is_sent_once_more_after_the_turn_s
     );
 }
 
-// Killed by sending again a refusal Claude Code marks final, by a third send, by sending again a
-// word outside the set, and by a missing target answered as any other fallback, which the daemon
-// would never read its record for.
+// Killed by sending again a refusal Claude Code marks final, by a third send, and by sending again
+// a word outside the set.
 #[rstest]
 #[case::final_code(
     &[json!({"rewound": false, "reason": "stale_target"})],
     1,
-    "stale_target",
-    false
+    "stale_target"
 )]
 #[case::second_refusal(
     &[
@@ -95,15 +106,13 @@ async fn a_refusal_claude_code_marks_sendable_is_sent_once_more_after_the_turn_s
         json!({"rewound": false, "reason": "turn_running"}),
     ],
     2,
-    "turn_running",
-    false
+    "turn_running"
 )]
 #[tokio::test(start_paused = true)]
 async fn a_final_refusal_or_a_second_one_is_never_sent_again(
     #[case] answers: &[Value],
     #[case] sends: usize,
     #[case] reason: &str,
-    #[case] is_target_missing: bool,
 ) {
     let session = ScriptedSession::new().await;
     script_cut_answers(&session, answers);
@@ -113,13 +122,10 @@ async fn a_final_refusal_or_a_second_one_is_never_sent_again(
     let result = spawn_rewind(&session).await.expect("the undo's task ends");
 
     assert_eq!(cut_requests(&session).len(), sends);
-    let fallback_action = Some(format!("rewind-refused: {reason}"));
     assert_eq!(
         result,
-        if is_target_missing {
-            RewindConversationResult::TargetNotHeld { fallback_action }
-        } else {
-            RewindConversationResult::Degraded { fallback_action }
+        RewindConversationResult::Degraded {
+            fallback_action: Some(format!("rewind-refused: {reason}")),
         }
     );
 }
@@ -136,40 +142,25 @@ async fn an_undo_to_a_merged_message_is_cut_before_its_command_from_any_member(
     #[case] member: MergedMember,
 ) {
     let session = ScriptedSession::new().await;
-    let config_folder = claude_config_folder(
-        &session.live.spawn_bound_legs.spawn_environment,
-        PathRules::NATIVE,
-    )
-    .expect("the scripted session's home is known");
-    // No read reaches the person's own `~/.claude`: the home lies in the fixture's own folder.
-    let fixture_folder = session.home.parent().expect("the home sits in a folder");
-    assert!(
-        config_folder.starts_with(fixture_folder),
-        "{config_folder:?}"
-    );
+    let project_folder = project_folder_of(&session);
     let (command_uuid, earlier_members) = match member {
         MergedMember::Middle => ("u-3", ["u-1", TARGET_MESSAGE_ID]),
         MergedMember::Last => (TARGET_MESSAGE_ID, ["u-1", "u-2"]),
     };
-    let project_folder = config_folder.join("projects").join("-work");
-    std::fs::create_dir_all(&project_folder).expect("the project folder is made");
-    let entries = [
-        // A summary naming the target first, which no `user` entry is.
-        json!({"type": "system", "uuid": "s-1", "mergedSendUuids": [TARGET_MESSAGE_ID]}),
-        json!({
-            "type": "user",
-            "uuid": command_uuid,
-            "mergedSendUuids": earlier_members,
-            "message": {"role": "user", "content": "one\ntwo\nthree"},
-        }),
-    ];
-    // One entry a line, each line ended, as Claude Code writes them.
-    let lines = format!("{}\n{}\n", entries[0], entries[1]);
-    std::fs::write(
-        project_folder.join(format!("{}.jsonl", session.live.provider_session_id)),
-        lines,
-    )
-    .expect("the conversation file is written");
+    write_conversation(
+        &project_folder,
+        &session.live.provider_session_id,
+        &[
+            // A summary naming the target first, which no `user` entry is.
+            json!({"type": "system", "uuid": "s-1", "mergedSendUuids": [TARGET_MESSAGE_ID]}),
+            json!({
+                "type": "user",
+                "uuid": command_uuid,
+                "mergedSendUuids": earlier_members,
+                "message": {"role": "user", "content": "one\ntwo\nthree"},
+            }),
+        ],
+    );
     let applied = json!({"rewound": true, "prefillText": "one\ntwo\nthree"});
     let missing = json!({"rewound": false, "reason": "target_not_found"});
     match member {
@@ -199,6 +190,130 @@ async fn an_undo_to_a_merged_message_is_cut_before_its_command_from_any_member(
             assert_eq!(result, applied_result);
         }
     }
+}
+
+// The live conversation was forked from `source-session` after the target, so Claude Code finds
+// the target missing and holds it only under the fork's own copy; in the `Own` case it is no fork
+// and holds the target under its own id. Killed by no mapping, by the flag ignored, by the mapped
+// send under the old id, by a third send, by a mapping to itself, by the mapping skipped after the
+// sendable resend, and by the merged command not looked for once the fork's trace finds no copy.
+#[rstest]
+#[case::mapped(
+    &[json!({"rewound": false, "reason": "target_not_found"}), json!({"rewound": true})],
+    LiveConversation::Fork,
+    &[TARGET_MESSAGE_ID, "forked-target"],
+    None
+)]
+#[case::mapped_after_the_sendable_resend(
+    &[
+        json!({"rewound": false, "reason": "turn_running"}),
+        json!({"rewound": false, "reason": "target_not_found"}),
+        json!({"rewound": true}),
+    ],
+    LiveConversation::Fork,
+    &[TARGET_MESSAGE_ID, TARGET_MESSAGE_ID, "forked-target"],
+    None
+)]
+#[case::flagged_missing(
+    &[json!({"rewound": false, "target_not_found": true}), json!({"rewound": true})],
+    LiveConversation::Fork,
+    &[TARGET_MESSAGE_ID, "forked-target"],
+    None
+)]
+#[case::mapped_and_refused_again(
+    &[
+        json!({"rewound": false, "reason": "target_not_found"}),
+        json!({"rewound": false, "reason": "target_not_found"}),
+    ],
+    LiveConversation::Fork,
+    &[TARGET_MESSAGE_ID, "forked-target"],
+    Some("target_not_found")
+)]
+#[case::maps_to_itself(
+    &[json!({"rewound": false, "reason": "target_not_found"})],
+    LiveConversation::Own,
+    &[TARGET_MESSAGE_ID],
+    Some("target_not_found")
+)]
+#[case::forked_merged_member(
+    &[json!({"rewound": false, "reason": "target_not_found"}), json!({"rewound": true})],
+    LiveConversation::ForkOfMergedCommand,
+    &[TARGET_MESSAGE_ID, "forked-command"],
+    None
+)]
+#[tokio::test(start_paused = true)]
+async fn a_missing_target_is_sent_once_more_under_the_forks_own_id(
+    #[case] answers: &[Value],
+    #[case] conversation: LiveConversation,
+    #[case] targets: &[&str],
+    #[case] refusal_reason: Option<&str>,
+) {
+    let session = ScriptedSession::new().await;
+    let project_folder = project_folder_of(&session);
+    let message = |uuid: &str| {
+        json!({
+            "type": "user",
+            "uuid": uuid,
+            "message": {"role": "user", "content": "go"},
+        })
+    };
+    let merged_command = |uuid: &str| {
+        json!({
+            "type": "user",
+            "uuid": uuid,
+            "mergedSendUuids": ["u-1", TARGET_MESSAGE_ID],
+            "message": {"role": "user", "content": "one\ntwo\nthree"},
+        })
+    };
+    // Each copy keeps its source's members, as a fork writes it, under the fork's own uuid.
+    let forked = |mut entry: Value, uuid: &str, source_uuid: &str| {
+        entry["uuid"] = json!(uuid);
+        entry["forkedFrom"] = json!({"sessionId": "source-session", "messageUuid": source_uuid});
+        entry
+    };
+    let (source, live) = match conversation {
+        LiveConversation::Fork => (
+            Some(message(TARGET_MESSAGE_ID)),
+            forked(
+                message(TARGET_MESSAGE_ID),
+                "forked-target",
+                TARGET_MESSAGE_ID,
+            ),
+        ),
+        LiveConversation::ForkOfMergedCommand => (
+            Some(merged_command("u-3")),
+            forked(merged_command("u-3"), "forked-command", "u-3"),
+        ),
+        LiveConversation::Own => (None, message(TARGET_MESSAGE_ID)),
+    };
+    if let Some(source) = source {
+        write_conversation(&project_folder, "source-session", &[source]);
+    }
+    write_conversation(&project_folder, &session.live.provider_session_id, &[live]);
+    script_cut_answers(&session, answers);
+    // A further send would be answered as applied.
+    script_cut_answers(&session, &[json!({"rewound": true})]);
+
+    let result = spawn_rewind(&session).await.expect("the undo's task ends");
+
+    let sent: Vec<Value> = cut_requests(&session)
+        .into_iter()
+        .map(|request| request["target_message_uuid"].clone())
+        .collect();
+    let expected: Vec<Value> = targets.iter().map(|target| json!(target)).collect();
+    assert_eq!(sent, expected);
+    assert_eq!(
+        result,
+        match refusal_reason {
+            None => RewindConversationResult::Applied {
+                fork: None,
+                cut_message_text: None,
+            },
+            Some(reason) => RewindConversationResult::TargetNotHeld {
+                fallback_action: Some(format!("rewind-refused: {reason}")),
+            },
+        }
+    );
 }
 
 // Killed by ending the lead run through the superseded run's `Failed` end, by dropping the end's
@@ -380,6 +495,40 @@ fn command_lifecycle(command_uuid: &str, state: &str) -> Value {
         "command_uuid": command_uuid,
         "state": state,
     })
+}
+
+// The project folder the scripted session's conversation files are written in, made. Asserts
+// first that the session's config folder lies in the fixture's own folder, so no read reaches
+// the person's own `~/.claude`.
+fn project_folder_of(session: &ScriptedSession) -> PathBuf {
+    let config_folder = claude_config_folder(
+        &session.live.spawn_bound_legs.spawn_environment,
+        PathRules::NATIVE,
+    )
+    .expect("the scripted session's home is known");
+    let fixture_folder = session.home.parent().expect("the home sits in a folder");
+    assert!(
+        config_folder.starts_with(fixture_folder),
+        "{config_folder:?}"
+    );
+    let project_folder = config_folder.join("projects").join("-work");
+    std::fs::create_dir_all(&project_folder).expect("the project folder is made");
+    project_folder
+}
+
+// Writes conversation `conversation_id`'s file into `project_folder`, one entry a line, each line
+// ended, as Claude Code writes them.
+fn write_conversation(project_folder: &Path, conversation_id: &str, entries: &[Value]) {
+    let mut lines = String::new();
+    for entry in entries {
+        lines.push_str(&entry.to_string());
+        lines.push('\n');
+    }
+    std::fs::write(
+        project_folder.join(format!("{conversation_id}.jsonl")),
+        lines,
+    )
+    .expect("the conversation file is written");
 }
 
 // The cuts over the scripted session's own routes, prompts, dialogs, streams and context reads.

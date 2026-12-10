@@ -8,6 +8,8 @@
 //! names, since every later turn would fail on it again, and its run then fails once, saying
 //! whether the conversation still holds the turn.
 
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -17,6 +19,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SessionRestoreFailure;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{RewindConversationResult, RewindTargetPresence};
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
@@ -39,11 +42,13 @@ use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::context_reading::ClaudeContextReadings;
 use crate::session::conversation_file::cut_rows::read_claude_cut_rows;
+use crate::session::conversation_file::forks::{is_claude_fork, resolve_claude_message};
 use crate::session::conversation_file::{conversation_file_of, find_claude_command_holding};
 use crate::session::errors::ClaudeSessionError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::control::ClaudeControlRequest;
+use crate::spawn::environment::claude_config_folder;
 
 // Why a run whose turn a cut took before Claude Code settled it ended failed.
 const CLAUDE_SUPERSEDED_RUN_DETAIL: &str = "The turn carrying this run's words was cut from the \
@@ -158,10 +163,11 @@ impl ClaudeConversationCuts {
     /// end can reach it after; a turn end Claude Code sends while the cut is unanswered is held,
     /// dropped once the cut lands and delivered as sent when it does not. A refusal Claude Code
     /// marks sendable is sent once more, and a target merged into a command is cut before that
-    /// command; a final refusal is `Degraded` with Claude Code's reason, or `TargetNotHeld` for a
-    /// missing target, Claude Code having changed nothing. Fails as the settle, a request or the
-    /// conversation file's read fails. An applied cut lets go the held `Allow once` presses of
-    /// every binding the process served, once the approvals are registered.
+    /// command. A target missing from a conversation forked after it is sent once more under the
+    /// fork's own copy of it. A final refusal is `Degraded` with Claude Code's reason, or
+    /// `TargetNotHeld` for a missing target, Claude Code having changed nothing. Fails as the
+    /// settle, a request or the conversation files' read fails. An applied cut lets go the held
+    /// `Allow once` presses of every binding the process served, once the approvals are registered.
     pub(crate) async fn rewind(
         &self,
         live: &LiveClaudeSession,
@@ -344,10 +350,11 @@ impl ClaudeConversationCuts {
     // window still holds it with no turn started since, unless a command such as the session's own
     // `/compact` holds or waits for that turn, since Claude Code refuses a cut while such a command
     // waits queued and a second cut may stop that command; any other refusal, a second one, or a
-    // turn still held at the request deadline is final. A target Claude Code finds missing that it
-    // merged with other messages into one command is cut once more before that command, whose
+    // turn still held at the request deadline is final. A target Claude Code finds missing is cut
+    // once more before the live conversation's own copy of it, where the conversation was forked
+    // after it, else before the command Claude Code merged it into with other messages; that
     // answer is final. Answers the last answer with the lead whose turn end it holds; fails as a
-    // request or the conversation file's read fails.
+    // request or the conversation files' read fails.
     async fn cut_in_place(
         &self,
         live: &LiveClaudeSession,
@@ -385,14 +392,12 @@ impl ClaudeConversationCuts {
                 .cut_holding_lead(live, target_message_id, stream, hold)
                 .await?;
         }
-        // Claude Code finds no entry for a message it merged into a command with others, and its
-        // cut finds only the whole command, which every member's undo reaches.
         if let ClaudeCutAnswer::Refused(refusal) = &answer
             && refusal.is_target_missing()
-            && let Some(command_uuid) = find_command_holding(live, target_message_id).await?
+            && let Some(entry_uuid) = find_missing_target_entry(live, target_message_id).await?
         {
             (answer, held_lead) = self
-                .cut_holding_lead(live, &command_uuid, stream, hold)
+                .cut_holding_lead(live, &entry_uuid, stream, hold)
                 .await?;
         }
         Ok((answer, held_lead))
@@ -618,48 +623,97 @@ async fn read_refused_cut(
     }
 }
 
-// The uuid of the command Claude Code merged `message_id` into with others, read from the live
-// conversation's file; `None` where the file holds no such command or no file is found.
-async fn find_command_holding(
+// The entry a cut Claude Code refused for a missing target `message_id` goes once more before:
+// the live conversation's own copy of the message, where it was forked after the message, else
+// the command Claude Code merged the message into with others. The copy is tried first, since it
+// is the message's own entry, where the command's cut takes its other members too; a command's
+// earlier members have no entry of their own, so at most one of the two is found. `None` where
+// neither is or no file is found. Fails as a conversation's file cannot be found or read.
+async fn find_missing_target_entry(
     live: &LiveClaudeSession,
     message_id: &str,
 ) -> Result<Option<String>, DriverError> {
-    let read_failure = |error: std::io::Error| DriverError::Internal(Box::new(error));
-    let file = conversation_file_of(
+    let Some(file) = find_live_conversation_file(live).await? else {
+        return Ok(None);
+    };
+    if let Some(copy_uuid) = find_fork_copy_of(live, &file, message_id).await? {
+        return Ok(Some(copy_uuid));
+    }
+    find_claude_command_holding(&file, message_id)
+        .await
+        .map_err(read_failure)
+}
+
+// The uuid of the copy a fork made of the person's message `message_id`, where the live
+// conversation, whose `file` this is, was forked after it: traced through the conversations it
+// was forked from. `None` where the conversation is no fork, it holds the message under the
+// message's own id, no copy is found or no home is known. Fails as a conversation's file cannot be
+// found or read.
+async fn find_fork_copy_of(
+    live: &LiveClaudeSession,
+    file: &Path,
+    message_id: &str,
+) -> Result<Option<String>, DriverError> {
+    // Read from the head only, so a conversation never forked is traced through no file.
+    if !is_claude_fork(file).await.map_err(read_failure)? {
+        return Ok(None);
+    }
+    let Some(config_folder) =
+        claude_config_folder(&live.spawn_bound_legs.spawn_environment, PathRules::NATIVE)
+    else {
+        return Ok(None);
+    };
+    let entry = resolve_claude_message(&config_folder, &live.provider_session_id, message_id)
+        .await
+        .map_err(read_failure)?;
+    Ok(entry
+        .filter(|entry| entry.is_fork_copy)
+        .map(|entry| entry.uuid))
+}
+
+// The live conversation's file; `None` where its home names no folder or holds no such file.
+// Fails as the home cannot be listed.
+async fn find_live_conversation_file(
+    live: &LiveClaudeSession,
+) -> Result<Option<PathBuf>, DriverError> {
+    conversation_file_of(
         &live.spawn_bound_legs.spawn_environment,
         &live.provider_session_id,
     )
     .await
-    .map_err(read_failure)?;
-    match file {
-        Some(file) => find_claude_command_holding(&file, message_id)
-            .await
-            .map_err(read_failure),
-        None => Ok(None),
-    }
+    .map_err(read_failure)
 }
 
 /// Whether a cut Claude Code made took the person's message `message_id`, read from the live
 /// conversation's file once Claude Code refused a cut for it: `CutAway` only where a cut's own row,
-/// written after the last turn and never taken back, names the entry holding the message, and
-/// `Held` otherwise, no file included. Fails as the file cannot be found or read.
+/// written after the last turn and never taken back, names the entry holding the message, or the
+/// copy a fork made of it where the conversation was forked after it, and `Held` otherwise, no
+/// file included. Fails as a conversation's file cannot be found or read.
 pub(crate) async fn read_claude_rewind_target(
     live: &LiveClaudeSession,
     message_id: &str,
 ) -> Result<RewindTargetPresence, DriverError> {
-    let read_failure = |error: std::io::Error| DriverError::Internal(Box::new(error));
-    let file = conversation_file_of(
-        &live.spawn_bound_legs.spawn_environment,
-        &live.provider_session_id,
-    )
-    .await
-    .map_err(read_failure)?;
-    match file {
-        Some(file) => read_claude_cut_rows(&file, message_id)
+    let Some(file) = find_live_conversation_file(live).await? else {
+        return Ok(RewindTargetPresence::Held);
+    };
+    let presence = read_claude_cut_rows(&file, message_id)
+        .await
+        .map_err(read_failure)?;
+    if !matches!(presence, RewindTargetPresence::Held) {
+        return Ok(presence);
+    }
+    // A cut in a fork begins at the fork's copy, whose uuid alone its row names.
+    match find_fork_copy_of(live, &file, message_id).await? {
+        Some(copy_uuid) => read_claude_cut_rows(&file, &copy_uuid)
             .await
             .map_err(read_failure),
-        None => Ok(RewindTargetPresence::Held),
+        None => Ok(presence),
     }
+}
+
+// A conversation file that could not be found or read fails the driver's call.
+fn read_failure(error: io::Error) -> DriverError {
+    DriverError::Internal(Box::new(error))
 }
 
 #[cfg(test)]
