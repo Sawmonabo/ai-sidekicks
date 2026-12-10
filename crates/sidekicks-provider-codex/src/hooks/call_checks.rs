@@ -42,6 +42,8 @@ use crate::hooks::server::{CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, C
 use crate::session::errors::CodexError;
 use crate::transport::connection::read_codex_object;
 
+pub(crate) mod runs;
+
 /// The tool Codex names a shell command by at its hooks.
 const CODEX_HOOK_SHELL_TOOL: &str = "Bash";
 
@@ -71,8 +73,12 @@ pub(crate) struct CodexHookCallRun {
     pub(crate) run_id: RunId,
 }
 
-/// What the checks read about the run a call belongs to.
+/// What the checks read about the session and the run a call belongs to.
 pub(crate) trait CodexCallRuns: Send + Sync {
+    /// The session holding the conversation `thread_id`, a side question's copy included, or
+    /// `None` when no session does.
+    fn find_call_session(&self, thread_id: &str) -> Option<SessionId>;
+
     /// The run a call in `thread_id`'s turn `turn_id` belongs to, or `None` when none is known.
     fn find_call_run(&self, thread_id: &str, turn_id: Option<&str>) -> Option<CodexHookCallRun>;
 
@@ -130,13 +136,6 @@ struct HookToolInput {
 
 impl CodexCallChecks {
     /// The checks over `dependencies`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Codex driver puts the call checks first among its hook answerers"
-        )
-    )]
     pub(crate) fn new(dependencies: CodexCallChecksDependencies) -> Self {
         Self {
             dependencies,
@@ -147,13 +146,6 @@ impl CodexCallChecks {
     /// Hands a held call its card's answer: an allow lets the call run, a refusal denies it with
     /// the person's reason. Answers whether `request_id` named a held call; a Codex request id
     /// names none.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Codex driver's answer to a request settles a held call through it"
-        )
-    )]
     pub(crate) fn settle(&self, request_id: &str, answer: &ProviderPermissionAnswer) -> bool {
         let Some(held) = self.lock().remove(request_id) else {
             return false;
@@ -172,10 +164,6 @@ impl CodexCallChecks {
     }
 
     /// Refuses the calls a closed session held, whose cards are canceled with its runs.
-    #[expect(
-        dead_code,
-        reason = "the Codex session's close refuses the calls its checks hold"
-    )]
     pub(crate) fn forget_session(&self, session_id: SessionId) {
         let refused: Vec<HeldCall> = {
             let mut held_calls = self.lock();
@@ -196,12 +184,17 @@ impl CodexCallChecks {
         }
     }
 
-    // Answers a pre-tool call: a refused background command, a run at its limit, a held call's
-    // answer, or `None` to let the next answerer answer.
+    // Answers a pre-tool call: a run at its limit, whatever the tool, a refused background
+    // command, a held call's answer, or `None` to let the next answerer answer.
     async fn check_call(
         &self,
         input: &CodexHookInput,
     ) -> Result<Option<CodexHookAnswer>, CodexError> {
+        let runs = &self.dependencies.runs;
+        let run = runs.find_call_run(&input.thread_id, input.turn_id.as_deref());
+        if let Some(reason) = run.as_ref().and_then(|run| runs.read_limit_refusal(run)) {
+            return Ok(Some(CodexHookAnswer::Deny { reason }));
+        }
         let tool_input = input
             .tool_input
             .as_deref()
@@ -226,13 +219,9 @@ impl CodexCallChecks {
         {
             return Ok(Some(CodexHookAnswer::Deny { reason }));
         }
-        let runs = &self.dependencies.runs;
-        let Some(run) = runs.find_call_run(&input.thread_id, input.turn_id.as_deref()) else {
+        let Some(run) = run else {
             return Ok(None);
         };
-        if let Some(reason) = runs.read_limit_refusal(&run) {
-            return Ok(Some(CodexHookAnswer::Deny { reason }));
-        }
         let (Some(asks), Some(rules)) = (
             self.dependencies.permission_asks.port(),
             self.dependencies.session_rules.port(),
@@ -462,6 +451,7 @@ mod tests {
     use sidekicks_policy::ask_rule::ProviderAskRule;
     use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
     use sidekicks_provider::background_work::BackgroundWorkForms;
+    use sidekicks_provider::driver::run_control::HelperStopReason;
     use sidekicks_provider::port::permission_ask::test_port::RecordedAsks;
     use sidekicks_provider::port::permission_ask::{
         PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
@@ -475,24 +465,78 @@ mod tests {
     use super::{CodexCallChecks, CodexCallChecksDependencies, CodexCallRuns, CodexHookCallRun};
     use crate::DESCRIPTOR;
     use crate::hooks::server::{CodexHookAnswer, CodexHookCall, CodexHookDispatch, CodexHookEvent};
+    use crate::lifecycle::compose_hook_answerers;
+    use crate::run::stopped_helpers::CodexStoppedHelpers;
 
     type PortFailure = Box<dyn Error + Send + Sync>;
 
-    /// Every call belongs to one live run, below its limits.
-    struct OneRun(CodexHookCallRun);
+    /// Every call belongs to one live run, at its token limit or below it.
+    struct OneRun {
+        run: CodexHookCallRun,
+        is_at_limit: bool,
+    }
 
     impl CodexCallRuns for OneRun {
+        fn find_call_session(&self, _thread_id: &str) -> Option<SessionId> {
+            Some(self.run.session_id)
+        }
+
         fn find_call_run(
             &self,
             _thread_id: &str,
             _turn_id: Option<&str>,
         ) -> Option<CodexHookCallRun> {
-            Some(self.0)
+            Some(self.run)
         }
 
-        fn read_limit_refusal(&self, _run: &CodexHookCallRun) -> Option<String> {
-            None
+        fn read_limit_refusal(&self, run: &CodexHookCallRun) -> Option<String> {
+            (self.is_at_limit && *run == self.run).then(|| HelperStopReason::TokenLimit.sentence())
         }
+    }
+
+    // One run of a minted session, at its token limit or below it.
+    fn one_run(is_at_limit: bool) -> OneRun {
+        OneRun {
+            run: CodexHookCallRun {
+                session_id: SessionId::try_from(mint_uuid_v7())
+                    .expect("a minted UUID is a session id"),
+                run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
+            },
+            is_at_limit,
+        }
+    }
+
+    // The checks over `runs` with `git push` revoked, the asks they raise cards through, and the
+    // dispatch point the driver composes over them.
+    fn composed_checks(
+        runs: OneRun,
+    ) -> (
+        Arc<CodexCallChecks>,
+        Arc<RecordedAsks>,
+        Arc<CodexHookDispatch>,
+    ) {
+        let asks = Arc::new(RecordedAsks::default());
+        let permission_asks = Arc::new(PortRegistration::new("permission ask"));
+        let ask_port: Arc<dyn PermissionAskPort> = asks.clone();
+        assert!(permission_asks.register(ask_port).is_ok());
+        let session_rules = Arc::new(PortRegistration::new("session rule"));
+        let rule_port: Arc<dyn SessionRulePort> = Arc::new(RevokedPush);
+        assert!(session_rules.register(rule_port).is_ok());
+        let checks = Arc::new(CodexCallChecks::new(CodexCallChecksDependencies {
+            permission_asks,
+            session_rules,
+            shell_lines: Arc::new(ShellLineReadingBound::new(4096)),
+            background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
+            line_shells: Arc::new([]),
+            runs: Arc::new(runs),
+            tasks: TaskTracker::new(),
+        }));
+        let stopped_helpers = Arc::new(CodexStoppedHelpers::new(TaskTracker::new()));
+        let dispatch = Arc::new(CodexHookDispatch::new(compose_hook_answerers(
+            &stopped_helpers,
+            &checks,
+        )));
+        (checks, asks, dispatch)
     }
 
     /// Holds `git push` revoked and nothing else.
@@ -511,11 +555,13 @@ mod tests {
             _session_id: SessionId,
             action: ProviderAskAction,
         ) -> BoxFuture<'_, Result<Option<ProviderAskRule>, PortFailure>> {
-            let revoked = (action
-                == ProviderAskAction::Command {
-                    command: "git push".to_owned(),
-                })
-            .then(|| ProviderAskRule {
+            // Any subject whose words start `git push`, so a line read leniently would match too.
+            let is_push = if let ProviderAskAction::Command { command } = &action {
+                command.split_whitespace().take(2).eq(["git", "push"])
+            } else {
+                false
+            };
+            let revoked = is_push.then(|| ProviderAskRule {
                 kind: RememberedScopeKind::Session,
                 sense: RememberedRuleSense::Allow,
                 action: ToolCallActionKind::Command,
@@ -525,13 +571,19 @@ mod tests {
         }
     }
 
-    fn shell_call(call_id: &str) -> CodexHookCall {
+    // A pre-tool call of the shell tool running `command`, Codex's id for it `call_id`.
+    fn bash_call(call_id: &str, command: &str) -> CodexHookCall {
+        tool_call("Bash", call_id, command)
+    }
+
+    // A pre-tool call of `tool_name` whose input names `command`.
+    fn tool_call(tool_name: &str, call_id: &str, command: &str) -> CodexHookCall {
         let Value::Object(arguments) = json!({
             "hook_event_name": "PreToolUse",
             "turn_id": "turn-1",
-            "tool_name": "Bash",
+            "tool_name": tool_name,
             "tool_use_id": call_id,
-            "tool_input": { "command": "/bin/zsh -lc 'git push'" },
+            "tool_input": { "command": command },
             "cwd": "/work",
         }) else {
             panic!("the arguments are an object");
@@ -542,30 +594,69 @@ mod tests {
         }
     }
 
+    fn shell_call(call_id: &str) -> CodexHookCall {
+        bash_call(call_id, "/bin/zsh -lc 'git push'")
+    }
+
+    // Killed by the checks left out of the driver's answerers, by a run's limit never read (its
+    // call passing), by the limit read only for a call the gate asks about (the web search, which
+    // asks for nothing, passing), and by every run denied (the call under its limit denied).
+    #[tokio::test]
+    async fn a_call_of_a_run_at_its_token_limit_is_denied_and_one_under_it_goes_on() {
+        let (_checks, _asks, at_limit) = composed_checks(one_run(true));
+        let (_checks, _asks, under_limit) = composed_checks(one_run(false));
+        let token = CancellationToken::new();
+
+        let denied = at_limit
+            .answer(
+                CodexHookEvent::PreToolUse,
+                tool_call("web_search", "call-1", "rust"),
+                &token,
+            )
+            .await;
+        let gone_on = under_limit
+            .answer(
+                CodexHookEvent::PreToolUse,
+                bash_call("call-2", "ls"),
+                &token,
+            )
+            .await;
+
+        assert_eq!(
+            denied,
+            Some(CodexHookAnswer::Deny {
+                reason: HelperStopReason::TokenLimit.sentence(),
+            })
+        );
+        assert_eq!(gone_on, Some(CodexHookAnswer::Pass));
+    }
+
+    // A line not read whole keeps today's handling: the unterminated quote leaves `git push`
+    // unread as the revoked subject, so the call goes on, neither refused nor held for a card.
+    // Killed by an unread line refused or held.
+    #[tokio::test]
+    async fn a_shell_line_with_an_unterminated_quote_is_never_refused() {
+        let (_checks, asks, dispatch) = composed_checks(one_run(false));
+
+        let answer = dispatch
+            .answer(
+                CodexHookEvent::PreToolUse,
+                bash_call("call-1", r#"git push "unterminated"#),
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(answer, Some(CodexHookAnswer::Pass));
+        assert!(asks.taken().is_empty(), "no card is raised for the line");
+    }
+
     // Killed by answering a revoked subject's call without holding it, by settling it without the
     // card's answer, and by a canceled call leaving its card raised.
     #[tokio::test(start_paused = true)]
     async fn a_call_on_a_revoked_subject_is_held_until_its_card_is_answered() {
-        let session_id =
-            SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        let asks = Arc::new(RecordedAsks::default());
-        let permission_asks = Arc::new(PortRegistration::new("permission ask"));
-        let ask_port: Arc<dyn PermissionAskPort> = asks.clone();
-        assert!(permission_asks.register(ask_port).is_ok());
-        let session_rules = Arc::new(PortRegistration::new("session rule"));
-        let rule_port: Arc<dyn SessionRulePort> = Arc::new(RevokedPush);
-        assert!(session_rules.register(rule_port).is_ok());
-        let checks = Arc::new(CodexCallChecks::new(CodexCallChecksDependencies {
-            permission_asks,
-            session_rules,
-            shell_lines: Arc::new(ShellLineReadingBound::new(4096)),
-            background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
-            line_shells: Arc::new([]),
-            runs: Arc::new(OneRun(CodexHookCallRun { session_id, run_id })),
-            tasks: TaskTracker::new(),
-        }));
-        let dispatch = Arc::new(CodexHookDispatch::new(vec![checks.clone()]));
+        let runs = one_run(false);
+        let CodexHookCallRun { session_id, run_id } = runs.run;
+        let (checks, asks, dispatch) = composed_checks(runs);
         let answer = |call_id: &'static str, token: CancellationToken| {
             let dispatch = Arc::clone(&dispatch);
             tokio::spawn(async move {

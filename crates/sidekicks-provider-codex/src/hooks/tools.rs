@@ -8,6 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use serde_json::{Map, Value};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::port::hook_tool_server::{
@@ -55,6 +56,54 @@ impl CodexHookTools {
         }
     }
 
+    /// Answers one call of the daemon's `hook provider` mode with the text the hook prints, empty
+    /// for no decision: `event_name` as the hook's command line names it, and `input` the event
+    /// Codex wrote on the hook's standard input, whose conversation is the helper's `agent_id`,
+    /// else the lead's `session_id`. Its owner is read as a spawn's entry reads it, from the
+    /// tables of `services`; a released conversation is refused as unreadable before a tool and
+    /// passes after one. An event the daemon answers no hook of, and a call whose `token` is
+    /// canceled first, print nothing.
+    pub(crate) async fn answer_command(
+        &self,
+        services: &[Arc<CodexService>],
+        event_name: &str,
+        input: Map<String, Value>,
+        token: &CancellationToken,
+    ) -> String {
+        let Some(event) = CodexHookEvent::ALL
+            .into_iter()
+            .find(|event| event.config_name() == event_name)
+        else {
+            return String::new();
+        };
+        let thread_id = ["agent_id", "session_id"]
+            .into_iter()
+            .find_map(|member| input.get(member).and_then(Value::as_str))
+            .map(str::to_owned);
+        if let Some(thread_id) = &thread_id {
+            match read_call_owner(services, thread_id, token).await {
+                CodexCallOwner::Session(_) => {}
+                CodexCallOwner::Released => {
+                    let answer = failure_answer(event, HOOK_INPUT_UNREADABLE_REASON.to_owned());
+                    return answer.to_hook_output(event);
+                }
+                CodexCallOwner::Canceled => return String::new(),
+            }
+        }
+        // A call naming no conversation is left to the dispatch point, which refuses it.
+        let meta = thread_id
+            .map(|thread_id| Map::from_iter([("threadId".to_owned(), Value::from(thread_id))]))
+            .unwrap_or_default();
+        let call = CodexHookCall {
+            arguments: input,
+            meta,
+        };
+        self.dispatch
+            .answer(event, call, token)
+            .await
+            .map_or_else(String::new, |answer| answer.to_hook_output(event))
+    }
+
     /// The hooks entry a spawn of `session_id` on `service` opens, which reads the owner of each
     /// call's conversation from that service's own table.
     pub(crate) fn for_session(
@@ -91,20 +140,11 @@ impl HookToolServer for CodexSessionHookTools {
         async move {
             // A `_meta` naming no conversation is left to the dispatch point, which refuses it.
             if let Ok(thread_id) = read_hook_thread_id(call.meta.clone()) {
-                // A conversation the service released holds no session, and no registration
-                // ends a wait on it. A helper's call can come ahead of its spawn item, and a
-                // restarted daemon's first calls ahead of the adoption's registration.
-                let owner = if self.service.former_session_of_thread(&thread_id).is_some() {
-                    None
-                } else {
-                    let Some(owner) = self
-                        .service
-                        .await_session_of_thread(&thread_id, token)
-                        .await
-                    else {
-                        return HookToolAnswer::Canceled;
-                    };
-                    Some(owner)
+                let services = [Arc::clone(&self.service)];
+                let owner = match read_call_owner(&services, &thread_id, token).await {
+                    CodexCallOwner::Session(owner) => Some(owner),
+                    CodexCallOwner::Released => None,
+                    CodexCallOwner::Canceled => return HookToolAnswer::Canceled,
                 };
                 if owner != Some(self.session_id) {
                     tracing::warn!(
@@ -126,6 +166,51 @@ impl HookToolServer for CodexSessionHookTools {
             }
         }
         .boxed()
+    }
+}
+
+/// What the services' own tables say of the conversation a hook call names.
+enum CodexCallOwner {
+    /// The session holding it.
+    Session(SessionId),
+    /// A service released it, so it holds no session.
+    Released,
+    /// The call stopped waiting before any service registered it.
+    Canceled,
+}
+
+// The owner of `thread_id` on `services`: a conversation one of them released holds no session,
+// and no registration ends a wait on it; one none holds yet is waited on until one registers it,
+// `token` bounding the wait. A helper's call can come ahead of its spawn item, and a restarted
+// daemon's first calls ahead of the adoption's registration.
+async fn read_call_owner(
+    services: &[Arc<CodexService>],
+    thread_id: &str,
+    token: &CancellationToken,
+) -> CodexCallOwner {
+    if let Some(session_id) = services
+        .iter()
+        .find_map(|service| service.session_of_thread(thread_id))
+    {
+        return CodexCallOwner::Session(session_id);
+    }
+    if services
+        .iter()
+        .any(|service| service.former_session_of_thread(thread_id).is_some())
+    {
+        return CodexCallOwner::Released;
+    }
+    if services.is_empty() {
+        token.cancelled().await;
+        return CodexCallOwner::Canceled;
+    }
+    // The first registration ends the wait; a canceled token ends every one at once.
+    let waits = services
+        .iter()
+        .map(|service| service.await_session_of_thread(thread_id, token).boxed());
+    match futures::future::select_all(waits).await.0 {
+        Some(session_id) => CodexCallOwner::Session(session_id),
+        None => CodexCallOwner::Canceled,
     }
 }
 
@@ -270,5 +355,68 @@ mod tests {
             "a released conversation's call is refused at once"
         );
         assert_eq!(never_registered.await, HookToolAnswer::Canceled);
+    }
+
+    // A command hook's input as Codex writes it on standard input: the lead's names no
+    // `agent_id`, a helper's names its own conversation there.
+    fn command_input(tool_name: &str, agent_id: Option<&str>) -> Map<String, Value> {
+        let mut input = Map::from_iter([
+            ("hook_event_name".to_owned(), Value::from("PreToolUse")),
+            ("session_id".to_owned(), Value::from(TEST_THREAD)),
+            ("tool_name".to_owned(), Value::from(tool_name)),
+            ("transcript_path".to_owned(), Value::Null),
+        ]);
+        if let Some(agent_id) = agent_id {
+            input.insert("agent_id".to_owned(), Value::from(agent_id));
+        }
+        input
+    }
+
+    // Killed by the helper's conversation read from `session_id` (its released conversation's
+    // call passing), by the owner check dropped, and by the call not reaching the dispatch point
+    // (the hook tool's own call passing).
+    #[tokio::test]
+    async fn a_command_hook_call_is_answered_for_its_own_conversation() {
+        let session = TestCodexSession::start().await;
+        let service = &session.scripted.service;
+        service.register_thread(
+            "thread-of-a-stopped-helper".to_owned(),
+            session.task.record.session_id,
+        );
+        service.release_thread("thread-of-a-stopped-helper");
+        let tools = CodexHookTools::new(vec![Arc::new(CodexHookOnlyTools)]);
+        let services = [Arc::clone(service)];
+        let token = CancellationToken::new();
+
+        let leads = tools
+            .answer_command(&services, "PreToolUse", command_input("Bash", None), &token)
+            .await;
+        let released_helpers = tools
+            .answer_command(
+                &services,
+                "PreToolUse",
+                command_input("Bash", Some("thread-of-a-stopped-helper")),
+                &token,
+            )
+            .await;
+        let hook_tools_own = tools
+            .answer_command(
+                &services,
+                "PreToolUse",
+                command_input("mcp__sidekicks_hooks__pre_tool_use", None),
+                &token,
+            )
+            .await;
+
+        let printed = HookToolAnswer::Answered;
+        assert_eq!(printed(leads), passed());
+        assert_eq!(
+            printed(released_helpers),
+            denied(HOOK_INPUT_UNREADABLE_REASON)
+        );
+        assert_eq!(
+            printed(hook_tools_own),
+            denied("pre_tool_use runs only as a hook and cannot be called.")
+        );
     }
 }

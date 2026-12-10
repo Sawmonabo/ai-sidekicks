@@ -1,7 +1,7 @@
 //! The run engine as a driver reaches it: a turn opened and numbered, a step counted, a turn's end
 //! that moves no run, its provider's or the daemon's own, a settled output speed, a turn the daemon
 //! or its provider starts on a session itself, the turns a process left as it exited or its session
-//! closed, and a session's stored leg.
+//! closed, a session's stored leg, and whether a run reached its token limit.
 
 use std::error::Error;
 
@@ -109,4 +109,8 @@ pub trait RunHost: Send + Sync {
         &self,
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>>;
+
+    /// Whether `run_id` reached its token limit, from the stop that reaches it until the run
+    /// ends, past the hand of its interrupt, so its provider's next tool call can be denied.
+    fn has_reached_token_limit(&self, run_id: RunId) -> bool;
 }

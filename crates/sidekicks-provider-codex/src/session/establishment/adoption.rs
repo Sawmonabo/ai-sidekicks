@@ -492,6 +492,11 @@ impl CodexSessionEstablishment {
                 }
             };
             if is_bound {
+                for (turn_id, turn_run_id) in &record.active_turns {
+                    if *turn_run_id == run.run_id {
+                        run_routes.bind_turn(record.session_id, turn_id, run.run_id);
+                    }
+                }
                 run_routes.bind_run(run.run_id, record.session_id);
                 run_routes.bind_run_delivery(run.run_id, binding.clone());
             }

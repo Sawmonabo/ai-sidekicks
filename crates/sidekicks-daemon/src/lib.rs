@@ -20,13 +20,6 @@ pub(crate) mod orchestration;
 pub(crate) mod plan_verdict;
 pub(crate) mod price_list_seed;
 pub mod program;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the hook provider mode, which dials the daemon through it"
-    )
-)]
-pub(crate) mod provider_hook_redial;
+pub(crate) mod provider_hook;
 pub(crate) mod provider_table;
 pub(crate) mod remote;

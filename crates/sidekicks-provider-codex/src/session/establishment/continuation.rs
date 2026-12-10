@@ -366,7 +366,7 @@ impl CodexSessionEstablishment {
             {
                 continue;
             }
-            record.add_active_turn(continuation.id.clone(), run.run_id);
+            run_routes.add_active_turn(record, continuation.id.clone(), run.run_id);
             run_routes.bind_run(run.run_id, record.session_id);
             run_routes.bind_run_delivery(run.run_id, binding.clone());
             if is_held {

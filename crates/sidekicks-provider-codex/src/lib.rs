@@ -33,6 +33,7 @@ use sidekicks_provider::driver::agent_tools::AgentToolCaller;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::account::{HelperModeAccountLegs, ProviderAccountLegs};
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::hook_command::HookCommandAnswering;
 use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use sidekicks_provider::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams,
@@ -90,6 +91,7 @@ use sidekicks_provider::port::running_command_publisher::{
 use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
+use tokio_util::sync::CancellationToken;
 
 use crate::delivery::turn_readings::read_codex_task_list_change;
 use crate::lifecycle::CodexDriver;
@@ -209,6 +211,23 @@ pub fn has_recorded_services(data_folder: &Path) -> io::Result<bool> {
 /// Builds Codex's helper-mode account legs over `services`; they hold handles and do no I/O.
 pub fn helper_mode_account_legs(services: &HelperModeServices) -> Arc<dyn HelperModeAccountLegs> {
     Arc::new(account::helper_mode::CodexHelperModeLegs::new(services))
+}
+
+impl HookCommandAnswering for CodexDriver {
+    fn answer_hook_command(
+        &self,
+        event: String,
+        input: Map<String, Value>,
+        token: CancellationToken,
+    ) -> BoxFuture<'_, String> {
+        async move {
+            let services = self.registry.services();
+            (self.hook_tools)
+                .answer_command(&services, &event, input, &token)
+                .await
+        }
+        .boxed()
+    }
 }
 
 impl ProviderDriver for CodexDriver {

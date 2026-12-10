@@ -14,6 +14,7 @@ use sidekicks_platforms::{
     read_running_program_path,
 };
 
+use crate::DESCRIPTOR;
 use crate::service::home::CodexServiceKind;
 use crate::shells::CodexShellKind;
 
@@ -268,7 +269,16 @@ fn compose_daemon_hook_command(
     event_name: &str,
     shell_kind: CodexShellKind,
 ) -> Result<String, ShellWordRefused> {
-    let words = [program, "hook", "provider", "--event", event_name].into_iter();
+    let words = [
+        program,
+        "hook",
+        "provider",
+        "--provider",
+        DESCRIPTOR.id,
+        "--event",
+        event_name,
+    ]
+    .into_iter();
     let quoted = match shell_kind {
         CodexShellKind::Zsh | CodexShellKind::Bash | CodexShellKind::Sh => words
             .map(|word| PathRules::Posix.quote_shell_word(word))

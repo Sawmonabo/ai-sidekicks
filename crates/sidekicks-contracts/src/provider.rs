@@ -31,6 +31,7 @@ pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &driver::runtime_binding::TYPESCRIPT_MODULE,
     &driver::tools::TYPESCRIPT_MODULE,
     &driver::usage_limit::TYPESCRIPT_MODULE,
+    &hook::TYPESCRIPT_MODULE,
     &id::TYPESCRIPT_MODULE,
     &import::TYPESCRIPT_MODULE,
     &install::TYPESCRIPT_MODULE,

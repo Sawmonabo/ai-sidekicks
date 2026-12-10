@@ -41,6 +41,8 @@ use crate::delivery::asks::{CodexAskHandOff, CodexAskHandOffDependencies, CodexA
 use crate::delivery::frames::{CodexFrameDelivery, CodexFrameDeliveryDependencies};
 use crate::exec_relay::CodexExecRelayDependencies;
 use crate::goals::CodexSessionGoals;
+use crate::hooks::call_checks::runs::CodexEngineCallRuns;
+use crate::hooks::call_checks::{CodexCallChecks, CodexCallChecksDependencies};
 use crate::hooks::server::CodexHookAnswerer;
 use crate::hooks::tools::{CodexHookOnlyTools, CodexHookTools};
 use crate::intervention::CodexInterventionDispatcher;
@@ -120,8 +122,12 @@ pub(crate) struct CodexDriver {
     pending_compactions: PendingCompactionRegistry,
     /// The helpers stopped alone, whose later turns are interrupted at their start.
     pub(crate) stopped_helpers: Arc<CodexStoppedHelpers>,
-    /// Answers the calls every conversation's hook rows make on its hooks entry.
-    hook_tools: Arc<CodexHookTools>,
+    /// The daemon's own checks on a tool call at the pre-tool hook, whose held calls a card's
+    /// answer settles and a session's close refuses.
+    call_checks: Arc<CodexCallChecks>,
+    /// Answers the calls every conversation's hook rows make on its hooks entry, and the calls
+    /// of the daemon's `hook provider` mode.
+    pub(crate) hook_tools: Arc<CodexHookTools>,
     processes: Arc<ProviderProcessRegistry>,
     ports: Arc<DriverPorts>,
     helper_roles_folder: PathBuf,
@@ -345,8 +351,23 @@ impl CodexDriver {
             Arc::clone(&services.ports.provider_accounts),
         );
         let stopped_helpers = Arc::new(CodexStoppedHelpers::new(tasks.clone()));
+        let run_routes = Arc::new(CodexRunRoutes::default());
+        let call_checks = Arc::new(CodexCallChecks::new(CodexCallChecksDependencies {
+            permission_asks: Arc::clone(&services.ports.permission_asks),
+            session_rules: Arc::clone(&services.ports.session_rules),
+            shell_lines: Arc::clone(&services.shell_lines),
+            background_work: Arc::clone(&services.background_work),
+            line_shells: Arc::clone(&shells.line_shells),
+            runs: Arc::new(CodexEngineCallRuns::new(
+                Arc::clone(&registry),
+                Arc::clone(&run_routes),
+                Arc::clone(&services.ports.run_engine),
+            )),
+            tasks: tasks.clone(),
+        }));
         let hook_tools = Arc::new(CodexHookTools::new(compose_hook_answerers(
             &stopped_helpers,
+            &call_checks,
         )));
         let compaction_limits = Arc::new(CodexCompactionLimits::new(
             Arc::clone(&services.pool),
@@ -366,6 +387,7 @@ impl CodexDriver {
             line_shells: shells.line_shells,
             pending_compactions: services.pending_compactions.clone(),
             stopped_helpers,
+            call_checks,
             hook_tools,
             processes: Arc::clone(&services.processes),
             ports: Arc::clone(&services.ports),
@@ -386,7 +408,7 @@ impl CodexDriver {
             }),
             config_forks,
             slots,
-            run_routes: Arc::new(CodexRunRoutes::default()),
+            run_routes,
             provider_commands,
             views,
             model_windows: Arc::new(CodexModelWindowCache::new(Arc::clone(&compaction_limits))),
@@ -703,13 +725,16 @@ impl CodexDriver {
 }
 
 /// The answerers every hooks entry's dispatch point asks, in order: a model's call to a hook tool
-/// is refused before any other answerer reads it.
+/// is refused before any other answerer reads it, a stopped helper's call is denied with its
+/// stop's sentence, then the daemon's own checks answer.
 pub(super) fn compose_hook_answerers(
     stopped_helpers: &Arc<CodexStoppedHelpers>,
+    call_checks: &Arc<CodexCallChecks>,
 ) -> Vec<Arc<dyn CodexHookAnswerer>> {
     vec![
         Arc::new(CodexHookOnlyTools),
         Arc::clone(stopped_helpers) as _,
+        Arc::clone(call_checks) as _,
     ]
 }
 

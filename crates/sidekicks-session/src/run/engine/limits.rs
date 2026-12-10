@@ -205,7 +205,11 @@ impl RunEngine {
                 run_id,
                 source: Box::new(source),
             })?;
-        lock(&self.live).reached_limits.remove(&key);
+        let mut live = lock(&self.live);
+        // The limit's mark leaves with its run, so one still here is a run still live.
+        if live.reached_limits.remove(&key) {
+            live.token_limit_handed_runs.insert(run_id);
+        }
         Ok(())
     }
 
@@ -496,7 +500,10 @@ impl RunEngine {
             .await
             .map_err(|source| RunEngineError::LimitInterrupt { run_id, source })?;
         let mut live = lock(&self.live);
-        live.reached_limits.remove(&(run_id, limit));
+        // The limit's mark leaves with its run, so one still here is a run still live.
+        if live.reached_limits.remove(&(run_id, limit)) && limit == RunLimit::TokenLimit {
+            live.token_limit_handed_runs.insert(run_id);
+        }
         if let Some(turn_number) = reached_turn {
             set_step_limit_reached(&mut live, &run_id, turn_number, true);
         }

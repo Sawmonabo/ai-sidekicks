@@ -360,6 +360,7 @@ mod tests {
 
     use serde_json::{Map, Value};
     use sidekicks_contracts::run::id::RunId;
+    use sidekicks_contracts::session::id::SessionId;
     use sidekicks_provider::driver::hook_pauses::PausedRole;
     use sidekicks_provider::driver::test_registry::fixed_session_id;
     use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
@@ -405,6 +406,10 @@ mod tests {
     struct OneSessionRuns;
 
     impl CodexCallRuns for OneSessionRuns {
+        fn find_call_session(&self, _thread_id: &str) -> Option<SessionId> {
+            Some(fixed_session_id())
+        }
+
         fn find_call_run(
             &self,
             _thread_id: &str,

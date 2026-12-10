@@ -1,10 +1,11 @@
-//! The run routes of the Codex driver: which session each run's live turns are on, the runtime
-//! binding, agent and step bound each run's deliveries are attributed with, the level a run
-//! alone was asked to run at, until the run ends, the conversation each helper's child run
-//! runs on, until the helper ends, the run each session's next turn Codex starts by itself is
-//! claimed for, until that turn starts or the claim is taken back, each goal's run whose claim was
-//! taken back, until it ended, and each session whose goal the driver is replacing, until the
-//! update of the goal a replace's set or put-back answered arrives, or the put-back fails.
+//! The run routes of the Codex driver: which session each run's live turns are on, which run each
+//! live lead turn belongs to, the runtime binding, agent and step bound each run's deliveries are
+//! attributed with, the level a run alone was asked to run at, until the run ends, the
+//! conversation each helper's child run runs on, until the helper ends, the run each session's
+//! next turn Codex starts by itself is claimed for, until that turn starts or the claim is taken
+//! back, each goal's run whose claim was taken back, until it ended, and each session whose goal
+//! the driver is replacing, until the update of the goal a replace's set or put-back answered
+//! arrives, or the put-back fails.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -93,6 +94,9 @@ struct Routes {
     bindings: HashMap<RunId, CodexRunBinding>,
     output_speeds_for_turn: HashMap<RunId, String>,
     helpers: HashMap<RunId, CodexHelperRoute>,
+    // By Codex's turn id, each live lead turn's session and run, which a hook call names its turn
+    // by.
+    turn_runs: HashMap<String, (SessionId, RunId)>,
     // By session.
     goal_turn_claims: HashMap<SessionId, RunId>,
     // A goal's run ending once its claim was taken back; the sender drops as it ended.
@@ -148,9 +152,42 @@ impl CodexRunRoutes {
         let Some(run_id) = record.remove_active_turn(turn_id) else {
             return;
         };
+        let mut routes = self.lock();
+        routes.turn_runs.remove(turn_id);
         if record.newest_active_turn_for_run(run_id).is_none() {
-            self.lock().sessions.remove(&run_id);
+            routes.sessions.remove(&run_id);
         }
+    }
+
+    /// Adds the live lead turn `turn_id` to `record`, the newest, and routes it to `run_id` here
+    /// in the same step, so a hook call naming the turn finds its run until the route is retired.
+    pub(crate) fn add_active_turn(
+        &self,
+        record: &mut CodexSessionRecord,
+        turn_id: String,
+        run_id: RunId,
+    ) {
+        self.bind_turn(record.session_id, &turn_id, run_id);
+        record.add_active_turn(turn_id, run_id);
+    }
+
+    /// Routes the lead turn `turn_id` of `session_id`, which its record holds active, to `run_id`,
+    /// until its route is retired, so a hook call naming the turn finds its run. An adoption adds
+    /// its turns first and binds only the turns of a run it binds.
+    pub(crate) fn bind_turn(&self, session_id: SessionId, turn_id: &str, run_id: RunId) {
+        self.lock()
+            .turn_runs
+            .insert(turn_id.to_owned(), (session_id, run_id));
+    }
+
+    /// The run the live lead turn `turn_id` of `session_id` belongs to, or `None` once its route
+    /// is retired.
+    pub(crate) fn run_of_turn(&self, session_id: SessionId, turn_id: &str) -> Option<RunId> {
+        self.lock()
+            .turn_runs
+            .get(turn_id)
+            .filter(|(turn_session_id, _)| *turn_session_id == session_id)
+            .map(|(_, run_id)| *run_id)
     }
 
     /// Routes a helper's child run to the helper's own conversation `thread_id`, until the helper
@@ -306,9 +343,9 @@ impl CodexRunRoutes {
         self.lock().goal_replaces.remove(&session_id);
     }
 
-    /// Drops every run route, helper route, binding, turn claim, goal run ending and goal replace
-    /// of a session, scanning by value: the record that could enumerate them is gone or replaced
-    /// by the time a sweep is owed.
+    /// Drops every run route, turn route, helper route, binding, turn claim, goal run ending and
+    /// goal replace of a session, scanning by value: the record that could enumerate them is gone
+    /// or replaced by the time a sweep is owed.
     pub(crate) fn forget_run_routes(&self, session_id: SessionId) {
         let mut routes = self.lock();
         let Routes {
@@ -316,6 +353,7 @@ impl CodexRunRoutes {
             bindings,
             output_speeds_for_turn,
             helpers,
+            turn_runs,
             goal_turn_claims,
             goal_runs_ending,
             goal_replaces,
@@ -325,6 +363,7 @@ impl CodexRunRoutes {
         goal_replaces.remove(&session_id);
         sessions.retain(|_, bound_session_id| *bound_session_id != session_id);
         helpers.retain(|_, helper| helper.session_id != session_id);
+        turn_runs.retain(|_, (turn_session_id, _)| *turn_session_id != session_id);
         bindings.retain(|run_id, binding| {
             let is_kept = binding.session_id != session_id;
             if !is_kept {

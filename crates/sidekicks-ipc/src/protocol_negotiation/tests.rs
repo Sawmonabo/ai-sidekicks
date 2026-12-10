@@ -11,7 +11,7 @@ use sidekicks_contracts::jsonrpc::negotiation::{
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::{Method, MethodDescriptor, ProcedureType};
-use sidekicks_contracts::provider::hook::PROVIDER_HOOK_CALL_METHOD;
+use sidekicks_contracts::provider::hook::ProviderHookCall;
 use sidekicks_contracts::schema::received_check;
 use sidekicks_contracts::typescript::TypeName;
 use sidekicks_contracts::wire::attachment::check_received;
@@ -266,7 +266,7 @@ impl Method for HookProbe {
     type Params = Nothing;
     type Result = Nothing;
     const DESCRIPTOR: MethodDescriptor = MethodDescriptor {
-        method: PROVIDER_HOOK_CALL_METHOD,
+        method: ProviderHookCall::DESCRIPTOR.method,
         ..Probe::<true>::DESCRIPTOR
     };
 }
@@ -317,7 +317,7 @@ fn request_of(call: Call) -> Request {
         }
         Call::Read => ("test.read", json!({})),
         Call::Write => ("test.write", json!({})),
-        Call::Hook => (PROVIDER_HOOK_CALL_METHOD, json!({})),
+        Call::Hook => (ProviderHookCall::DESCRIPTOR.method, json!({})),
         Call::Ping => (DaemonPing::DESCRIPTOR.method, json!({})),
     };
     request(method, Some(&params))

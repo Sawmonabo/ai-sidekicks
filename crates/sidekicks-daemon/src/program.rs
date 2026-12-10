@@ -3,11 +3,11 @@
 //! wrapper or the command askpass runs that, before any runtime starts; otherwise the first words
 //! choose a helper mode, `shell <daemon pid>`, `console <pid>`, `console input <pid>`, `environment
 //! <marker>`, `index`, `minidump <socket>`, `database copy`, `database restore <backup folder>`,
-//! `data erase`, `secrets move files|keychain`, `secrets check keychain` or `database shell`; with
-//! no words it is the service in the person's login session, with `system-service` it is the Mac's
-//! system service, which runs while the person is logged out, and with `isolated-service` it is the
-//! service on its own private home. Test builds also accept that home for offline erase and
-//! restore.
+//! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell` or
+//! `hook provider --provider <id> --event <event>`; with no words it is the service in the
+//! person's login session, with `system-service` it is the Mac's system service, which runs while
+//! the person is logged out, and with `isolated-service` it is the service on its own private
+//! home. Test builds also accept that home for offline erase and restore.
 
 use std::ffi::{CString, OsString, c_int};
 use std::io;
@@ -42,6 +42,7 @@ use crate::daemon::start::check_isolated_data_folder;
 use crate::daemon::start::{ServiceStart, run_service};
 use crate::data_acts::erase::mode::run_data_erase_mode;
 use crate::data_acts::secrets_move::{run_keychain_check_mode, run_secrets_move_mode};
+use crate::provider_hook::{PROVIDER_HOOK_MODE, run_provider_hook_mode};
 use crate::provider_table::table_descriptor_lookup;
 
 /// SQLite's own shell, run with C arguments, its first the program's name; it answers the shell's
@@ -110,6 +111,11 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [first, second, ..] if [*first, *second] == DATABASE_SHELL_MODE => {
             run_database_shell(run_sqlite_shell, &program_name, &arguments[2..])
         }
+        [first, second, "--provider", provider, "--event", event]
+            if [*first, *second] == PROVIDER_HOOK_MODE =>
+        {
+            run_provider_hook_mode(provider, event)
+        }
         _ => {
             write_error_line(&format!("sidekicks-daemon has no mode {}", words.join(" ")));
             ExitCode::FAILURE
@@ -121,7 +127,7 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
 /// a driver composes and trusts a hook that runs this program only while it does. The mode's arm
 /// and this answer change together.
 pub(crate) const fn dispatches_hook_mode() -> bool {
-    false
+    true
 }
 
 fn with_isolated_home(home: &Path, run: impl FnOnce(DaemonInstance) -> ExitCode) -> ExitCode {

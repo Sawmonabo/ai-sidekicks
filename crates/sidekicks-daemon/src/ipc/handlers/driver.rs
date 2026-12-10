@@ -23,13 +23,16 @@ use sidekicks_contracts::provider::driver::methods::{
     ProviderModelsFailed, ProviderModelsListed, ProviderModesFailed, ProviderModesListed,
     ProviderReadFailure,
 };
+use sidekicks_contracts::provider::hook::{
+    ProviderHookCall, ProviderHookCallParams, ProviderHookCallResult,
+};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::{
     ProviderTerminalSessionList, ProviderTerminalSessionListResponse, TerminalSessionProvider,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, NulFreeText};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -39,6 +42,7 @@ use sidekicks_ipc::registry::{
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::hook_command::HookCommandAnswering as _;
 use sidekicks_provider::driver::contract::params_and_results::{
     ListModelsParams, ListModesParams, ListProviderCommandsParams,
 };
@@ -54,6 +58,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
+use tokio_util::sync::CancellationToken;
 
 use crate::orchestration::session_directory::SessionDirectory;
 
@@ -98,8 +103,9 @@ struct CatalogRead {
     read: Result<Vec<ProviderModel>, DriverError>,
 }
 
-/// Registers `provider.model.list`, `provider.mode.list`, `provider.command.list` and
-/// `provider.terminalSession.list` over `sources`. Fails the start when one is already registered.
+/// Registers `provider.model.list`, `provider.mode.list`, `provider.command.list`,
+/// `provider.hook.call` and `provider.terminalSession.list` over `sources`. Fails the start when
+/// one is already registered.
 pub(crate) fn register_driver_methods(
     registry: &mut MethodRegistryBuilder,
     sources: &Arc<DriverMethodSources>,
@@ -119,6 +125,11 @@ pub(crate) fn register_driver_methods(
         let sources = Arc::clone(&command_sources);
         async move { list_provider_commands(&sources, request).await }.boxed()
     })?;
+    let hook_providers = Arc::clone(&sources.providers);
+    registry.register::<ProviderHookCall, _>(move |request, context: HandlerContext| {
+        let providers = Arc::clone(&hook_providers);
+        async move { answer_hook_call(&providers, request, context.cancellation).await }.boxed()
+    })?;
     let directory = Arc::clone(&sources.directory);
     let terminal_providers = Arc::clone(&sources.providers);
     registry.register::<ProviderTerminalSessionList, _>(
@@ -128,6 +139,24 @@ pub(crate) fn register_driver_methods(
             async move { list_terminal_sessions(&directory, &providers).await }.boxed()
         },
     )
+}
+
+// One call of a provider's hook command, answered by the driver the call names: the text the
+// hook prints, empty where the driver has no hook of the event or the call was canceled, so the
+// provider's call goes on as it would with no hook.
+async fn answer_hook_call(
+    providers: &ProviderRegistry,
+    request: ProviderHookCallParams,
+    cancellation: CancellationToken,
+) -> Result<ProviderHookCallResult, HandlerError> {
+    let driver = providers.lookup(&request.provider)?;
+    let output = driver
+        .answer_hook_command(request.event.into_string(), request.input, cancellation)
+        .await;
+    Ok(ProviderHookCallResult {
+        output: NulFreeText::new(output)
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?,
+    })
 }
 
 impl DriverMethodSources {

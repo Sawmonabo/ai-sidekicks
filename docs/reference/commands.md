@@ -65,7 +65,7 @@ Nobody types these. One program, `sidekicks-daemon`, is signed and shipped; the 
 
 | Mode | Started by | What it does |
 | --- | --- | --- |
-| `hook provider --event <event> --hooks <session file>` | Codex, as a hook command | Runs a Codex helper's own command hooks; on the terminal Codex service, relays the daemon's two hooks to the service. |
+| `hook provider --provider <id> --event <event>`, with `--hooks <session file>` for a helper's own commands | Codex, as a hook command | Reads the hook's input on standard input, asks the daemon's `provider.hook.call` for the driver of the provider `<id>`, the one whose driver composed the command, and prints the answer; exits 2 when the daemon stays away through the redial or the call fails. With `--hooks`, runs a Codex helper's own command hooks. On the terminal Codex service, it relays the daemon's two hooks to the service. |
 | `hook git <hook name>` | git | The commit hook that stamps `Agent-Run`. |
 | `system-service` | launchd, from the property list `sudo sidekicks daemon install --while-signed-out` writes | Runs the background service as the Mac's system service, which keeps running while the person is logged out. |
 | `isolated-service <home>` | Rust and desktop integration tests | Runs the background service on a private endpoint with data under the supplied absolute, owner-private home. It uses the service's environment and a plain items file for its secrets, leaving the person's login shell and keychain alone. |

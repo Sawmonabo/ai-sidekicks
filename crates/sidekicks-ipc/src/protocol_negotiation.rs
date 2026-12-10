@@ -34,7 +34,7 @@ use sidekicks_contracts::jsonrpc::negotiation::{
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method;
-use sidekicks_contracts::provider::hook::PROVIDER_HOOK_CALL_METHOD;
+use sidekicks_contracts::provider::hook::ProviderHookCall;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_platforms::PinnedProcess;
@@ -332,7 +332,7 @@ impl ProtocolNegotiator {
                 })
             }
             Some(ConnectionNegotiation::Latched(_, Admission::ProviderHook))
-                if method != PROVIDER_HOOK_CALL_METHOD
+                if method != ProviderHookCall::DESCRIPTOR.method
                     && method != DaemonPing::DESCRIPTOR.method =>
             {
                 Some(DomainError::new(

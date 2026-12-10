@@ -488,7 +488,7 @@ pub(crate) fn route_accepted_turn(
 }
 
 /// Routes the live turn `turn_id` to `run_id` as the newest, with the messages it opened on, and
-/// binds the run to the record's session.
+/// binds the turn and the run to the record's session.
 pub(crate) fn add_run_turn(
     run_routes: &CodexRunRoutes,
     record: &mut CodexSessionRecord,
@@ -502,7 +502,7 @@ pub(crate) fn add_run_turn(
             .turn_opening_by_turn_id
             .insert(turn_id.clone(), opening);
     }
-    record.add_active_turn(turn_id, run_id);
+    run_routes.add_active_turn(record, turn_id, run_id);
     run_routes.bind_run(run_id, record.session_id);
 }
 

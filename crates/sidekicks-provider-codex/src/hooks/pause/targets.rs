@@ -68,14 +68,14 @@ impl CodexRunPauses {
         let thread_id = match aimed_target(input)? {
             AimedTarget::Thread(thread_id) => thread_id,
             AimedTarget::Path(reference) => {
-                let run = self
-                    .call_runs
-                    .find_call_run(&input.thread_id, input.turn_id.as_deref())?;
-                if !self.holds_helper_of(run.session_id) {
+                // A side question's copy runs no run, so the call's session is read from its
+                // conversation alone.
+                let session_id = self.call_runs.find_call_session(&input.thread_id)?;
+                if !self.holds_helper_of(session_id) {
                     return None;
                 }
                 let lookup = self.agent_tree.port()?;
-                match find_target_thread(lookup.as_ref(), run.session_id, input, reference).await {
+                match find_target_thread(lookup.as_ref(), session_id, input, reference).await {
                     Ok(thread_id) => thread_id?,
                     Err(error) => {
                         return Some(CodexHookAnswer::Deny {
@@ -189,12 +189,15 @@ mod tests {
     use sidekicks_contracts::run::state::RunState;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_provider::driver::hook_pauses::{HELD_TARGET_REASON, PausedRole};
+    use sidekicks_provider::driver::test_registry::fixed_session_id;
     use sidekicks_provider::port::agent_tree_lookup::{AgentTreeHelper, AgentTreeLookup};
     use sidekicks_std::port_registration::PortRegistration;
     use tokio_util::sync::CancellationToken;
 
     use super::{CODEX_FOLLOWUP_TASK_TOOL, CODEX_INTERRUPT_AGENT_TOOL, CODEX_SEND_MESSAGE_TOOL};
-    use crate::hooks::pause::tests::{pause, pauses_over};
+    use crate::hooks::call_checks::{CodexCallRuns, CodexHookCallRun};
+    use crate::hooks::pause::CodexRunPauses;
+    use crate::hooks::pause::tests::{RecordingRunControl, pause, pauses_over};
     use crate::hooks::server::{
         CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput,
     };
@@ -312,5 +315,60 @@ mod tests {
             reason: HELD_TARGET_REASON.to_owned(),
         });
         assert_eq!(answer, expected);
+    }
+
+    /// A side question's copy: a conversation of the fixed session that runs no run.
+    struct CopyRuns;
+
+    impl CodexCallRuns for CopyRuns {
+        fn find_call_session(&self, _thread_id: &str) -> Option<SessionId> {
+            Some(fixed_session_id())
+        }
+
+        fn find_call_run(
+            &self,
+            _thread_id: &str,
+            _turn_id: Option<&str>,
+        ) -> Option<CodexHookCallRun> {
+            None
+        }
+
+        fn read_limit_refusal(&self, _run: &CodexHookCallRun) -> Option<String> {
+            None
+        }
+    }
+
+    // A side question's copy, its own root and no node of the tree, messaging a paused helper by
+    // its path gets the answer the session's own call gets. Killed by the call's session read
+    // from its run (the copy has none, so its message passes).
+    #[tokio::test(start_paused = true)]
+    async fn a_side_question_copys_message_to_a_paused_helper_is_denied() {
+        const COPY: &str = "0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b09";
+        let agent_tree: Arc<PortRegistration<Arc<dyn AgentTreeLookup>>> =
+            Arc::new(PortRegistration::new("agent tree lookup"));
+        agent_tree
+            .register(Arc::new(Tree))
+            .expect("the first registration");
+        let pauses = CodexRunPauses::new(
+            Arc::new(RecordingRunControl::default()),
+            agent_tree,
+            Arc::new(CopyRuns),
+        );
+        pauses.pause(HELD_CHILD, PausedRole::Helper, pause());
+        let mut copys_message = aimed_call(CODEX_SEND_MESSAGE_TOOL, "/root/caller/worker");
+        copys_message.thread_id = COPY.to_owned();
+        copys_message.session_id = Some(COPY.to_owned());
+
+        let answer = pauses
+            .answer(&copys_message, &CancellationToken::new())
+            .await
+            .expect("the pauses never fail");
+
+        assert_eq!(
+            answer,
+            Some(CodexHookAnswer::Deny {
+                reason: HELD_TARGET_REASON.to_owned(),
+            })
+        );
     }
 }

@@ -358,7 +358,9 @@ pub(crate) fn restore_codex_retried_turn(
         return false;
     }
     record.delivery.retried_run_id_by_turn_id.remove(turn_id);
-    record.add_active_turn(turn_id.to_owned(), run_id);
+    dependencies
+        .run_routes
+        .add_active_turn(record, turn_id.to_owned(), run_id);
     dependencies.run_routes.bind_run(run_id, record.session_id);
     true
 }

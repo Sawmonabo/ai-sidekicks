@@ -58,8 +58,7 @@ pub(crate) enum CodexHookEvent {
 /// carries, and the conversation from the call's `_meta`.
 #[expect(
     dead_code,
-    reason = "the pre-tool checks read the call's session, turn, id, input and folder, and the \
-              post-tool checks its answer"
+    reason = "the pauses read the call's root conversation, and the post-tool reads its answer"
 )]
 #[derive(Debug)]
 pub(crate) struct CodexHookInput {

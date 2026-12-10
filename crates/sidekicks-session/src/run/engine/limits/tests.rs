@@ -4,6 +4,7 @@ use rstest::rstest;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::RunLimit;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
@@ -21,8 +22,9 @@ use crate::run::state_change::RunWriteCompanions;
 mod overlapping_stops;
 
 // Killed by a retried token stop writing its reached event again, which the once-per-run
-// guard refuses so no interrupt goes, by a retry sending no interrupt, and by a failed hand that
-// left no row keeping its cut, which no restart reads.
+// guard refuses so no interrupt goes, by a retry sending no interrupt, by a failed hand that
+// left no row keeping its cut, which no restart reads, by the token limit's read dropped at the
+// interrupt's hand, and by that read kept past the run's end.
 #[tokio::test]
 async fn a_token_stop_retried_after_a_failed_interrupt_sends_the_interrupt_alone() {
     let database = TestDatabase::new(schema_parts());
@@ -51,6 +53,8 @@ async fn a_token_stop_retried_after_a_failed_interrupt_sends_the_interrupt_alone
         .await
         .expect("the retried stop's interrupt is accepted");
     assert_eq!(interventions.calls.load(Ordering::SeqCst), 2);
+    // The hand takes the reached mark, and the run's calls are still refused until it ends.
+    assert!(engine.has_reached_token_limit(run_id));
     // The interventions service ends the run with the limit it accepted at version 1.
     let ended = engine
         .end_run_for_interrupt(
@@ -64,6 +68,7 @@ async fn a_token_stop_retried_after_a_failed_interrupt_sends_the_interrupt_alone
         .expect("the run ends at its limit");
 
     assert!(ended);
+    assert!(!engine.has_reached_token_limit(run_id));
     assert_eq!(
         stored_events(&database, &run_id),
         events(&[

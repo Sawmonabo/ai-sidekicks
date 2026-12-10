@@ -129,6 +129,10 @@ pub(super) struct LiveRuns {
     /// hands its interrupt again, and every one is handed again once the provider runs again:
     /// with the move back to `running` out of a wait or `pausing`, or once it took a resume.
     pub(super) reached_limits: HashSet<(RunId, RunLimit)>,
+    /// Each run whose token limit left `reached_limits` once its interrupt was handed, or once its
+    /// helper's stop was asked of the driver, until the run ends, so its provider's next tool call
+    /// is still denied with the limit.
+    pub(super) token_limit_handed_runs: HashSet<RunId>,
     /// Each run whose step limit's interrupt is being handed to the interventions service, so
     /// one goes at a time.
     pub(super) step_interrupts_in_flight: HashSet<RunId>,

@@ -89,6 +89,8 @@ sha2.workspace = true
 sidekicks-agent.workspace = true
 sidekicks-approval.workspace = true
 sidekicks-artifact.workspace = true
+# The `hook provider` mode dials the daemon through it.
+sidekicks-client.workspace = true
 sidekicks-contracts.workspace = true
 sidekicks-ipc.workspace = true
 sidekicks-mcp.workspace = true
@@ -128,8 +130,6 @@ rstest.workspace = true
 sidekicks-agent = { workspace = true, features = ["test-support"] }
 # The artifact test store the tests open.
 sidekicks-artifact = { workspace = true, features = ["test-support"] }
-# The client the start's tests call the served socket through.
-sidekicks-client.workspace = true
 # The call fixtures and the credit gate the tests use.
 sidekicks-ipc = { workspace = true, features = ["test-support"] }
 # The notice board's probe notice the MCP stream's tests send.

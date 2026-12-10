@@ -155,6 +155,7 @@ impl RunEngine {
             .retain(|_, helper_run_id| helper_run_id != run_id);
         live.reached_limits
             .retain(|(reached_run_id, _)| reached_run_id != run_id);
+        live.token_limit_handed_runs.remove(run_id);
         live.mark_starting_run_ended(run_id);
     }
 }

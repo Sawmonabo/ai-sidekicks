@@ -1,7 +1,7 @@
 //! A run engine for the drivers' tests, reached through the run host and inbound dispatch ports:
 //! it records each call a driver makes, in order, and answers as the real one would on success.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -120,10 +120,16 @@ pub struct RecordingRunEngine {
     daemon_turns_starting: AtomicUsize,
     leaves_turns_unnumbered: AtomicBool,
     session_legs: Mutex<HashMap<SessionId, RuntimeBinding>>,
+    token_limit_runs: Mutex<HashSet<RunId>>,
     changed: Notify,
 }
 
 impl RecordingRunEngine {
+    /// Reports `run_id` at its token limit from now on.
+    pub fn reach_token_limit(&self, run_id: RunId) {
+        lock(&self.token_limit_runs).insert(run_id);
+    }
+
     /// Every call so far, in order.
     pub fn calls(&self) -> Vec<EngineCall> {
         lock(&self.calls).clone()
@@ -441,6 +447,10 @@ impl RunHost for RecordingRunEngine {
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>> {
         let leg = lock(&self.session_legs).get(&session_id).cloned();
         async move { Ok(leg) }.boxed()
+    }
+
+    fn has_reached_token_limit(&self, run_id: RunId) -> bool {
+        lock(&self.token_limit_runs).contains(&run_id)
     }
 }
 

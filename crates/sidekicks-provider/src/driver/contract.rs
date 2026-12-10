@@ -92,6 +92,7 @@ use crate::pricing::rule::RequestPricer;
 
 pub mod account;
 pub mod error;
+pub mod hook_command;
 pub mod known_names;
 pub mod params_and_results;
 pub mod plan_verdict;
@@ -101,7 +102,7 @@ pub mod sign_in;
 /// [`DriverError::Refused`]; an operation gated on a capability flag the driver does not declare
 /// is refused as `provider.capability.unsupported` before it reaches the driver.
 #[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
-pub trait ProviderDriver: Send + Sync {
+pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     /// Opens a provider session and binds its spawn-time legs.
     fn create_session(
         &self,

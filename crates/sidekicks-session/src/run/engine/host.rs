@@ -1,12 +1,14 @@
 //! The run engine as the drivers' run host: each call a driver makes through its port, its
 //! failure handed over whole but a daemon turn refused for a held turn, given way to a newer lead
 //! run or refused by its binding, which reaches the driver typed, and the stored leg a driver
-//! reads read through the engine's pool.
+//! reads read through the engine's pool, and a run's reached token limit read from the engine's
+//! live state.
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::intervention::RunLimit;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
@@ -17,6 +19,7 @@ use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_provider::run::state_entry::ProviderProcessExit;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, StartedTurn, TurnOutcome};
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
+use sidekicks_std::mutex_lock::lock;
 
 use crate::run::daemon_turn::DaemonTurnQueueError;
 use crate::run::engine::RunEngine;
@@ -113,6 +116,16 @@ impl RunHost for RunEngine {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>> {
         async move { Ok(read_session_leg(&self.pool, session_id).await?) }.boxed()
+    }
+
+    // From the stop that reaches the limit, through the hand of its interrupt or its helper's
+    // stop, until the run ends.
+    fn has_reached_token_limit(&self, run_id: RunId) -> bool {
+        let live = lock(&self.live);
+        live.token_limit_handed_runs.contains(&run_id)
+            || live
+                .reached_limits
+                .contains(&(run_id, RunLimit::TokenLimit))
     }
 }
 

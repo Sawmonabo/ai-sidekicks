@@ -8,7 +8,7 @@ use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
-    RespondToRequestParams, SessionProcessState,
+    ProviderRequestAnswer, RespondToRequestParams, SessionProcessState,
 };
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::ports::resolve_run_folder;
@@ -52,11 +52,17 @@ impl CodexDriver {
     }
 
     /// Answers one ask Codex raised on a run, on the service its session's conversation is loaded
-    /// on. Fails with `CodexError::Transport` for a run or session no longer live.
+    /// on, or the card of a tool call the daemon's hook checks hold, which goes back to that hook
+    /// call alone. Fails with `CodexError::Transport` for a run or session no longer live.
     pub(crate) async fn respond_to_request(
         &self,
         params: RespondToRequestParams,
     ) -> Result<(), DriverError> {
+        if let ProviderRequestAnswer::Permission(answer) = &params.response
+            && self.call_checks.settle(&params.request_id, answer)
+        {
+            return Ok(());
+        }
         let parts = self.parts()?;
         let not_live = || CodexError::Transport {
             detail: format!("No live Codex run for \"{}\".", params.run_id),
