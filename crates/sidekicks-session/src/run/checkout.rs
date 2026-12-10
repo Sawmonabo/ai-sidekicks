@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_store::database::stored_column::{place_column, text_column};
+use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 
 /// The statements [`read_run_checkout`] prepares on a pooled connection: the run's checkout, place,
 /// mount and lineage.
@@ -38,15 +38,15 @@ pub struct RunCheckout {
     pub lineage_id: RepoMountId,
 }
 
-/// The checkout `run_id` works in, `None` for a run with no execution context. Fails as SQLite
-/// does, or when a stored place does not read.
+/// The checkout the run `run_key` names works in, an agent run's or a workflow run's, `None` for a
+/// run with no execution context. Fails as SQLite does, or when a stored place does not read.
 pub fn read_run_checkout(
     reader: &Connection,
-    run_id: RunId,
+    run_key: RunContextKey,
 ) -> rusqlite::Result<Option<RunCheckout>> {
     reader
         .prepare_cached(SELECT_RUN_CHECKOUT_SQL)?
-        .query_row(named_params! { "@run_id": run_id.text().as_str() }, |row| {
+        .query_row(named_params! { "@run_id": run_key.to_string() }, |row| {
             Ok(RunCheckout {
                 execution_root: PathBuf::from(row.get::<_, String>(0)?),
                 checkout_root: PathBuf::from(row.get::<_, String>(1)?),

@@ -50,6 +50,7 @@ use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::diagnostics::CaptureStep;
 use sidekicks_workspace::git::turn_snapshot::refs::RunSnapshotPoint;
+use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::service::{
     TurnSnapshotCaptureInput, TurnSnapshotCaptureOutcome, TurnSnapshotService, WrittenTurnSnapshot,
 };
@@ -645,7 +646,7 @@ fn read_turn_checkout(
     read_damaged_from_sequence: &DamagedFromSequenceReader,
     ending: TurnEnding,
 ) -> Result<Option<TurnCheckout>, TurnCheckoutReadError> {
-    let Some(checkout) = read_run_checkout(reader, ending.run_id)? else {
+    let Some(checkout) = read_run_checkout(reader, RunContextKey::from(ending.run_id))? else {
         return Ok(None);
     };
     let run_id = ending.run_id.text();

@@ -39,6 +39,7 @@ use sidekicks_workspace::git::turn_snapshot::command_capture::{
     CommandCapture as CheckoutCapture, CommandCaptureService,
 };
 use sidekicks_workspace::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
+use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -702,7 +703,7 @@ fn read_window_place(
     };
     let checkpoint = newest.checkpoint;
     let run_id = apart_run.unwrap_or(checkpoint.run_id);
-    if let Some(checkout) = read_run_checkout(reader, run_id)? {
+    if let Some(checkout) = read_run_checkout(reader, RunContextKey::from(run_id))? {
         return Ok(WindowPlace::Found {
             checkpoint_id: checkpoint.checkpoint_id,
             checkout,
