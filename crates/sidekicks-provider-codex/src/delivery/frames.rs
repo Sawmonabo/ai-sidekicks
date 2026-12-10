@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -27,6 +27,8 @@ use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
 use sidekicks_provider::driver::diagnostics::OnceReportedDiagnostics;
 use sidekicks_provider::driver::run_control::RunToolBoundary;
+use sidekicks_provider::port::file_tool_write::FileToolWritePort;
+use sidekicks_provider::port::file_tool_write::settle_queue::FileToolSettleQueue;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::question::ProviderQuestion;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
@@ -52,6 +54,7 @@ use crate::app_server_protocol::{
     SERVER_REQUEST_RESOLVED_METHOD, THREAD_GOAL_CLEARED_METHOD, THREAD_GOAL_UPDATED_METHOD,
     TURN_COMPLETED_METHOD, TURN_PLAN_UPDATED_METHOD, TURN_STARTED_METHOD,
 };
+use crate::delivery::file_tool_writes::CODEX_FILE_CHANGE_CLAIM_BYTES_BUDGET;
 use crate::delivery::rows::{CodexRowDelivery, CodexRowRun};
 use crate::delivery::turn_readings::deliver_codex_plan_update;
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
@@ -121,6 +124,9 @@ pub(crate) struct CodexFrameDeliveryDependencies {
     pub(crate) pricing: Arc<LivePricing>,
     /// Where each finished tool call's trace goes once registered.
     pub(crate) tool_traces: Arc<PortRegistration<Arc<dyn ToolTraces>>>,
+    /// The chat versions' intake of each file change's writes; until it is registered, a chat's
+    /// versions come from its workspace's watch alone.
+    pub(crate) file_tool_writes: Arc<PortRegistration<Arc<dyn FileToolWritePort>>>,
     /// The shells Codex may start a command's line with, whose `-lc` wrapper a command's line is
     /// read without, on its start's row and on its ask.
     pub(crate) line_shells: Arc<[PathBuf]>,
@@ -230,6 +236,9 @@ pub(crate) struct CodexFrameDelivery {
     next_turn_epoch: AtomicU64,
     /// The diagnostics already logged, so a frame that keeps arriving is logged once.
     diagnostics: Mutex<OnceReportedDiagnostics>,
+    /// The queue each file change's settles go to the chat versions' intake through, started at
+    /// the first settle, on the runtime the frames are delivered on.
+    file_change_settles: OnceLock<FileToolSettleQueue>,
 }
 
 impl CodexFrameDelivery {
@@ -239,7 +248,19 @@ impl CodexFrameDelivery {
             dependencies,
             next_turn_epoch: AtomicU64::new(1),
             diagnostics: Mutex::new(OnceReportedDiagnostics::default()),
+            file_change_settles: OnceLock::new(),
         }
+    }
+
+    /// The queue each file change's settles go through, started at its first use.
+    pub(crate) fn file_change_settles(&self) -> &FileToolSettleQueue {
+        self.file_change_settles.get_or_init(|| {
+            FileToolSettleQueue::start(
+                Arc::clone(&self.dependencies.file_tool_writes),
+                CODEX_FILE_CHANGE_CLAIM_BYTES_BUDGET,
+                |_| {},
+            )
+        })
     }
 
     /// The run engine the delivery opens turns on, which a resume also writes turn ends through.

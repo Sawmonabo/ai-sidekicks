@@ -23,6 +23,7 @@ use crate::DESCRIPTOR;
 use crate::compaction::item::CodexCompactionItem;
 use crate::compaction::turn::CodexCompaction;
 use crate::delivery::children::background::CodexHelperWaits;
+use crate::delivery::file_tool_writes::CodexOpenFileChanges;
 use crate::delivery::rows::{CodexProseRowType, CodexRowDelivery, CodexRowRun};
 use crate::delivery::turn_readings::CodexTurnReadings;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
@@ -187,6 +188,9 @@ pub(crate) struct CodexDeliveryMemory {
     /// The files each change item in flight touches, by item id, which its approval names; each
     /// leaves with its item's end or its turn's terminal.
     pub(crate) changed_paths_by_item_id: HashMap<String, Vec<String>>,
+    /// The calls each change item in flight opened on the chat versions' intake, by item id; each
+    /// leaves settled with its item's end, its turn's terminal, the process's end or the close.
+    pub(crate) open_file_changes_by_item_id: HashMap<String, CodexOpenFileChanges>,
     /// The turn Codex started by itself whose run is opening, or is owed its opening at the next
     /// frame once Codex refused the person's compaction that held it; `None` when none opens.
     pub(crate) self_started_turn_opening: Option<String>,
@@ -255,6 +259,7 @@ impl CodexDeliveryMemory {
             item_started_at_ms_by_turn_id: HashMap::new(),
             running_command_by_item_id: HashMap::new(),
             changed_paths_by_item_id: HashMap::new(),
+            open_file_changes_by_item_id: HashMap::new(),
             self_started_turn_opening: None,
             unowned_turn_ids: HashSet::new(),
             self_started_turn_ids: HashSet::new(),

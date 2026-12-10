@@ -4,11 +4,11 @@
 //! close those calls, each traced while `Record traces` is on. A file-tool call opens and settles
 //! as the lead's does.
 
+use sidekicks_provider::port::file_tool_write::settle_queue::open_file_tool_writes;
 use sidekicks_provider::port::tool_traces::is_recording_tool_traces;
 
 use super::body::ClaudeFrameBody;
 use super::{ClaudeDeliveryStream, ClaudeSessionStream};
-use crate::delivery::file_tool_writes::open_file_tool_writes;
 use crate::delivery::messages::record_claude_traces;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::goals::endings::GoalEndingInput;

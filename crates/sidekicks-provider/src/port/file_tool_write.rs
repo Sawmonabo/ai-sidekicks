@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
 
+pub mod settle_queue;
+
 /// A file tool's call opened on one path, before it writes. A call that moves a file opens on the
 /// path it moves the file to.
 #[derive(Clone, Debug, PartialEq, Eq)]

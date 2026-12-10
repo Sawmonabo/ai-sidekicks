@@ -607,9 +607,13 @@ impl CodexSessionIntake {
     // Lets the record go on the task: its routes, waits and conversation, then its place on every
     // service it was attached to and its view.
     async fn let_go(&mut self, exit: CodexRecordExit) {
-        let Some(record) = self.record.take() else {
+        let Some(mut record) = self.record.take() else {
             return;
         };
+        // No change of a session let go ends, so each one still open settles unread.
+        self.parts
+            .delivery
+            .settle_open_file_changes_unread(&mut record, None);
         // What the session cannot file after this is charged at the region it was priced at.
         self.unfiled_place = CodexUnfiledPlace::of(&record);
         if let Some(turn_id) = self.thread_turns.live_turn(&record.thread_id) {

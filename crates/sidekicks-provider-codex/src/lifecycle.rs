@@ -469,6 +469,7 @@ impl CodexDriver {
             provider_accounts: Arc::clone(&ports.provider_accounts),
             pricing: Arc::clone(&self.pricing),
             tool_traces: Arc::clone(&ports.tool_traces),
+            file_tool_writes: Arc::clone(&ports.file_tool_writes),
             line_shells: Arc::clone(&self.line_shells),
         }));
         let hand_off = Arc::new(CodexAskHandOff::new(CodexAskHandOffDependencies {

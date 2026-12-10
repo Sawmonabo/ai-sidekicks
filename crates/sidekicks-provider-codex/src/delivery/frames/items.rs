@@ -2,8 +2,8 @@
 //! the session moved off its conversation, the reply, reasoning and plan streamed as pieces, the
 //! safety hold a reply's first words end, a plan handed on whole, a command's row in the running
 //! commands, the tool boundary each finished call of the session's own turn is, a steer's landing
-//! at its echo, where it sits among the turn's items, and each wait a conversation opens on its
-//! helpers.
+//! at its echo, where it sits among the turn's items, each wait a conversation opens on its
+//! helpers, and each file change's writes opened and settled on the chat versions' intake.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -71,6 +71,12 @@ impl CodexFrameDelivery {
             && let Some(turn_id) = read_non_empty_string(members, "turnId")
         {
             self.open_helper_wait(record, &thread_id, &item_id, turn_id)
+                .await;
+        }
+        // A change writes its files whether or not its run shows rows yet, a helper's included.
+        if item_type(&item) == Some(FILE_CHANGE_ITEM_TYPE) {
+            let turn_id = read_non_empty_string(members, "turnId");
+            self.open_file_changes(record, &item, &item_id, turn_id)
                 .await;
         }
         let Some(run) = self.item_run(record, members, ITEM_STARTED_METHOD) else {
@@ -162,6 +168,9 @@ impl CodexFrameDelivery {
         let turn_id = read_non_empty_string(members, "turnId").map(str::to_owned);
         if is_codex_wait_call(&item) {
             record.delivery.helper_waits.end_wait(&thread_id, &item_id);
+        }
+        if item_type(&item) == Some(FILE_CHANGE_ITEM_TYPE) {
+            self.settle_file_changes(record, &item, &item_id);
         }
         // A person's message echoes the id it was sent under as its `clientId`.
         if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE)

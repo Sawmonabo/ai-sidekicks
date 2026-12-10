@@ -5,12 +5,12 @@
 
 use jiff::Timestamp;
 use sidekicks_contracts::turn::TurnTasksUpdate;
+use sidekicks_provider::port::file_tool_write::settle_queue::open_file_tool_writes;
 use sidekicks_provider::port::tool_traces::is_recording_tool_traces;
 use sidekicks_provider::run::delivery::LateAppendableRow;
 use tokio::time::Instant;
 
 use super::{ClaudeDeliveryStream, ClaudeFirstRequest, ClaudeSessionStream, report_engine_failure};
-use crate::delivery::file_tool_writes::open_file_tool_writes;
 use crate::delivery::messages::{
     ClaudeMessageFrame, ClaudeMessageRow, ClaudeMessageRowKind, read_claude_assistant_rows,
     read_claude_user_rows, record_claude_traces,

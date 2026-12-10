@@ -217,6 +217,7 @@ impl TestCodexSession {
             provider_accounts: Arc::new(PortRegistration::new("provider accounts")),
             pricing: Arc::clone(&pricing),
             tool_traces: Arc::new(PortRegistration::new("tool traces")),
+            file_tool_writes: Arc::clone(&ports.file_tool_writes),
             line_shells: Arc::from(Vec::new()),
         }));
         let session_id = new_session_id();

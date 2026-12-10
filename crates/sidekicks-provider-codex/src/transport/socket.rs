@@ -31,7 +31,7 @@ use crate::session::errors::CodexError;
 
 /// The largest frame and message the daemon reads from the Codex service, in bytes: Codex's own
 /// client's figure, so nothing Codex's own tools read is refused here.
-const CODEX_MAX_RECEIVED_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const CODEX_MAX_RECEIVED_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 
 /// The largest message the daemon sends a service that names no limit of its own, in bytes: the
 /// frame size a WebSocket server takes by default, which Codex names as its own limit.

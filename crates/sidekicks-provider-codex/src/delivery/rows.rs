@@ -64,7 +64,7 @@ const CODEX_TOOL_ITEM_TYPES: [&str; 7] = [
 ];
 
 /// A tool item's end that is a failure rather than a result.
-const CODEX_FAILED_ITEM_STATUSES: [&str; 2] = ["failed", "declined"];
+pub(crate) const CODEX_FAILED_ITEM_STATUSES: [&str; 2] = ["failed", "declined"];
 
 /// The run a turn's rows and flags belong to, the agent whose run it is, and the run's binding.
 #[derive(Clone, Debug, PartialEq, Eq)]

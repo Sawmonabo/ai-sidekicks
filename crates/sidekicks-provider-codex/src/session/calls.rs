@@ -224,6 +224,11 @@ pub(crate) async fn run_codex_session_call(
         CodexSessionCall::DropTurns { reply } => {
             // The status sink's leg ran on the process that ended, so it ends with the turns.
             task.record.end_mcp_server_status_leg();
+            // No change the ended process left open will end.
+            dependencies
+                .forks
+                .delivery
+                .settle_open_file_changes_unread(task.record, None);
             let _unheard = reply.send(drop_codex_turns(task, dependencies));
         }
         CodexSessionCall::EndSafetyHolds { reply } => {

@@ -13,7 +13,7 @@ use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_store::transcript::whole_patch::WholePatchFile;
 
 /// Where a Codex update left its file (`kind.move_path`).
-enum CodexFileMove {
+pub(crate) enum CodexFileMove {
     /// Not moved: no `move_path`, or `null`.
     InPlace,
     /// Moved to this path, as sent.
@@ -23,9 +23,12 @@ enum CodexFileMove {
 }
 
 /// How Codex says a file changed (`PatchChangeKind`).
-enum CodexPatchChangeKind {
+pub(crate) enum CodexPatchChangeKind {
+    /// A new file, its `diff` the whole content.
     Add,
+    /// A removed file, its `diff` the content it had.
     Delete,
+    /// A changed file, its `diff` a unified diff, perhaps moved.
     Update(CodexFileMove),
 }
 
@@ -84,12 +87,8 @@ fn read_codex_patch_file(change: &Value) -> Option<WholePatchFile> {
         // Codex's app-server appends the move to a moved file's diff; its own terminal app strips
         // that exact line, and so does this read.
         Some(CodexPatchChangeKind::Update(CodexFileMove::To(new_path))) => {
-            let suffix = format!("\n\nMoved to: {}", new_path.as_str());
-            read_unified_diff(
-                named_path,
-                old_path,
-                diff.strip_suffix(&suffix).unwrap_or(diff),
-            )
+            let diff = strip_codex_move_suffix(diff, new_path.as_str());
+            read_unified_diff(named_path, old_path, diff)
         }
         Some(CodexPatchChangeKind::Add) => {
             let (patch, additions) = mark_every_line(diff, '+');
@@ -114,8 +113,16 @@ fn read_codex_patch_file(change: &Value) -> Option<WholePatchFile> {
     })
 }
 
-// Codex sends the kind as {type} or as the bare word.
-fn read_change_kind(change: &Map<String, Value>) -> Option<CodexPatchChangeKind> {
+/// The unified diff of an update Codex moved to `new_path`, without the line naming the move
+/// that Codex's app-server appends to it.
+pub(crate) fn strip_codex_move_suffix<'diff>(diff: &'diff str, new_path: &str) -> &'diff str {
+    diff.strip_suffix(&format!("\n\nMoved to: {new_path}"))
+        .unwrap_or(diff)
+}
+
+/// How a `FileUpdateChange` changed its file, sent as `{type}` or as the bare word; `None` for a
+/// kind not listed here.
+pub(crate) fn read_change_kind(change: &Map<String, Value>) -> Option<CodexPatchChangeKind> {
     let kind = change.get("kind")?;
     let (word, move_path) = match kind.as_object() {
         Some(kind) => (kind.get("type")?, kind.get("move_path")),

@@ -154,12 +154,15 @@ impl CodexFrameDelivery {
         let Some(thread_id) = read_non_empty_string(members, "threadId").map(str::to_owned) else {
             return;
         };
-        if thread_id != record.thread_id {
-            return;
-        }
         let Some(turn_id) = read_completed_turn_id(members) else {
             return;
         };
+        // A change its turn's end cut off, an interrupt's among them and a helper's, gets no item
+        // end.
+        self.settle_open_file_changes_unread(record, Some(&turn_id));
+        if thread_id != record.thread_id {
+            return;
+        }
         self.withdraw_ended_turn_asks(record, &thread_id, &turn_id);
         let pieces = record.delivery.streamed_text.end_turn(&turn_id);
         for piece in pieces {
@@ -331,6 +334,7 @@ impl CodexFrameDelivery {
         self.dependencies
             .run_routes
             .retire_helper_run(turn_run.run_id);
+        self.settle_open_file_changes_unread(record, Some(&turn_id));
         record.delivery.forget_turn(&turn_id);
         true
     }
