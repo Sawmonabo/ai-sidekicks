@@ -102,7 +102,7 @@ use crate::workflow::run::events::{
     WorkflowRunCanceledPayload, WorkflowRunCancelingPayload, WorkflowRunCompletedPayload,
     WorkflowRunCrashedPayload, WorkflowRunDeletedPayload, WorkflowRunFailedPayload,
     WorkflowRunFailingPayload, WorkflowRunKeepChangedPayload, WorkflowRunResumedPayload,
-    WorkflowRunStartedPayload, WorkflowRunWaitingPayload,
+    WorkflowRunStartedPayload, WorkflowRunStoppedPayload, WorkflowRunWaitingPayload,
 };
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::step::events::suspended::WorkflowPhaseSuspendedPayload;
@@ -112,7 +112,7 @@ use crate::workflow::run::step::events::{
     WorkflowPhaseFailedPayload, WorkflowPhaseProgressedPayload, WorkflowPhaseResumedPayload,
     WorkflowPhaseRetriedPayload, WorkflowPhaseStartedPayload, WorkflowPhaseWaitingOnMemoryPayload,
     WorkflowStepCanceledPayload, WorkflowStepCompletedPayload, WorkflowStepFailedPayload,
-    WorkflowStepSkippedPayload, WorkflowStepStartedPayload,
+    WorkflowStepSkippedPayload, WorkflowStepStartedPayload, WorkflowStepStoppedPayload,
 };
 use crate::worktree::events::{
     SessionBranchChangedPayload, SessionSweptToCheckoutPayload, WorktreeCreatedPayload,
@@ -575,6 +575,8 @@ session_events! {
     /// when a first-to-arrive merge cancels a branch once another branch arrived.
     WorkflowStepCanceled(#[garde(dive)] WorkflowStepCanceledPayload) =
         "workflow.step.canceled" in workflow_run,
+    /// Emitted when the next start's sweep settles a step the daemon's stop cut while it ran.
+    WorkflowStepStopped(WorkflowStepStoppedPayload) = "workflow.step.stopped" in workflow_run,
     /// Emitted when a workflow step is skipped.
     WorkflowStepSkipped(#[garde(dive)] WorkflowStepSkippedPayload) =
         "workflow.step.skipped" in workflow_run,
@@ -586,6 +588,8 @@ session_events! {
     WorkflowGateReached(WorkflowGateReachedPayload) = "workflow.gate.reached" in workflow_run,
     /// Emitted when a workflow run ends on a failure.
     WorkflowRunFailed(WorkflowRunFailedPayload) = "workflow.run.failed" in workflow_run,
+    /// Emitted when a workflow run parks on a step the daemon's stop cut.
+    WorkflowRunStopped(WorkflowRunStoppedPayload) = "workflow.run.stopped" in workflow_run,
     /// Emitted when a workflow run reaches its last steps and succeeds.
     WorkflowRunCompleted(WorkflowRunCompletedPayload) = "workflow.run.completed" in workflow_run,
     /// Emitted when a workflow run starts waiting, on a person, its chain's question or a spent

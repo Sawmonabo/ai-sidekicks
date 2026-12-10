@@ -411,6 +411,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::WorkflowRunCanceled
         | SessionEventType::WorkflowRunCrashed
         | SessionEventType::WorkflowRunWaiting
+        | SessionEventType::WorkflowRunStopped
         | SessionEventType::WorkflowRunDeleted
         | SessionEventType::WorkflowRunKeepChanged
         | SessionEventType::WorkflowChainRunJoined
@@ -435,6 +436,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::WorkflowStepCompleted
         | SessionEventType::WorkflowStepFailed
         | SessionEventType::WorkflowStepCanceled
+        | SessionEventType::WorkflowStepStopped
         | SessionEventType::WorkflowStepSkipped
         | SessionEventType::WorkflowParallelJoinBranchesCanceled
         | SessionEventType::WorkflowGateResolved => return Ok(None),

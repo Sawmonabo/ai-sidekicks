@@ -85,6 +85,14 @@ workflow_step_event! {
 }
 
 workflow_step_event! {
+    /// `workflow.step.stopped`: a step that was running when the daemon stopped, settled by the
+    /// next start's sweep with no error and no log; its run parks and its Resume runs it again.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct WorkflowStepStoppedPayload {}
+}
+
+workflow_step_event! {
     /// `workflow.step.started`: the input the step ran on, for an agent step whose account could
     /// not run the run's permission level the level it ran at instead, and for a step that gave
     /// its node's pinned items the hash of that pin.
@@ -499,13 +507,14 @@ workflow_run_event! {
 /// The TypeScript module of the step events.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "workflow/run/step/events",
-    doc: "The step events a workflow run appends: a step started, finished, failed, skipped or \
-          canceled, a phase admitted, started, progressed, canceling, retried, suspended, resumed, \
-          completed, failed or held for memory, a join's siblings canceled, and a gate resolved, \
-          each naming its step by the step record's key.",
+    doc: "The step events a workflow run appends: a step started, finished, failed, skipped, \
+          canceled or stopped by the daemon's stop, a phase admitted, started, progressed, \
+          canceling, retried, suspended, resumed, completed, failed or held for memory, a join's \
+          siblings canceled, and a gate resolved, each naming its step by the step record's key.",
     definitions: &[
         Definition::read::<WorkflowReadiedStep>(),
         Definition::read::<WorkflowStepCanceledPayload>(),
+        Definition::read::<WorkflowStepStoppedPayload>(),
         Definition::read::<WorkflowStepStartedPayload>(),
         Definition::read::<WorkflowStepCompletedPayload>(),
         Definition::read::<WorkflowPassedOnOutput>(),

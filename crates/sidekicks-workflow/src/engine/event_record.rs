@@ -149,6 +149,8 @@ pub(crate) enum StepEnding<Failure> {
     AccountSpent,
     /// It was canceled.
     Canceled,
+    /// The daemon's stop cut it while it ran.
+    Stopped,
 }
 
 /// A deadline the engine arms or clears.
@@ -703,6 +705,7 @@ fn step_reported(line: &mut Map<String, Value>, transition: &StepTransition<'_>)
                 StepEnding::PersonWait => "personWait",
                 StepEnding::AccountSpent => "accountSpent",
                 StepEnding::Canceled => "canceled",
+                StepEnding::Stopped => "stopped",
             };
             line.insert("settlement".to_owned(), json!(word));
         }
@@ -714,13 +717,11 @@ fn step_reported(line: &mut Map<String, Value>, transition: &StepTransition<'_>)
 #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn failure_code(failure: &StepFailure) -> Value {
     match failure {
-        StepFailure::Failed(error) | StepFailure::EndsRun(error) | StepFailure::Crashed(error) => {
-            match error.as_ref() {
-                WorkflowStepError::Uncoded(_) => json!("uncoded"),
-                WorkflowStepError::Coded(coded) => json!(coded.code),
-                WorkflowStepError::AgentResolution(resolution) => json!(resolution.code),
-            }
-        }
+        StepFailure::Failed(error) | StepFailure::EndsRun(error) => match error.as_ref() {
+            WorkflowStepError::Uncoded(_) => json!("uncoded"),
+            WorkflowStepError::Coded(coded) => json!(coded.code),
+            WorkflowStepError::AgentResolution(resolution) => json!(resolution.code),
+        },
         StepFailure::Declined { .. } => json!("declined"),
     }
 }

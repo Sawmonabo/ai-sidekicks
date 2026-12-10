@@ -33,7 +33,7 @@ use crate::workflow::run::step::record::{WorkflowCost, WorkflowStep};
 use crate::workflow::run::trigger::{WorkflowRunMode, WorkflowStartedBy, WorkflowTriggerKind};
 
 ts_constants! {
-    /// `Delete run` on a new, running or waiting run or a failed run parked on its failed step, or
+    /// `Delete run` on a new, running or waiting run or a run parked on a failed or stopped step, or
     /// on a chain's first run while a later run of its chain is one of those; nothing is deleted
     /// (`Cancel it first.`).
     WORKFLOW_RUN_NOT_DELETABLE_CODE = RefusalCode::WorkflowRunNotDeletable;
@@ -424,10 +424,12 @@ pub enum WorkflowRun {
     Succeeded(#[garde(dive)] WorkflowSucceededRun),
     /// Failed, ended or parked on its failed step.
     Failed(#[garde(dive)] WorkflowFailedRun),
+    /// Parked on a step the daemon's stop cut, with no end and no error.
+    Stopped(#[garde(dive)] WorkflowFailedRun),
     /// Ended by a cancel.
     Canceled(#[garde(dive)] WorkflowStoppedRun),
-    /// Ended at the restart after the daemon stopped with no step waiting, parked, held or running:
-    /// a run not yet admitted, one whose only unsettled steps were pending, or one undecidable.
+    /// Ended at the restart after the daemon stopped with no step of it left to run, or with a
+    /// version or log that no longer reads.
     Crashed(#[garde(dive)] WorkflowStoppedRun),
 }
 
@@ -501,10 +503,12 @@ pub enum WorkflowRunReadResponse {
     Succeeded(#[garde(dive)] WorkflowSucceededRunReadResponse),
     /// Failed, ended or parked on its failed step.
     Failed(#[garde(dive)] WorkflowFailedRunReadResponse),
+    /// Parked on a step the daemon's stop cut, with no end, no error and no review.
+    Stopped(#[garde(dive)] WorkflowFailedRunReadResponse),
     /// Ended by a cancel.
     Canceled(#[garde(dive)] WorkflowStoppedRunReadResponse),
-    /// Ended at the restart after the daemon stopped with no step waiting, parked, held or running:
-    /// a run not yet admitted, one whose only unsettled steps were pending, or one undecidable.
+    /// Ended at the restart after the daemon stopped with no step of it left to run, or with a
+    /// version or log that no longer reads.
     Crashed(#[garde(dive)] WorkflowStoppedRunReadResponse),
 }
 
@@ -521,7 +525,7 @@ impl WorkflowRunReadResponse {
                 &run.steps,
                 true,
             ),
-            Self::Failed(run) => (
+            Self::Failed(run) | Self::Stopped(run) => (
                 &run.workflow_run_id,
                 &run.chain_root,
                 run.chain_question.is_some(),

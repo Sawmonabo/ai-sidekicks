@@ -39,7 +39,7 @@ const RESULTS_FINISHED_CHECK_STATEMENT_INDEX: usize = 1;
 const RUN_ROW_SQL: &str = "SELECT id FROM workflow_runs WHERE id = @workflow_run_id";
 
 // Matches the run only while it has finished, so a post's write refuses a run still going or
-// parked on its failed step: a finished run never goes back to going.
+// parked: a finished run never goes back to going.
 static FINISHED_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT run.id FROM workflow_runs AS run WHERE run.id = @workflow_run_id AND {}",
@@ -52,7 +52,7 @@ pub(crate) enum WorkflowResultsPostError {
     /// No run has the id (`workflow.run.notFound`).
     #[error(transparent)]
     NotFound(#[from] WorkflowNotFound),
-    /// The run is still going or parked on its failed step (`workflow.invalidTransition`).
+    /// The run is still going or parked (`workflow.invalidTransition`).
     #[error("Workflow run {workflow_run_id} has not finished, so it has no results to post.")]
     Unfinished {
         /// The run asked for.
@@ -129,7 +129,7 @@ impl WorkflowResultsPoster {
     /// `session_id`'s log, the session that asked, in a write that first checks a row has the run
     /// and the run has finished. Fails with [`WorkflowResultsPostError::NotFound`] for a run there
     /// is none of, deleted ones included, and [`WorkflowResultsPostError::Unfinished`] for one
-    /// still going or parked on its failed step, appending nothing.
+    /// still going or parked, appending nothing.
     #[cfg_attr(
         not(test),
         expect(

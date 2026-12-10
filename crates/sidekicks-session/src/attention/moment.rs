@@ -217,7 +217,7 @@ pub(crate) enum AttentionChange {
 
 /// Every event type whose change is not [`AttentionChange::Nothing`]: the live statements read no
 /// event of another type, and a rebuild folds only these.
-pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 29] = [
+pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 30] = [
     SessionEventType::AgentRunWaitingForApproval,
     SessionEventType::AgentRunWaitingForInput,
     SessionEventType::AgentRunQueued,
@@ -238,6 +238,7 @@ pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 29] = [
     SessionEventType::WorkflowStepCompleted,
     SessionEventType::WorkflowStepFailed,
     SessionEventType::WorkflowStepCanceled,
+    SessionEventType::WorkflowStepStopped,
     SessionEventType::WorkflowRunResumed,
     SessionEventType::WorkflowRunCanceled,
     SessionEventType::WorkflowRunCrashed,
@@ -441,6 +442,12 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
             attempt: payload.attempt,
             execution_index: payload.execution_index,
         }),
+        SessionEvent::WorkflowStepStopped(payload) => resolve_step(WorkflowStepKey {
+            workflow_run_id: payload.workflow_run_id,
+            node_id: payload.node_id.clone(),
+            attempt: payload.attempt,
+            execution_index: payload.execution_index,
+        }),
         SessionEvent::WorkflowRunResumed(payload) => {
             resolve(AttentionOpenEntries::WorkflowRun(payload.workflow_run_id))
         }
@@ -583,6 +590,8 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::WorkflowVersionCreated(_)
         | SessionEvent::WorkflowGateReached(_)
         | SessionEvent::WorkflowRunWaiting(_)
+        // A run parked on a stopped step is not in the bell's count.
+        | SessionEvent::WorkflowRunStopped(_)
         | SessionEvent::WorkflowRunKeepChanged(_)
         | SessionEvent::WorkflowChainRunJoined(_)
         | SessionEvent::WorkflowScheduleArmed(_)

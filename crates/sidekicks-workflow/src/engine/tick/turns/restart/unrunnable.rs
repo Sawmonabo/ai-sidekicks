@@ -149,6 +149,7 @@ fn has_agent_run(row: &ReloadedStep) -> bool {
         WorkflowStepStatus::Waiting => row.wait_cause == Some(WorkflowWaitCause::Account),
         WorkflowStepStatus::Succeeded
         | WorkflowStepStatus::Failed
+        | WorkflowStepStatus::Stopped
         | WorkflowStepStatus::Skipped
         | WorkflowStepStatus::Canceled => false,
     }

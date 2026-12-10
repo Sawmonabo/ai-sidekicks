@@ -52,8 +52,8 @@ use crate::runs::record::end_run_row_statement;
 use crate::runs::step_payload::stored_output_lengths;
 use crate::runs::step_rows::{
     FailedStepRow, add_step_memory_wait, admit_step, cancel_step, fail_step, hold_step,
-    insert_pending_step, insert_skipped_step, record_step_start, resume_step, succeed_step,
-    wait_step_on_account, wait_step_on_chain, wait_step_on_person,
+    insert_pending_step, insert_skipped_step, record_step_start, resume_step, stop_step,
+    succeed_step, wait_step_on_account, wait_step_on_chain, wait_step_on_person,
 };
 
 // Steps first, so the foreign key to their run holds.
@@ -201,6 +201,12 @@ impl SessionProjectionFold for WorkflowRunsFold {
                 ready(run_id, &resumed.readied, &at, statements);
             }
             SessionEvent::WorkflowRunFailed(failed) => self.fail_run(failed, &at, statements)?,
+            SessionEvent::WorkflowRunStopped(stopped) => self.move_run(
+                stopped.workflow_run_id,
+                RunStatusChange::StoppedPark,
+                &at,
+                statements,
+            )?,
             SessionEvent::WorkflowRunCompleted(completed) => {
                 self.end_run(completed.workflow_run_id);
                 statements.push(end_run_row_statement(
@@ -337,6 +343,12 @@ impl SessionProjectionFold for WorkflowRunsFold {
                     canceled.cancellation_reason,
                 ));
                 ready(step.workflow_run_id, &canceled.readied, &at, statements);
+            }
+            SessionEvent::WorkflowStepStopped(stopped) => {
+                let step = step_key!(stopped);
+                let memory_wait_ms = self.cut_hold(&step, &at);
+                self.steps.remove(&fold_key(&step));
+                statements.push(stop_step(&step, &at, memory_wait_ms));
             }
             SessionEvent::WorkflowStepSkipped(skipped) => {
                 let step = step_key!(skipped);
@@ -477,13 +489,14 @@ impl WorkflowRunsFold {
             RunStatusChange::Waiting => WorkflowRunStatus::Waiting,
             RunStatusChange::Resumed => WorkflowRunStatus::Running,
             RunStatusChange::FailedPark => WorkflowRunStatus::Failed,
+            RunStatusChange::StoppedPark => WorkflowRunStatus::Stopped,
         };
         statements.push(run_status_statement(run_id, run.status, &run.person_wait));
         Ok(())
     }
 
     // The step's wait as its suspension writes it. A step that starts waiting while its run is
-    // parked on a failed step leaves the run waiting, a move no run event records.
+    // parked on a failed or stopped step leaves the run waiting, a move no run event records.
     fn suspend(
         &mut self,
         suspended: &WorkflowPhaseSuspendedPayload,
@@ -567,7 +580,10 @@ impl WorkflowRunsFold {
         waiting.wait_cause = Some(cause);
         waiting.wait_id = wait_id;
         let run = self.run(step.workflow_run_id)?;
-        if matches!(run.status, WorkflowRunStatus::Failed) {
+        if matches!(
+            run.status,
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+        ) {
             run.status = WorkflowRunStatus::Waiting;
             statements.push(run_status_statement(
                 step.workflow_run_id,

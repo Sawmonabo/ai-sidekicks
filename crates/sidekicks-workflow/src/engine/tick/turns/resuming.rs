@@ -65,10 +65,10 @@ pub(crate) enum RunResumeRefusal {
 
 impl EngineTick {
     /// Takes the person's Resume `intake` of the run of `live` in `turn`: each step waiting on a
-    /// spent account leaves its wait now, its armed resume or none; on a failed park the run opens
-    /// its next execution, written as `workflow.run.resumed`, and each failed step and each step
-    /// the park canceled runs again as its next attempt, riding that event, while every other wait
-    /// stays. A Resume asking for another version moves the run there first, as
+    /// spent account leaves its wait now, its armed resume or none; on a park the run opens its
+    /// next execution, written as `workflow.run.resumed`, and each failed or stopped step and each
+    /// step the park canceled runs again as its next attempt, riding that event, while every other
+    /// wait stays. A Resume asking for another version moves the run there first, as
     /// [`EngineTick::repin_target`] allows, and the event names both versions. The reply waits for
     /// the turn's write.
     pub(super) async fn apply_resume(
@@ -87,14 +87,23 @@ impl EngineTick {
                 && live_step.wait_cause == Some(WorkflowWaitCause::Account)
                 && !live_step.is_winding_down
         });
-        let failed_parks = if live.is_parked_on_failure() {
+        let parked_steps = if live.is_parked() {
             steps_where(live, |live_step| {
-                live_step.status == WorkflowStepStatus::Failed
+                matches!(
+                    live_step.status,
+                    WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped
+                )
             })
         } else {
             Vec::new()
         };
-        if live.ending.is_some() || (account_waits.is_empty() && failed_parks.is_empty()) {
+        let lifted_stops = parked_steps
+            .iter()
+            .filter(|step| {
+                live.steps[&step.execution_index.get()].status == WorkflowStepStatus::Stopped
+            })
+            .count();
+        if live.ending.is_some() || (account_waits.is_empty() && parked_steps.is_empty()) {
             let is_awaiting_answer = live.ending.is_none()
                 && !live.steps.is_empty()
                 && live
@@ -127,7 +136,7 @@ impl EngineTick {
             lift_account_wait(live, turn, step, &at);
         }
         let mut left_version = None;
-        if !failed_parks.is_empty() {
+        if !parked_steps.is_empty() {
             live.epoch = WorkflowRunEpoch(
                 SafeInt::new(live.epoch.0.get() + 1)
                     .expect("a run's executions are far below the largest safe integer"),
@@ -140,18 +149,22 @@ impl EngineTick {
             let joined = repin
                 .as_ref()
                 .map(|repin| (repin.workflow_version_id, kept.as_slice()));
-            let resumed = turn
-                .commit
-                .resume_run(&at, live.epoch, failed_parks.len(), joined);
+            let resumed = turn.commit.resume_run(
+                &at,
+                live.epoch,
+                parked_steps.len() - lifted_stops,
+                lifted_stops,
+                joined,
+            );
             turn.last_readying_event = Some((resumed, at.clone()));
             match repin {
                 None => {
-                    for step in failed_parks {
+                    for step in parked_steps {
                         let LiveStep {
                             inputs, input_ref, ..
                         } = live
                             .remove_step(step.execution_index.get())
-                            .expect("a failed park keeps its step live");
+                            .expect("a park keeps its step live");
                         run_again(live, turn, &step, (inputs, input_ref), resumed);
                     }
                     for ParkCanceledStep {
@@ -170,7 +183,7 @@ impl EngineTick {
                         .into_iter()
                         .map(|canceled| canceled.step)
                         .collect();
-                    move_run(live, repin, &failed_parks, park_canceled);
+                    move_run(live, repin, &parked_steps, park_canceled);
                     let opened = live.walk.start();
                     self.take_walk(live, turn, opened, (resumed, at)).await;
                 }
@@ -180,7 +193,7 @@ impl EngineTick {
     }
 }
 
-/// Moves the run of `live`, parked on its `failed_parks`, to `repin`'s version: its scope names
+/// Moves the run of `live`, parked on its `parked_steps`, to `repin`'s version: its scope names
 /// the version and holds its nodes, its walk is rebuilt on the version's graph, settling again the
 /// steps the run keeps, whose outputs it holds, its outputs read by the version's labels, and each
 /// failed step and each step the park canceled whose node the version holds runs again as its
@@ -189,7 +202,7 @@ impl EngineTick {
 pub(super) fn move_run(
     live: &mut LiveRun,
     repin: RepinTarget,
-    failed_parks: &[WorkflowStepKey],
+    parked_steps: &[WorkflowStepKey],
     park_canceled: Vec<WorkflowStepKey>,
 ) {
     let RepinTarget {
@@ -200,14 +213,14 @@ pub(super) fn move_run(
         covered,
         kept,
     } = repin;
-    let mut again: Vec<WorkflowStepKey> = failed_parks
+    let mut again: Vec<WorkflowStepKey> = parked_steps
         .iter()
         .cloned()
         .chain(park_canceled)
         .filter(|step| nodes.contains_key(&step.node_id))
         .collect();
     again.sort_by_key(|step| step.execution_index.get());
-    for step in failed_parks {
+    for step in parked_steps {
         live.remove_step(step.execution_index.get());
     }
     live.walk = live.walk.rebuilt(graph, covered, kept, &again);

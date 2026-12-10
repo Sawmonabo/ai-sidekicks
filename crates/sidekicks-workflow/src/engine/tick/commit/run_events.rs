@@ -14,7 +14,8 @@ use sidekicks_contracts::workflow::run::events::{
     WorkflowResumedStep, WorkflowResumptionPoint, WorkflowRunCanceledPayload,
     WorkflowRunCancelingPayload, WorkflowRunCompletedPayload, WorkflowRunCrashedPayload,
     WorkflowRunEndingStep, WorkflowRunFailedOutcome, WorkflowRunFailedPayload,
-    WorkflowRunFailingPayload, WorkflowRunResumedPayload, WorkflowRunWaitingPayload,
+    WorkflowRunFailingPayload, WorkflowRunResumedPayload, WorkflowRunStoppedPayload,
+    WorkflowRunWaitingPayload,
 };
 use sidekicks_contracts::workflow::run::snapshot::WorkflowRunEpoch;
 use sidekicks_contracts::workflow::run::status::{
@@ -149,7 +150,8 @@ impl RunTurnCommit {
     }
 
     /// Writes a person's Resume at `at` as `workflow.run.resumed` opening the run's execution
-    /// `epoch`, lifting `lifted_parks` failed parks; the steps it runs again ride it, and the
+    /// `epoch`, lifting `lifted_parks` failed parks and `lifted_stops` stopped ones; the steps it
+    /// runs again ride it, and the
     /// turn's status move fills in where the run picks up. Where the Resume moves the run to the
     /// version `repinned_to`, keeping the steps beside it, the event names the version it left,
     /// that one and the kept steps, the run's row takes it, and the event and every later one of
@@ -159,10 +161,14 @@ impl RunTurnCommit {
         at: &WireInstant,
         epoch: WorkflowRunEpoch,
         lifted_parks: usize,
+        lifted_stops: usize,
         repinned_to: Option<(WorkflowVersionId, &[WorkflowStepKey])>,
     ) -> usize {
         for _ in 0..lifted_parks {
             self.counts.unparked();
+        }
+        for _ in 0..lifted_stops {
+            self.counts.stop_unparked();
         }
         self.epoch = epoch;
         let mut repinned_from = None;
@@ -379,6 +385,11 @@ impl RunTurnCommit {
                 ending_step: None,
                 error: None,
             )),
+            RunStatusChange::StoppedPark => SessionEvent::WorkflowRunStopped(run_payload!(
+                WorkflowRunStoppedPayload,
+                self.keys,
+                self.run_id,
+            )),
         }
     }
 
@@ -403,6 +414,7 @@ impl RunTurnCommit {
                 WorkflowStepStatus::Waiting
                 | WorkflowStepStatus::Succeeded
                 | WorkflowStepStatus::Failed
+                | WorkflowStepStatus::Stopped
                 | WorkflowStepStatus::Skipped
                 | WorkflowStepStatus::Canceled => {}
             }
@@ -435,6 +447,7 @@ fn stored_run_status(status: GoingRunStatus) -> Option<WorkflowRunStatus> {
         GoingRunStatus::Running => Some(WorkflowRunStatus::Running),
         GoingRunStatus::Waiting => Some(WorkflowRunStatus::Waiting),
         GoingRunStatus::FailedPark => Some(WorkflowRunStatus::Failed),
+        GoingRunStatus::StoppedPark => Some(WorkflowRunStatus::Stopped),
         GoingRunStatus::Settled => None,
     }
 }

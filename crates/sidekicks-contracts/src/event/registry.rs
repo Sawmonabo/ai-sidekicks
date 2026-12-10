@@ -265,6 +265,7 @@ session_event_types! {
         WorkflowRunStarted = "workflow.run.started",
         WorkflowGateReached = "workflow.gate.reached",
         WorkflowRunFailed = "workflow.run.failed",
+        WorkflowRunStopped = "workflow.run.stopped",
         WorkflowRunCompleted = "workflow.run.completed",
         WorkflowRunResumed = "workflow.run.resumed",
         WorkflowRunCanceling = "workflow.run.canceling",
@@ -297,6 +298,7 @@ session_event_types! {
         WorkflowStepCompleted = "workflow.step.completed",
         WorkflowStepFailed = "workflow.step.failed",
         WorkflowStepCanceled = "workflow.step.canceled",
+        WorkflowStepStopped = "workflow.step.stopped",
         WorkflowStepSkipped = "workflow.step.skipped",
     ]
     /// The event types of the `workflowParallelCoordination` category.

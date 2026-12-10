@@ -210,7 +210,12 @@ pub(crate) fn repin_refusal<'tick>(
     }
     let mut missing: Vec<WorkflowNodeId> = live_steps
         .iter()
-        .filter(|live| live.status == WorkflowStepStatus::Failed)
+        .filter(|live| {
+            matches!(
+                live.status,
+                WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped
+            )
+        })
         .map(|live| &live.step.node_id)
         .filter(|node_id| {
             target.trigger.id != **node_id && !target.nodes.iter().any(|node| node.id == **node_id)
@@ -232,6 +237,7 @@ fn is_in_flight(live: &RunLiveStep<'_>) -> bool {
         | WorkflowStepStatus::Waiting => true,
         WorkflowStepStatus::Succeeded
         | WorkflowStepStatus::Failed
+        | WorkflowStepStatus::Stopped
         | WorkflowStepStatus::Skipped
         | WorkflowStepStatus::Canceled => false,
     }

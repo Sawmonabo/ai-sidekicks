@@ -269,7 +269,8 @@ impl SettledStep {
             | WorkflowStepStatus::Running
             | WorkflowStepStatus::Waiting
             | WorkflowStepStatus::WaitingMemory
-            | WorkflowStepStatus::Failed => false,
+            | WorkflowStepStatus::Failed
+            | WorkflowStepStatus::Stopped => false,
         }
     }
 }
@@ -349,8 +350,8 @@ fn settled_step_from_row(node_id: &WorkflowNodeId, row: &Row<'_>) -> rusqlite::R
 }
 
 // The settled steps of `steps`, every step of one node in its source run in execution order:
-// `None` when a step did not settle, unless it failed and a later attempt on the same sources
-// settled; that failed attempt is passed over, since it passed nothing on. Where `is_prefix`, the
+// `None` when a step did not settle, unless it failed or was stopped and a later attempt on the
+// same sources settled; that attempt is passed over, since it passed nothing on. Where `is_prefix`, the
 // steps before the first step that did not settle, which ends the list instead.
 #[cfg_attr(
     not(test),
@@ -358,12 +359,14 @@ fn settled_step_from_row(node_id: &WorkflowNodeId, row: &Row<'_>) -> rusqlite::R
 )]
 fn settled_steps_of(steps: Vec<SettledStep>, is_prefix: bool) -> Option<Vec<SettledStep>> {
     let is_excused = |index: usize, step: &SettledStep| {
-        step.status == WorkflowStepStatus::Failed
-            && steps[index + 1..].iter().any(|later| {
-                later.is_settled()
-                    && later.step.attempt > step.step.attempt
-                    && later.sources == step.sources
-            })
+        matches!(
+            step.status,
+            WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped
+        ) && steps[index + 1..].iter().any(|later| {
+            later.is_settled()
+                && later.step.attempt > step.step.attempt
+                && later.sources == step.sources
+        })
     };
     let whole = steps
         .iter()

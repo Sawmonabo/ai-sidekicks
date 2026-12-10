@@ -299,8 +299,9 @@ impl LiveRun {
         }
     }
 
-    /// Whether a step's failure parked the run, waiting on Resume, with its ending undecided.
-    pub(crate) fn is_parked_on_failure(&self) -> bool {
+    /// Whether a step's failure or the daemon's stop parked the run, waiting on Resume, with its
+    /// ending undecided.
+    pub(crate) fn is_parked(&self) -> bool {
         self.stop == Some(RunStop::Park) && self.ending.is_none()
     }
 
@@ -417,7 +418,7 @@ impl LiveRun {
     }
 
     /// Takes `step`, canceled before it settled, out of the walk so it feeds nothing; a run parked
-    /// on a failure keeps it there instead, with its `inputs` stored as `input_ref`, for the Resume
+    /// keeps it there instead, with its `inputs` stored as `input_ref`, for the Resume
     /// that runs it again.
     pub(crate) fn leave_walk(
         &mut self,
@@ -425,7 +426,7 @@ impl LiveRun {
         inputs: &[Vec<WorkflowItem>],
         input_ref: &WorkflowPayloadRef,
     ) {
-        if self.is_parked_on_failure() {
+        if self.is_parked() {
             self.park_canceled.push(ParkCanceledStep {
                 step: step.clone(),
                 inputs: inputs.to_vec(),

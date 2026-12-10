@@ -80,6 +80,16 @@ static CANCEL_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+static STOP_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
+    let stopped = <&'static str>::from(WorkflowStepStatus::Stopped);
+    format!(
+        "UPDATE workflow_steps
+  SET status = '{stopped}', finished_at = @finished_at,
+      total_memory_wait_ms = total_memory_wait_ms + @memory_wait_ms, {CLEAR_WAIT_COLUMNS_SQL}
+  WHERE {STEP_KEY_SQL}"
+    )
+});
+
 // Matches only while the step still holds the wait it is resumed from, so a resume of a wait the
 // row no longer holds refuses its write.
 static RESUME_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -273,6 +283,23 @@ pub(crate) fn cancel_step(
                 "@cancellation_reason",
                 cancellation_reason.map(<&'static str>::from),
             ),
+        ],
+    )
+}
+
+/// Moves `step`, which the daemon's stop cut, to `stopped` at `finished_at` with no error and
+/// every wait column emptied, adding the `memory_wait_ms` its cut hold ran.
+pub(crate) fn stop_step(
+    step: &WorkflowStepKey,
+    finished_at: &WireInstant,
+    memory_wait_ms: u64,
+) -> WriteStatement {
+    keyed_statement(
+        &STOP_STEP_SQL,
+        step,
+        vec![
+            text_binding("@finished_at", finished_at.as_str()),
+            memory_wait_binding(memory_wait_ms),
         ],
     )
 }

@@ -233,12 +233,11 @@ interface WorkflowRunReadRequest {
 }
 // One workflow run as its row records it; the run read and the runs table's row are built from it.
 // `status` is the status list, and nothing else is displayed: a run is new, running, waiting on a
-// person or a provider, succeeded, failed, canceled or crashed. A gated run is `waiting`, which is
-// the one status never swept on a daemon start and never pruned, so a run parked on a person
-// survives a restart. The stored status CHECK is in lockstep with this union. `finishedAt` is
-// present exactly once the run has ended. A `failed` run parked on its failed step has not ended
-// and carries none, which is how the header tells it from a failed run that ended: `Cancel` and
-// `Resume` act on the first and refuse on the second.
+// person or a provider, succeeded, failed, stopped, canceled or crashed. A gated run is `waiting`,
+// never swept on a daemon start and never pruned. The stored status CHECK is in lockstep with this
+// union. `finishedAt` is present exactly once the run has ended. A `failed` run parked on its
+// failed step, and a `stopped` run parked on a step the daemon's stop cut, have not ended and
+// carry none: `Cancel` and `Resume` act on them and refuse on a failed run that ended.
 type WorkflowRun = {
   workflowRunId: WorkflowRunId;
   // The session the run lives in: the chat that started it, the one session the workflow owns for a
@@ -264,7 +263,7 @@ type WorkflowRun = {
   // person's cancellation reason as its message, stored as `workflow_runs.error_json`. A going or
   // succeeded run carries none.
   (| { status: "new" | "running" | "waiting" }
-    | { status: "failed"; finishedAt?: string; error?: WorkflowStepError }
+    | { status: "failed" | "stopped"; finishedAt?: string; error?: WorkflowStepError }
     | { status: "succeeded"; finishedAt: string }
     | { status: "canceled" | "crashed"; finishedAt: string; error?: WorkflowStepError }
   );
@@ -665,16 +664,16 @@ interface WorkflowRunCanceledPayload extends WorkflowRunEventPayload {
   reason?: string;
   error?: WorkflowStepError;
 }
-// workflow.run.crashed — the restart's crash sweep ended the run with nothing left for it to go on
-// with. `error` is present only where the run could not be taken back, naming why.
+// workflow.run.crashed — nothing of the run was left to run; `error` names why where it knows.
 interface WorkflowRunCrashedPayload extends WorkflowRunEventPayload {
   error?: WorkflowStepError;
 }
-// workflow.run.failed — the run failed on a step. `parked`: a step failed under `onError: stop` or
-// the crash sweep failed it, the step's own event carries the cause, and the run holds with no
-// `finished_at` until it is resumed, canceled or deleted. `ended`: the run ended on its failure,
-// and the event names the step its ending sits on and the run's `error`, the ending step's own or,
-// where the run passed its cap, the cap's; a parked run carries neither.
+type WorkflowRunStoppedPayload = WorkflowRunEventPayload; // parked on a step the stop cut
+// workflow.run.failed — the run failed on a step. `parked`: a step failed under `onError: stop`,
+// its own event carries the cause, and the run holds with no `finished_at` until it is resumed,
+// canceled or deleted. `ended`: the run ended on its failure, and the event names the step its
+// ending sits on and the run's `error`, the ending step's own or, where the run passed its cap,
+// the cap's; a parked run carries neither.
 type WorkflowRunFailedPayload = WorkflowRunEventPayload &
   (
     | { outcome: "parked" }
@@ -794,6 +793,7 @@ interface WorkflowStepCanceledPayload extends WorkflowStepEventPayload {
   cancellationReason: "siblingFailure" | "runCanceled" | "mergeFirstToArrive" | null;
   readied: WorkflowReadiedStep[];
 }
+type WorkflowStepStoppedPayload = WorkflowStepEventPayload; // cut by the stop, no error, no log
 interface WorkflowStepSkippedPayload extends WorkflowStepEventPayload {
   reason: "noItems" | "disabled" | "reused";
   sources: Array<{ nodeId: WorkflowNodeId; outputIndex: number; executionIndex: number } | null>;

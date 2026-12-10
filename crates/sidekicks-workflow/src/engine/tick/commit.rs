@@ -251,6 +251,9 @@ pub(crate) enum SettlementAnswer {
     },
     /// The step failed and parks its run; the tick stops its siblings as a park.
     Park,
+    /// The step was cut by the daemon's stop and parks its run; the tick stops its siblings as a
+    /// park.
+    Stopped,
     /// The step failed and ends its run; the tick stops its siblings as an end.
     End {
         /// The step's error, which the run's ending carries.
@@ -780,6 +783,7 @@ impl StepMove {
                 StepEnding::PersonWait => StepEnding::PersonWait,
                 StepEnding::AccountSpent => StepEnding::AccountSpent,
                 StepEnding::Canceled => StepEnding::Canceled,
+                StepEnding::Stopped => StepEnding::Stopped,
             }),
             Self::WaitOpened { cause, deadline_at } => {
                 return EngineDecision::WaitOpened {

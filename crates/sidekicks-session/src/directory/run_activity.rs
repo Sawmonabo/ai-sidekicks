@@ -191,6 +191,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::WorkflowRunCanceled
         | SessionEventType::WorkflowRunCrashed
         | SessionEventType::WorkflowRunWaiting
+        | SessionEventType::WorkflowRunStopped
         | SessionEventType::WorkflowRunDeleted
         | SessionEventType::WorkflowRunKeepChanged
         | SessionEventType::WorkflowChainRunJoined
@@ -215,6 +216,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::WorkflowStepCompleted
         | SessionEventType::WorkflowStepFailed
         | SessionEventType::WorkflowStepCanceled
+        | SessionEventType::WorkflowStepStopped
         | SessionEventType::WorkflowStepSkipped
         | SessionEventType::WorkflowParallelJoinBranchesCanceled
         | SessionEventType::WorkflowGateResolved => None,

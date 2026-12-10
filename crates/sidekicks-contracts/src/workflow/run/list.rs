@@ -361,7 +361,7 @@ pub enum WorkflowWaitingRunSummary {
 
 /// One row of the runs table, told apart by its `status`, carrying no version (the run's own page
 /// reads it). A going run carries its live step and no duration, an ended one its duration, and a
-/// failed run parked on its failed step neither.
+/// run parked on a failed or stopped step neither.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum WorkflowRunSummary {
@@ -375,10 +375,12 @@ pub enum WorkflowRunSummary {
     Succeeded(#[garde(dive)] WorkflowEndedRunSummary),
     /// Failed, ended or parked on its failed step.
     Failed(#[garde(dive)] WorkflowFailedRunSummary),
+    /// Parked on a step the daemon's stop cut: like a failed park, no duration and no live step.
+    Stopped(#[garde(dive)] WorkflowFailedRunSummary),
     /// Ended by a cancel.
     Canceled(#[garde(dive)] WorkflowEndedRunSummary),
-    /// Ended at the restart after the daemon stopped with no step waiting, parked, held or running:
-    /// a run not yet admitted, one whose only unsettled steps were pending, or one undecidable.
+    /// Ended at the restart after the daemon stopped with no step of it left to run, or with a
+    /// version or log that no longer reads.
     Crashed(#[garde(dive)] WorkflowEndedRunSummary),
 }
 

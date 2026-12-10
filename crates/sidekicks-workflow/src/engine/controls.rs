@@ -375,9 +375,7 @@ fn read_unheld_cancel(
         return Ok(UnheldCancel::Missing);
     };
     Ok(match (progress.progress(), progress.status) {
-        (RunProgress::Going | RunProgress::ParkedOnFailedStep, _) => {
-            UnheldCancel::Write(Box::new(write))
-        }
+        (RunProgress::Going | RunProgress::Parked, _) => UnheldCancel::Write(Box::new(write)),
         (RunProgress::Finished, WorkflowRunStatus::Canceled) => {
             match read_canceled_event_id(connection, write.session_id, workflow_run_id)? {
                 Some(event_id) => UnheldCancel::AlreadyCanceled(event_id),

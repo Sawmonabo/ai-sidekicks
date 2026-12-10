@@ -120,7 +120,7 @@ CREATE TABLE workflow_runs (
   provider                  TEXT,                      -- the workflow's provider as the run started, which a restart reads; NULL when the workflow named none
   status                    TEXT NOT NULL DEFAULT 'new'
                             CHECK(status IN (
-                              'new','running','waiting','succeeded','failed','canceled','crashed'
+                              'new','running','waiting','succeeded','failed','stopped','canceled','crashed'
                             )),
   mode                      TEXT NOT NULL
                             CHECK(mode IN ('manual','trigger','webhook','chat','agent','retry','subWorkflow')),
@@ -262,7 +262,7 @@ CREATE TABLE workflow_steps (
   source_json       TEXT NOT NULL DEFAULT '[]'     -- JSON array, one entry per input slot: the edge that ACTUALLY fed it and which run of the source produced it (null for a slot nothing fed), so a run page can say this merge consumed the third run of a loop
                     CHECK(json_valid(source_json) AND json_type(source_json) = 'array'),
   status            TEXT NOT NULL
-                    CHECK(status IN ('pending', 'running', 'waiting', 'waitingMemory', 'succeeded', 'failed', 'skipped', 'canceled')),
+                    CHECK(status IN ('pending', 'running', 'waiting', 'waitingMemory', 'succeeded', 'failed', 'stopped', 'skipped', 'canceled')),
                                                  -- 'waitingMemory' = held by the memory gate before it starts; 'canceled' = running or waiting when its run ended failed or canceled, or on a branch a first-to-arrive merge took no input from
   wait_cause        TEXT                         -- what a waiting step waits on: a person ('approval', 'form', 'reply'), its chain's question ('chain'), or a spent provider account ('account')
                     CHECK(wait_cause IS NULL OR wait_cause IN ('approval', 'form', 'reply', 'chain', 'account')),

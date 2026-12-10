@@ -139,7 +139,11 @@ impl EngineTick {
         };
         self.deadlines.skip_cap(live.scope.run_id);
         let step = capped.step.clone();
-        if capped.status == WorkflowStepStatus::Failed {
+        // A parked step ends the run on the cap's error, its row kept as it settled.
+        if matches!(
+            capped.status,
+            WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped
+        ) {
             let error = step_failure_error(&step.node_id, &failure);
             let ending = RunEnding::Failed {
                 step: step.clone(),
@@ -185,13 +189,15 @@ impl EngineTick {
 }
 
 /// The step of `live` the run cap cuts: the earliest of its steps running, parked on a failure or
-/// parked on a spent account that is not already winding down, else its earliest live step;
-/// `None` with no step live.
+/// a stop, or parked on a spent account that is not already winding down, else its earliest live
+/// step; `None` with no step live.
 fn capped_step(live: &LiveRun) -> Option<&LiveStep> {
     let is_running_or_parked = |live_step: &&LiveStep| {
         !live_step.is_winding_down
             && match live_step.status {
-                WorkflowStepStatus::Running | WorkflowStepStatus::Failed => true,
+                WorkflowStepStatus::Running
+                | WorkflowStepStatus::Failed
+                | WorkflowStepStatus::Stopped => true,
                 WorkflowStepStatus::Waiting => {
                     live_step.wait_cause == Some(WorkflowWaitCause::Account)
                 }
@@ -211,12 +217,15 @@ fn capped_step(live: &LiveRun) -> Option<&LiveStep> {
 }
 
 /// Adds the ending of the run of `live` to `turn` where the run is over: the ending a stop decided
-/// once every step left live is a failed one with nothing winding down and nothing this turn
-/// readied goes on, else `Completed` for a run no stop touched with no step left live or readied;
+/// once every step left live is a failed or stopped one with nothing winding down and nothing this
+/// turn readied goes on, else `Completed` for a run no stop touched with no step left live or readied;
 /// a run whose mode posts its results posts them after its ending event.
 pub(super) fn end_when_over(live: &mut LiveRun, turn: &mut RunTurn) {
     let is_wound_down = live.steps.values().all(|live_step| {
-        live_step.status == WorkflowStepStatus::Failed && !live_step.is_winding_down
+        matches!(
+            live_step.status,
+            WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped
+        ) && !live_step.is_winding_down
     }) && turn
         .readied
         .iter()

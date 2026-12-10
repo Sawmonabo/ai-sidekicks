@@ -297,6 +297,9 @@ pub(crate) enum StepSettlement {
         /// The log lines it recorded, scrubbed.
         log_lines: Vec<String>,
     },
+    /// The step was running when the daemon stopped: it settles stopped, with no error and no
+    /// log, and parks its run for a Resume that runs it again.
+    Stopped,
     /// The step waits on a person.
     PersonWait {
         /// What the person is asked and how long the step waits.

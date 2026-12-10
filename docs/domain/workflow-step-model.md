@@ -73,8 +73,9 @@ Allowed transitions:
 - `running -> failed` (execution fails or a time limit cuts it)
 - `waiting -> failed` (the wait's deadline passes)
 - `running -> canceled`, `waiting -> canceled` (the run ends failed or canceled, or a `First to arrive` merge cancels the branch)
+- `running -> stopped` (the daemon stopped while the step ran; the restart settles it with no error and parks its run, whose `Resume` runs it again as its next attempt)
 
-`succeeded`, `failed`, `skipped` and `canceled` are terminal. A retry never moves a terminal step: it writes a new step record with the next attempt number.
+`succeeded`, `failed`, `stopped`, `skipped` and `canceled` are terminal. A retry never moves a terminal step: it writes a new step record with the next attempt number.
 
 ## Waiting
 
@@ -106,9 +107,9 @@ Error handling lives on the node that failed, inside the document body stored on
 
 ## Invariants
 
-- One step record exists per node attempt. A step reaches exactly one terminal status (`succeeded`, `failed`, `skipped` or `canceled`) and never moves again; a retry is a new record.
+- One step record exists per node attempt. A step reaches exactly one terminal status (`succeeded`, `failed`, `stopped`, `skipped` or `canceled`) and never moves again; a retry is a new record.
 - A node runs only when all its `main` inputs have settled. The one exception is a `flow.merge` in `firstToArrive` mode, which passes on the first branch to succeed and cancels the others.
-- Every step boundary emits one event — `workflow.step.started`, `workflow.step.completed`, `workflow.step.failed`, `workflow.step.canceled` or `workflow.step.skipped` — into the session event log. The step rows one turn of the engine's loop starts or settles commit in one transaction, and that turn's events reach the log as one batch.
+- Every step boundary emits one event — `workflow.step.started`, `workflow.step.completed`, `workflow.step.failed`, `workflow.step.canceled`, `workflow.step.stopped` or `workflow.step.skipped` — into the session event log. The step rows one turn of the engine's loop starts or settles commit in one transaction, and that turn's events reach the log as one batch.
 - An agent step creates runs only through the run admission or `agent.run.create`. A step never bypasses the run state machine.
 - When a run ends failed or canceled, every sibling branch still running is canceled through the executors' cooperative abort and its steps read `canceled`, so nothing the run started goes on acting after it has ended.
 - A waiting step is never swept to `crashed` on daemon start and never pruned.

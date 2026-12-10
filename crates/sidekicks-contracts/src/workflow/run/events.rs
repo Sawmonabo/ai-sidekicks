@@ -276,10 +276,9 @@ workflow_run_event! {
 
 workflow_run_event! {
     /// `workflow.run.crashed`: the daemon stopped while the run went on, and its next start's sweep
-    /// found nothing for it to go on with: a `new` run with no held step, a run whose only
-    /// unsettled steps are `pending`, a run whose version holds a kind this daemon lacks, or a
-    /// state the restart cannot decide. Written with the status in one step, so a rebuild ends it
-    /// too. `error` says why, where the sweep knows.
+    /// found nothing of it left to run, or a version or log that no longer reads: a run whose
+    /// version holds a kind this daemon lacks, or a state the restart cannot decide. Written with
+    /// the status in one step, so a rebuild ends it too. `error` says why, where the sweep knows.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     #[garde(allow_unvalidated)]
@@ -341,8 +340,8 @@ workflow_run_event! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkflowRunFailedOutcome {
-    /// A step failed under `onError: stop`, or the crash sweep failed it: the run holds where it
-    /// stopped, with no end instant, until it is resumed, canceled or deleted.
+    /// A step failed under `onError: stop`: the run holds where it stopped, with no end instant,
+    /// until it is resumed, canceled or deleted.
     Parked,
     /// The run ended on its failure, with its end instant, and takes no resume.
     Ended,
@@ -425,6 +424,15 @@ fn names_its_ending_only_when_ended(payload: &WorkflowRunFailedPayload) -> garde
             "an ended run names its ending step and its error, and a parked run neither",
         ))
     }
+}
+
+workflow_run_event! {
+    /// `workflow.run.stopped`: the run parked on a step the daemon's stop cut, with no failed step
+    /// beside it; it holds with no end instant until it is resumed, canceled or deleted, and the
+    /// stopped step's own `workflow.step.stopped` names it.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct WorkflowRunStoppedPayload {}
 }
 
 workflow_run_event! {
@@ -533,8 +541,9 @@ pub struct WorkflowResultsPostedPayload {
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "workflow/run/events",
     doc: "The events a workflow run appends about the run as a whole: it started, joined a chain, \
-          was gated, waited, began winding down on a cancel or a failure, failed, completed, was \
-          canceled, resumed, kept or deleted, and its results were posted into a session.",
+          was gated, waited, began winding down on a cancel or a failure, failed, parked on a step \
+          the daemon's stop cut, completed, was canceled, resumed, kept or deleted, and its \
+          results were posted into a session.",
     definitions: &[
         Definition::read::<WorkflowNodeRun>(),
         Definition::read::<WorkflowStartedReusedStep>(),
@@ -550,6 +559,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WorkflowRunEndingStep>(),
         Definition::read::<WorkflowRunFailingPayload>(),
         Definition::read::<WorkflowRunFailedPayload>(),
+        Definition::read::<WorkflowRunStoppedPayload>(),
         Definition::read::<WorkflowRunCompletedPayload>(),
         Definition::read::<WorkflowRunWaitingPayload>(),
         Definition::read::<WorkflowResumedStep>(),

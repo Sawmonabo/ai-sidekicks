@@ -44,7 +44,7 @@ impl EngineTick {
     /// account's reset at or past the run's cap deadline is dropped, so no resume is armed. A
     /// wave's `branchesCanceled` is written whether or not its deciding step is live; a failed
     /// step's own settlement after its cancel ends its wind-down, writing nothing; any other report
-    /// of a step that is not live, or is live and failed, is dropped.
+    /// of a step that is not live, or is live and failed or stopped, is dropped.
     pub(super) async fn apply_report(
         &self,
         live: &mut LiveRun,
@@ -102,10 +102,14 @@ impl EngineTick {
             return;
         }
         let execution_index = report.step.execution_index.get();
-        // A park or an end keeps its failed step live, and the deadline clock can report one wait
-        // twice; nothing more is written for a failed step.
+        // A park or an end keeps its failed or stopped step live, and the deadline clock can report
+        // one wait twice; nothing more is written for such a step.
         match live.steps.get_mut(&execution_index) {
-            Some(live_step) if live_step.status != WorkflowStepStatus::Failed => {}
+            Some(live_step)
+                if !matches!(
+                    live_step.status,
+                    WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped
+                ) => {}
             Some(live_step) => {
                 if live_step.is_winding_down
                     && let StepReportKind::Settled(settlement) = report.kind
@@ -332,6 +336,14 @@ impl EngineTick {
                 turn.last_readying_event = Some((readying_event, at));
             }
             SettlementAnswer::Park => self.stop_run(live, turn, step, &at, RunStop::Park).await,
+            SettlementAnswer::Stopped => {
+                live.move_step(
+                    step.execution_index.get(),
+                    WorkflowStepStatus::Stopped,
+                    None,
+                );
+                stop_steps(&self.dispatch, live, turn, Some(step), &at, RunStop::Park).await;
+            }
             SettlementAnswer::End { error } => {
                 let ending = RunEnding::Failed {
                     step: step.clone(),
@@ -656,8 +668,8 @@ pub(super) async fn sort_losers(
     is_merge_win: bool,
 ) -> Vec<RunSibling> {
     let merge_cause = is_merge_win.then_some(WorkflowPhaseCancellationReason::MergeFirstToArrive);
-    // A failed park's cancels are run again by the person's Resume.
-    let is_parked = live.is_parked_on_failure();
+    // A park's cancels are run again by the person's Resume.
+    let is_parked = live.is_parked();
     let mut siblings = Vec::new();
     for step in steps {
         if let Some(readied) = turn
@@ -702,6 +714,7 @@ pub(super) async fn sort_losers(
                 WorkflowStepStatus::Running
                 | WorkflowStepStatus::Succeeded
                 | WorkflowStepStatus::Failed
+                | WorkflowStepStatus::Stopped
                 | WorkflowStepStatus::Skipped
                 | WorkflowStepStatus::Canceled,
                 _,
@@ -743,9 +756,7 @@ fn ended_person_wait(live: &LiveRun, report: &StepReport) -> Option<EndedPersonW
     let outcome = if matches!(
         &report.kind,
         StepReportKind::Settled(StepSettlement::Failed {
-            failure: StepFailure::Failed(error)
-                | StepFailure::EndsRun(error)
-                | StepFailure::Crashed(error),
+            failure: StepFailure::Failed(error) | StepFailure::EndsRun(error),
             ..
         }) if is_step_timeout(error)
     ) {

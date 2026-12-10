@@ -377,7 +377,7 @@ literal! {
 }
 
 /// The `workflow.run.cancel` result. Cancel is offered on a new, running or waiting run, and on a
-/// failed run parked on its failed step; `alreadyCanceled` is true when the run was already
+/// run parked on a failed or stopped step; `alreadyCanceled` is true when the run was already
 /// canceled and this call returned the first cancel's saved result, `canceledEventId` naming the
 /// original event and no second one written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]

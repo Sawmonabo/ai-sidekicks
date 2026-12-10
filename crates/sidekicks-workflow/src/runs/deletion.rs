@@ -1,6 +1,6 @@
 //! Deleting runs and keeping them: one run's delete, `Delete runs older than…` with the preview
 //! its confirm reads, and the Keep mark that bulk delete leaves. Neither delete touches a run still
-//! going or parked on its failed step, which a person can still cancel. A run's delete removes its
+//! going or parked, which a person can still cancel. A run's delete removes its
 //! steps, its form drafts, its gate answers and its execution context with the run, in the write
 //! that appends the run's `workflow.run.deleted`: the session log keeps the run's earlier events,
 //! so a rebuild of the runs from the log needs that record to leave the run out. Bulk delete reads
@@ -53,7 +53,7 @@ use sidekicks_workspace::run_setup_gates::execution_root::context::run_workspace
 use crate::not_found::WorkflowNotFound;
 use crate::runs::record::{
     GOING_RUN_STATUSES_SQL, RunProgress, StoredInstantBound, finished_run_condition,
-    parked_failed_run_condition, read_run_progress, stored_instant_bound,
+    parked_run_condition, read_run_progress, stored_instant_bound,
 };
 
 pub(crate) mod keep;
@@ -68,7 +68,7 @@ pub const WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY: usize = 4;
 /// writer longer while other sessions' writes wait.
 const RUNS_PER_DELETE_WRITE: usize = 100;
 
-// A run that is neither going nor parked on its failed step. A chain's first run holds the chain's
+// A run that is neither going nor parked. A chain's first run holds the chain's
 // count and its answer, which a later run of the chain needs while it is either, so the first run
 // is not deletable while one is.
 static DELETABLE_RUN_CONDITION: LazyLock<String> = LazyLock::new(|| {
@@ -79,7 +79,7 @@ static DELETABLE_RUN_CONDITION: LazyLock<String> = LazyLock::new(|| {
       AND (later.status IN ({going}) OR {parked_later}))",
         finished_run = finished_run_condition("run"),
         going = *GOING_RUN_STATUSES_SQL,
-        parked_later = parked_failed_run_condition("later"),
+        parked_later = parked_run_condition("later"),
     )
 });
 
@@ -107,7 +107,7 @@ static PREVIEW_SQL: LazyLock<String> = LazyLock::new(|| {
   FROM workflow_runs AS run",
         removable = *REMOVABLE,
         removable_but_for_keep = *REMOVABLE_BUT_FOR_KEEP,
-        parked_run = parked_failed_run_condition("run"),
+        parked_run = parked_run_condition("run"),
     )
 });
 
@@ -136,7 +136,7 @@ static REMOVABLE_RUNS_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 // Matches the run only while it may be deleted, so a write that starts with it refuses a run still
-// going or parked on its failed step, and a chain's first run while a later run is either.
+// going or parked, and a chain's first run while a later run is either.
 static DELETABLE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT run.id FROM workflow_runs AS run
@@ -206,9 +206,9 @@ pub(crate) enum WorkflowRunNotDeletable {
         /// Where it stands.
         status: WorkflowRunStatus,
     },
-    /// The run failed and is parked on its failed step, waiting on Resume.
-    #[error("The run is parked on its failed step. Cancel it first.")]
-    ParkedOnFailedStep {
+    /// The run is parked on a failed or stopped step, waiting on Resume.
+    #[error("The run is parked. Cancel it first.")]
+    Parked {
         /// The run.
         workflow_run_id: WorkflowRunId,
         /// Where it stands.
@@ -231,7 +231,7 @@ impl From<WorkflowRunNotDeletable> for DomainError {
             workflow_run_id,
             status,
         }
-        | WorkflowRunNotDeletable::ParkedOnFailedStep {
+        | WorkflowRunNotDeletable::Parked {
             workflow_run_id,
             status,
         }
@@ -503,7 +503,7 @@ impl WorkflowRunDeletion {
     /// Deletes one run with its steps, form drafts, gate answers and execution context, and appends
     /// its `workflow.run.deleted` in the same write, then removes its own folder. Fails with
     /// [`WorkflowRunDeletionError::NotDeletable`] for a new, running or waiting run, a failed run
-    /// parked on its failed step, and a chain's first run while a later run of its chain is one of
+    /// parked, and a chain's first run while a later run of its chain is one of
     /// those, and with [`WorkflowRunDeletionError::NotFound`] for a run there is none of, writing
     /// nothing either way; and with [`WorkflowRunDeletionError::Incomplete`] holding the run when
     /// its folder could not be removed after its write.
@@ -537,7 +537,7 @@ impl WorkflowRunDeletion {
 
     /// How many runs started before `older_than` `Delete runs older than…` would remove; how many
     /// it would remove but for their Keep mark; and how many it leaves because they are waiting or
-    /// parked on a failed step. Fails with [`WorkflowRunDeletionError::Database`] or
+    /// parked. Fails with [`WorkflowRunDeletionError::Database`] or
     /// [`WorkflowRunDeletionError::Pool`] when the read does.
     #[cfg_attr(
         not(test),
@@ -714,8 +714,8 @@ impl WorkflowRunDeletion {
     }
 
     // Why a delete was refused, read after the refusal: there is no such run, it is still going,
-    // it is parked on its failed step, or it is a chain's first run and a later run of the chain is
-    // going or parked on its failed step.
+    // it is parked, or it is a chain's first run and a later run of the chain is
+    // going or parked.
     async fn refusal(&self, workflow_run_id: WorkflowRunId) -> WorkflowRunDeletionError {
         let progress = self
             .pool
@@ -732,12 +732,10 @@ impl WorkflowRunDeletion {
                         workflow_run_id,
                         status,
                     },
-                    RunProgress::ParkedOnFailedStep => {
-                        WorkflowRunNotDeletable::ParkedOnFailedStep {
-                            workflow_run_id,
-                            status,
-                        }
-                    }
+                    RunProgress::Parked => WorkflowRunNotDeletable::Parked {
+                        workflow_run_id,
+                        status,
+                    },
                     RunProgress::Finished => WorkflowRunNotDeletable::LaterChainRunGoing {
                         workflow_run_id,
                         status,

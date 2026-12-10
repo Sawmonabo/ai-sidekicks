@@ -586,6 +586,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::WorkflowRunCanceled
         | SessionEventType::WorkflowRunCrashed
         | SessionEventType::WorkflowRunWaiting
+        | SessionEventType::WorkflowRunStopped
         | SessionEventType::WorkflowRunDeleted
         | SessionEventType::WorkflowRunKeepChanged
         | SessionEventType::WorkflowChainRunJoined
@@ -610,6 +611,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::WorkflowStepCompleted
         | SessionEventType::WorkflowStepFailed
         | SessionEventType::WorkflowStepCanceled
+        | SessionEventType::WorkflowStepStopped
         | SessionEventType::WorkflowStepSkipped
         | SessionEventType::WorkflowParallelJoinBranchesCanceled
         | SessionEventType::WorkflowGateResolved => Ok(Vec::new()),

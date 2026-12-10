@@ -2,12 +2,13 @@
 //! set, at the engine's start or for a session settled later, its walk replayed from the log with
 //! the ending its cancel or failure decided and the waves it canceled, and the crash sweep queued
 //! as its next batch, so the loop's next turn writes every row the sweep moves on an event of its
-//! own. A step that was running fails as crashed and parks its run; a wave's members settle as
-//! their wave; a held or pending step of a stopped run, or one a merge's win lost, is canceled; a
-//! held step of any other run is held again and a pending one dispatched, a retry attempt once
-//! what is left of its wait has passed; a waiting step keeps its wait, asked again where its ask
-//! is gone. A run with no step left ends crashed, and a run whose version or log no longer reads
-//! ends crashed with the reason, each of its steps canceled on an event of its own.
+//! own. A step that was running settles stopped, with no error, and parks its run; a wave's
+//! members settle as their wave; a held or pending step of a parked or ending run, or one a
+//! merge's win lost, is canceled; a held step of any other run is held again and a pending one
+//! dispatched, a retry attempt once what is left of its wait has passed; a waiting step keeps its
+//! wait, asked again where its ask is gone. A run with no step left to run ends crashed, and a run
+//! whose version or log no longer reads ends crashed with the reason, each of its steps canceled
+//! on an event of its own.
 #![cfg_attr(
     not(test),
     expect(
@@ -37,7 +38,7 @@ use crate::engine::tick::branch_cancellation::BranchWave;
 use crate::engine::tick::commit::RunEnding;
 use crate::engine::tick::live_runs::{LiveStep, ParkCanceledStep};
 use crate::engine::tick::run_status::RunPersonWait;
-use crate::engine::tick::step_failure::{RunStop, crashed_step_failure, step_retry};
+use crate::engine::tick::step_failure::{RunStop, step_retry};
 use crate::engine::tick::walk::WalkReady;
 use crate::engine::tick::{StepReport, StepReportKind, StepSettlement};
 use crate::kinds::uncoded_step_error;
@@ -141,15 +142,15 @@ impl EngineTick {
                 .get(&ready.step.execution_index.get())
                 .filter(|row| row.step == ready.step)
                 .ok_or_else(|| format!("no row holds the step of node {node_id}"))?;
-            let is_failed_park = replayed.failed_parks.contains(&ready.step);
+            let is_park = replayed.parked_steps.contains(&ready.step);
             let is_park_canceled = replayed.park_canceled.contains(&ready.step);
             let is_lined_up = match row.status {
-                WorkflowStepStatus::Failed => is_failed_park,
+                WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped => is_park,
                 WorkflowStepStatus::Canceled => is_park_canceled,
                 WorkflowStepStatus::Pending
                 | WorkflowStepStatus::WaitingMemory
                 | WorkflowStepStatus::Running
-                | WorkflowStepStatus::Waiting => !is_failed_park && !is_park_canceled,
+                | WorkflowStepStatus::Waiting => !is_park && !is_park_canceled,
                 WorkflowStepStatus::Succeeded | WorkflowStepStatus::Skipped => false,
             };
             if !is_lined_up {
@@ -221,7 +222,7 @@ impl EngineTick {
     ) {
         let ReplayedRun {
             mut live,
-            failed_parks: _,
+            parked_steps: _,
             park_canceled,
             waves,
             merge_losers,
@@ -243,7 +244,7 @@ impl EngineTick {
                 members.map(|member| (member.execution_index.get(), wave.reason))
             })
             .collect();
-        let mut crashing: Vec<WorkflowStepKey> = Vec::new();
+        let mut stopping: Vec<WorkflowStepKey> = Vec::new();
         let mut canceling: Vec<WorkflowStepKey> = Vec::new();
         let mut held: Vec<WorkflowStepKey> = Vec::new();
         let mut pending: Vec<WorkflowStepKey> = Vec::new();
@@ -268,10 +269,11 @@ impl EngineTick {
             live.counts.moved(None, (row.status, row.wait_cause));
             match row.status {
                 WorkflowStepStatus::Failed => live.counts.parked(),
+                WorkflowStepStatus::Stopped => live.counts.stop_parked(),
                 WorkflowStepStatus::Running if live_step.is_winding_down => {
                     canceling.push(live_step.step.clone());
                 }
-                WorkflowStepStatus::Running => crashing.push(live_step.step.clone()),
+                WorkflowStepStatus::Running => stopping.push(live_step.step.clone()),
                 WorkflowStepStatus::WaitingMemory => {
                     live_step.last_hold_report_at = last_hold_reports.get(&index).cloned();
                     held.push(live_step.step.clone());
@@ -283,7 +285,7 @@ impl EngineTick {
                         .take_wait_back(&mut live, &mut live_step, row, stored)
                         .await
                     {
-                        crashing.push(live_step.step.clone());
+                        stopping.push(live_step.step.clone());
                     }
                 }
                 WorkflowStepStatus::Succeeded
@@ -299,19 +301,15 @@ impl EngineTick {
             }
         }
         let now = WireInstant::now();
-        let is_stopped = live.stop.is_some() || !crashing.is_empty();
+        let is_stopped = live.stop.is_some() || !stopping.is_empty();
         let is_parked = is_stopped && live.ending.is_none();
-        crashing.sort_by_key(|step| step.execution_index.get());
-        for step in crashing {
+        stopping.sort_by_key(|step| step.execution_index.get());
+        for step in stopping {
             self.dispatch.stop_stored_run(&live.record, &step).await;
-            let failure = crashed_step_failure(&step);
             live.next_batch.push(StepReport {
                 step,
                 at: now.clone(),
-                kind: StepReportKind::Settled(StepSettlement::Failed {
-                    failure,
-                    log_lines: Vec::new(),
-                }),
+                kind: StepReportKind::Settled(StepSettlement::Stopped),
             });
         }
         live.waves = waves

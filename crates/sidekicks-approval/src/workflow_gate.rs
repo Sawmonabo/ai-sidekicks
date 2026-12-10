@@ -48,7 +48,7 @@ static INSERT_WAIT_REQUEST_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{}\n  ON CONFLICT DO NOTHING", *INSERT_REQUEST_SQL));
 
 // A guard's read of a step card's workflow run in the card's session, not yet finished: going,
-// or parked on its failed step.
+// or parked on a failed or stopped step.
 static STEP_CARD_RUN_GOING_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT 1 FROM workflow_runs AS run

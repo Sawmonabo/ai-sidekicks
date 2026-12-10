@@ -101,8 +101,8 @@ const STRANDED_RUN_WORKSPACES_SQL: &str = "SELECT workspace.workflow_run_id
   WHERE workspace.session_id = ?1 AND +workspace.workflow_run_id IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM workflow_runs AS run WHERE run.id = workspace.workflow_run_id)";
 
-// A run's steps not settled, and its failed and canceled ones, which a park keeps for its
-// Resume, in execution order.
+// A run's steps not settled, and its failed, stopped and canceled ones, which a park keeps for
+// its Resume, in execution order.
 static KEPT_STEPS_SQL: LazyLock<String> = LazyLock::new(|| {
     let kept = sql_list_of(
         [
@@ -111,6 +111,7 @@ static KEPT_STEPS_SQL: LazyLock<String> = LazyLock::new(|| {
             WorkflowStepStatus::Running,
             WorkflowStepStatus::Waiting,
             WorkflowStepStatus::Failed,
+            WorkflowStepStatus::Stopped,
             WorkflowStepStatus::Canceled,
         ]
         .map(<&'static str>::from),
@@ -143,7 +144,7 @@ static RUN_EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// The events the restart replays: a run's start, decided cancel or failing end, failed park and
 /// Resume, and each step's hold, admission, wait, wind-down, retry and settlement.
-const REPLAYED_EVENT_TYPES: [SessionEventType; 14] = [
+const REPLAYED_EVENT_TYPES: [SessionEventType; 15] = [
     SessionEventType::WorkflowRunStarted,
     SessionEventType::WorkflowRunCanceling,
     SessionEventType::WorkflowRunFailing,
@@ -157,6 +158,7 @@ const REPLAYED_EVENT_TYPES: [SessionEventType; 14] = [
     SessionEventType::WorkflowStepCompleted,
     SessionEventType::WorkflowStepFailed,
     SessionEventType::WorkflowStepCanceled,
+    SessionEventType::WorkflowStepStopped,
     SessionEventType::WorkflowStepSkipped,
 ];
 

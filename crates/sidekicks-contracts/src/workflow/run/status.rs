@@ -9,7 +9,8 @@ use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 
 /// A run's status; no screen shows any other. `waiting` covers a run held by a person, a chain's
 /// question or a spent provider account; it is never swept to `crashed` when the daemon starts and
-/// never pruned, so a waiting run survives a restart.
+/// never pruned, so a waiting run survives a restart. `stopped` is a run parked on a step the
+/// daemon's stop cut, with no failure and no end instant, until it is resumed or canceled.
 #[derive(
     Clone,
     Copy,
@@ -34,19 +35,24 @@ pub enum WorkflowRunStatus {
     Waiting,
     /// Ended with every step done.
     Succeeded,
-    /// Ended by a step's failure.
+    /// Ended by a step's failure, or parked on a failed step with no end instant.
     Failed,
+    /// Parked on a step that was running when the daemon stopped, with no failed park beside it
+    /// and no end instant; its Resume runs that step again.
+    Stopped,
     /// Ended by a cancel.
     Canceled,
-    /// Ended at the restart after the daemon stopped with no step waiting, parked, held or running:
-    /// a run not yet admitted, one whose only unsettled steps were pending, or one undecidable.
+    /// Ended at the restart after the daemon stopped with no step of it left to run, or with a
+    /// version or log that no longer reads.
     Crashed,
 }
 
 /// The status of one step, meaning one execution of one node. `waiting` is a step held for a
 /// person, a chain's question or a spent account; `waitingMemory` is a step the memory gate has
 /// not started yet, which needs nobody. `canceled` is a step that was running or waiting when its
-/// run ended failed or canceled, or a branch a first-to-arrive merge stopped.
+/// run ended failed or canceled, or a branch a first-to-arrive merge stopped. `stopped` is a step
+/// that was running when the daemon stopped: it carries no error, is never retried by itself, its
+/// node's `onError` does not apply, and its run's Resume runs it again.
 #[derive(
     Clone,
     Copy,
@@ -75,6 +81,8 @@ pub enum WorkflowStepStatus {
     Succeeded,
     /// Failed.
     Failed,
+    /// Cut by the daemon's stop while it ran; its run's Resume runs it again.
+    Stopped,
     /// Passed over by its branch.
     Skipped,
     /// Stopped by its run's end or by a first-to-arrive merge.

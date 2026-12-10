@@ -751,6 +751,8 @@ pub enum WorkflowStep {
     Succeeded(#[garde(dive)] WorkflowSettledStep),
     /// Failed.
     Failed(#[garde(dive)] WorkflowFailedStep),
+    /// Cut by the daemon's stop while it ran; its run's Resume runs it again.
+    Stopped(#[garde(dive)] WorkflowSettledStep),
     /// Passed over by its branch.
     Skipped(#[garde(dive)] WorkflowSettledStep),
     /// Stopped by its run's end or by a first-to-arrive merge.

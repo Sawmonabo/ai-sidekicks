@@ -1,6 +1,6 @@
 //! How the commit ends a step: a completed step's outputs, log and kept values stored; a failed
 //! step's row and events, then what its node's failure route decides; a wait on a person stored
-//! before anyone is asked; a wait on a spent account; and a cancel.
+//! before anyone is asked; a wait on a spent account; a cancel; and a stop the daemon's stop cut.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +19,7 @@ use sidekicks_contracts::workflow::run::step::events::suspended::WorkflowPhaseSu
 use sidekicks_contracts::workflow::run::step::events::{
     WorkflowPassedOnOutput, WorkflowPhaseCancellationReason, WorkflowPhaseCompletedPayload,
     WorkflowPhaseFailedPayload, WorkflowStepCanceledPayload, WorkflowStepCompletedPayload,
-    WorkflowStepFailedPayload,
+    WorkflowStepFailedPayload, WorkflowStepStoppedPayload,
 };
 use sidekicks_contracts::workflow::run::step::record::{
     WORKFLOW_STEP_PAYLOAD_INLINE_BYTE_CAP, WorkflowCost, WorkflowPayloadRef, WorkflowStepKey,
@@ -41,7 +41,8 @@ use crate::kinds::step_context::{StepRecords, StepRunVariable};
 use crate::kinds::{PersonAsk, PersonWait, StepFailure};
 use crate::runs::step_payload::{StepPayloadWriteError, join_step_outputs};
 use crate::runs::step_rows::{
-    FailedStepRow, cancel_step, fail_step, succeed_step, wait_step_on_account, wait_step_on_person,
+    FailedStepRow, cancel_step, fail_step, stop_step, succeed_step, wait_step_on_account,
+    wait_step_on_person,
 };
 
 /// One run variable as a step's stored run variables hold it, one item each.
@@ -100,6 +101,30 @@ impl RunTurnCommit {
             }
             StepSettlement::Failed { failure, log_lines } => {
                 self.fail(step, at, failure, log_lines, reported).await
+            }
+            StepSettlement::Stopped => {
+                let session_id = self.keys.session_id;
+                self.statements.push(stop_step(
+                    &step,
+                    at,
+                    cut_hold_milliseconds(reported.last_hold_report_at, at),
+                ));
+                self.push(
+                    at,
+                    SessionEvent::WorkflowStepStopped(step_payload!(
+                        WorkflowStepStoppedPayload,
+                        session_id,
+                        step,
+                    )),
+                );
+                self.counts.moved(
+                    Some(reported.standing()),
+                    (WorkflowStepStatus::Stopped, None),
+                );
+                self.counts.stop_parked();
+                self.moves
+                    .push((step, StepMove::Settled(StepEnding::Stopped)));
+                Ok(SettlementAnswer::Stopped)
             }
             StepSettlement::PersonWait {
                 wait,
@@ -494,7 +519,7 @@ impl RunTurnCommit {
         let run_error = matches!(route, StepFailureRoute::End).then(|| error.clone());
         let decline_reason = match &failure {
             StepFailure::Declined { words, .. } => words.clone(),
-            StepFailure::Failed(_) | StepFailure::EndsRun(_) | StepFailure::Crashed(_) => None,
+            StepFailure::Failed(_) | StepFailure::EndsRun(_) => None,
         };
         self.statements.push(fail_step(
             &step,

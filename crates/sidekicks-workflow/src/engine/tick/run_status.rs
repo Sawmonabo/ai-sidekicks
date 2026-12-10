@@ -39,9 +39,10 @@ pub(crate) struct RunStepCounts {
     pub(crate) waiting: usize,
     /// Waiting steps parked on a spent provider account.
     pub(crate) account_waits: usize,
-    /// Failed steps whose failure parks the run: failed under `onError: stop`, or by the crash
-    /// sweep.
+    /// Failed steps whose failure parks the run: failed under `onError: stop`.
     pub(crate) parking_failures: usize,
+    /// Stopped steps, each of which the daemon's stop cut and parks the run.
+    pub(crate) parking_stops: usize,
 }
 
 impl RunStepCounts {
@@ -73,6 +74,16 @@ impl RunStepCounts {
         shift(&mut self.parking_failures, false);
     }
 
+    /// Records a stopped step, which parks the run.
+    pub(crate) fn stop_parked(&mut self) {
+        self.parking_stops += 1;
+    }
+
+    /// Records that a person's Resume lifted a stopped step's park, which runs it again.
+    pub(crate) fn stop_unparked(&mut self) {
+        shift(&mut self.parking_stops, false);
+    }
+
     // Counts one step in, or out of, the counts of `status`, and of its account wait.
     fn count(
         &mut self,
@@ -86,6 +97,7 @@ impl RunStepCounts {
             WorkflowStepStatus::Waiting => &mut self.waiting,
             WorkflowStepStatus::Succeeded
             | WorkflowStepStatus::Failed
+            | WorkflowStepStatus::Stopped
             | WorkflowStepStatus::Skipped
             | WorkflowStepStatus::Canceled => return,
         };
@@ -120,19 +132,22 @@ fn shift(count: &mut usize, is_in: bool) {
 pub(crate) enum GoingRunStatus {
     /// No step admitted yet.
     New,
-    /// A step runs, is held for memory or is ready to admit, with no failed park.
+    /// A step runs, is held for memory or is ready to admit, with no failed or stopped park.
     Running,
-    /// Only waits are left, a failed park beside them included.
+    /// Only waits are left, a failed or stopped park beside them included.
     Waiting,
     /// A failed step parked the run and no step waits: `failed` with no `finished_at`.
     FailedPark,
+    /// A stopped step parked the run, with no failed park and no step waiting: `stopped`, which
+    /// never has a `finished_at`.
+    StoppedPark,
     /// Every step settled: the run's ending, not this status, writes what follows.
     Settled,
 }
 
 /// The status `counts` give a going run, by the first rule that holds: nothing admitted is new; a
-/// step running, held for memory or pending, with no failed park, is running; a waiting step is
-/// waiting; a failed park is a parked failure; else every step settled.
+/// step running, held for memory or pending, with no park, is running; a waiting step is waiting;
+/// a failed park is a parked failure; a stopped park is a stopped park; else every step settled.
 #[cfg_attr(
     not(test),
     expect(
@@ -142,14 +157,18 @@ pub(crate) enum GoingRunStatus {
 )]
 pub(crate) fn going_run_status(counts: &RunStepCounts) -> GoingRunStatus {
     let has_failed_park = counts.parking_failures > 0;
+    let has_stopped_park = counts.parking_stops > 0;
+    let has_park = has_failed_park || has_stopped_park;
     if !counts.has_admitted_step {
         GoingRunStatus::New
-    } else if !has_failed_park && counts.running + counts.waiting_memory + counts.pending > 0 {
+    } else if !has_park && counts.running + counts.waiting_memory + counts.pending > 0 {
         GoingRunStatus::Running
     } else if counts.waiting > 0 {
         GoingRunStatus::Waiting
     } else if has_failed_park {
         GoingRunStatus::FailedPark
+    } else if has_stopped_park {
+        GoingRunStatus::StoppedPark
     } else {
         GoingRunStatus::Settled
     }
@@ -160,10 +179,12 @@ pub(crate) fn going_run_status(counts: &RunStepCounts) -> GoingRunStatus {
 pub(crate) enum RunStatusChange {
     /// `workflow.run.waiting`: the run went from running to only waits.
     Waiting,
-    /// `workflow.run.resumed`: the run went back to running from a wait or a failed park.
+    /// `workflow.run.resumed`: the run went back to running from a wait or a park.
     Resumed,
     /// `workflow.run.failed` with the park marker: the run parked on a failed step.
     FailedPark,
+    /// `workflow.run.stopped`: the run parked on a stopped step, with no failed park.
+    StoppedPark,
 }
 
 /// The run event the move from `before` to `after` implies, or `None` where the move has none:
@@ -182,11 +203,16 @@ pub(crate) fn run_status_change(
 ) -> Option<RunStatusChange> {
     match (before, after) {
         (GoingRunStatus::Running, GoingRunStatus::Waiting) => Some(RunStatusChange::Waiting),
-        (GoingRunStatus::Waiting | GoingRunStatus::FailedPark, GoingRunStatus::Running) => {
-            Some(RunStatusChange::Resumed)
-        }
-        (GoingRunStatus::Running | GoingRunStatus::Waiting, GoingRunStatus::FailedPark) => {
-            Some(RunStatusChange::FailedPark)
+        (
+            GoingRunStatus::Waiting | GoingRunStatus::FailedPark | GoingRunStatus::StoppedPark,
+            GoingRunStatus::Running,
+        ) => Some(RunStatusChange::Resumed),
+        (
+            GoingRunStatus::Running | GoingRunStatus::Waiting | GoingRunStatus::StoppedPark,
+            GoingRunStatus::FailedPark,
+        ) => Some(RunStatusChange::FailedPark),
+        (GoingRunStatus::Running | GoingRunStatus::Waiting, GoingRunStatus::StoppedPark) => {
+            Some(RunStatusChange::StoppedPark)
         }
         _ => None,
     }
@@ -203,7 +229,8 @@ pub(crate) struct RunPersonWait {
 }
 
 /// The person-wait columns after a change at `at`: a `Waiting` change opens a wait at `at` where
-/// no step holds an account wait; a `Resumed` or `FailedPark` change, or `leaves_waiting` (which
+/// no step holds an account wait; a `Resumed`, `FailedPark` or `StoppedPark` change, or
+/// `leaves_waiting` (which
 /// the ending, Cancel and the crash sweep pass), closes an open one, adding the whole milliseconds
 /// since it opened, never fewer than 0; anything else leaves the columns as they are.
 pub(crate) fn person_wait_after(
@@ -216,7 +243,11 @@ pub(crate) fn person_wait_after(
     let closes = leaves_waiting
         || matches!(
             change,
-            Some(RunStatusChange::Resumed | RunStatusChange::FailedPark)
+            Some(
+                RunStatusChange::Resumed
+                    | RunStatusChange::FailedPark
+                    | RunStatusChange::StoppedPark
+            )
         );
     match before.since {
         Some(since) if closes => RunPersonWait {

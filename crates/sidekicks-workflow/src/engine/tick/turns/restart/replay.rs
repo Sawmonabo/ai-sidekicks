@@ -41,9 +41,9 @@ use crate::runs::step_payload::{read_step_payload, split_step_outputs, stored_ou
 pub(super) struct ReplayedRun {
     /// The run on its replayed walk, its outputs, epoch, approval pauses, stop and decided ending.
     pub(super) live: LiveRun,
-    /// The failed steps the run keeps live, by a park or under its decided ending, which a Resume
-    /// of a park runs again.
-    pub(super) failed_parks: Vec<WorkflowStepKey>,
+    /// The failed and stopped steps the run keeps live, by a park or under its decided ending,
+    /// which a Resume of a park runs again.
+    pub(super) parked_steps: Vec<WorkflowStepKey>,
     /// The steps its park canceled before they settled, in the order they were canceled.
     pub(super) park_canceled: Vec<WorkflowStepKey>,
     /// The waves of running steps still winding down, in the order they were decided.
@@ -163,7 +163,7 @@ pub(super) async fn replay_run(
     let mut replay = Replay {
         run: ReplayedRun {
             live,
-            failed_parks: Vec::new(),
+            parked_steps: Vec::new(),
             park_canceled: Vec::new(),
             waves: Vec::new(),
             merge_losers: HashSet::new(),
@@ -219,7 +219,7 @@ impl Replay<'_> {
                 // The ending step keeps its failed row; a parked one is kept already.
                 if let Some(position) = self.failing.iter().position(|step| *step == ending_step) {
                     let failed = self.failing.remove(position);
-                    self.run.failed_parks.push(failed);
+                    self.run.parked_steps.push(failed);
                 }
                 let live = &mut self.run.live;
                 live.stop = Some(RunStop::End);
@@ -250,7 +250,7 @@ impl Replay<'_> {
                     self.run.retried_at.remove(&step.execution_index.get());
                     // A stopped run keeps a failure live as it is, its route written with no event.
                     if self.run.live.stop.is_some() {
-                        self.run.failed_parks.push(step);
+                        self.run.parked_steps.push(step);
                     } else {
                         self.failing.push(step);
                     }
@@ -263,8 +263,8 @@ impl Replay<'_> {
                 };
                 let failed = if let Some(position) = self.failing.iter().position(is_retried) {
                     self.failing.remove(position)
-                } else if let Some(position) = self.run.failed_parks.iter().position(is_retried) {
-                    self.run.failed_parks.remove(position)
+                } else if let Some(position) = self.run.parked_steps.iter().position(is_retried) {
+                    self.run.parked_steps.remove(position)
                 } else {
                     return Err("a retry follows no failed step".to_owned());
                 };
@@ -275,9 +275,21 @@ impl Replay<'_> {
                     .retried_at
                     .insert(next.execution_index.get(), replayed.at.clone());
             }
+            SessionEvent::WorkflowStepStopped(stopped) => {
+                let step = step_key!(stopped);
+                self.unsettled(&step)?;
+                self.run.retried_at.remove(&step.execution_index.get());
+                self.run.parked_steps.push(step);
+                // A stop parks its run as the live tick's stop does, an ending already decided
+                // kept.
+                let live = &mut self.run.live;
+                if live.stop != Some(RunStop::End) {
+                    live.stop = Some(RunStop::Park);
+                }
+            }
             SessionEvent::WorkflowRunFailed(failed) => match failed.outcome {
                 WorkflowRunFailedOutcome::Parked => {
-                    self.run.failed_parks.append(&mut self.failing);
+                    self.run.parked_steps.append(&mut self.failing);
                     self.run.live.stop = Some(RunStop::Park);
                 }
                 WorkflowRunFailedOutcome::Ended => {
@@ -311,11 +323,11 @@ impl Replay<'_> {
                 live.epoch = resumed.epoch;
                 live.approval_pauses = 0;
                 self.run
-                    .failed_parks
+                    .parked_steps
                     .sort_by_key(|step| step.execution_index.get());
                 let again = self
                     .run
-                    .failed_parks
+                    .parked_steps
                     .drain(..)
                     .chain(self.run.park_canceled.drain(..));
                 for step in again {
@@ -445,8 +457,8 @@ impl Replay<'_> {
             live.approval_pauses = 0;
         }
         live.epoch = resumed.epoch;
-        let mut failed_parks = std::mem::take(&mut self.run.failed_parks);
-        failed_parks.sort_by_key(|step| step.execution_index.get());
+        let mut parked_steps = std::mem::take(&mut self.run.parked_steps);
+        parked_steps.sort_by_key(|step| step.execution_index.get());
         let park_canceled = std::mem::take(&mut self.run.park_canceled);
         let ReloadedRepin {
             workflow_version_id,
@@ -466,7 +478,7 @@ impl Replay<'_> {
                 covered,
                 kept,
             },
-            &failed_parks,
+            &parked_steps,
             park_canceled,
         );
         let started = live.walk.start();

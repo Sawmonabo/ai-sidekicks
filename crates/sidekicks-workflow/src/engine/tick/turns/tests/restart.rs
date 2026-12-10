@@ -53,11 +53,13 @@ enum Cut {
 
 /// Each state a stop cuts a run in comes back after the restart as its log says, and the rows
 /// rebuild from the log. Mutations: the replay's cancel or wave dropped (the run ends crashed, or
-/// no `branchesCanceled`); the sweep's crashed failure dropped (`A` stays `running`); the held
+/// no `branchesCanceled`); the sweep's stop dropped (`A` stays `running`); the step settled failed
+/// or the run read as a failed park (`A` and the run read `failed`); the stopped run's Resume
+/// refused; the held
 /// sibling left out of the park's cancels; a held agent step making a second run; a taken-back
 /// held step left out of a cancel (`A` is dispatched and the run never ends); a taken-back step
 /// that settles before its run is handed over leaving that run working; a run dropped on a refused
-/// write leaving its taken-back step's run working; a crashed step's agent run left running; a
+/// write leaving its taken-back step's run working; a stopped step's agent run left running; a
 /// pending retry crashing its run; a failed ask again kept as a fault (`A` waits forever); the
 /// pause count reset at a run leaving its wait (pause 1 taken twice); the card raised without its
 /// point; a lost ask panicking.
@@ -107,11 +109,10 @@ async fn a_restart_finishes_what_the_stop_cut(#[case] cut: Cut) {
                 .await;
             assert_eq!(
                 attempt_column(&harness.rows, "A", 1, "status").as_deref(),
-                Some("failed")
+                Some("stopped")
             );
-            assert_eq!(run_status(&harness.rows), "failed");
-            let failed = step_events(&harness, "workflow.step.failed", "A");
-            assert_eq!(failed[0]["error"]["code"], json!("workflow.step.crashed"));
+            assert_eq!(run_status(&harness.rows), "stopped");
+            assert_stopped_not_failed(&harness, "A");
             assert_rebuilds(&harness).await;
             resume(&harness, None)
                 .await
@@ -190,15 +191,14 @@ async fn a_restart_finishes_what_the_stop_cut(#[case] cut: Cut) {
         Cut::RunningAgent => {
             timeout(WAIT, harness.agents.wait_for_cancel())
                 .await
-                .expect("the crashed step's agent run is stopped");
+                .expect("the stopped step's agent run is stopped");
             harness
-                .wait_until(|rows| run_status(rows) == "failed")
+                .wait_until(|rows| run_status(rows) == "stopped")
                 .await;
-            let failed = step_events(&harness, "workflow.step.failed", "A");
-            assert_eq!(failed[0]["error"]["code"], json!("workflow.step.crashed"));
+            assert_stopped_not_failed(&harness, "A");
             assert!(
                 harness.agents.requests().is_empty(),
-                "the crashed step's agent run is stopped, not run again"
+                "the stopped step's agent run is stopped, not run again"
             );
         }
         Cut::RetryWaiting => {
@@ -317,7 +317,7 @@ async fn a_run_stopped_inside_its_loop_body_goes_on_with_its_batches() {
         harness.wait_until(running).await;
         harness.restart(Vec::new()).await;
         harness
-            .wait_until(|rows| run_status(rows) == "failed")
+            .wait_until(|rows| run_status(rows) == "stopped")
             .await;
         resume(&harness, None)
             .await
@@ -355,8 +355,8 @@ async fn a_run_stopped_inside_its_loop_body_goes_on_with_its_batches() {
 
 /// A step waiting on a person's reply keeps its wait across the restart without asking again,
 /// and the reply lands on the new loop and ends the run. Mutations: the reattach's open question
-/// read as gone (the restart records the wait not taken back); the waiting step crashed by the
-/// sweep (`A` fails).
+/// read as gone (the restart records the wait not taken back); the waiting step stopped by the
+/// sweep (`A` reads `stopped`).
 #[tokio::test]
 async fn a_waiting_step_keeps_its_wait_across_the_restart() {
     let mut harness = Harness::new(None).await;
@@ -412,6 +412,29 @@ fn step_events(harness: &Harness, event_type: &str, node_id: &str) -> Vec<Value>
         })
         .map(|(.., payload)| payload)
         .collect()
+}
+
+/// Checks that the step of `node_id` the restart cut settled stopped, once, with no error, and
+/// that its run parked stopped rather than failed.
+fn assert_stopped_not_failed(harness: &Harness, node_id: &str) {
+    let stopped = step_events(harness, "workflow.step.stopped", node_id);
+    assert_eq!(stopped.len(), 1, "the cut step settles stopped once");
+    assert!(
+        stopped[0].get("error").is_none(),
+        "a stopped step carries no error"
+    );
+    assert!(
+        step_events(harness, "workflow.step.failed", node_id).is_empty(),
+        "the cut step never fails"
+    );
+    assert_eq!(
+        step_events_in(&harness.rows, "workflow.run.stopped").len(),
+        1
+    );
+    assert!(
+        step_events_in(&harness.rows, "workflow.run.failed").is_empty(),
+        "the run parks stopped, not failed"
+    );
 }
 
 /// Waits for every turn the test has seen, then checks that a rebuild from the log writes the

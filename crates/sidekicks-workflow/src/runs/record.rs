@@ -144,20 +144,21 @@ pub(crate) struct StoredWorkflowStep {
 pub(crate) static GOING_RUN_STATUSES_SQL: LazyLock<String> =
     LazyLock::new(|| sql_list_of(GOING_RUN_STATUSES.map(<&'static str>::from)));
 
-/// The SQL condition on the runs table read as `alias` that holds for a failed run still parked on
-/// its failed step, waiting on Resume: it has not ended, so it can still be resumed or canceled.
-pub(crate) fn parked_failed_run_condition(alias: &str) -> String {
+/// The SQL condition on the runs table read as `alias` that holds for a run parked on a failed or
+/// stopped step, waiting on Resume: it has not ended, so it can still be resumed or canceled.
+pub(crate) fn parked_run_condition(alias: &str) -> String {
     let failed = <&'static str>::from(WorkflowRunStatus::Failed);
-    format!("({alias}.status = '{failed}' AND {alias}.finished_at IS NULL)")
+    let stopped = <&'static str>::from(WorkflowRunStatus::Stopped);
+    format!("({alias}.status IN ('{failed}', '{stopped}') AND {alias}.finished_at IS NULL)")
 }
 
 /// The SQL condition on the runs table read as `alias` that holds for a finished run: one neither
-/// going nor parked on its failed step, so it can no longer be resumed or canceled.
+/// going nor parked on a failed or stopped step, so it can no longer be resumed or canceled.
 pub fn finished_run_condition(alias: &str) -> String {
     format!(
         "({alias}.status NOT IN ({going}) AND NOT {parked})",
         going = *GOING_RUN_STATUSES_SQL,
-        parked = parked_failed_run_condition(alias),
+        parked = parked_run_condition(alias),
     )
 }
 
@@ -232,13 +233,13 @@ pub(crate) fn end_run_row_statement(
     }
 }
 
-/// How far a run has come: still going, a failed run parked on its failed step, or finished.
+/// How far a run has come: still going, parked on a failed or stopped step, or finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunProgress {
     /// New, running or waiting.
     Going,
-    /// Failed and parked on its failed step, waiting on Resume; it has not ended.
-    ParkedOnFailedStep,
+    /// Parked on a failed or stopped step, waiting on Resume; it has not ended.
+    Parked,
     /// Ended, so it can no longer be resumed or canceled.
     Finished,
 }
@@ -254,12 +255,16 @@ pub(crate) struct StoredRunProgress {
 
 impl StoredRunProgress {
     /// How far the run has come, as [`finished_run_condition`] and
-    /// [`parked_failed_run_condition`] tell it in SQL.
+    /// [`parked_run_condition`] tell it in SQL.
     pub(crate) fn progress(&self) -> RunProgress {
         if GOING_RUN_STATUSES.contains(&self.status) {
             RunProgress::Going
-        } else if self.status == WorkflowRunStatus::Failed && self.finished_at.is_none() {
-            RunProgress::ParkedOnFailedStep
+        } else if matches!(
+            self.status,
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+        ) && self.finished_at.is_none()
+        {
+            RunProgress::Parked
         } else {
             RunProgress::Finished
         }
