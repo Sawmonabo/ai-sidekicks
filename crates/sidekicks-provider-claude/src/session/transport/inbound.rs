@@ -83,6 +83,9 @@ pub(crate) struct ClaudeToolUseAsk {
     /// Whether Claude Code's own safety check flagged the call, so no standing allow answers it.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) suppress_always_allow_rule: Option<bool>,
+    /// What raised the ask, in Claude Code's word: `rule` for one of its ask rules.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) decision_reason_type: Option<String>,
 }
 
 /// The members of a `hook_callback` request the daemon's hooks read.

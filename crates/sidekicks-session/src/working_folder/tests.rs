@@ -100,7 +100,7 @@ async fn two_appliers_of_one_pending_move_try_it_once() {
             .is_err(),
         "the second applier reads the move and waits for the hold"
     );
-    // A plain folder where the tree stood fails the move; a gone one would clear it unsurfaced.
+    // A plain folder where the tree stood fails the move; a gone one is dropped with no error.
     std::fs::remove_dir_all(&feature).expect("the tree's folder is removed");
     std::fs::create_dir(&feature).expect("a plain folder stands in its place");
     first_take

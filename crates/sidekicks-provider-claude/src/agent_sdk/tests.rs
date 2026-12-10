@@ -1,10 +1,11 @@
-//! The Agent SDK's fetch against a record and tarballs a loopback server serves.
+//! The Agent SDK's fetch against a record and tarballs a loopback server serves, and the file a
+//! delete runs on when the installed version's cannot be had.
 
 use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -13,15 +14,23 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use futures::future::BoxFuture;
 use reqwest::Url;
 use rstest::rstest;
 use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha512};
+use sidekicks_provider::driver::DriverServices;
+use sidekicks_provider::driver::test_registry::test_driver_services;
+use sidekicks_provider::port::bun_program::{BunProgram, BunUnavailable};
 use sidekicks_std::outbound_http::download::CheckedDownloadError;
-use tokio::sync::{Notify, watch};
+use sidekicks_store::data_folder::tools_folder;
 
-use super::{AgentSdkFetchError, AgentSdkModule, ClaudeAgentSdk, TAR_SIZE_CAP};
+use super::call::{AgentSdkReadyError, ClaudeAgentSdkCalls};
+use super::tarball::TAR_SIZE_CAP;
+use super::{
+    AGENT_SDK_FOLDER_NAME, AgentSdkFetchError, AgentSdkModule, ClaudeAgentSdk, SDK_FILE_NAME,
+};
 
 // Where the loopback server answers the record.
 const RECORD_PATH: &str = "/@anthropic-ai/claude-agent-sdk";
@@ -32,23 +41,13 @@ const RUN_BOUND: Duration = Duration::from_secs(120);
 // What the loopback server answers.
 struct Registry {
     record: Vec<u8>,
-    // How many record requests are answered 503 before the record.
-    failed_records: usize,
     tarballs: HashMap<String, Vec<u8>>,
-    gate: Option<TarballGate>,
 }
 
-// Holds each tarball's answer until the test releases it, telling the test once it is asked.
-#[derive(Clone)]
-struct TarballGate {
-    requested: Arc<Notify>,
-    released: watch::Receiver<bool>,
-}
-
-// The loopback server: its origin and each request's path and arrival, in order.
+// The loopback server: its origin and each request's path, in order.
 struct RegistryServer {
     origin: String,
-    requests: Arc<Mutex<Vec<(String, Instant)>>>,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 // How a case's tarball or its record entry is hostile.
@@ -94,9 +93,7 @@ async fn an_sdk_tarball_the_record_does_not_vouch_for_is_refused_and_nothing_is_
                 "0.3.318",
                 release(Some("2.1.318"), &tarball_url, &integrity),
             )]),
-            failed_records: 0,
             tarballs: HashMap::from([(path.clone(), tarball.clone())]),
-            gate: None,
         }
     })
     .await;
@@ -126,23 +123,68 @@ async fn an_sdk_tarball_the_record_does_not_vouch_for_is_refused_and_nothing_is_
     assert_eq!(files_under(tools.path()), Vec::<PathBuf>::new());
 }
 
+// Killed by a delete that fails while an SDK file is held because the installed version is unread,
+// by one that runs on a lower version than the highest held, ordered as text and not as versions,
+// or on a folder a stopped fetch left with no file, or by one that answers with no file ever held.
+#[tokio::test]
+async fn a_delete_runs_on_the_newest_sdk_file_held_when_the_installed_version_is_unread() {
+    let data = tempfile::tempdir().expect("a data folder");
+    let services = DriverServices {
+        data_folder: data.path().to_path_buf(),
+        ..test_driver_services()
+    };
+    services
+        .ports
+        .bun_program
+        .register(Arc::new(HeldBun) as Arc<dyn BunProgram>)
+        .expect("a new registration takes its port");
+    let calls = ClaudeAgentSdkCalls::new(&services);
+    calls.note_version_read_failure(&io::Error::other("claude did not answer"));
+
+    let never_fetched = calls.ready_for_delete().await;
+    assert!(
+        matches!(never_fetched, Err(AgentSdkReadyError::VersionReadFailed(_))),
+        "{:?}",
+        never_fetched.map(|ready| ready.module)
+    );
+
+    let sdk_folder = tools_folder(data.path()).join(AGENT_SDK_FOLDER_NAME);
+    for held in ["2.1.9", "2.1.10"] {
+        std::fs::create_dir_all(sdk_folder.join(held)).expect("a version folder is made");
+        std::fs::write(sdk_folder.join(held).join(SDK_FILE_NAME), SDK_BYTES)
+            .expect("the SDK's file is made");
+    }
+    std::fs::create_dir_all(sdk_folder.join("2.1.11")).expect("a stopped fetch's folder is made");
+
+    let ready = calls
+        .ready_for_delete()
+        .await
+        .expect("the newest file held answers");
+
+    assert_eq!(ready.module.folder, sdk_folder.join("2.1.10"));
+}
+
+// A bun the daemon already installed.
+struct HeldBun;
+
+impl BunProgram for HeldBun {
+    fn bun_program(&self) -> BoxFuture<'_, Result<PathBuf, BunUnavailable>> {
+        Box::pin(async { Ok(PathBuf::from("bun")) })
+    }
+}
+
 impl RegistryServer {
     fn record_url(&self) -> Url {
         Url::parse(&format!("{}{RECORD_PATH}", self.origin)).expect("a loopback address")
     }
 
-    fn arrivals(&self, path: &str) -> Vec<Instant> {
+    fn count(&self, path: &str) -> usize {
         self.requests
             .lock()
             .expect("not poisoned")
             .iter()
-            .filter(|(asked, _)| asked == path)
-            .map(|(_, arrived)| *arrived)
-            .collect()
-    }
-
-    fn count(&self, path: &str) -> usize {
-        self.arrivals(path).len()
+            .filter(|asked| *asked == path)
+            .count()
     }
 }
 
@@ -160,28 +202,13 @@ async fn serve_registry(build: impl FnOnce(&str, u16) -> Registry) -> RegistrySe
         let (registry, logged) = (Arc::clone(&registry), Arc::clone(&logged));
         async move {
             let path = request.uri().path().to_owned();
-            let seen = {
-                let mut logged = logged.lock().expect("not poisoned");
-                logged.push((path.clone(), Instant::now()));
-                logged.iter().filter(|(asked, _)| *asked == path).count()
-            };
+            logged.lock().expect("not poisoned").push(path.clone());
             if path == RECORD_PATH {
-                if seen <= registry.failed_records {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                }
                 return (StatusCode::OK, registry.record.clone()).into_response();
             }
             let Some(tarball) = registry.tarballs.get(&path) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            if let Some(gate) = &registry.gate {
-                gate.requested.notify_one();
-                let mut released = gate.released.clone();
-                released
-                    .wait_for(|released| *released)
-                    .await
-                    .expect("the test holds the gate");
-            }
             (StatusCode::OK, tarball.clone()).into_response()
         }
     });

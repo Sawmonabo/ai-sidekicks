@@ -13,7 +13,7 @@ use alacritty_terminal::event::WindowSize;
 use crate::input_wait::cheap_input_check_delay;
 use crate::posix::command_wrapper::{
     RawStandardInput, TerminalOutputWatch, blocking_terminal_master, end_terminal_session,
-    pass_on_stop_signals, read_standard_input_window_size, signal_foreground_group,
+    handle_wrapper_signals, read_standard_input_window_size, signal_foreground_group,
     wait_for_terminal_command,
 };
 use crate::posix::terminal::{inner::start_inner_terminal, read_terminal_master};
@@ -21,7 +21,7 @@ use crate::relayed_terminal::{
     RelayedTerminalCommand, RelayedTerminalObserver, RelayedTerminalReading,
 };
 use crate::terminal::InnerTerminal;
-use crate::{InputTerminal, wait_for_exit};
+use crate::{InputTerminal, reap_taken_in_orphans_except, wait_for_exit};
 
 /// The window a command's terminal opens at when the wrapper's own standard input is no terminal.
 const FALLBACK_WINDOW: WindowSize = WindowSize {
@@ -118,15 +118,26 @@ pub fn run_relayed_terminal(
     let signaled = Arc::clone(&terminal);
     let signal_observer = Arc::clone(observer);
     let signal_running = Arc::clone(&running);
-    if let Err(error) = pass_on_stop_signals(move |signal| {
-        if *signal_running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            && let Err(error) = signal_foreground_group(&signaled.pty, signal)
-        {
-            signal_observer.warn(&format!("could not pass a signal on: {error}"));
+    let reap_observer = Arc::clone(observer);
+    let command_id = terminal.process_id;
+    let reaped = move || {
+        // The terminal's leader is the command, which the wait below reaps.
+        if let Err(error) = reap_taken_in_orphans_except(Some(command_id)) {
+            reap_observer.warn(&format!("could not reap its command's orphans: {error}"));
         }
-    }) {
+    };
+    if let Err(error) = handle_wrapper_signals(
+        move |signal| {
+            if *signal_running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                && let Err(error) = signal_foreground_group(&signaled.pty, signal)
+            {
+                signal_observer.warn(&format!("could not pass a signal on: {error}"));
+            }
+        },
+        reaped,
+    ) {
         observer.warn(&format!("cannot pass its signals on: {error}"));
     }
     let stopped = Arc::clone(&terminal);

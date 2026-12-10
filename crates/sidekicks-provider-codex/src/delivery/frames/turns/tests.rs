@@ -209,7 +209,7 @@ async fn a_turn_too_long_for_the_window_is_reverted_before_its_failure() {
             returned_message_id: Some(
                 FreeFormText::new(opening.to_string()).expect("a queue item id is a handle")
             ),
-            conversation_failure: None,
+            cut_failure: None,
         })]
     );
 }

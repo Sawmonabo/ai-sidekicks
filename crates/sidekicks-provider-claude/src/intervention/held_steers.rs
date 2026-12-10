@@ -6,11 +6,14 @@ use std::collections::{HashMap, VecDeque};
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::run_control::SteerRank;
 
 use crate::session::transport::user_message::ClaudeUserContentBlock;
 
-/// One steer as the driver writes it: the person's words and files' blocks, for its run.
+/// One steer as the driver writes it: the person's words and files' blocks, or a review's command,
+/// for its run.
 #[derive(Clone)]
 pub(crate) struct ClaudeSteer {
     /// The run the steer goes to.
@@ -21,8 +24,10 @@ pub(crate) struct ClaudeSteer {
     pub(crate) content: String,
     /// The blocks of its files, in staging order.
     pub(crate) attachment_blocks: Vec<ClaudeUserContentBlock>,
-    /// Whether it carries Claude Code's `now` mark.
-    pub(crate) is_priority: bool,
+    /// Where Claude Code reads it among what it holds.
+    pub(crate) rank: SteerRank,
+    /// What the review covers, for a review's command, which only opens a turn of its own.
+    pub(crate) review: Option<SessionReviewTarget>,
 }
 
 // One session's held rows, under the hold that opened them, so a release meant for an earlier
@@ -44,7 +49,7 @@ impl ClaudeHeldSteers {
     /// the new hold's number when this opened the session's hold, which its release names.
     pub(crate) fn hold(&mut self, session_id: SessionId, steer: ClaudeSteer) -> Option<u64> {
         if let Some(held) = self.by_session.get_mut(&session_id) {
-            if steer.is_priority {
+            if steer.rank == SteerRank::Priority {
                 held.rows.push_front(steer);
             } else {
                 held.rows.push_back(steer);

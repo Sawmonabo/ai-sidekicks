@@ -8,11 +8,11 @@
 // lives; nothing runs a sign-in or re-derives admission.
 //
 // The table maps into the contract's `ProviderRemedy` union, so a new upstream arm is a compile
-// error here. A code with no remedy is a real answer: seven of the twelve are refusals no
-// Providers act closes (a pinned account the registry no longer carries, a session asking for an
-// account verb, a lost current-account race that retries, a token this machine's keychain refused to
-// seal, a token the provider did not accept, a name another account of the provider has, an
-// account a live run holds), so the table's value type admits `null`.
+// error here. A code with no remedy is a real answer: some are refusals no Providers act closes
+// (a pinned account the registry no longer carries, a session asking for an account verb, a lost
+// current-account race that retries, a token this machine's keychain refused to seal, a token the
+// provider did not accept, a name another account of the provider has, an account a live run
+// holds), so the table's value type admits `null`.
 
 import {
   PROVIDER_ACCOUNT_IN_USE_CODE,
@@ -94,7 +94,7 @@ const ACCOUNT_PLANE_HANDOFFS: Readonly<
   // Brokered sign-in is unavailable for this provider; the remedy is the out-of-band sign-in the
   // readiness handoff discloses, display-only on the page that shows it.
   "provider.account.signInUnsupported": { section: "providers", remedyKind: "signIn" },
-  // No Providers act closes these seven: an account reference the registry no longer carries is
+  // No Providers act closes these: an account reference the registry no longer carries is
   // answered where it was pinned, and no default stands in for it; only this machine's client or
   // a linked device may call an account verb, never a session; a lost current-account race is
   // retried; a token the keychain refused to seal needs the keychain fixed; a token the provider

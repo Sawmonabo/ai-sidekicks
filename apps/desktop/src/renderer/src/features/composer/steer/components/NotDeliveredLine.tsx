@@ -6,7 +6,7 @@
 
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
-import { NOT_DELIVERED_WORDS } from "../not-delivered.js";
+import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered.js";
 
 import "./NotDeliveredLine.css";
 

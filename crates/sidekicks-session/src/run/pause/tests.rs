@@ -19,7 +19,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::unanswered;
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::run_control::{ResumeRunOutcome, TakenMessages, WaitingMessage};
 use sidekicks_provider::driver::test_registry::{
     bind_run_to_first_provider, registry_of_first_provider,
@@ -417,6 +417,7 @@ async fn fixture(mut driver: MockProviderDriver, state: &str) -> Fixture {
             can_withdraw: true,
             kept_by_process: false,
             reads_priority_message: false,
+            hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
         });
     let database = TestDatabase::new(schema_parts());
     let log = open_log(&database, None).await;

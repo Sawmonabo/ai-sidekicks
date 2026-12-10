@@ -7,7 +7,8 @@
 //! update of the goal a replace's set or put-back answered arrives, or the put-back fails.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::pin::pin;
+use std::sync::{Mutex, MutexGuard};
 
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::AgentId;
@@ -16,7 +17,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::watch;
+use tokio::sync::Notify;
 
 use crate::session::state::CodexSessionRecord;
 
@@ -73,17 +74,12 @@ pub(crate) enum CodexGoalReplaceEnd {
     HeldForTurn,
 }
 
-/// Ends a session's goal run's ending once dropped: as the run's start returned, or as the goal's
-/// set was dropped before it did.
-pub(crate) struct CodexGoalRunEndGuard {
-    run_routes: Arc<CodexRunRoutes>,
-    session_id: SessionId,
-}
-
 /// The run routes of one Codex driver, shared by its sessions.
 #[derive(Default)]
 pub(crate) struct CodexRunRoutes {
     routes: Mutex<Routes>,
+    /// Told each time a goal's claim on a session's next turn is let go.
+    goal_turn_claims_taken: Notify,
 }
 
 // Each by run.
@@ -95,8 +91,6 @@ struct Routes {
     helpers: HashMap<RunId, CodexHelperRoute>,
     // By session.
     goal_turn_claims: HashMap<SessionId, RunId>,
-    // A goal's run ending once its claim was taken back; the sender drops as it ended.
-    goal_runs_ending: HashMap<SessionId, watch::Sender<()>>,
     goal_replaces: HashMap<SessionId, CodexGoalReplace>,
 }
 
@@ -134,6 +128,12 @@ impl CodexRunRoutes {
         let mut routes = self.lock();
         routes.bindings.remove(&run_id);
         routes.output_speeds_for_turn.remove(&run_id);
+    }
+
+    /// Forgets every route of a run that ended with no turn of it live.
+    pub(crate) fn forget_turnless_run(&self, run_id: RunId) {
+        self.forget_run(run_id);
+        self.lock().sessions.remove(&run_id);
     }
 
     /// The session a run is routed to, or `None` once its last route is retired.
@@ -213,36 +213,28 @@ impl CodexRunRoutes {
     /// Removes and answers the run `session_id`'s next turn Codex starts by itself is claimed
     /// for: the turn's start takes it, and the goal's run takes it back once no turn came.
     pub(crate) fn take_goal_turn_claim(&self, session_id: SessionId) -> Option<RunId> {
-        self.lock().goal_turn_claims.remove(&session_id)
+        let taken = self.lock().goal_turn_claims.remove(&session_id);
+        self.goal_turn_claims_taken.notify_waiters();
+        taken
+    }
+
+    /// Answers once `session_id`'s next turn holds no goal's claim.
+    pub(crate) async fn when_goal_turn_unclaimed(&self, session_id: SessionId) {
+        loop {
+            let mut taken = pin!(self.goal_turn_claims_taken.notified());
+            // Armed before the read, so a claim let go between the two is never missed.
+            taken.as_mut().enable();
+            if !self.has_goal_turn_claim(session_id) {
+                return;
+            }
+            taken.await;
+        }
     }
 
     /// Whether a goal's run of `session_id` holds its claim on the next turn Codex starts by
     /// itself.
     pub(crate) fn has_goal_turn_claim(&self, session_id: SessionId) -> bool {
         self.lock().goal_turn_claims.contains_key(&session_id)
-    }
-
-    /// Marks `session_id`'s goal's run, whose turn claim was taken back, as ending: a turn Codex
-    /// starts by itself meanwhile waits for that end before its own run opens, since the engine
-    /// takes no second lead run while the goal's is live.
-    pub(crate) fn begin_goal_run_ending(&self, session_id: SessionId) {
-        self.lock()
-            .goal_runs_ending
-            .insert(session_id, watch::channel(()).0);
-    }
-
-    /// The end of `session_id`'s goal's run that is ending, which closes as it ended, or `None`
-    /// when none is.
-    pub(crate) fn goal_run_ending(&self, session_id: SessionId) -> Option<watch::Receiver<()>> {
-        self.lock()
-            .goal_runs_ending
-            .get(&session_id)
-            .map(watch::Sender::subscribe)
-    }
-
-    /// Ends `session_id`'s goal's run's ending: the run ended, so a turn waiting on it goes on.
-    pub(crate) fn end_goal_run_ending(&self, session_id: SessionId) {
-        self.lock().goal_runs_ending.remove(&session_id);
     }
 
     /// Marks `session_id`'s goal as being replaced, as `replace` says, in place of any replace
@@ -317,11 +309,10 @@ impl CodexRunRoutes {
             output_speeds_for_turn,
             helpers,
             goal_turn_claims,
-            goal_runs_ending,
             goal_replaces,
         } = &mut *routes;
         goal_turn_claims.remove(&session_id);
-        goal_runs_ending.remove(&session_id);
+        self.goal_turn_claims_taken.notify_waiters();
         goal_replaces.remove(&session_id);
         sessions.retain(|_, bound_session_id| *bound_session_id != session_id);
         helpers.retain(|_, helper| helper.session_id != session_id);
@@ -336,21 +327,5 @@ impl CodexRunRoutes {
 
     fn lock(&self) -> MutexGuard<'_, Routes> {
         lock(&self.routes)
-    }
-}
-
-impl CodexGoalRunEndGuard {
-    /// The guard of `session_id`'s goal run's ending on `run_routes`.
-    pub(crate) fn new(run_routes: Arc<CodexRunRoutes>, session_id: SessionId) -> Self {
-        Self {
-            run_routes,
-            session_id,
-        }
-    }
-}
-
-impl Drop for CodexGoalRunEndGuard {
-    fn drop(&mut self) {
-        self.run_routes.end_goal_run_ending(self.session_id);
     }
 }

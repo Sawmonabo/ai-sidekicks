@@ -490,6 +490,8 @@ fn expect_declarations_read(
             account_servers: Vec::new(),
             probe_readings: Vec::new(),
             failed_roots: Vec::new(),
+            failed_accounts: Vec::new(),
+            refused_config_files: Vec::new(),
         })))
     });
 }

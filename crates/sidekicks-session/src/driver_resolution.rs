@@ -27,8 +27,9 @@ use crate::run::read::read_run_provider;
 /// Why the driver of a live run was not resolved.
 #[derive(Debug, thiserror::Error)]
 pub enum LiveRunDriverError {
-    /// No binding on the run's chain names a provider. Every live run has one, so the record is
-    /// broken: a fault in the daemon, never a refusal of the call.
+    /// No binding on the run's chain names a provider. Every live run past its start has one, so
+    /// for a caller that reaches only such runs the record is broken: a fault in the daemon, never
+    /// a refusal of the call.
     #[error("live run {run_id} has no runtime binding on its chain")]
     Unbound {
         /// The run.

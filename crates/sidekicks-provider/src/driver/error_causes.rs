@@ -6,7 +6,6 @@
 
 use std::error::Error;
 use std::io;
-use std::sync::LazyLock;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
@@ -20,19 +19,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
+
+use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_std::error_description::describe_error;
 
-#[cfg(any(test, feature = "test-support"))]
-use crate::driver::contract::error::DriverError;
-use crate::driver::contract::error::bound_failure_detail;
-
-/// Stands in for a provider failure whose words are blank once bounded.
-pub static UNSPECIFIED_PROVIDER_FAILURE_DETAIL: LazyLock<
-    FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
-> = LazyLock::new(|| {
-    FreeFormText::new("The provider reported a failure with no diagnostic message.".to_owned())
-        .expect("the fallback is non-blank and within the cap")
-});
+use crate::driver::contract::error::{
+    DriverError, SESSION_PROCESS_UNAVAILABLE_REASON, read_provider_words,
+};
+use crate::driver::session_control::DriverResumeResult;
 
 /// The configured provider command names no runnable build, or one whose real path cannot be
 /// read. It carries the command as the person configured it, never a path they did not type.
@@ -58,15 +52,15 @@ pub struct ExecutableUnresolvable {
 /// an id listed twice, a page cursor repeated, or more pages or rows than a catalog holds. The
 /// catalog is refused, never kept short.
 #[derive(Debug, thiserror::Error)]
-#[error("the provider's {reply_name} reply could not be read: {}", .detail.as_str())]
+#[error("the provider's {reply_name} reply could not be read: {detail}")]
 pub struct ModelCatalogUnreadable {
     /// The provider.
     pub provider: ProviderId,
     /// The provider's name for the reply, as its wire spells it.
     pub reply_name: &'static str,
-    /// What in the reply could not be read, naming the row, the cursor or the counts, bounded as
-    /// a provider failure's detail.
-    pub detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+    /// What in the reply could not be read, naming the row, the cursor or the counts, in the
+    /// daemon's own words.
+    pub detail: String,
 }
 
 /// A provider axis an agent's request set to a value the provider does not offer now, naming the
@@ -112,34 +106,104 @@ pub struct RequestUnanswered {
     pub refusal: DomainError,
 }
 
-/// A provider failure's refusal with `code` and `message`: the provider and the failure's words,
-/// bounded as `providerFailureDetail`, as its fields, and the failure kept as its source.
+/// A failure the provider itself sent words for: those words, read as [`read_provider_words`]
+/// reads them, over the failure. The one carrier of a provider's own words in a failure's chain,
+/// which [`read_provider_failure_words`] reads.
+#[derive(Debug, thiserror::Error)]
+#[error("{}", .words.as_str())]
+pub struct ProviderFailureWords {
+    words: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+    #[source]
+    failure: Box<dyn Error + Send + Sync>,
+}
+
+impl ProviderFailureWords {
+    /// `failure` under the provider's own `words`, or `failure` alone where nothing of them is
+    /// left once read.
+    pub fn over(
+        words: &str,
+        failure: impl Into<Box<dyn Error + Send + Sync>>,
+    ) -> Box<dyn Error + Send + Sync> {
+        let failure = failure.into();
+        match read_provider_words(words) {
+            Some(words) => Box::new(Self { words, failure }),
+            None => failure,
+        }
+    }
+}
+
+/// The provider's own words the first [`ProviderFailureWords`] in `error`'s chain carries, `error`
+/// itself included; `None` where none does.
+pub fn read_provider_failure_words<'error>(
+    error: &'error (dyn Error + 'static),
+) -> Option<&'error FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
+    std::iter::successors(Some(error), |&current| current.source())
+        .find_map(|current| current.downcast_ref::<ProviderFailureWords>())
+        .map(|carried| &carried.words)
+}
+
+/// A resume that failed with `error` and needs `recovery_condition`: the error in the daemon's
+/// words, and the provider's own where its chain carries them.
+pub fn failed_resume(
+    recovery_condition: RecoveryCondition,
+    error: &(dyn Error + 'static),
+) -> DriverResumeResult {
+    DriverResumeResult::Failed {
+        recovery_condition,
+        failure: describe_error(error),
+        provider_failure_detail: read_provider_failure_words(error).cloned(),
+    }
+}
+
+/// The driver failure a caller of a failed resume answers with: the resume's `failure`, under the
+/// provider's own words where it gave any.
+pub fn failed_resume_error(
+    failure: &str,
+    provider_failure_detail: Option<&FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+) -> DriverError {
+    let failure = failure.to_owned();
+    DriverError::Internal(match provider_failure_detail {
+        Some(words) => ProviderFailureWords::over(words.as_str(), failure),
+        None => failure.into(),
+    })
+}
+
+/// A provider failure's refusal with `code` and `message`: the provider as its field and, where
+/// the provider itself sent `provider_words`, those words as `providerFailureDetail`, the failure
+/// kept as its source under a [`ProviderFailureWords`] that carries them. Words of the daemon's
+/// own never go in `providerFailureDetail`.
 pub fn provider_failure_refusal(
     provider: &ProviderId,
     message: &str,
     code: RefusalCode,
+    provider_words: Option<&str>,
     error: impl Error + Send + Sync + 'static,
 ) -> DomainError {
-    let provider_failure_detail = bound_failure_detail(
-        &describe_error(&error),
-        UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-    );
+    let source = match provider_words {
+        Some(words) => ProviderFailureWords::over(words, error),
+        None => Box::new(error),
+    };
+    let mut detail = json!({ "providerId": provider.as_str() });
+    if let Some(words) = read_provider_failure_words(&*source) {
+        detail["providerFailureDetail"] = Value::from(words.as_str());
+    }
     DomainError::new(message, code)
-        .with_detail(json!({
-            "providerId": provider.as_str(),
-            "providerFailureDetail": provider_failure_detail.as_str(),
-        }))
-        .with_source(error)
+        .with_detail(detail)
+        .with_source(source)
 }
 
-/// The refusal of a run on a session whose provider process is down, or did not come back within
-/// the bound its caller set: `provider.unavailable`, which a later send may clear.
+/// The refusal of a call on a session whose provider process is down, starting or ending, or did
+/// not come back within the bound its caller set: `provider.unavailable` with the reason
+/// `sessionProcessUnavailable`, which a later send may clear.
 pub fn session_process_unavailable(session_id: SessionId) -> DomainError {
     DomainError::new(
         "The session's provider process is not running",
         RefusalCode::ProviderUnavailable,
     )
-    .with_detail(json!({ "sessionId": session_id }))
+    .with_detail(json!({
+        "sessionId": session_id,
+        "reason": SESSION_PROCESS_UNAVAILABLE_REASON,
+    }))
 }
 
 /// The refusal of a side question the model refused: `session.sideQuestion.refused`, naming the

@@ -1,8 +1,9 @@
-//! What a Codex tool item does, read from the item: a command's line past its shell's `-lc`
-//! wrapper, a change's first file, a viewed image's path, a web search's query or the host of the
-//! page it opens, a tool server's tool, else the open kind over the tool's name. Codex starts a
-//! web search with no query and names it only when the item completes, so that start records a
-//! search with no subject and the completed item records the act whole.
+//! What a Codex tool item does, read from the item: a command's whole line past its shell's `-lc`
+//! wrapper, as Codex's own screen shows it, a change's first file, a viewed image's path, a web
+//! search's query or the host of the page it opens, a tool server's tool, else the open kind over
+//! the tool's name. Codex starts a web search with no query and names it only when the item
+//! completes, so that start records a search with no subject and the completed item records the
+//! act whole.
 
 use std::path::PathBuf;
 

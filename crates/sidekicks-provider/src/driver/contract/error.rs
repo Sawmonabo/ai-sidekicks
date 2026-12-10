@@ -33,6 +33,10 @@ pub const PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE: &str =
 // call from being sent.
 const SESSION_TURN_IN_FLIGHT_REASON: &str = "sessionTurnInFlight";
 
+/// The `reason` a `provider.unavailable` refusal names when the session's provider process is
+/// down, starting or ending.
+pub(crate) const SESSION_PROCESS_UNAVAILABLE_REASON: &str = "sessionProcessUnavailable";
+
 /// The `provider.unavailable` refusal of a call a running turn of `session_id` kept from being
 /// sent, in `message`'s words, naming the session and the reason `sessionTurnInFlight`.
 pub fn session_turn_in_flight_refusal(
@@ -64,15 +68,36 @@ pub fn is_session_turn_in_flight(error: &(dyn Error + 'static)) -> bool {
     })
 }
 
+/// Whether `error`, or a failure underneath it, is the refusal
+/// [`crate::driver::error_causes::session_process_unavailable`] makes, bare or as
+/// [`DriverError::Refused`]: the session's provider process down, starting or ending.
+pub fn is_session_process_unavailable(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+        let refusal = match cause.downcast_ref::<DriverError>() {
+            Some(DriverError::Refused(refusal)) => Some(&**refusal),
+            Some(_) => None,
+            None => cause.downcast_ref::<DomainError>(),
+        };
+        refusal.is_some_and(|refusal| {
+            names_unavailable_reason(refusal, SESSION_PROCESS_UNAVAILABLE_REASON)
+        })
+    })
+}
+
 // Whether `refusal` is the one `session_turn_in_flight_refusal` makes.
 fn is_turn_in_flight_refusal(refusal: &DomainError) -> bool {
+    names_unavailable_reason(refusal, SESSION_TURN_IN_FLIGHT_REASON)
+}
+
+// Whether `refusal` is `provider.unavailable` naming `reason`.
+fn names_unavailable_reason(refusal: &DomainError, reason: &str) -> bool {
     refusal.code == RefusalCode::ProviderUnavailable
         && refusal
             .detail
             .as_ref()
             .and_then(|detail| detail.get("reason"))
             .and_then(Value::as_str)
-            == Some(SESSION_TURN_IN_FLIGHT_REASON)
+            == Some(reason)
 }
 
 /// Why a driver operation did not answer: a refusal a client reads by its code, a request the
@@ -163,8 +188,8 @@ impl DriverError {
             Self::SessionTurnInFlight { session_id } => Self::SessionTurnInFlight {
                 session_id: *session_id,
             },
-            Self::CapabilityProbe(probe) => {
-                Self::from(capability_probe_refusal(probe).with_source(underneath()))
+            Self::CapabilityProbe(_) => {
+                Self::from(capability_probe_refusal().with_source(underneath()))
             }
             Self::ModelCatalogUnreadable(unreadable) => {
                 Self::from(model_catalog_refusal(unreadable).with_source(underneath()))
@@ -202,26 +227,23 @@ impl DriverError {
     }
 }
 
-// The refusal a failed capability probe answers, with no failure underneath.
-fn capability_probe_refusal(probe: &CapabilityProbeError) -> DomainError {
+// The refusal a failed capability probe answers; the caller puts the probe's failure, the daemon's
+// own words, underneath.
+fn capability_probe_refusal() -> DomainError {
     DomainError::new(
         "The provider's capabilities could not be read",
         RefusalCode::ProviderUnavailable,
     )
-    .with_detail(json!({ "providerFailureDetail": probe.to_string() }))
 }
 
-// The refusal an unreadable model catalog answers, its bounded fault as the provider failure's
-// detail, with no failure underneath.
+// The refusal an unreadable model catalog answers, naming the provider; the caller puts the
+// catalog's fault, the daemon's own words, underneath.
 fn model_catalog_refusal(unreadable: &ModelCatalogUnreadable) -> DomainError {
     DomainError::new(
         "The provider's model catalog could not be read",
         RefusalCode::ProviderUnavailable,
     )
-    .with_detail(json!({
-        "providerId": unreadable.provider.as_str(),
-        "providerFailureDetail": unreadable.detail.as_str(),
-    }))
+    .with_detail(json!({ "providerId": unreadable.provider.as_str() }))
 }
 
 // The refusal of a provider axis the provider does not offer, naming the agent, the axis and the
@@ -290,7 +312,7 @@ impl From<RuntimeBindingStoreError> for DriverError {
 impl From<DriverError> for HandlerError {
     /// A driver's refusal, and a request that got no answer, answer the call by the refusal's
     /// code; a failed capability probe and an unreadable model catalog answer
-    /// `provider.unavailable`, the catalog's bounded fault as the provider failure's detail; a
+    /// `provider.unavailable`, the probe's or the catalog's fault underneath as its cause; a
     /// running turn of the session answers `provider.unavailable` with the session and the reason
     /// `sessionTurnInFlight`; a command that names no runnable build answers as
     /// `ExecutableUnresolvable::into_refusal` says; a provider axis the provider does not offer
@@ -304,7 +326,7 @@ impl From<DriverError> for HandlerError {
             DriverError::Refused(refusal) => Self::Refused(*refusal),
             DriverError::Unanswered(unanswered) => Self::Refused(unanswered.refusal),
             DriverError::CapabilityProbe(probe) => {
-                Self::Refused(capability_probe_refusal(&probe).with_source(probe))
+                Self::Refused(capability_probe_refusal().with_source(probe))
             }
             DriverError::ExecutableUnresolvable(unresolvable) => {
                 Self::Refused((*unresolvable).into_refusal())

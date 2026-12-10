@@ -19,7 +19,7 @@ use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::{
-    DeliveryBinding, DeliveryOperation, InboundDelivery, LateAppendableRow,
+    DeliveryBinding, DeliveryOperation, InboundDelivery, LateAppendableRow, RunMarker,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
@@ -632,10 +632,23 @@ impl CodexFrameDelivery {
             return;
         };
         // A turn too long for the model's window is cut out of the conversation before its
-        // failure is sent, and the failure says whether the cut landed.
+        // failure is sent, and the failure says whether the cut landed. The refusal is written
+        // first, so a run that ends any other way, a restart's settle among them, still has the
+        // turn cut and handed back.
         if is_too_long
             && let RunStateEntry::Failed { failure_cause, .. } = &mut terminal.change.entry
         {
+            let refusal = InboundDelivery::RunMarker {
+                binding: DeliveryBinding {
+                    binding_id: turn_run.binding.binding_id.clone(),
+                    operation: None,
+                },
+                marker: RunMarker::ContextWindowExceeded {
+                    run_id: turn_run.run_id,
+                    cut_target_id: FreeFormText::new(turn_id.to_owned()).ok(),
+                },
+            };
+            self.send(record, refusal, TURN_COMPLETED_METHOD).await;
             *failure_cause = Some(cut_too_long_codex_turn(record, turn_id).await);
         }
         let to = terminal.change.entry.state();

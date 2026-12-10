@@ -1,15 +1,18 @@
 //! A read or account act no session names on an account's own home, so that it leaves no Codex
 //! process running: it runs on the account's lasting service while that serves, which it never
 //! stops, and otherwise on the transient service on the home, which every caller of the same home
-//! kind shares while any of them holds it.
+//! kind shares while any of them holds it. A read on the person's own Codex folder that must not
+//! run on a service the folder already runs takes the shared transient service alone, on the
+//! folder or on an empty one of the daemon's own standing in for it.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::keyed_lock::{KeyHold, KeyWait};
+use sidekicks_std::missing_entry::MissingEntry as _;
 use tokio::sync::futures::Notified;
 
 use crate::service::home::CodexServiceHome;
@@ -26,6 +29,19 @@ pub(crate) struct HeldServiceOnHome(HeldService);
 enum HeldService {
     Lasting(Arc<CodexService>),
     Transient(Arc<HeldTransientService>),
+}
+
+/// Which service a hold on a home may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HomeHold {
+    /// The home's lasting service, or the folder's terminal or joined one, while it serves, else
+    /// the shared transient service.
+    ServingFirst,
+    /// The shared transient service alone, never a service the home already runs.
+    TransientOnly,
+    /// The shared transient service alone, on a folder of the daemon's own that the caller who
+    /// makes the service empties and makes first, and that the service's retirement removes.
+    OwnFolder,
 }
 
 impl CodexServiceRegistry {
@@ -48,7 +64,9 @@ impl CodexServiceRegistry {
         Failure: From<CodexError>,
     {
         let home = self.resolve_home(provider_account_id).await?;
-        let held = self.hold_service(home, Some(provider_account_id)).await?;
+        let held = self
+            .hold_service(home, Some(provider_account_id), HomeHold::ServingFirst)
+            .await?;
         read(Arc::clone(held.service())).await
     }
 
@@ -68,17 +86,18 @@ impl CodexServiceRegistry {
         read(Arc::clone(held.service())).await
     }
 
-    /// A started service on `home`, an account's home its caller names, never resolved: the
-    /// home's lasting service while it serves; else the transient service on the home of `home`'s
-    /// kind, joined where one runs and otherwise made once the caller holds the home, which every
-    /// caller of that kind shares while any holds it. A caller of another kind waits for the home
-    /// until the transient there is retired. Fails as the service's start fails, and once the
-    /// daemon is shutting down where it would take a transient service.
+    /// A started service on `home`, an account's home or the person's own Codex folder its caller
+    /// names, never resolved: the home's lasting service, or the folder's terminal or joined one,
+    /// while it serves; else the transient service on the home of `home`'s kind, joined where one
+    /// runs and otherwise made once the caller holds the home under that kind, which every caller
+    /// of that kind shares while any holds it; a caller of another kind holds the home under its
+    /// own. Fails as the service's start fails, and once the daemon is shutting down where it
+    /// would take a transient service.
     pub(crate) async fn hold_service_on_home(
         &self,
         home: CodexServiceHome,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        self.hold_service(home, None).await
+        self.hold_service(home, None, HomeHold::ServingFirst).await
     }
 
     /// The service of the daemon's on `codex_home`, a replaced one still draining among them,
@@ -88,14 +107,17 @@ impl CodexServiceRegistry {
             .filter(|service| service.is_serving())
     }
 
-    // A started service on `home`, as `hold_service_on_home` holds one; given the account
-    // `provider_account_id` the home was resolved for, its home is resolved again once the caller
-    // holds it, and a home it moved to is followed. Fails as the resolve and the start fail.
-    async fn hold_service(
+    /// A started service on `home` of the kind `hold` may take, as `hold_service_on_home` holds
+    /// one; given the account `provider_account_id` the home was resolved for, its home is
+    /// resolved again once the caller holds it, and a home it moved to is followed. Fails as the
+    /// resolve and the start fail, and as an own folder cannot be emptied or made.
+    pub(super) async fn hold_service(
         &self,
         mut home: CodexServiceHome,
         provider_account_id: Option<&ProviderAccountId>,
+        hold: HomeHold,
     ) -> Result<HeldServiceOnHome, CodexError> {
+        let may_take_serving = hold == HomeHold::ServingFirst;
         // The caller's place in line for the home, kept while it waits on.
         let mut waiting = None;
         loop {
@@ -104,13 +126,13 @@ impl CodexServiceRegistry {
             let notified = shared.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(service) = self.serving_service_on(&home.codex_home) {
+            if may_take_serving && let Some(service) = self.serving_service_on(&home.codex_home) {
                 return self.hold_lasting(service).await;
             }
-            if let Some(transient) = self.join_shared_transient(&home.codex_home, &home.kind) {
+            if let Some(transient) = self.join_shared_transient(&home) {
                 return self.hold_transient(transient).await;
             }
-            let Some(hold) = take_home(&home.codex_home, &mut waiting, notified).await else {
+            let Some(home_hold) = take_home(&home, &mut waiting, notified).await else {
                 continue;
             };
             if let Some(provider_account_id) = provider_account_id {
@@ -123,11 +145,16 @@ impl CodexServiceRegistry {
                 }
             }
             // A session may have started the lasting service while the caller waited.
-            if let Some(service) = self.serving_service_on(&home.codex_home) {
-                drop(hold);
+            if may_take_serving && let Some(service) = self.serving_service_on(&home.codex_home) {
+                drop(home_hold);
                 return self.hold_lasting(service).await;
             }
-            let transient = self.share_transient_service(hold, home.kind)?;
+            let is_own_folder = hold == HomeHold::OwnFolder;
+            if is_own_folder {
+                // Emptied first, since a service the daemon's stop ended left what it wrote.
+                remake_own_folder(&home.codex_home).await?;
+            }
+            let transient = self.share_transient_service(home_hold, is_own_folder)?;
             return self.hold_transient(transient).await;
         }
     }
@@ -157,12 +184,12 @@ impl CodexServiceRegistry {
     }
 
     // Holds `transient` once it is started, the start shared with every holder. Fails as the start
-    // fails, this hold then let go.
+    // fails, a withdrawn one's among them, this hold then let go.
     async fn hold_transient(
         &self,
         transient: Arc<HeldTransientService>,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        self.start_transient(transient.service()).await?;
+        self.start_shared_transient(&transient).await?;
         Ok(HeldServiceOnHome(HeldService::Transient(transient)))
     }
 }
@@ -192,17 +219,31 @@ impl HeldServiceOnHome {
     }
 }
 
-// The hold of `codex_home`, or `None` once a transient service is shared on any home, which the
-// caller looks at before it waits again; `waiting` keeps the caller's place in line between waits.
+// Empties and makes `folder`, a folder of the daemon's own a transient service runs in. Fails as
+// it cannot be removed or made.
+async fn remake_own_folder(folder: &Path) -> Result<(), CodexError> {
+    let remade = async {
+        tokio::fs::remove_dir_all(folder).await.none_if_missing()?;
+        tokio::fs::create_dir_all(folder).await
+    };
+    remade.await.map_err(|error| CodexError::Transport {
+        detail: "The empty Codex folder a read runs in could not be made.".to_owned(),
+        cause: Some(Box::new(error)),
+    })
+}
+
+// The hold of `home` under its kind, or `None` once a transient service is shared on any home,
+// which the caller looks at before it waits again; `waiting` keeps the caller's place in line
+// between waits.
 async fn take_home(
-    codex_home: &Path,
-    waiting: &mut Option<(PathBuf, KeyWait<'static, PathBuf>)>,
+    home: &CodexServiceHome,
+    waiting: &mut Option<(CodexServiceHome, KeyWait<'static, CodexServiceHome>)>,
     shared: Pin<&mut Notified<'_>>,
-) -> Option<KeyHold<'static, PathBuf>> {
+) -> Option<KeyHold<'static, CodexServiceHome>> {
     let mut wait = match waiting.take() {
-        Some((home, wait)) if home == codex_home => wait,
-        // A place kept on a home the account left is given up.
-        Some(_) | None => match TRANSIENT_HOLDS.try_acquire(codex_home.to_path_buf()) {
+        Some((waited, wait)) if waited == *home => wait,
+        // A place kept on a home the account left, or under a kind it no longer has, is given up.
+        Some(_) | None => match TRANSIENT_HOLDS.try_acquire(home.clone()) {
             Ok(hold) => return Some(hold),
             Err(wait) => wait,
         },
@@ -210,7 +251,7 @@ async fn take_home(
     tokio::select! {
         hold = &mut wait => Some(hold),
         () = shared => {
-            *waiting = Some((codex_home.to_path_buf(), wait));
+            *waiting = Some((home.clone(), wait));
             None
         }
     }

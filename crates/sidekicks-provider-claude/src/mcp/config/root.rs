@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::io;
 
 use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
@@ -13,8 +12,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use super::project_key::resolve_claude_config_project_key;
 use super::{
     ClaudeMcpRoot, ClaudeMcpRootConfig, ClaudeMcpServersFile, ClaudeProjectEntry, ClaudeRootRead,
-    DISABLED_MCPJSON_SERVERS_KEY, SERVERS_FILE, Tolerated, read_json_file_reporting_refusal,
-    read_names, read_servers, read_setting_names, read_settings,
+    DISABLED_MCPJSON_SERVERS_KEY, SERVERS_FILE, Tolerated, is_refused,
+    read_json_file_naming_failure, read_names, read_servers, read_setting_names, read_settings,
 };
 use crate::session::rules::{CLAUDE_SHARED_SETTINGS_FILE, local_settings_path, settings_path};
 use crate::session::settings_file::ClaudeSettingsReadError;
@@ -42,8 +41,7 @@ pub(super) async fn read_claude_mcp_root(
                 "a root's key in the Claude Code config could not be worked out, so its entry \
                  there is not read"
             );
-            (error.failure.kind() == io::ErrorKind::PermissionDenied)
-                .then_some(McpRootReadFailureCause::NoAccess)
+            is_refused(&error).then_some(McpRootReadFailureCause::NoAccess)
         });
     let project_entry = project_key.as_deref().ok().and_then(|project_key| {
         projects
@@ -51,24 +49,18 @@ pub(super) async fn read_claude_mcp_root(
             .and_then(Tolerated::read)
     });
     let servers_file = root.folder.join(SERVERS_FILE);
-    let file_read = read_json_file_reporting_refusal::<ClaudeMcpServersFile>(&servers_file).await;
+    let file_read = read_json_file_naming_failure::<ClaudeMcpServersFile>(&servers_file).await;
     let (project_file, is_servers_file_refused) = match file_read {
         Ok(file) => (file.unwrap_or_default(), false),
         // Logged at `debug`: the list names the root, and the file is read again on each read.
-        Err(failure) if failure.kind() == io::ErrorKind::PermissionDenied => {
+        Err(error) if is_refused(&error) => {
             tracing::debug!(
-                error = &failure as &(dyn Error + 'static),
-                path = %servers_file.display(),
+                error = &error as &(dyn Error + 'static),
                 "a project root's .mcp.json was refused access, so it holds no servers"
             );
             (ClaudeMcpServersFile::default(), true)
         }
-        Err(failure) => {
-            return Err(ClaudeSettingsReadError {
-                path: servers_file,
-                failure,
-            });
-        }
+        Err(error) => return Err(error),
     };
     let project_settings =
         read_settings(&settings_path(&root.folder, CLAUDE_SHARED_SETTINGS_FILE)).await?;

@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::governance::{
     McpServerDelete, McpServerEnabledUpdate, McpServerUpsert,
 };
@@ -31,6 +32,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerObserved, McpServerObservedEntry, McpServerWrite, McpServerWriteOutcome,
@@ -46,7 +48,7 @@ use crate::binding::store::{
     McpBindingKey, McpBindingLanding, record_binding_statement, remove_binding_statement,
 };
 use crate::errors::McpRefusal;
-use crate::inventory_service::{McpInventoryService, failure_reason_text};
+use crate::inventory_service::{McpInventoryService, McpProviderDeclarations, failure_reason_text};
 use crate::mutation::preflight::{McpMutationCheck, check_mutation};
 use crate::mutation::receipt_key::{MCP_RECEIPT_KEY_STATEMENT_CAPACITY, McpReceiptKeys};
 use crate::mutation::receipts::{
@@ -308,13 +310,18 @@ impl McpMutationService {
                 hold,
             } => (receipt_key, request_digest, hold),
         };
-        let declarations = self.parts.read_declarations(&binding).await?;
+        let read = self.parts.read_declarations(&binding).await?;
         let descriptor = self.parts.descriptor(&binding);
         let check = McpMutationCheck::Upsert {
             binding: &writable,
             config,
         };
-        check_mutation(&check, descriptor, &bindings_of(&declarations))?;
+        check_mutation(
+            &check,
+            descriptor,
+            &bindings_of(&read.declarations),
+            &read.unread,
+        )?;
         let driver = self.parts.driver(&binding)?;
         let before = observe_before(driver, &binding).await?;
         let entry = driver
@@ -390,12 +397,13 @@ impl McpMutationService {
                 hold,
             } => (receipt_key, request_digest, hold),
         };
-        let declarations = self.parts.read_declarations(&binding).await?;
+        let read = self.parts.read_declarations(&binding).await?;
         let check = McpMutationCheck::Remove { binding: &writable };
         check_mutation(
             &check,
             self.parts.descriptor(&binding),
-            &bindings_of(&declarations),
+            &bindings_of(&read.declarations),
+            &read.unread,
         )?;
         let driver = self.parts.driver(&binding)?;
         let before = observe_before(driver, &binding).await?;
@@ -534,11 +542,12 @@ impl McpMutationParts {
             })
     }
 
-    // Every declaration of `binding`'s provider, which a mutation's checks read.
+    // Every declaration of `binding`'s provider, with what part of its config the read could not
+    // take, which a mutation's checks read.
     async fn read_declarations(
         &self,
         binding: &McpServerBindingRef,
-    ) -> Result<Vec<McpServerDeclaration>, McpRefusal> {
+    ) -> Result<McpProviderDeclarations, McpRefusal> {
         self.inventory
             .read_declarations(binding.provider())
             .await
@@ -768,8 +777,9 @@ impl McpIntentSettler for McpOperationSettler {
     }
 }
 
-// What the provider's config holds for `binding` before a write; refused as the provider's where
-// it cannot be read.
+// What the provider's config holds for `binding` before a write; refused as unreadable where the
+// driver says the system refused access to its file, and as the provider's where it otherwise
+// cannot be read.
 async fn observe_before(
     driver: &dyn ProviderDriver,
     binding: &McpServerBindingRef,
@@ -783,6 +793,13 @@ async fn observe_before(
                 provider = binding.provider().as_str(),
                 "the provider's config could not be read before an MCP change"
             );
+            if let DriverError::Refused(refusal) = &error
+                && refusal.code == RefusalCode::McpServerConfigUnreadable
+            {
+                return McpRefusal::ServerConfigUnreadable {
+                    binding: Box::new(binding.clone()),
+                };
+            }
             McpRefusal::ProviderRefusedWrite {
                 binding: Box::new(binding.clone()),
                 words: CONFIG_UNREAD_WORDS.to_owned(),

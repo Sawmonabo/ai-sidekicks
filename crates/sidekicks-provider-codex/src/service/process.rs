@@ -1,7 +1,8 @@
-//! The Codex services the daemon starts: the capability read's, which ends with the daemon, and a
-//! lasting service, on the person's own Codex folder or an account home, which outlives it, writes
-//! to one log per folder and is found again from its record; their stops, a lasting service's
-//! drain and Codex's own shutdown request.
+//! The Codex services the daemon starts: a service of the daemon's own that no session runs on
+//! (the capability read's, a transient read's, an MCP sign-in's and a pasted key's status read's),
+//! which ends with the daemon, and a lasting service, on the person's own Codex folder or an
+//! account home, which outlives it, writes to one log per folder and is found again from its
+//! record; their stops, a lasting service's drain and Codex's own shutdown request.
 
 use std::error::Error;
 use std::fmt;
@@ -19,8 +20,8 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_platforms::{
     CAN_SIGNAL_A_STOP, ChildEnd, LastingChild, LastingCommand, PinnedProcess, ProcessRecord,
-    Spawner, ask_child_to_stop, connect_unix_domain_socket, lasting_child_asked_end,
-    leave_daemon_scope, read_child_exit, spawn_lasting_child,
+    Spawner, ask_child_tree_to_stop, connect_unix_domain_socket, end_child_tree,
+    lasting_child_asked_end, leave_daemon_scope, read_child_exit, spawn_lasting_child,
 };
 use sidekicks_provider::child_ending::ChildEnds;
 use sidekicks_provider::driver::child_records::{
@@ -71,9 +72,9 @@ pub(crate) struct CodexProcessLaunch {
 /// a stop's wait both read it. Fails when the wait or a read failed.
 pub(crate) type CodexServiceExit = Shared<BoxFuture<'static, Result<ProcessExit, Arc<io::Error>>>>;
 
-/// The capability read's Codex service: a child of the daemon, prepared as every one is and
-/// recorded in the daemon's child records until its reap, killed when this handle drops, with the
-/// tail of what it printed kept for its exit.
+/// A Codex service of the daemon's own that no session runs on: a child of the daemon, prepared as
+/// every one is and recorded in the daemon's child records until its reap, killed when this handle
+/// drops, with the tail of what it printed kept for its exit.
 pub(crate) struct ManagedCodexService {
     process_id: Option<u32>,
     ends: ChildEnds,
@@ -177,10 +178,10 @@ impl ManagedCodexService {
     }
 }
 
-/// Starts the capability read's Codex service on `spawner`'s thread, prepared as every child of
-/// the daemon is and recorded in `child_records` until its reap, its standard input closed and
-/// both outputs kept in one tail. Fails with the record's error, the spawn's, or
-/// the spawner's when its thread has ended.
+/// Starts a Codex service of the daemon's own that no session runs on, on `spawner`'s thread,
+/// prepared as every child of the daemon is and recorded in `child_records` until its reap, its
+/// standard input closed and both outputs kept in one tail. Fails with the record's error, the
+/// spawn's, or the spawner's when its thread has ended.
 pub(crate) async fn start_managed_codex_service(
     spawner: &Spawner,
     child_records: &Arc<dyn DaemonChildRecords>,
@@ -481,9 +482,9 @@ fn share_service_exit(answer: oneshot::Receiver<io::Result<ProcessExit>>) -> Cod
     .shared()
 }
 
-// Owns a managed service's child: ends it as asked, a dropped handle as a kill, retires its record
-// once its reap saw it end, and answers its exit once it has exited and both its outputs have
-// ended.
+// Owns a managed service's child: ends it as asked, with everything it started, since it leads a
+// group of its own, a dropped handle as a kill; retires its record once its reap saw it end, and
+// answers its exit once it has exited and both its outputs have ended.
 async fn own_managed_child(
     mut child: Box<dyn ChildWrapper>,
     record: ChildRecord,
@@ -520,8 +521,8 @@ async fn own_managed_child(
                         continue;
                     }
                     let asked = match end {
-                        ChildEnd::Stop => ask_child_to_stop(&mut *child),
-                        ChildEnd::Kill => child.start_kill(),
+                        ChildEnd::Stop => ask_child_tree_to_stop(&mut *child).await,
+                        ChildEnd::Kill => end_child_tree(&mut *child).await,
                     };
                     if let Err(error) = asked {
                         tracing::warn!(

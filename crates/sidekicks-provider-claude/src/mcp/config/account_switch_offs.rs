@@ -4,20 +4,23 @@
 use std::path::Path;
 
 use super::{
-    ClaudeMcpConfigReading, ClaudePersonConfigFile, Tolerated, read_json_file, read_names,
+    ClaudeMcpConfigReading, ClaudePersonConfigFile, Tolerated, read_json_file_naming_failure,
+    read_names,
 };
 use crate::session::settings_file::ClaudeSettingsReadError;
 
 /// Adds to each root of `reading` the names Claude Code's own per-project switch turns off there
 /// in the config file at `person_config`, the one a session's process reads from its account's
 /// config folder, each name once, looked up by the root's project key; a root whose key could not
-/// be worked out gets none. A file that is absent, not the daemon's to read or not JSON of the
-/// expected shape adds none; fails with the path and the system's error on any other read failure.
+/// be worked out gets none. A file that is absent or not JSON of the expected shape adds none;
+/// fails with the path and the system's error on any read failure, a refused access among them.
 pub(crate) async fn add_claude_switch_offs(
     reading: &mut ClaudeMcpConfigReading,
     person_config: &Path,
 ) -> Result<(), ClaudeSettingsReadError> {
-    let Some(config) = read_json_file::<ClaudePersonConfigFile>(person_config).await? else {
+    let Some(config) =
+        read_json_file_naming_failure::<ClaudePersonConfigFile>(person_config).await?
+    else {
         return Ok(());
     };
     let Some(projects) = config.projects.read() else {

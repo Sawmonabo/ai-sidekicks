@@ -16,6 +16,7 @@ use strum::{IntoStaticStr, VariantArray};
 use crate::free_form_string::FILE_PATH_MAX_LEN;
 use crate::internal::branded::branded_uuid_id;
 use crate::method::methods;
+use crate::provider::tool_call::ToolCallId;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -387,13 +388,23 @@ pub struct ApprovalResolveResponse {
     pub resolved_at: WireInstant,
 }
 
-/// `approval.list`: the session's asks, optionally narrowed by state or category.
+/// `approval.list`: one page of the session's asks, oldest first, optionally narrowed by state or
+/// category; past the first page, the previous page's `nextCursor`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ApprovalListRequest {
     /// The session.
     pub session_id: SessionId,
+    /// Continue after this ask, the previous page's last; one the session does not hold is
+    /// refused as `approval.notFound`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ApprovalRequestId")]
+    pub after_cursor: Option<ApprovalRequestId>,
     /// Only asks in this state.
     #[serde(
         default,
@@ -528,6 +539,15 @@ macro_rules! approval_projection_row {
                 )]
                 #[schemars(with = "action::ApprovalAction")]
                 action: Option<action::ApprovalAction>,
+                /// The held tool call's id, where the provider named one, as the call's own
+                /// transcript row carries it.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "ToolCallId")]
+                tool_call_id: Option<ToolCallId>,
                 /// False where the provider forbids a standing allow; the card then draws only
                 /// `Decline` and `Approve once`.
                 standing_allow_offered: bool,
@@ -630,13 +650,22 @@ fn offers_the_project_only_beside_a_standing_allow(
     }
 }
 
-/// The session's asks.
+/// One page of the session's asks, each listed once across pages.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalListResponse {
-    /// The asks.
+    /// The asks, oldest first, as many as fit one page.
     #[garde(dive)]
     pub approvals: Vec<ApprovalProjectionRow>,
+    /// Where the next page starts, this page's last ask; absent on the last page.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ApprovalRequestId")]
+    #[garde(skip)]
+    pub next_cursor: Option<ApprovalRequestId>,
 }
 
 /// `approval.rule.list`: the rules in force on one session, its own and its project's.
@@ -746,7 +775,7 @@ methods! {
             mutating: false,
             params: ApprovalListRequest,
             result: ApprovalListResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, ApprovalNotFound],
         },
         /// The rules in force on a session.
         ApprovalRuleList = query "approval.rule.list" {

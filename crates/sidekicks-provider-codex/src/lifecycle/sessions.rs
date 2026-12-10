@@ -43,7 +43,7 @@ use crate::session::lifecycle_call::{
     CodexLifecycleCall, call_codex_lifecycle, let_go_codex_session_record,
 };
 use crate::session::purge::purge_codex_conversations;
-use crate::session::slots::CODEX_LET_GO_TIMEOUT;
+use crate::session::slots::{CODEX_LET_GO_TIMEOUT, no_live_session_refusal};
 
 /// The members of a tool call's `_meta` that name the conversation that made it and the call.
 #[derive(Deserialize)]
@@ -177,11 +177,7 @@ impl CodexDriver {
         let parts = self.parts()?;
         let claim = parts.slots.claim_establishing(params.session_id).await?;
         let Some(inbound) = claim.live() else {
-            return Err(CodexError::Transport {
-                detail: format!("No live Codex session for \"{}\".", params.session_id),
-                cause: None,
-            }
-            .into());
+            return Err(no_live_session_refusal(params.session_id).into());
         };
         let moved = call_codex_session(&inbound, |reply| CodexSessionCall::MoveToFork {
             params,

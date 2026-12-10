@@ -102,6 +102,7 @@ fn read_submitted_members(
             required,
             startup_timeout_sec,
             tool_timeout_sec,
+            ..
         } => (
             &ADDRESS_MEMBERS,
             vec![
@@ -132,6 +133,7 @@ fn read_submitted_members(
             required,
             startup_timeout_sec,
             tool_timeout_sec,
+            ..
         } => (
             &PROGRAM_MEMBERS,
             vec![

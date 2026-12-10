@@ -464,7 +464,8 @@ pub struct PurgeSessionParams {
     pub session_id: SessionId,
     /// Its conversations, newest first.
     pub conversations: Vec<SessionConversation>,
-    /// Each plan file a provider reported writing in the session, as the daemon recorded it.
+    /// Each plan file this driver's provider reported writing in the session, as the daemon
+    /// recorded it.
     pub plan_file_paths: Vec<PathBuf>,
 }
 
@@ -592,6 +593,9 @@ pub struct ProviderSessionHandle {
     /// The build the session's own process reported when the create started it, which the
     /// binding records.
     pub spawned_version: SpawnedVersionBindingCarriers,
+    /// The recovery data the new binding keeps from the conversation's start, which every later
+    /// binding of the conversation carries and a resume hands back.
+    pub runtime_metadata: Map<String, Value>,
 }
 
 /// What a resume did, built by the driver from provider output. A failed resume carries why and
@@ -618,9 +622,10 @@ pub enum DriverResumeResult {
     Failed {
         /// What recovery the run needs.
         recovery_condition: RecoveryCondition,
-        /// The provider's failure, fitted by
-        /// [`bound_failure_detail`](super::contract::error::bound_failure_detail).
-        provider_failure_detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// Why the resume failed, in the daemon's words.
+        failure: String,
+        /// The provider's own words for the failure, where it gave any.
+        provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// No process was started, since every run in progress waits on the person, is pausing, or
     /// stops: what the provider answered for each run, with no binding, position or build.

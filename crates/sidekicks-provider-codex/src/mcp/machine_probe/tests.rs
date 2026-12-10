@@ -9,6 +9,7 @@ use tokio::time::Instant;
 
 use super::{CodexMcpProbeSite, CodexProbedServer, CodexProbedServerStart, probe_site};
 use crate::DESCRIPTOR;
+use crate::service::supervisor::test_service::start_scripted_codex_service;
 use crate::transport::connection::scripted_service::scripted_connection;
 
 /// The conversation the scripted service opens.
@@ -19,6 +20,7 @@ const THREAD: &str = "probe-thread";
 // by waiting the ceiling for it, and by asking Codex its status.
 #[tokio::test(start_paused = true)]
 async fn a_refused_plugin_server_is_not_sent_and_reads_switched_off_at_once() {
+    let scripted = start_scripted_codex_service();
     let (connection, mut script, frames) = scripted_connection();
     let refused = McpServerBindingRef::Plugin {
         provider: DESCRIPTOR.provider_id(),
@@ -50,7 +52,10 @@ async fn a_refused_plugin_server_is_not_sent_and_reads_switched_off_at_once() {
         );
     };
 
-    let (readings, ()) = tokio::join!(probe_site(connection, frames, &site), answering);
+    let (readings, ()) = tokio::join!(
+        probe_site(&scripted.service, connection, frames, &site),
+        answering
+    );
 
     assert!(began.elapsed() < Duration::from_secs(1), "the probe waited");
     let readings = readings.expect("the probe reads without a list");

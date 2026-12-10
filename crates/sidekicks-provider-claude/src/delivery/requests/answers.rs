@@ -44,6 +44,10 @@ use crate::session::waiting_changes::ClaudeWaitingChanges;
 // The input members a file tool names its file or folder by, in the order they are read.
 const CLAUDE_PATH_MEMBERS: [&str; 3] = ["file_path", "notebook_path", "path"];
 
+/// Why an ask its run did not admit is denied, which the agent reads in place of an answer.
+pub(super) const UNADMITTED_ASK_REASON: &str =
+    "The call belongs to a run that already ended or was cut, so it was not asked.";
+
 /// How a question reached the daemon, which decides the shape its answer goes back in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeQuestionRoute {
@@ -147,14 +151,17 @@ pub(crate) fn compose_claude_question_answer(
 /// answered.
 pub(crate) fn compose_claude_question_refusal(route: ClaudeQuestionRoute) -> Value {
     match route {
-        ClaudeQuestionRoute::Ask => {
-            json!({"behavior": "deny", "message": QUESTION_UNSHOWN_REASON})
-        }
+        ClaudeQuestionRoute::Ask => compose_claude_ask_deny(QUESTION_UNSHOWN_REASON),
         ClaudeQuestionRoute::Hook => serde_json::to_value(ClaudeHookAnswer::Deny {
             reason: QUESTION_UNSHOWN_REASON.to_owned(),
         })
         .expect("a hook answer of strings always serializes"),
     }
+}
+
+/// A `can_use_tool` ask's deny, which Claude Code hands the agent with `message`.
+pub(crate) fn compose_claude_ask_deny(message: &str) -> Value {
+    json!({"behavior": "deny", "message": message})
 }
 
 /// The question hook's allow with no answer, which lets one of the daemon's own tools run at
@@ -183,8 +190,9 @@ pub(crate) fn compose_claude_ask_answer(
     let (correction, made_rule) = match answer {
         ProviderPermissionAnswer::Refuse { reason, .. } => {
             // Claude Code hands the model an empty message as an error result the API refuses.
-            let message = reason.as_deref().unwrap_or(DECLINED_REFUSAL);
-            return Ok(json!({"behavior": "deny", "message": message}));
+            return Ok(compose_claude_ask_deny(
+                reason.as_deref().unwrap_or(DECLINED_REFUSAL),
+            ));
         }
         ProviderPermissionAnswer::Allow {
             correction,
@@ -275,12 +283,12 @@ fn with_edited_action(
     let mut input = ask.input.clone();
     let member = match &ask.action {
         ProviderAskAction::Command { .. } => "command",
-        ProviderAskAction::FileChange { .. } | ProviderAskAction::FileRead { .. } => {
-            CLAUDE_PATH_MEMBERS
-                .into_iter()
-                .find(|member| input.get(*member).is_some_and(Value::is_string))
-                .ok_or(ClaudeAskAnswerError::CorrectionUnfit)?
-        }
+        ProviderAskAction::FileChange { .. }
+        | ProviderAskAction::FileRead { .. }
+        | ProviderAskAction::Search { .. } => CLAUDE_PATH_MEMBERS
+            .into_iter()
+            .find(|member| input.get(*member).is_some_and(Value::is_string))
+            .ok_or(ClaudeAskAnswerError::CorrectionUnfit)?,
         ProviderAskAction::CommandInput { .. }
         | ProviderAskAction::Network { .. }
         | ProviderAskAction::Tool { .. } => return Err(ClaudeAskAnswerError::CorrectionUnfit),

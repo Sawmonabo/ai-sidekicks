@@ -2,8 +2,6 @@
 //! run's end and the turn's end it reports: the one place a Codex turn's end becomes a run state
 //! change.
 
-use std::sync::LazyLock;
-
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -14,7 +12,7 @@ use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
+use sidekicks_provider::driver::contract::error::bound_provider_words;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
@@ -28,13 +26,6 @@ use sidekicks_provider::thread_frame_router::ThreadFrameRoute;
 
 use crate::app_server_protocol::TURN_COMPLETED_METHOD;
 use crate::delivery::memory::read_codex_error_message;
-
-/// The detail of a failed turn whose error message is blank and for which Codex said nothing else.
-static BLANK_TURN_ERROR_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
-    LazyLock::new(|| {
-        FreeFormText::new("Codex failed the turn without saying why".to_owned())
-            .expect("the fallback is non-blank and within the cap")
-    });
 
 /// The turn statuses Codex sends, read from its open string; any other word reads as none, which
 /// a settled turn reports and fails its run on.
@@ -255,15 +246,9 @@ fn compose_run_end(
             TurnOutcome::Interrupted(None),
         ),
         Some(CodexTurnStatus::Failed | CodexTurnStatus::InProgress) | None => {
-            let provider_failure_detail =
-                match turn_error_message.filter(|message| !message.is_empty()) {
-                    Some(message) => Some(bound_failure_detail(
-                        message,
-                        end.fallback_detail
-                            .unwrap_or_else(|| BLANK_TURN_ERROR_FALLBACK.clone()),
-                    )),
-                    None => end.fallback_detail,
-                };
+            let provider_failure_detail = turn_error_message
+                .and_then(bound_provider_words)
+                .or(end.fallback_detail);
             let mut change = RunStateReport::new(
                 run_id,
                 RunStateEntry::Failed {

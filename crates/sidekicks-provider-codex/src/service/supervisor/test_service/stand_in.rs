@@ -18,6 +18,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use sidekicks_platforms::ProgramStart;
+use sidekicks_platforms::hang_up::listen_for_hang_up;
 use sidekicks_platforms::{
     CAN_BIND_A_SOCKET_LISTENER, CAN_LINK_A_SOCKET, LeftoverSweep, LocalSocketListenerExt as _,
     ProcessRecord, bind_socket_listener, pin_running_process, replace_file_atomically,
@@ -346,21 +347,15 @@ pub async fn serve_as_codex_service_stand_in() {
     }
 }
 
-// Waits for the hang-up and then `grace`, where one is given on a system with hang-ups; never
-// ends otherwise. Panics where the hang-up cannot be watched.
-async fn end_after_hang_up(
-    #[cfg(unix)] grace: Option<Duration>,
-    #[cfg(not(unix))] _: Option<Duration>,
-) {
-    #[cfg(unix)]
-    if let Some(grace) = grace {
-        let mut hang_up = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-            .expect("the hang-up is watched");
-        hang_up.recv().await;
-        tokio::time::sleep(grace).await;
-        return;
-    }
-    std::future::pending::<()>().await;
+// Waits for the hang-up and then `grace`, where one is given; never ends otherwise, nor on a
+// system that sends no hang-up. Panics where the hang-up cannot be watched.
+async fn end_after_hang_up(grace: Option<Duration>) {
+    let Some(grace) = grace else {
+        return std::future::pending().await;
+    };
+    let mut hang_up = listen_for_hang_up().expect("the hang-up is watched");
+    hang_up.recv().await;
+    tokio::time::sleep(grace).await;
 }
 
 // Appends `request` whole to `record`, in one write of a whole line to a file opened to append, so

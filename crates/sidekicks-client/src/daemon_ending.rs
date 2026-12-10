@@ -23,7 +23,7 @@ use sidekicks_contracts::daemon::status::DaemonStatusRead;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_platforms::{ChildEnd, PinnedProcess, pin_identified_process};
-use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_std::file::{BlockingStepError, run_on_blocking_thread};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -114,7 +114,7 @@ pub enum DaemonEndingError {
     /// The daemon ended, but the status file's `stopping` record of a process that has ended could
     /// not be read or removed.
     #[error("The background service's record of its stop could not be cleared")]
-    StaleStopRecord(#[source] io::Error),
+    StaleStopRecord(#[source] BlockingStepError),
 }
 
 /// Ends the daemon at `endpoint` with `verb`, within `terms`, then removes its run folder's

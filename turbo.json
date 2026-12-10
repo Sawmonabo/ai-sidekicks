@@ -21,7 +21,12 @@
     "build": {
       "dependsOn": ["^build"],
       // Keeps Turbo's own inputs for a crate: its dependencies, the root Cargo files, Cargo.lock.
-      "inputs": ["$TURBO_DEFAULT$"],
+      // A crate's `js/` folder holds its TypeScript package, which Cargo never reads. Turbo hashes
+      // a crate's own folder and the folders of the crates it uses, so every `js/` folder is left
+      // out of a crate's build, and a TypeScript edit there changes no crate's hash and no build
+      // that waits on the crate. The crates' own build tasks below say the same; the control
+      // plane's `js/` holds its Worker's own script instead.
+      "inputs": ["$TURBO_DEFAULT$", "!../../crates/*/js/**"],
       "outputs": ["dist/**", ".tsbuildinfo"]
     },
     "typecheck": {
@@ -107,15 +112,34 @@
         "--locked"
       ]
     },
+    // The control plane's Worker calls its own `js/passkey.mjs` through wasm-bindgen, so its `js/`
+    // folder stays in its hash and only the TypeScript packages' folders of the crates it uses go.
+    "sidekicks-control-plane#build": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "!../../crates/sidekicks-contracts/js/**"]
+    },
     // The daemon embeds the grammars its colorer runs, which its engines' package builds.
     "sidekicks-daemon#build": {
-      "dependsOn": ["^build", "@ai-sidekicks/daemon-engines#build"]
+      "dependsOn": ["^build", "@ai-sidekicks/daemon-engines#build"],
+      "inputs": ["$TURBO_DEFAULT$", "!../../crates/*/js/**"]
     },
     // Crates a pnpm package compiles, to WebAssembly or a Node-API addon: their build only carries
     // the crate's hash.
-    "sidekicks-client-addon#build": { "command": null },
-    "sidekicks-compression#build": { "command": null },
-    "sidekicks-contracts#build": { "command": null },
-    "sidekicks-search#build": { "command": null }
+    "sidekicks-client-addon#build": {
+      "command": null,
+      "inputs": ["$TURBO_DEFAULT$", "!../../crates/*/js/**"]
+    },
+    "sidekicks-compression#build": {
+      "command": null,
+      "inputs": ["$TURBO_DEFAULT$", "!../../crates/*/js/**"]
+    },
+    "sidekicks-contracts#build": {
+      "command": null,
+      "inputs": ["$TURBO_DEFAULT$", "!../../crates/*/js/**"]
+    },
+    "sidekicks-search#build": {
+      "command": null,
+      "inputs": ["$TURBO_DEFAULT$", "!../../crates/*/js/**"]
+    }
   }
 }

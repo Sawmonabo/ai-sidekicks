@@ -7,18 +7,22 @@
 //! message's extras, and is removed by a person only when it builds the plan, never when it seeds a
 //! hand-off; and a compaction, which holds the lead's starts while it compacts at rest, and asked
 //! behind a running turn waits on the lead's queue and runs at the run's end ahead of the next
-//! run's start.
+//! run's start, the message behind it handed for after its command's turn where the provider
+//! keeps one out of a turn, the run then never started, and opening the session again where its
+//! process went unheard.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCancelRequest, AgentQueueItemCreateRequest, AgentQueueItemCreateResponse,
-    MessageText, PlanMessage, PlanMessageKind, QueueItemId, QueueItemNotDeliveredReason,
+    MessageText, PlanMessage, PlanMessageKind, QueueItemId,
 };
 use sidekicks_contracts::session::controls::methods::{
     SessionCodeReviewStartRequest, SessionContextCompactRequest, SessionReviewTarget,
@@ -37,6 +41,7 @@ use tokio::time::{sleep, timeout};
 
 use super::{
     DriverCalls, Fixture, HELD_WATCH, WAIT, client_key, fixture, queue_over, recording_driver,
+    resumed_with_runs_waiting, start_failed,
 };
 use crate::error::QueueError;
 use crate::provider_session::test_opening::record_first_provider_capabilities;
@@ -142,12 +147,7 @@ async fn a_review_not_delivered_is_sent_again_as_the_same_review() {
     let fixture = fixture(recording_driver(&calls)).await;
     let failed_id = fixture.queue_review(client_key()).await;
     fixture.queue.stop().await;
-    assert_eq!(
-        fixture.stored_state(failed_id),
-        RecordedQueueItemState::NotDelivered {
-            reason: QueueItemNotDeliveredReason::Failed {}
-        }
-    );
+    assert_eq!(fixture.stored_state(failed_id), start_failed());
 
     let retried = fixture
         .replace_item(failed_id)
@@ -358,8 +358,10 @@ async fn a_person_removes_a_build_message_but_never_a_hand_off_s_seed() {
 // starts its run only once the compaction answers. A compaction the driver refuses while the
 // lead's turn runs is answered held on the lead's queue, waiting for that run, and at the run's
 // end it is compacted through the driver ahead of the next run's opening, with no run started for
-// it. Killed by a compaction at rest that holds no lead, whose message's run starts while it
-// compacts, and by a start that does not run the compaction first, which never reaches the driver.
+// it; the run's end asks it once while the turn still runs, and it is asked again only once the
+// driver's turn changes. Killed by a compaction at rest that holds no lead, whose message's run
+// starts while it compacts, by a start that does not run the compaction first, which never reaches
+// the driver, and by a held compaction asked again with no change, on a timer or by its own ask.
 #[tokio::test]
 async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start() {
     let rest_calls = Arc::new(DriverCalls::default());
@@ -423,19 +425,31 @@ async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start
     .await
     .expect("the compaction answers")
     .expect("the compaction is held");
-    calls.is_turn_in_flight.store(false, Ordering::SeqCst);
     let SessionContextCompactResponse::Held { queue_item_id } = held else {
         panic!("a compaction behind a running turn is held, not {held:?}");
     };
     let held_item = fixture.stored_item(queue_item_id);
 
-    let compaction = calls.compaction_pause.arm();
-    let start = calls.start_pause.arm();
     fixture.set_run_state(run_id, "completed");
     fixture
         .queue
         .lifecycle
         .settle_ended_run(fixture.session_id, run_id);
+    timeout(WAIT, async {
+        while calls.compactions.load(Ordering::SeqCst) < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the run's end asks the held compaction");
+    sleep(HELD_WATCH).await;
+    let settled_asks = calls.compactions.load(Ordering::SeqCst);
+    sleep(HELD_WATCH).await;
+    let asks_while_the_turn_runs = calls.compactions.load(Ordering::SeqCst);
+    let compaction = calls.compaction_pause.arm();
+    let start = calls.start_pause.arm();
+    calls.is_turn_in_flight.store(false, Ordering::SeqCst);
+    calls.turn_changes.notify_one();
     timeout(WAIT, compaction.reached)
         .await
         .expect("the run's end compacts")
@@ -463,11 +477,155 @@ async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start
         .expect("the message waits for a run");
     assert_ne!(next_run_id, run_id);
     assert_eq!(calls.starts(), [(next_run_id, message_id)]);
-    assert_eq!(calls.compactions.load(Ordering::SeqCst), 2);
+    assert_eq!(asks_while_the_turn_runs, settled_asks);
+    assert_eq!(
+        calls.compactions.load(Ordering::SeqCst),
+        asks_while_the_turn_runs + 1
+    );
     assert_eq!(
         fixture.stored_state(queue_item_id),
         RecordedQueueItemState::Admitted
     );
+}
+
+// A held compaction the driver refuses because the session's process went, while the queue still
+// counts that process open, has the queue forget it and open the session again, which resumes its
+// conversation, and is compacted then, instead of waiting on a change the gone process already
+// raised. Killed by the forget dropped, where the compaction waits on a process that stays down
+// and is never asked again.
+#[tokio::test]
+async fn a_held_compaction_whose_process_went_opens_it_again_and_runs() {
+    let calls = Arc::new(DriverCalls::default());
+    let mut driver = recording_driver(&calls);
+    let reviving = Arc::clone(&calls);
+    driver.expect_resume_session().returning(move |params| {
+        reviving.is_process_down.store(false, Ordering::SeqCst);
+        resumed_with_runs_waiting(params)
+    });
+    let fixture = fixture(driver).await;
+    fixture.offer_compaction();
+    let run_id = fixture.insert_run("running").await;
+    calls.is_turn_in_flight.store(true, Ordering::SeqCst);
+    let held = timeout(
+        WAIT,
+        fixture
+            .queue
+            .compact_context(compaction_request(fixture.session_id)),
+    )
+    .await
+    .expect("the compaction answers")
+    .expect("the compaction is held");
+    let SessionContextCompactResponse::Held { queue_item_id } = held else {
+        panic!("a compaction behind a running turn is held, not {held:?}");
+    };
+
+    // The turn ends and the process goes with it, before the queue hears it gone.
+    calls.is_turn_in_flight.store(false, Ordering::SeqCst);
+    calls.is_process_down.store(true, Ordering::SeqCst);
+    fixture.set_run_state(run_id, "completed");
+    fixture
+        .queue
+        .lifecycle
+        .settle_ended_run(fixture.session_id, run_id);
+    timeout(WAIT, async {
+        while fixture.stored_state(queue_item_id) != RecordedQueueItemState::Admitted {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the held compaction runs once its session is opened again");
+    timeout(WAIT, fixture.queue.stop())
+        .await
+        .expect("the queue's work settles");
+
+    assert!(!calls.is_process_down.load(Ordering::SeqCst));
+    // Asked behind the turn, refused for the gone process, then compacted on the one reopened.
+    assert_eq!(calls.compactions.load(Ordering::SeqCst), 3);
+}
+
+// A held compaction whose command holds the session's turn hands the message waiting behind it
+// for after that turn, and the run it waits for gives way rather than start with it; a hand the
+// driver refuses, nothing sent, leaves the message to open the run. Killed by handing nothing (the
+// run then opens its own turn after the compaction), by handing before the turn changes, by
+// handing for the running turn rather than after it, by the run's start taking the handed message
+// anyway (the provider would run it twice), and by marking a refused one not delivered.
+#[rstest]
+#[case::taken(false)]
+#[case::refused(true)]
+#[tokio::test]
+async fn a_held_compaction_hands_the_message_behind_it_once_its_command_holds_the_turn(
+    #[case] is_refused: bool,
+) {
+    let calls = Arc::new(DriverCalls::default());
+    calls
+        .is_next_turn_handed_during_turn
+        .store(true, Ordering::SeqCst);
+    calls
+        .refused_steers_left
+        .store(usize::from(is_refused), Ordering::SeqCst);
+    let fixture = fixture(recording_driver(&calls)).await;
+    fixture.offer_compaction();
+    let ended_run_id = fixture.insert_run("running").await;
+    fixture.set_run_state(ended_run_id, "completed");
+    let run_id = fixture.insert_run("queued").await;
+    let compaction_id = fixture
+        .queue_body(run_id, QueueItemBody::Compaction {})
+        .await;
+    let message_id = fixture.queue_message(run_id).await;
+    let compaction = calls.compaction_pause.arm();
+
+    let reconciled = fixture.queue.lifecycle.reconcile(fixture.session_id);
+    timeout(WAIT, compaction.reached)
+        .await
+        .expect("the run's start compacts first")
+        .expect("the compaction reaches the driver");
+    sleep(HELD_WATCH).await;
+    let steers_before_the_turn_changes = calls.steers();
+    calls.turn_changes.notify_one();
+    timeout(WAIT, async {
+        while calls.steers().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the message is handed behind the compaction");
+    compaction.release.send(()).expect("the compaction waits");
+    timeout(WAIT, async {
+        while fixture.stored_state(compaction_id) == RecordedQueueItemState::Queued {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the compaction's end is written");
+    sleep(HELD_WATCH).await;
+    timeout(WAIT, fixture.queue.stop())
+        .await
+        .expect("the run's start settles, or gives up its wait at the stop");
+    drop(reconciled);
+
+    assert!(
+        steers_before_the_turn_changes.is_empty(),
+        "{steers_before_the_turn_changes:?}"
+    );
+    assert_eq!(calls.steers(), [(message_id, false)]);
+    assert_eq!(
+        fixture.stored_state(compaction_id),
+        RecordedQueueItemState::Admitted
+    );
+    if is_refused {
+        assert_eq!(calls.starts(), [(run_id, message_id)]);
+        assert_eq!(
+            fixture.stored_state(message_id),
+            RecordedQueueItemState::Admitted
+        );
+    } else {
+        assert!(calls.starts().is_empty(), "{:?}", calls.starts());
+        assert_eq!(
+            fixture.stored_state(message_id),
+            RecordedQueueItemState::Queued
+        );
+        assert_eq!(fixture.run_state(run_id), "queued");
+    }
 }
 
 impl Fixture {

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sidekicks_provider::driver::contract::plan_verdict::PlanVerdict;
 
 use super::PLAN_KEPT_REASON;
+use crate::delivery::requests::answers::compose_claude_ask_deny;
 use crate::delivery::requests::{ClaudeInboundRequests, ClaudeRequestAnswerError, write_answer};
 use crate::session::permission_level::claude_permission_mode_for;
 use crate::session::state::LiveClaudeSession;
@@ -36,9 +37,7 @@ impl ClaudeInboundRequests {
 // The answer Claude Code reads for `verdict`.
 fn compose_plan_verdict_answer(verdict: PlanVerdict) -> Value {
     match verdict {
-        PlanVerdict::Keep {} | PlanVerdict::HandOff {} => {
-            json!({"behavior": "deny", "message": PLAN_KEPT_REASON})
-        }
+        PlanVerdict::Keep {} | PlanVerdict::HandOff {} => compose_claude_ask_deny(PLAN_KEPT_REASON),
         PlanVerdict::Build { level } => json!({
             "behavior": "allow",
             "updatedPermissions": [{

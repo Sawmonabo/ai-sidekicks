@@ -302,20 +302,7 @@ pub(crate) async fn read_running_kept_services(
     codex_home: &Path,
 ) -> Result<Vec<RunningKeptService>, CodexError> {
     let read = async {
-        let record_file = LastingServiceRecordFile::of_socket(
-            data_folder,
-            codex_home,
-            &home_socket_path(codex_home),
-        )
-        .map_err(|error| start_failed("The Codex service's record could not be named.", error))?;
-        let locked = tokio::task::spawn_blocking(move || record_file.lock_existing())
-            .await
-            .map_err(io::Error::other)
-            .and_then(|locked| locked)
-            .map_err(|error| {
-                start_failed("The Codex service's record could not be locked.", error)
-            })?;
-        let Some(locked) = locked else {
+        let Some(locked) = lock_existing_home_record(data_folder, codex_home).await? else {
             return Ok(Vec::new());
         };
         let kept = read_kept_records(&Arc::new(locked))
@@ -338,6 +325,56 @@ pub(crate) async fn read_running_kept_services(
         )
     };
     read.await.map_err(|failure| failure.error)
+}
+
+/// Retires each record of the Codex folder `codex_home`, under `data_folder`, whose service ended,
+/// read under the folder's lock, and answers whether a running service a start may join is left,
+/// as [`find_joinable`] finds one. Touches no running service, nor a record that does not read,
+/// which the folder's next start settles, and makes no records' folder where none is. Fails as a
+/// record's name, lock, read, re-pin or retire fails.
+pub(crate) async fn retire_ended_kept_services(
+    data_folder: &Path,
+    codex_home: &Path,
+) -> Result<bool, CodexError> {
+    let settle = async {
+        let Some(locked) = lock_existing_home_record(data_folder, codex_home).await? else {
+            return Ok(false);
+        };
+        let locked = Arc::new(locked);
+        let readable = read_kept_records(&locked)
+            .await?
+            .into_iter()
+            .filter_map(|(locked, read)| match read {
+                Ok(record) => record.map(|record| Ok((locked, record))),
+                Err(error) if UnreadableServiceRecord::is_cause_of(&error) => None,
+                Err(error) => Some(Err(record_read_failed(error))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (running, ended) = repin_kept_records(readable).await?;
+        for (ended_locked, record) in ended {
+            retire_former_service(&ended_locked, record).await?;
+        }
+        Ok::<_, StartFailure>(find_joinable(&running, locked.file()).is_some())
+    };
+    settle.await.map_err(|failure| failure.error)
+}
+
+// The lock of the records of the Codex folder `codex_home` under `data_folder`, on its home
+// socket's record, `None` where the folder keeps no records. Fails as the name or the lock does.
+async fn lock_existing_home_record(
+    data_folder: &Path,
+    codex_home: &Path,
+) -> Result<Option<LockedServiceRecord>, StartFailure> {
+    let record_file =
+        LastingServiceRecordFile::of_socket(data_folder, codex_home, &home_socket_path(codex_home))
+            .map_err(|error| {
+                start_failed("The Codex service's record could not be named.", error)
+            })?;
+    tokio::task::spawn_blocking(move || record_file.lock_existing())
+        .await
+        .map_err(io::Error::other)
+        .and_then(|locked| locked)
+        .map_err(|error| start_failed("The Codex service's record could not be locked.", error))
 }
 
 /// The read of every record file kept for the folder's services under the start's own hold

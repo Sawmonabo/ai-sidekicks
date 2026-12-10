@@ -1,12 +1,12 @@
 //! A tool server's form closed from its card unanswered, `declined` or `canceled`: its server is
 //! sent `decline` or `cancel` with no content through whoever holds its request, then one write
-//! settles the record `canceled`, appends `question.canceled` with the person's reason and moves
-//! the run back to `running`, so the turn keeps running and nothing interrupts it. No answer text
-//! and no person's turn are written. A close the tool server keeps for its next ask leaves the
-//! question open until that ask takes it. One given while no request holds the question, as after
-//! the daemon's restart, settles it at once and is kept as an orphaned reply, which the question
-//! asked again or the run's continue takes once, since no process runs the turn. Only a tool
-//! server's form is closable.
+//! settles the record `canceled`, appends `question.canceled` with the person's reason and the
+//! device that closed it, and moves the run back to `running`, so the turn keeps running and
+//! nothing interrupts it. No answer text and no person's turn are written. A close the tool server
+//! keeps for its next ask leaves the question open until that ask takes it. One given while no
+//! request holds the question, as after the daemon's restart, settles it at once and is kept as an
+//! orphaned reply, which the question asked again or the run's continue takes once, since no
+//! process runs the turn. Only a tool server's form is closable.
 
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -16,6 +16,7 @@ use sidekicks_contracts::question::{
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::port::question::{QuestionReply, ToolServerAnswerDelivery};
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -31,12 +32,12 @@ use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
 impl QuestionsService {
     /// Closes `question_id` of `session_id`, held by `holder` and asked as `asked`, as `close`
-    /// says, once the caller found it open and its agent waiting; the caller holds the question's
-    /// lock. Answers `canceled`, the state a settled record reads back, or `kept` for a close the
-    /// tool server kept for its next ask, with the session and run of a close kept orphaned, which
-    /// the run's continue owes. Refused `question.notClosable` for a record that is no tool
-    /// server's form, nothing sent; fails as the send fails, nothing written, or as the write fails
-    /// after the close went out.
+    /// from `device_id` says, once the caller found it open and its agent waiting; the caller
+    /// holds the question's lock. Answers `canceled`, the state a settled record reads back, or
+    /// `kept` for a close the tool server kept for its next ask, with the session and run of a
+    /// close kept orphaned, which the run's continue owes. Refused `question.notClosable` for a
+    /// record that is no tool server's form, nothing sent; fails as the send fails, nothing
+    /// written, or as the write fails after the close went out.
     pub(super) async fn close_question(
         &self,
         question_id: QuestionId,
@@ -44,6 +45,7 @@ impl QuestionsService {
         holder: &QuestionHolder,
         asked: &QuestionAskedPayload,
         close: QuestionClose,
+        device_id: DeviceId,
     ) -> Result<(QuestionResolveState, Option<(SessionId, RunId)>), QuestionError> {
         let run_id = match (holder, asked) {
             (QuestionHolder::Run(run_id), QuestionAskedPayload::Run(asked))
@@ -64,7 +66,14 @@ impl QuestionsService {
                 &QuestionReply::Close(close),
             );
             let (state, is_orphaned) = self
-                .settle_canceled(question_id, session_id, run_id, reason, vec![orphaned])
+                .settle_canceled(
+                    question_id,
+                    session_id,
+                    run_id,
+                    reason,
+                    Some(device_id),
+                    vec![orphaned],
+                )
                 .await?;
             return Ok((state.into(), is_orphaned.then_some((session_id, run_id))));
         };
@@ -78,12 +87,19 @@ impl QuestionsService {
             .await?;
         let state = match delivery {
             ToolServerAnswerDelivery::Delivered => {
-                self.settle_canceled(question_id, session_id, run_id, reason, Vec::new())
-                    .await?
-                    .0
+                self.settle_canceled(
+                    question_id,
+                    session_id,
+                    run_id,
+                    reason,
+                    Some(device_id),
+                    Vec::new(),
+                )
+                .await?
+                .0
             }
             ToolServerAnswerDelivery::Kept => {
-                if self.keep_answer(&question_id, KeptAnswer::Close(close)) {
+                if self.keep_answer(&question_id, KeptAnswer::Close { close, device_id }) {
                     return Ok((QuestionResolveState::Kept, None));
                 }
                 // Let go meanwhile: the question was settled, so its state is read back.
@@ -97,23 +113,25 @@ impl QuestionsService {
     }
 
     /// Settles open `question_id` of `session_id`, which `run_id` waits on, `canceled` for
-    /// `reason` in the write that moves the run back to `running`, with `statements` beside it,
-    /// and lets its request go; answers the state and whether this write settled it. A write
-    /// refused because the run's end, an answer or a close settled it first reads that state back.
-    /// Fails as the write fails with the question still open, or as the read fails.
+    /// `reason`, from `device_id` where the person closed it, in the write that moves the run back
+    /// to `running`, with `statements` beside it, and lets its request go; answers the state and
+    /// whether this write settled it. A write refused because the run's end, an answer or a close
+    /// settled it first reads that state back. Fails as the write fails with the question still
+    /// open, or as the read fails.
     pub(super) async fn settle_canceled(
         &self,
         question_id: QuestionId,
         session_id: SessionId,
         run_id: RunId,
         reason: QuestionCanceledReason,
+        device_id: Option<DeviceId>,
         mut statements: Vec<WriteStatement>,
     ) -> Result<(QuestionSettledState, bool), QuestionError> {
         statements.insert(
             0,
             settle_question_statement(&question_id, QuestionSettledState::Canceled),
         );
-        let canceled = canceled_event(session_id, question_id, reason)?;
+        let canceled = canceled_event(session_id, question_id, reason, device_id)?;
         let moved = self
             .engine
             .transition(

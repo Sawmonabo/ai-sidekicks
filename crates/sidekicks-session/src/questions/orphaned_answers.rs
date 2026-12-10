@@ -1,7 +1,8 @@
 //! The orphaned answers: an answer given, or a tool server's form closed, while no provider request
 //! held its question, as after the daemon's restart before its provider asked again, kept so the
 //! question asked again and the run's continue each take it once; the continue reads a close as
-//! one line, `Declined` or `Canceled`.
+//! one line, `Declined` or `Canceled`, and a close the continue told the agent is never handed to
+//! the form asked again, which the person answers afresh.
 //!
 //! - A plain answer's or a close's row is written in the reply's own write. A question replied to
 //!   while a request held it has none: that request took the reply.
@@ -9,6 +10,9 @@
 //!   continue reads it with the secret masked.
 //! - Each hand claims its mark before the answer goes out, so a stop between the two loses that
 //!   hand and never repeats it. A continue that failed gives its mark back for the next continue.
+//! - Each claim checks the other hand's mark in the same write: a continue never takes a reply the
+//!   question asked again took, and the question asked again never takes a close a continue told
+//!   the agent, so of two racing hands of a close exactly one takes it.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -51,12 +55,20 @@ const CONTINUE_HAND: HandedMark = HandedMark {
     mark_column: "continue_handed_at",
 };
 
-// The run's orphaned replies to a question of the same pages that no question asked again took yet.
+// A reply the question asked again took is not repeated to the agent.
+const CONTINUE_HAND_CONDITION: &str = "call_handed_at IS NULL";
+
+// A close a continue told the agent is never handed to the form asked again.
+const CALL_HAND_CONDITION: &str = "close IS NULL OR continue_handed_at IS NULL";
+
+// The run's orphaned replies to a question of the same pages that no question asked again took
+// yet, but a close a continue already told the agent.
 const ORPHANED_CALL_ANSWERS_SQL: &str =
     "SELECT orphaned.question_id, orphaned.answer, orphaned.close, orphaned.recorded_at
   FROM question_orphaned_answers AS orphaned
   JOIN questions ON questions.id = orphaned.question_id
   WHERE orphaned.run_id = @runId AND orphaned.call_handed_at IS NULL
+    AND (orphaned.close IS NULL OR orphaned.continue_handed_at IS NULL)
     AND questions.input_digest = @inputDigest";
 
 // The session's orphaned replies neither a continue nor the question asked again took yet, since a
@@ -179,10 +191,13 @@ impl OrphanedSecretAnswers {
     }
 
     // Sets `question_id`'s continue mark to `is_handed`: whether it changed, or `None` where no
-    // secret answer of it is kept.
+    // secret answer of it is kept. A mark is not set on answers the question asked again took.
     fn mark_continue(&self, question_id: &QuestionId, is_handed: bool) -> Option<bool> {
         let mut orphaned = lock(&self.0);
         let orphaned = orphaned.get_mut(question_id)?;
+        if is_handed && orphaned.answers.is_none() {
+            return Some(false);
+        }
         let is_changed = orphaned.is_continue_handed != is_handed;
         orphaned.is_continue_handed = is_handed;
         Some(is_changed)
@@ -301,14 +316,18 @@ impl QuestionsService {
     }
 
     /// Claims the question's orphaned answer for a run's continue: true for the one caller that
-    /// takes it, false once it was taken and for a question with no orphaned answer. Fails as the
-    /// claim's write fails.
+    /// takes it, false once it was taken, once the question asked again took it and for a question
+    /// with no orphaned answer. Fails as the claim's write fails.
     pub async fn claim_continue(&self, question_id: QuestionId) -> Result<bool, QuestionError> {
         if let Some(is_claimed) = self.orphaned_secrets.mark_continue(&question_id, true) {
             return Ok(is_claimed);
         }
         Ok(CONTINUE_HAND
-            .claim(&self.writer, question_id.text().as_str())
+            .claim_while(
+                &self.writer,
+                question_id.text().as_str(),
+                CONTINUE_HAND_CONDITION,
+            )
             .await?)
     }
 
@@ -329,7 +348,8 @@ impl QuestionsService {
 
     /// Hands the oldest orphaned reply of `run_id` to a question of `input_digest`'s pages, that
     /// no question asked again took yet, to `request_id` through `answered_by`, its mark claimed
-    /// first: the answers, or a tool server's form closed as `decline` or `cancel`. Answers the
+    /// first: the answers, or a tool server's form closed as `decline` or `cancel` that no
+    /// continue told the agent. Answers the
     /// question it replied to, or `None` where no such reply is kept. Fails as the read, the claim
     /// or the hand fails; a hand that fails after its claim is not repeated.
     pub(super) async fn hand_orphaned_answer(
@@ -381,7 +401,11 @@ impl QuestionsService {
             let reply = match rows.remove(&question_id) {
                 Some((_, reply)) => {
                     if !CALL_HAND
-                        .claim(&self.writer, question_id.text().as_str())
+                        .claim_while(
+                            &self.writer,
+                            question_id.text().as_str(),
+                            CALL_HAND_CONDITION,
+                        )
                         .await?
                     {
                         continue;

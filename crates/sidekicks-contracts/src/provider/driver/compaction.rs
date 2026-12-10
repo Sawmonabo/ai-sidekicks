@@ -1,7 +1,8 @@
 //! The answer to a person's compaction of a session's conversation, composed by the daemon from
 //! the wait's own end: applied, held behind a running turn, refused before anything was sent, or
-//! failed after it was sent; and the refused or failed end alone, which a held compaction's queue
-//! item reads as when it did not compact.
+//! failed once sent or once its write failed; the driver's own answer, which is never held; and
+//! the refused or failed end alone, which a held compaction's queue item reads as when it did not
+//! compact.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ pub enum CompactionRefusal {
     NoConversation,
 }
 
-/// Why a compaction that was sent did not compact.
+/// Why a compaction that was sent, or whose write failed, did not compact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(inline)]
@@ -38,7 +39,8 @@ pub enum CompactionFailure {
 }
 
 /// Declares one compaction answer tagged on `status`: the arms its declaration names, then the two
-/// every answer that did not compact ends in, `refused` with nothing sent and `failed` once sent.
+/// every answer that did not compact ends in, `refused` with nothing sent and `failed` once sent or
+/// once its write failed.
 macro_rules! compaction_answer {
     ($(#[doc = $doc:literal])+ $name:ident { $($arms:tt)* }) => {
         $(#[doc = $doc])+
@@ -57,7 +59,7 @@ macro_rules! compaction_answer {
                 /// Why.
                 reason: CompactionRefusal,
             },
-            /// It was sent and the provider did not compact.
+            /// It was sent, or its write failed, and the provider did not compact.
             Failed {
                 /// Why.
                 reason: CompactionFailure,
@@ -78,7 +80,7 @@ macro_rules! compaction_answer {
 compaction_answer! {
     /// The answer to `session.context.compact`: `applied` only after the provider's compaction was
     /// seen, `held` when it waits on the lead's queue for the running turn's end, `refused` when
-    /// nothing was sent, `failed` when it was sent and nothing was compacted.
+    /// nothing was sent, `failed` when it was sent, or its write failed, and nothing was compacted.
     SessionContextCompactResponse {
         /// The provider compacted.
         Applied {},
@@ -92,9 +94,28 @@ compaction_answer! {
 }
 
 compaction_answer! {
+    /// A driver's answer to a compaction it was asked to make: the person's answer without `held`,
+    /// which only the queue gives.
+    CompactionAnswer {
+        /// The provider compacted.
+        Applied {},
+    }
+}
+
+compaction_answer! {
     /// How a compaction that did not compact ended, as the answer's own `refused` and `failed`
     /// arms say it: what a held compaction's item reads once its compaction was refused or failed.
     CompactionNotApplied {}
+}
+
+impl From<CompactionAnswer> for SessionContextCompactResponse {
+    fn from(answer: CompactionAnswer) -> Self {
+        match answer {
+            CompactionAnswer::Applied {} => Self::Applied {},
+            CompactionAnswer::Refused { reason } => Self::Refused { reason },
+            CompactionAnswer::Failed { reason, detail } => Self::Failed { reason, detail },
+        }
+    }
 }
 
 /// The TypeScript module of a compaction's answer.
@@ -102,8 +123,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "provider/driver/compaction",
     doc: "The answer to a person's compaction of a session's conversation, composed by the daemon \
           from the wait's own end: applied, held behind a running turn, refused before anything \
-          was sent, or failed after it was sent; and the refused or failed end alone, which a held \
-          compaction's queue item reads as when it did not compact.",
+          was sent, or failed once sent or once its write failed; and the refused or failed end \
+          alone, which a held compaction's queue item reads as when it did not compact.",
     definitions: &[
         Definition::read::<SessionContextCompactResponse>(),
         Definition::read::<CompactionNotApplied>(),

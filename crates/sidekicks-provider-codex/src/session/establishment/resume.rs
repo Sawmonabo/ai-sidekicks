@@ -101,7 +101,7 @@ impl CodexSessionEstablishment {
     }
 
     // Moves the record onto the resumed conversation: its service, binding, status sink, turns,
-    // tier and effort, its hold on the daemon's tool servers, its mode sent again, and its routing
+    // tier, effort and running profile, its hold on the daemon's tool servers, its mode sent again, and its routing
     // band rebound on the sum already metered; the binding it retires lets go of its held presses
     // and ends its leg's status, once, where its process's end has not. The record changes only
     // once every step that can fail is done; a failure releases the conversation's registration
@@ -114,7 +114,7 @@ impl CodexSessionEstablishment {
         function_legs: ResumeFunctionLegs,
         resumed: Result<(CodexResumedThread, Option<CodexDaemonToolServers>), CodexError>,
     ) -> Result<CodexInPlaceResume, CodexError> {
-        let (resumed, tool_servers) = resumed?;
+        let (mut resumed, tool_servers) = resumed?;
         let runs = answer_codex_resumed_turns(
             resumed.status,
             &resumed.listed_turns,
@@ -151,6 +151,7 @@ impl CodexSessionEstablishment {
             .collect();
         record.declared_output_speed = resumed.declared_output_speed;
         record.reasoning_effort = resumed.reasoning_effort;
+        record.note_running_profile(resumed.profile_fallback.take());
         self.record_service_process(record.session_id, &record.service);
         self.dependencies
             .provider_commands
@@ -184,12 +185,12 @@ impl CodexSessionEstablishment {
         let was_held = service
             .threads_of(&record.session_id)
             .contains(&record.thread_id);
-        let reply = self
+        let (reply, profile_fallback) = self
             .request_resume_with_settings(record, service, &connection, tool_servers, was_held)
             .await?;
         // Registered before the history read, so the thread's frames reach the session from now.
         service.register_thread(record.thread_id.clone(), record.session_id);
-        match read_resumed_thread(record, &connection, &reply, was_held).await {
+        match read_resumed_thread(record, &connection, &reply, was_held, profile_fallback).await {
             Ok(resumed) => Ok(resumed),
             Err(error) => {
                 if !was_held {

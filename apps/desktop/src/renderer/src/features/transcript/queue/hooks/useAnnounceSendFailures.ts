@@ -7,10 +7,10 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
+import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { drawsWaitingRow } from "../item-words.js";
 import type { QueueFeed } from "../reading.js";
-import { NOT_DELIVERED_WORDS } from "../waiting-rows.js";
 
 /** Says each send failure that arrives while the feed is mounted, once. */
 export function useAnnounceSendFailures(sessionStore: SessionStore, queue: QueueFeed): void {

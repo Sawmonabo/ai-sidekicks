@@ -156,6 +156,11 @@ impl CodexSessionDisposal for CodexDriverEffects {
                 let_go_codex_session_record(&inbound, CodexRecordExit::SessionContinues).await;
                 claim.vacate();
             }
+            // The queue forgets the session's process, so its next admission resumes the
+            // conversation instead of asking a record that is gone.
+            if let Some(listener) = parts.ports.process_gone.port() {
+                listener.process_gone(session_id);
+            }
         });
     }
 }

@@ -22,9 +22,6 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::read_current_account;
-use sidekicks_provider::driver::session_control::auth_probe::{
-    DriverAuthProbeResult, DriverAuthProbeStatus, build_auth_probe_result,
-};
 use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, ProviderCommandsListener, RevokeRuleParams, SessionCommandAnswer,
     StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
@@ -39,9 +36,7 @@ use crate::capabilities::{CLAUDE_DEFAULT_MODEL_POINTER, resolve_claude_model_cat
 use crate::delivery::requests::answers::claude_project_folder;
 use crate::pricing::CLAUDE_CLASSIFIER_MODEL;
 use crate::run::start::claude_session_unavailable;
-use crate::session::errors::{
-    ClaudeSessionError, ClaudeSessionUnavailableReason, record_unheard_claude_failure,
-};
+use crate::session::errors::{ClaudeSessionUnavailableReason, record_unheard_claude_failure};
 use crate::session::establishment::spawn_sources::{
     claude_account_config_folder, claude_account_settings_file,
 };
@@ -60,9 +55,7 @@ use crate::session::transport::readings::ClaudeSessionFolderReadRequest;
 use crate::session::ultracode::observe_claude_options;
 use crate::settings_rows::compose_claude_rows;
 use crate::spawn::environment::ClaudeProcessHome;
-use crate::spawn::launch::{
-    ClaudeLaunchError, initialize_reply::read_claude_initialize_declaration,
-};
+use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 use crate::spawn::settings::launch_held::ClaudeRulesChange;
 
 mod mcp_sign_in;
@@ -526,43 +519,6 @@ impl ClaudeDriver {
         let result = read?;
         self.figures.note_build(&result.cli_version.raw_version);
         Ok(result)
-    }
-
-    /// How `provider_account_id`'s account is signed in, read from a process that takes no turn
-    /// on that account's home. Fails as the account's folders cannot be resolved.
-    pub(crate) async fn probe_auth(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> Result<DriverAuthProbeResult, DriverError> {
-        let environment = self
-            .sources
-            .account_environment(&provider_account_id)
-            .await?;
-        Ok(
-            match self
-                .starts
-                .probe_sign_in(environment, provider_account_id)
-                .await
-            {
-                Ok(detail) => {
-                    build_auth_probe_result(DriverAuthProbeStatus::Authenticated, &detail)
-                }
-                Err(error) => {
-                    let is_signed_out = matches!(
-                        &error,
-                        ClaudeLaunchError::Session(
-                            ClaudeSessionError::AuthenticationRequired { .. }
-                        )
-                    );
-                    let status = if is_signed_out {
-                        DriverAuthProbeStatus::Unauthenticated
-                    } else {
-                        DriverAuthProbeStatus::Indeterminate
-                    };
-                    build_auth_probe_result(status, &error.to_string())
-                }
-            },
-        )
     }
 
     /// `Output style` and `Advisor`, each with the app's pick in `app_values` or what a new

@@ -1,14 +1,16 @@
 //! Where Codex compacts each model on each window, which no request reports: measured by a
-//! calibration run for every model a service's catalog lists, at each catalog read, stored by
-//! build, model, window and the catalog's digest, and answered from memory. A limit is settled
-//! once per catalog: one that failed is tried again only once its build prints another catalog,
-//! or in the next daemon run, and a settle whose catalog was replaced meanwhile is done again on
-//! the newer one. A limit a session asks for that no read settled is settled on its first ask. A
-//! reading made meanwhile falls back to Codex's default point.
+//! calibration run for every model the picker offers from an account's catalog, at each read of
+//! the picker's list, stored by build, model, window and the catalog's digest, and answered from
+//! memory, each account's catalog kept apart. A limit is settled once per catalog: one that failed
+//! is tried again only once its build prints another catalog for its account, or in the next
+//! daemon run, and a settle whose catalog was replaced meanwhile is done again on the newer one. A
+//! limit a session asks for that no read settled is settled on its first ask. A reading made
+//! meanwhile falls back to Codex's default point.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -16,11 +18,12 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use tokio_util::task::TaskTracker;
 
 use crate::calibration::measurement::{
-    CodexCalibrationRequest, compose_codex_calibration_catalog, measure_codex_compaction_limit,
-    read_codex_service_catalog, remove_left_calibration_folder,
+    CodexCalibrationError, CodexCalibrationRequest, compose_codex_calibration_catalog,
+    measure_codex_compaction_limit, read_codex_service_catalog, remove_left_calibration_folder,
 };
 use crate::calibration::store::{CodexMeasuredWindow, read_stored_codex_limit, store_codex_limit};
 use crate::model_windows::CodexCatalogReading;
+use crate::service::command::CodexCatalogOwner;
 use crate::service::supervisor::CodexService;
 
 mod log_reading;
@@ -28,11 +31,19 @@ mod measurement;
 mod stand_in;
 pub(crate) mod store;
 
-/// One limit's key in memory: the Codex build, the model and the larger window the session
+/// One catalog's key in memory: the Codex build that printed it and whose catalog it is, so two
+/// accounts on one build keep their own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CodexCatalogKey {
+    provider_version: String,
+    owner: CodexCatalogOwner,
+}
+
+/// One limit's key in memory: its catalog's key, the model and the larger window the session
 /// chose, `None` for the model's default.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CodexLimitKey {
-    provider_version: String,
+    catalog: CodexCatalogKey,
     request: CodexCalibrationRequest,
 }
 
@@ -44,7 +55,7 @@ enum CodexLimitState {
     /// Known, in tokens, for the catalog of `digest`.
     Known { limit: u64, digest: blake3::Hash },
     /// Its read and measurement failed on the catalog of `digest`, `None` where no catalog could
-    /// be read; it stays unknown until its build prints another catalog.
+    /// be read; it stays unknown until its build prints another catalog for its account.
     Unknown { digest: Option<blake3::Hash> },
 }
 
@@ -54,8 +65,8 @@ pub(crate) struct CodexCompactionLimits {
     writer: Arc<PortRegistration<Arc<DatabaseWriter>>>,
     tasks: TaskTracker,
     limits: Mutex<HashMap<CodexLimitKey, CodexLimitState>>,
-    // The catalog each build last printed in this daemon run, with its digest.
-    catalogs: Mutex<HashMap<String, (blake3::Hash, CodexCatalogReading)>>,
+    // The catalog each build last printed for each account in this daemon run, with its digest.
+    catalogs: Mutex<HashMap<CodexCatalogKey, (blake3::Hash, CodexCatalogReading)>>,
     // The one removal, per daemon run, of the scratch a former run left, done before any run.
     sweep: tokio::sync::OnceCell<()>,
     // Held through each run, since every run takes the one scratch folder.
@@ -82,9 +93,10 @@ impl CodexCompactionLimits {
     }
 
     /// The limit, in tokens, at which `service`'s Codex build compacts `model_id` on the window
-    /// the session runs, `requested_window` where it chose the larger one; `None` while it is read
-    /// or measured, after both failed, or for a service whose build is unread. A first ask starts
-    /// the read, and the measurement where nothing is stored, in the background.
+    /// the session runs, `requested_window` where it chose the larger one, on the catalog of the
+    /// account the service runs on; `None` while it is read or measured, after both failed, or for
+    /// a service whose build is unread. A first ask starts the read, and the measurement where
+    /// nothing is stored, in the background.
     pub(crate) fn limit(
         self: &Arc<Self>,
         service: &Arc<CodexService>,
@@ -93,7 +105,10 @@ impl CodexCompactionLimits {
     ) -> Option<u64> {
         let provider_version = service.version_reading()?.report.raw_version;
         let key = CodexLimitKey {
-            provider_version,
+            catalog: CodexCatalogKey {
+                provider_version,
+                owner: CodexCatalogOwner::of(service),
+            },
             request: CodexCalibrationRequest {
                 model_id: model_id.to_owned(),
                 requested_window,
@@ -111,25 +126,36 @@ impl CodexCompactionLimits {
         None
     }
 
-    /// Measures where `service`'s build compacts every model `catalog` lists, on its default
-    /// window and on its larger one, in the background: each limit not settled yet, and each one
-    /// settled on another catalog, the one a settle under way runs aside.
+    /// Measures where `service`'s build compacts each model of `offered`, the picker's list, that
+    /// `catalog` lists, and each model a limit is already kept for on that catalog's account, on
+    /// its default window and on its larger one, in the background: each limit not settled yet,
+    /// and each one settled on another catalog, the one a settle under way runs aside.
     pub(crate) fn calibrate_catalog(
         self: &Arc<Self>,
         service: &Arc<CodexService>,
         provider_version: &str,
         catalog: &CodexCatalogReading,
+        offered: &[ProviderModel],
     ) {
         let digest = blake3::hash(catalog.dump.as_bytes());
+        let catalog_key = CodexCatalogKey {
+            provider_version: provider_version.to_owned(),
+            owner: catalog.owner.clone(),
+        };
         // `limits` is taken before `catalogs` wherever both are held, so a settle reads the
         // catalog and stores its limit with no newer catalog put in between.
         let mut limits = lock(&self.limits);
-        lock(&self.catalogs).insert(provider_version.to_owned(), (digest, catalog.clone()));
-        let due = select_due_limits(
-            &limits,
-            list_catalog_keys(provider_version, catalog),
-            digest,
-        );
+        lock(&self.catalogs).insert(catalog_key.clone(), (digest, catalog.clone()));
+        let keys = list_catalog_keys(&catalog_key, catalog)
+            .into_iter()
+            .filter(|key| {
+                limits.contains_key(key)
+                    || offered
+                        .iter()
+                        .any(|model| model.id.as_str() == key.request.model_id)
+            })
+            .collect();
+        let due = select_due_limits(&limits, keys, digest);
         for key in &due {
             limits.insert(key.clone(), CodexLimitState::Pending);
         }
@@ -139,7 +165,7 @@ impl CodexCompactionLimits {
         }
     }
 
-    // Reads or measures `key`'s limit in the background on its build's newest catalog and keeps
+    // Reads or measures `key`'s limit in the background on its catalog's newest read and keeps
     // what came of it; a result whose catalog was replaced meanwhile is dropped and the limit
     // settled again on the newer one.
     fn settle(self: &Arc<Self>, service: &Arc<CodexService>, key: CodexLimitKey) {
@@ -152,7 +178,7 @@ impl CodexCompactionLimits {
                 let (digest, state) = compaction_limits.read_or_measure(&service, &key).await;
                 let mut limits = lock(&compaction_limits.limits);
                 let current = lock(&compaction_limits.catalogs)
-                    .get(&key.provider_version)
+                    .get(&key.catalog)
                     .map(|(current, _catalog)| *current);
                 if digest.is_none() || digest == current {
                     limits.insert(key, state);
@@ -163,7 +189,7 @@ impl CodexCompactionLimits {
         });
     }
 
-    // The stored limit of `key`'s build, model and window on its build's newest catalog, the
+    // The stored limit of `key`'s build, model and window on its catalog's newest read, the
     // service's own read now where none was, else one measured now and stored, with the digest of
     // the catalog it settled on; a failure is logged and settles the limit unknown.
     async fn read_or_measure(
@@ -171,7 +197,7 @@ impl CodexCompactionLimits {
         service: &CodexService,
         key: &CodexLimitKey,
     ) -> (Option<blake3::Hash>, CodexLimitState) {
-        let catalog = match self.catalog_of(service, &key.provider_version).await {
+        let catalog = match self.catalog_of(service, &key.catalog).await {
             Ok(catalog) => catalog,
             Err(error) => {
                 report_unsettled(key, &*error);
@@ -194,20 +220,23 @@ impl CodexCompactionLimits {
         (Some(digest), state)
     }
 
-    // The newest catalog `provider_version` printed, read from `service` and kept where no read
-    // gave one yet.
+    // The newest catalog of `key`'s build and account, read from `service` and kept where no read
+    // gave one yet. Fails where the read fails, or where the service now runs on another account.
     async fn catalog_of(
         &self,
         service: &CodexService,
-        provider_version: &str,
+        key: &CodexCatalogKey,
     ) -> Result<CodexCatalogReading, Box<dyn std::error::Error + Send + Sync>> {
-        if let Some((_digest, catalog)) = lock(&self.catalogs).get(provider_version) {
+        if let Some((_digest, catalog)) = lock(&self.catalogs).get(key) {
             return Ok(catalog.clone());
         }
         let catalog = read_codex_service_catalog(service).await?;
+        if catalog.owner != key.owner {
+            return Err(Box::new(CodexCalibrationError::AccountChanged));
+        }
         let digest = blake3::hash(catalog.dump.as_bytes());
         Ok(lock(&self.catalogs)
-            .entry(provider_version.to_owned())
+            .entry(key.clone())
             .or_insert((digest, catalog))
             .1
             .clone())
@@ -222,7 +251,7 @@ impl CodexCompactionLimits {
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let catalog = compose_codex_calibration_catalog(catalog, &key.request)?;
         let measured = CodexMeasuredWindow {
-            provider_version: key.provider_version.clone(),
+            provider_version: key.catalog.provider_version.clone(),
             model_id: key.request.model_id.clone(),
             window_tokens: catalog.window_tokens,
             catalog_digest: digest.to_hex().to_string(),
@@ -252,14 +281,17 @@ fn report_unsettled(key: &CodexLimitKey, error: &(dyn std::error::Error + 'stati
     tracing::warn!(
         error,
         model = %key.request.model_id,
-        version = %key.provider_version,
+        version = %key.catalog.provider_version,
         "the codex compaction limit could not be read or measured"
     );
 }
 
-// Every limit `catalog` lists for `provider_version`: each model's default window, and its larger
-// one where it offers one.
-fn list_catalog_keys(provider_version: &str, catalog: &CodexCatalogReading) -> Vec<CodexLimitKey> {
+// Every limit `catalog` lists under `catalog_key`: each model's default window, and its larger one
+// where it offers one.
+fn list_catalog_keys(
+    catalog_key: &CodexCatalogKey,
+    catalog: &CodexCatalogReading,
+) -> Vec<CodexLimitKey> {
     catalog
         .windows
         .iter()
@@ -267,7 +299,7 @@ fn list_catalog_keys(provider_version: &str, catalog: &CodexCatalogReading) -> V
             std::iter::once(None)
                 .chain(window.larger_window().map(Some))
                 .map(|requested_window| CodexLimitKey {
-                    provider_version: provider_version.to_owned(),
+                    catalog: catalog_key.clone(),
                     request: CodexCalibrationRequest {
                         model_id: model_id.clone(),
                         requested_window,

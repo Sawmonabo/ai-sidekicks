@@ -19,7 +19,7 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, TakenMessages,
 };
@@ -47,6 +47,7 @@ const HANDS_AT_ONCE: MessageHanding = MessageHanding {
     can_withdraw: true,
     kept_by_process: false,
     reads_priority_message: false,
+    hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
 };
 
 // Two sessions with a run in progress at the restart: one whose provider kept its process across
@@ -177,7 +178,6 @@ async fn a_pass_ends_each_stopping_run_by_its_stop_and_hands_the_persons_interru
                     Ok(ApplyInterventionResponse {
                         status: InterventionResultStatus::Applied,
                         fallback_action: None,
-                        delivered_run_id: None,
                         canceled: Vec::new(),
                     })
                 }
@@ -457,8 +457,8 @@ async fn a_pass_ends_each_stopping_run_by_its_stop_and_hands_the_persons_interru
 async fn a_refused_resume_fails_its_run_and_lists_it_until_the_sessions_next_run() {
     let mut refusing = resuming_driver(1, |_params| DriverResumeResult::Failed {
         recovery_condition: RecoveryCondition::RecoveryNeeded,
-        provider_failure_detail: FreeFormText::new(REFUSED_DETAIL.to_owned())
-            .expect("the refusal's words"),
+        failure: "the provider refused the resume".to_owned(),
+        provider_failure_detail: FreeFormText::new(REFUSED_DETAIL.to_owned()).ok(),
     });
     let kept_ends = expect_kept_turns_ended(&mut refusing, KeptTurnsEnding::ended_now());
     let fixture =

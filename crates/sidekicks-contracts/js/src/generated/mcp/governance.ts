@@ -234,6 +234,7 @@ export type McpServerConfigWriteConflictReason =
  */
 export type McpServerSignInUnsupportedReason =
   | "notReachedAtAddress"
+  | "metadataAddressUnreadable"
   | "metadataAddressNotHttps"
   | "addressUnreadable"
   | "noSignInRoute"

@@ -61,8 +61,8 @@ const V1_TASK_STATUS_METHOD: &str = "notifications/tasks/status";
 /// The `_meta` key naming the task a 2025-11-25 server's request belongs to.
 const RELATED_TASK_META_KEY: &str = "io.modelcontextprotocol/related-task";
 
-/// How long a server may take to start when its entry names no start-up timeout (Claude Code's
-/// and Codex's own default).
+/// How long a server may take to start when its entry names no start-up timeout (the providers'
+/// own default).
 pub(super) const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why a connection to a tool server could not be opened.

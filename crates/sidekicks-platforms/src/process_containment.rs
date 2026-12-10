@@ -1,18 +1,18 @@
 //! The daemon's hold on every process it starts, set before any child starts: on Windows a job the
 //! daemon runs in whose last handle closing ends every process in it, the daemon's crash included,
-//! and a job of its own for each shell; on Linux the daemon takes in the orphans below it and keeps
-//! other processes of the account from reading its memory, and each shell runs in a cgroup of its
-//! own the daemon ends whole where its cgroup was delegated to it. macOS has neither, so its calls
-//! change nothing.
+//! and a job of its own for each shell; on Linux the daemon takes in the orphans below it, reaps
+//! each as it ends and keeps other processes of the account from reading its memory, and each
+//! shell runs in a cgroup of its own the daemon ends whole where its cgroup was delegated to it.
+//! macOS has neither, so its calls change nothing.
 
 use std::io;
 use std::path::PathBuf;
 
-use crate::DaemonInstance;
 #[cfg(target_os = "linux")]
 use crate::linux::process_containment as system;
 #[cfg(target_os = "windows")]
 use crate::windows::process_containment as system;
+use crate::{DaemonInstance, Spawner};
 
 /// Whether [`take_in_orphans`] makes this process a child subreaper: on Linux only, since no
 /// other system offers one.
@@ -32,21 +32,26 @@ pub struct ShellContainment {
     _job: Option<crate::windows::process_containment::ShellJob>,
 }
 
+/// The orphans the daemon takes in, which [`contain_daemon_descendants`] answers so the start
+/// reaps them once its runtime and spawner run.
+pub struct TakenInOrphans {
+    _taken: (),
+}
+
 /// Puts the daemon's own process under its hold of every process it starts: on Windows a new job
 /// that ends every process in it once its last handle closes and lets a child that asks leave it,
 /// unless an outer job refuses it; on Linux a child subreaper that no other process of the account
 /// may read, and its delegated cgroup taken for this instance's shells where it has one; nothing
 /// on macOS. A hold the system leaves out is logged once. Called once before the first child
 /// starts. Fails with the system's error.
-pub fn contain_daemon_descendants(instance: &DaemonInstance) -> io::Result<()> {
+pub fn contain_daemon_descendants(instance: &DaemonInstance) -> io::Result<TakenInOrphans> {
     #[cfg(target_os = "linux")]
-    return system::contain_daemon_descendants(instance);
+    system::contain_daemon_descendants(instance)?;
     #[cfg(not(target_os = "linux"))]
     let _ = instance;
     #[cfg(target_os = "windows")]
-    return system::contain_daemon_descendants();
-    #[cfg(target_os = "macos")]
-    Ok(())
+    system::contain_daemon_descendants()?;
+    Ok(TakenInOrphans { _taken: () })
 }
 
 /// Makes this process take in the orphans below it, so a command's processes that outlive their
@@ -59,6 +64,20 @@ pub fn take_in_orphans() -> io::Result<()> {
     Ok(())
 }
 
+/// Reaps each orphan this process took in through [`take_in_orphans`] that has ended, never
+/// `command`, the child the caller waits on itself, each by its own id: on Linux; nothing
+/// elsewhere, where no orphan is handed to this process. The caller keeps `command` from being
+/// started or reaped meanwhile. Fails with the system's error.
+pub fn reap_taken_in_orphans_except(command: Option<u32>) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return system::reap_ended_orphans(command);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+        Ok(())
+    }
+}
+
 /// The folder the daemon works in for its whole life, set at its start before any child or
 /// terminal host starts, so a child that inherits it holds no folder a person may remove: `/` on
 /// macOS and Linux, the system folder on Windows.
@@ -67,6 +86,22 @@ pub fn stable_working_folder() -> PathBuf {
     return PathBuf::from("/");
     #[cfg(target_os = "windows")]
     crate::windows::known_folder::system_folder()
+}
+
+impl TakenInOrphans {
+    /// Reaps each orphan the daemon takes in as it ends, never a child it started itself: on Linux
+    /// from a task of the runtime woken by each `SIGCHLD`, which holds `spawner` while it runs;
+    /// nothing on macOS and Windows, where no orphan is handed to the daemon. Must be called within
+    /// the runtime. Fails with the system's error when the signal cannot be watched.
+    pub fn reap(self, spawner: Spawner) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return system::reap_taken_in_orphans(spawner);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = spawner;
+            Ok(())
+        }
+    }
 }
 
 impl ShellContainment {

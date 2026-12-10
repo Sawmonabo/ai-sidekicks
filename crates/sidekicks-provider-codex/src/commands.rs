@@ -34,6 +34,7 @@ use sidekicks_provider::driver::{
 use sidekicks_provider::port::server_prompts::ServerPromptPort;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use tokio::task::AbortHandle;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{SKILLS_LIST_METHOD, SkillsListParams};
@@ -54,26 +55,28 @@ pub(crate) struct CodexCommandSource {
     pub(crate) provider_account_id: ProviderAccountId,
     /// The session's own folder, or for a session with no live process the folder its runs work
     /// in: one service holds every session of the account, so the default folder would be the
-    /// service's.
-    pub(crate) working_directory: String,
+    /// service's. `None` for a session that names no folder yet, which Codex reads in its own
+    /// default folder.
+    pub(crate) working_directory: Option<String>,
     /// The session's one live run, where one runs.
     pub(crate) run_id: Option<RunId>,
 }
 
 impl CodexCommandSource {
     /// The source of a session with no live process: `service` on `provider_account_id`'s
-    /// account, over `run_folder`, the folder the session's runs work in, with no run.
+    /// account, over `run_folder`, the folder the session's runs work in, `None` where it names
+    /// none yet, with no run.
     pub(crate) fn at_rest(
         session_id: SessionId,
         service: Arc<CodexService>,
         provider_account_id: ProviderAccountId,
-        run_folder: &Path,
+        run_folder: Option<&Path>,
     ) -> Self {
         Self {
             session_id,
             service,
             provider_account_id,
-            working_directory: run_folder.to_string_lossy().into_owned(),
+            working_directory: run_folder.map(|folder| folder.to_string_lossy().into_owned()),
             run_id: None,
         }
     }
@@ -123,17 +126,22 @@ struct CacheState {
     next_listener_id: u64,
     /// Each read at rest in flight, gone once it settles.
     reads_at_rest: HashMap<RestingReadKey, RestingRead>,
+    /// Each session whose last list read failed, with that failure's words, reported once until a
+    /// read of it succeeds or fails otherwise, so a session whose folder is not set up yet logs one
+    /// failure, not one per opening.
+    failing_sessions: HashMap<SessionId, String>,
 }
 
 // The session and the account its listeners named, `None` for the provider's current one, that one
 // read at rest runs for.
 type RestingReadKey = (SessionId, Option<ProviderAccountId>);
 
-// One read at rest in flight: each listener waiting on it, and whether a change came after the
-// read began, so it reads once more before it answers.
+// One read at rest in flight: each listener waiting on it, whether a change came after the read
+// began, so it reads once more before it answers, and its task, dropped with its last waiter.
 struct RestingRead {
     waiters: Vec<RestingWaiter>,
     is_stale: bool,
+    task: AbortHandle,
 }
 
 // A listener waiting on a read at rest, with the ticket of its latest send, which its answer is
@@ -326,6 +334,17 @@ impl CodexProviderCommandCache {
                 if listeners.is_empty() {
                     state.listeners.remove(&session_id);
                 }
+                // A read at rest no listener waits on any more is dropped, its service with it.
+                state.reads_at_rest.retain(|key, read| {
+                    if key.0 == session_id {
+                        read.waiters.retain(|waiter| waiter.listener_id != id);
+                    }
+                    let is_waited_on = !read.waiters.is_empty();
+                    if !is_waited_on {
+                        read.task.abort();
+                    }
+                    is_waited_on
+                });
                 removed
             };
             if let Some(stop_watching) = removed.and_then(|removed| removed.stop_watching) {
@@ -363,6 +382,7 @@ impl CodexProviderCommandCache {
             let mut state = lock(&self.state);
             state.listings.remove(&session_id);
             state.generation_by_session.remove(&session_id);
+            state.failing_sessions.remove(&session_id);
             state.listeners.remove(&session_id).unwrap_or_default()
         };
         for stop_watching in listeners.into_iter().filter_map(|kept| kept.stop_watching) {
@@ -441,8 +461,8 @@ impl CodexProviderCommandCache {
     // its own source, else through the one read at rest in flight for the session on the account
     // the listener named, begun if none is, which a change marks stale. The ticket taken as the
     // send starts lets only a list newer than the listener's last one through; a failed read is
-    // reported, once for a read at rest however many wait on it, and the listener waits for the
-    // next list.
+    // reported once until the session's list reads again, and the listener waits for the next
+    // list.
     fn send_list(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -454,9 +474,9 @@ impl CodexProviderCommandCache {
         if let Some(source) = (self.source_for)(session_id) {
             let cache = Arc::clone(self);
             tokio::spawn(async move {
-                match cache.compose_provider_command_list(&source).await {
-                    Ok(list) => cache.deliver(session_id, listener_id, ticket, list),
-                    Err(error) => report_list_failure(session_id, error.into()),
+                let read = cache.compose_provider_command_list(&source).await;
+                if let Some(list) = cache.settle_list_read(session_id, read.map_err(Into::into)) {
+                    cache.deliver(session_id, listener_id, ticket, list);
                 }
             });
             return;
@@ -480,24 +500,30 @@ impl CodexProviderCommandCache {
                 read.is_stale |= reason == ListSendReason::Change;
                 return;
             }
+            // Spawned under the lock, so the handle kept is this read's: the task waits on the
+            // lock before it can settle.
+            let cache = Arc::clone(self);
+            let task_key = key.clone();
+            let task = tokio::spawn(async move { cache.run_read_at_rest(task_key).await });
             let read = RestingRead {
                 waiters: vec![RestingWaiter {
                     listener_id,
                     ticket,
                 }],
                 is_stale: false,
+                task: task.abort_handle(),
             };
-            state.reads_at_rest.insert(key.clone(), read);
+            state.reads_at_rest.insert(key, read);
         }
-        let cache = Arc::clone(self);
-        tokio::spawn(async move { cache.run_read_at_rest(key).await });
     }
 
-    // Runs the read at rest `key` names to its end whoever still waits, once more while a change
-    // came after it began, then forgets it and hands its answer to every listener that waited on
-    // it, each under its own ticket, or reports its failure once.
+    // Runs the read at rest `key` names to its end while any listener waits on it, once more where
+    // a change came after it began and never more, so changes that keep coming start no read after
+    // read, then forgets it and hands its answer to every listener that waited on it, each under
+    // its own ticket, or reports its failure once.
     async fn run_read_at_rest(&self, key: RestingReadKey) {
         let (session_id, provider_account_id) = key.clone();
+        let mut has_read_again = false;
         loop {
             let read = self
                 .read_list_at_rest(session_id, provider_account_id.clone())
@@ -506,27 +532,26 @@ impl CodexProviderCommandCache {
                 let mut state = lock(&self.state);
                 if let Some(held) = state.reads_at_rest.get_mut(&key)
                     && held.is_stale
+                    && !has_read_again
                 {
                     held.is_stale = false;
+                    has_read_again = true;
                     continue;
                 }
                 state.reads_at_rest.remove(&key)
             };
             let waiters = settled.map_or_default(|held| held.waiters);
-            match read {
-                Ok(list) => {
-                    for waiter in waiters {
-                        self.deliver(session_id, waiter.listener_id, waiter.ticket, list.clone());
-                    }
+            if let Some(list) = self.settle_list_read(session_id, read) {
+                for waiter in waiters {
+                    self.deliver(session_id, waiter.listener_id, waiter.ticket, list.clone());
                 }
-                Err(error) => report_list_failure(session_id, error),
             }
             return;
         }
     }
 
-    // The session's whole list read at rest in the folder its runs work in, with no run, on
-    // `provider_account_id`'s home: through the account's lasting service while it serves, else a
+    // The session's whole list read at rest in the folder its runs work in, Codex's own default
+    // where the session names none yet, with no run, on `provider_account_id`'s home: through the account's lasting service while it serves, else a
     // service started for the read alone and stopped once it settles. With no account the
     // provider's current one is read on, on the switching service where it is up now, which the
     // read never starts, stops or waits for, else on that account's home. Fails as the folder or
@@ -550,7 +575,7 @@ impl CodexProviderCommandCache {
             None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
         };
         let account = &provider_account_id;
-        let folder = run_folder.as_path();
+        let folder = run_folder.as_deref();
         // The `skills/list` and the compose, everything the read sends to the service.
         let read = |service: Arc<CodexService>| async move {
             let source = CodexCommandSource::at_rest(session_id, service, account.clone(), folder);
@@ -564,6 +589,35 @@ impl CodexProviderCommandCache {
                 .read_on_account_home(account, |service| Box::pin(read(service))),
         )
         .await
+    }
+
+    // The list `read` answered for `session_id`; a failure is reported where the session's last
+    // read did not fail too, and answers none, its listeners waiting for the next list.
+    fn settle_list_read(
+        &self,
+        session_id: SessionId,
+        read: Result<ProviderCommandListResponse, DriverError>,
+    ) -> Option<ProviderCommandListResponse> {
+        let error = match read {
+            Ok(list) => {
+                lock(&self.state).failing_sessions.remove(&session_id);
+                return Some(list);
+            }
+            Err(error) => error,
+        };
+        let words = error.to_string();
+        let is_new = lock(&self.state)
+            .failing_sessions
+            .insert(session_id, words.clone())
+            .is_none_or(|reported| reported != words);
+        if is_new {
+            CodexTransportDiagnostic::ProviderCommandListFailed {
+                session_id,
+                error: Box::new(error),
+            }
+            .report();
+        }
+        None
     }
 
     // Hands `list` to the listener `listener_id` while it still listens and `ticket` is newer than
@@ -696,23 +750,14 @@ impl CodexSkillRejection {
     }
 }
 
-// Reports a failed read of `session_id`'s list, whose listeners wait for the next list.
-fn report_list_failure(session_id: SessionId, error: DriverError) {
-    CodexTransportDiagnostic::ProviderCommandListFailed {
-        session_id,
-        error: Box::new(error),
-    }
-    .report();
-}
-
-// Asks the service for the skills of `working_directory`, with no forced re-scan: freshness comes
-// from `skills/changed`.
+// Asks the service for the skills of `working_directory`, Codex's own default folder where it is
+// `None`, with no forced re-scan: freshness comes from `skills/changed`.
 async fn request_skills(
     service: &CodexService,
-    working_directory: String,
+    working_directory: Option<String>,
 ) -> Result<Value, CodexError> {
     let params = SkillsListParams {
-        cwds: vec![working_directory],
+        cwds: working_directory.into_iter().collect(),
         force_reload: None,
     };
     let reply = service

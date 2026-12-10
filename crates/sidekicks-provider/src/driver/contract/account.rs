@@ -60,6 +60,22 @@ pub trait ProviderAccountLegs: Send + Sync {
         registry: &'call ProviderAccountRegistry,
     ) -> BoxFuture<'call, Result<Vec<io::Error>, DriverError>>;
 
+    /// Joins each lasting process a stopped daemon left running for the provider's accounts in
+    /// `registry` and its switching home, so this daemon owns it from its start, and clears each
+    /// record whose process ended, launching nothing; one pass the daemon's start runs, nothing for
+    /// a provider that keeps no lasting process. Answers each home that could not be joined, for
+    /// the caller to log. Fails as the accounts cannot be listed.
+    #[expect(
+        unused_variables,
+        reason = "the default keeps no lasting process, so it reads no account"
+    )]
+    fn join_kept_services<'call>(
+        &'call self,
+        registry: &'call ProviderAccountRegistry,
+    ) -> BoxFuture<'call, Result<Vec<DriverError>, DriverError>> {
+        async { Ok(Vec::new()) }.boxed()
+    }
+
     /// These legs as the provider's limits read, which the background observer runs; `None` for a
     /// provider with no limits read, whose accounts are then never observed.
     fn observe_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderObserveLegs>>;
@@ -475,17 +491,6 @@ pub trait ProviderSwitchLegs: Send + Sync {
         actor: DeviceId,
         accepted: SwitchMovesAccepted,
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>>;
-
-    /// Records in the binding of each of `sessions`, whose conversation stands on an account about
-    /// to be removed, that account's home on `folders` as the one holding the conversation, where
-    /// the binding names none yet, so every later move or resume finds it there once the account
-    /// no longer resolves. Answers each session whose binding could not be read or written, with
-    /// why; the others are kept.
-    fn keep_conversation_homes(
-        &self,
-        folders: ProviderAccountFolders,
-        sessions: Vec<SessionToMove>,
-    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>>;
 }
 
 impl ProviderSignInObservation {

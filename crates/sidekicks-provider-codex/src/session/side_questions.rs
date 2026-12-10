@@ -19,7 +19,6 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -31,11 +30,9 @@ use sidekicks_contracts::session::controls::methods::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
-use sidekicks_provider::driver::error_causes::{
-    UNSPECIFIED_PROVIDER_FAILURE_DETAIL, provider_failure_refusal, side_question_refusal,
-};
+use sidekicks_provider::driver::error_causes::{provider_failure_refusal, side_question_refusal};
 use sidekicks_provider::driver::session_control::{AskSideQuestionParams, SideQuestionPurpose};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
@@ -58,6 +55,7 @@ use crate::mcp::session_table::{
 };
 use crate::output_speed::read_codex_declared_tier;
 use crate::permission_level::{codex_repository_root, compose_codex_profile_name};
+use crate::service::command_line::compose_own_thread_unload;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::read_codex_frame_thread_id;
 use crate::service::supervisor::running_turns::CodexTurnLease;
@@ -556,11 +554,11 @@ async fn request_copy_fork(
 }
 
 // The fork of `thread_id` a side question's copy runs on: ephemeral, its turns left out, asking
-// nothing, under the read-only profile. A fork keeps none of the thread's inline profiles, so the
-// copy carries the settings again; every server `loaded`, the fork's own read, names is switched
-// off and no other is sent, so it reaches no tool server. Where `canonical_folder` names the
-// copy's folder's canonical spelling, that folder is marked untrusted, so Codex loads none of its
-// project rules, hooks or config.
+// nothing, under the read-only profile, unloaded as soon as its last client leaves. A fork keeps
+// none of the thread's inline profiles, so the copy carries the settings again; every server
+// `loaded`, the fork's own read, names is switched off and no other is sent, so it reaches no tool
+// server. Where `canonical_folder` names the copy's folder's canonical spelling, that folder is
+// marked untrusted, so Codex loads none of its project rules, hooks or config.
 fn compose_copy_fork(
     settings: &CodexThreadSettings,
     thread_id: String,
@@ -577,9 +575,18 @@ fn compose_copy_fork(
         // The copy switches every server off and starts none.
         sandbox_wrap: None,
     });
-    let mut fork = compose_codex_thread_fork_params(settings, mcp_servers, thread_id);
+    let mut fork = compose_codex_thread_fork_params(
+        settings,
+        mcp_servers,
+        loaded.is_legacy_memories_key_set(),
+        thread_id,
+    );
     fork.ephemeral = Some(true);
     fork.exclude_turns = Some(true);
+    let (unload_key, unload_delay) = compose_own_thread_unload();
+    fork.config
+        .get_or_insert_default()
+        .insert(unload_key, unload_delay);
     fork.permissions = Some(compose_codex_profile_name(
         PermissionLevel::Readonly,
         &settings.profile_folders,
@@ -720,27 +727,27 @@ fn unanswered(
                 wire_handle(DESCRIPTOR.provider_id().as_str())
                     .expect("a provider's id is a wire handle")
             }),
-            sentence: words("message").as_deref().map(failure_detail),
-            explanation: words("additionalDetails").as_deref().map(failure_detail),
+            sentence: words("message").as_deref().and_then(bound_provider_words),
+            explanation: words("additionalDetails")
+                .as_deref()
+                .and_then(bound_provider_words),
             safety_category: wire_handle(&kind),
         });
-    match refusal {
-        Some(cause) => CodexError::Driver(DriverError::from(side_question_refusal(
+    if let Some(cause) = refusal {
+        return CodexError::Driver(DriverError::from(side_question_refusal(
             session_id,
             side_question_id,
             &cause,
-        ))),
-        None => CodexError::Driver(DriverError::from(provider_failure_refusal(
-            &DESCRIPTOR.provider_id(),
-            "Codex gave the side question no answer",
-            RefusalCode::ProviderUnavailable,
-            CopyTurnFailure::of(error),
-        ))),
+        )));
     }
-}
-
-fn failure_detail(words: &str) -> FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN> {
-    bound_failure_detail(words, UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone())
+    let failure = CopyTurnFailure::of(error);
+    CodexError::Driver(DriverError::from(provider_failure_refusal(
+        &DESCRIPTOR.provider_id(),
+        "Codex gave the side question no answer",
+        RefusalCode::ProviderUnavailable,
+        failure.provider_words().as_deref(),
+        failure,
+    )))
 }
 
 // `text` cut to a wire handle's cap; `None` where it is blank.

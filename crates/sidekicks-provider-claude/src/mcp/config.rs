@@ -244,6 +244,9 @@ pub(crate) struct ClaudeMcpConfigReading {
     pub(crate) roots: Vec<ClaudeMcpRootConfig>,
     /// The allow and deny lists of the user and managed settings.
     pub(crate) server_policy: McpServerPolicy,
+    /// Whether the system refused access to the person's `.claude.json`, so no `user` or `local`
+    /// server is read.
+    pub(crate) is_person_config_refused: bool,
 }
 
 /// One plugin installed in the daemon's plugin home and the name Claude Code loads it under from
@@ -400,17 +403,29 @@ impl ClaudePersonConfigFiles {
 }
 
 /// Reads the person's Claude Code MCP config from `sources`. A file that is absent, not the
-/// daemon's to read or not JSON of the expected shape declares nothing; a root whose key in
-/// `.claude.json` cannot be worked out, or whose `.mcp.json` the system refused access to, is read
-/// as [`read_claude_mcp_root`] reads it and marked read in part. Fails with the path and the
-/// system's error on any other read failure.
+/// daemon's to read or not JSON of the expected shape declares nothing; a `.claude.json` the
+/// system refused access to declares nothing and is marked refused, since its `user` and `local`
+/// servers are unread; a root whose key in `.claude.json` cannot be worked out, or whose
+/// `.mcp.json` the system refused access to, is read as [`read_claude_mcp_root`] reads it and
+/// marked read in part. Fails with the path and the system's error on any other read failure.
 pub(crate) async fn read_claude_mcp_config(
     sources: &ClaudeMcpConfigSources<'_>,
 ) -> Result<ClaudeMcpConfigReading, ClaudeSettingsReadError> {
     let provider = DESCRIPTOR.provider_id();
-    let person_config: ClaudePersonConfigFile = read_json_file(&sources.person.person_config)
-        .await?
-        .unwrap_or_default();
+    let read_person_config =
+        read_json_file_naming_failure::<ClaudePersonConfigFile>(&sources.person.person_config);
+    let (person_config, is_person_config_refused) = match read_person_config.await {
+        Ok(file) => (file.unwrap_or_default(), false),
+        // Logged at `debug`: the list names the refused file, and it is read on each read.
+        Err(error) if is_refused(&error) => {
+            tracing::debug!(
+                error = &error as &(dyn Error + 'static),
+                "the person's Claude Code config was refused access, so it declares no server"
+            );
+            (ClaudePersonConfigFile::default(), true)
+        }
+        Err(error) => return Err(error),
+    };
     let user_settings = read_settings(&sources.person.user_settings).await?;
     let managed_settings = match sources.managed_settings_folder {
         Some(folder) => read_managed_settings(folder).await?,
@@ -441,6 +456,7 @@ pub(crate) async fn read_claude_mcp_config(
         plugin_roots,
         roots,
         server_policy: read_server_policy(user_settings.as_ref(), &managed_settings),
+        is_person_config_refused,
     })
 }
 
@@ -567,12 +583,31 @@ async fn read_present_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// A JSON file read into `File` as [`read_json_file_reporting_refusal`] reads it, any read
+/// failure, a refused access among them, failing with the file's path.
+pub(super) async fn read_json_file_naming_failure<File: DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<File>, ClaudeSettingsReadError> {
+    read_json_file_reporting_refusal(path)
+        .await
+        .map_err(|failure| ClaudeSettingsReadError {
+            path: path.to_path_buf(),
+            failure,
+        })
+}
+
+/// Whether `error` is the system's refusal of access to its file.
+pub(super) fn is_refused(error: &ClaudeSettingsReadError) -> bool {
+    error.failure.kind() == io::ErrorKind::PermissionDenied
+}
+
 // One of a plugin's own JSON files read into `File`, as [`read_json_file`] reads one, except that
 // any other read failure is logged at `warn` and reads as absent too: one plugin's file never
 // fails the read, since Claude Code's own list reports that plugin.
 pub(super) async fn read_plugin_file<File: DeserializeOwned>(path: &Path) -> Option<File> {
     read_json_file(path).await.unwrap_or_else(|error| {
         tracing::warn!(
+            path = %path.display(),
             error = &error as &(dyn Error + 'static),
             "a plugin's file could not be read, so it reads as absent"
         );
@@ -805,12 +840,13 @@ async fn read_plugin_servers(
 /// `@team/db.tools@npm` is the scoped package name. Only a plugin no wire row can name, its id's
 /// name part refused too, is left out. A manifest that cannot be read or is not a JSON object
 /// declares no inline server, and the plugin stays; whether Claude Code loads the plugin is its own
-/// list's verdict. Fails as `installed_plugins.json` cannot be read.
+/// list's verdict. Fails as `installed_plugins.json` cannot be read, a refused access among the
+/// failures.
 pub(crate) async fn read_installed_plugin_roots(
     plugin_home: &Path,
 ) -> Result<Vec<InstalledPluginRoot>, ClaudeSettingsReadError> {
     let installed: ClaudeInstalledPluginsFile =
-        read_json_file(&plugin_home.join("plugins").join("installed_plugins.json"))
+        read_json_file_naming_failure(&plugin_home.join("plugins").join("installed_plugins.json"))
             .await?
             .unwrap_or_default();
     let mut plugins = Vec::new();

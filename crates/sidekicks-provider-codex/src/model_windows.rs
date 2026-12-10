@@ -1,30 +1,27 @@
 //! Each Codex model's context windows, read from the raw catalog `codex debug models` prints:
 //! `model/list` carries no window, while each catalog row carries the model's default window, the
 //! largest one it can be set to, the share of it Codex leaves usable and its own compaction point.
-//! The windows a home's catalog gave its running build are kept, so a session's reading runs no
-//! dump of its own, and each read hands the catalog to the calibration.
+//! The windows an account's catalog gave a running build are kept, so a session's reading reuses
+//! the picker's read of its account, and each read of the picker's list hands the catalog to the
+//! calibration.
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::error_causes::{
-    ModelCatalogUnreadable, UNSPECIFIED_PROVIDER_FAILURE_DETAIL,
-};
+use sidekicks_provider::driver::error_causes::ModelCatalogUnreadable;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
 use crate::calibration::CodexCompactionLimits;
-use crate::service::command::read_codex_model_catalog_dump;
+use crate::service::command::{CodexCatalogOwner, read_codex_model_catalog_dump};
 use crate::service::supervisor::CodexService;
 
 /// The catalog dump's name, as an unreadable catalog's refusal names it.
@@ -52,19 +49,23 @@ pub(crate) struct CodexModelWindow {
 /// Each model's windows by its slug.
 pub(crate) type CodexModelWindows = HashMap<String, CodexModelWindow>;
 
-/// One read of a home's catalog: the dump as Codex printed it and each model's windows in it.
+/// One read of an account's catalog, or a home's on no account: whose catalog it is, the dump as
+/// Codex printed it and each model's windows in it.
 #[derive(Clone)]
 pub(crate) struct CodexCatalogReading {
+    /// Whose catalog the dump is.
+    pub(crate) owner: CodexCatalogOwner,
     /// The dump, as `codex debug models` printed it.
     pub(crate) dump: Arc<str>,
     /// Each model's windows the dump gives.
     pub(crate) windows: Arc<CodexModelWindows>,
 }
 
-/// The windows each Codex home's catalog last gave, kept for the build that printed them.
+/// The windows each account's catalog, or each home's on no account, last gave, kept for the build
+/// that printed them.
 pub(crate) struct CodexModelWindowCache {
     /// Never held across an await.
-    readings: Mutex<HashMap<PathBuf, CachedModelWindows>>,
+    readings: Mutex<HashMap<CodexCatalogOwner, CachedModelWindows>>,
     compaction_limits: Arc<CodexCompactionLimits>,
 }
 
@@ -128,7 +129,8 @@ impl CodexModelWindow {
 }
 
 impl CodexModelWindowCache {
-    /// No windows kept yet; each catalog read is handed to `compaction_limits` to calibrate.
+    /// No windows kept yet; each read of the picker's catalog is handed to `compaction_limits` to
+    /// calibrate.
     pub(crate) fn new(compaction_limits: Arc<CodexCompactionLimits>) -> Self {
         Self {
             readings: Mutex::default(),
@@ -136,31 +138,39 @@ impl CodexModelWindowCache {
         }
     }
 
-    /// The windows kept for `service`'s home and running build, `None` before a read of them.
+    /// The windows kept for the account `service` runs on, else for its home, and for its running
+    /// build; `None` before a read of them.
     pub(crate) fn cached(&self, service: &CodexService) -> Option<Arc<CodexModelWindows>> {
         let provider_version = service.version_reading()?.report.raw_version;
         lock(&self.readings)
-            .get(&service.home().codex_home)
+            .get(&CodexCatalogOwner::of(service))
             .filter(|cached| cached.provider_version == provider_version)
             .map(|cached| Arc::clone(&cached.windows))
     }
 
-    /// The windows kept for `service`, else read from its catalog now and kept. Never fails, as
+    /// The windows kept for `service`, else read from its catalog now and kept, a catalog the
+    /// calibration is not handed, since no picker's list came with it. Never fails, as
     /// [`read_codex_service_model_windows`].
     pub(crate) async fn read(&self, service: &Arc<CodexService>) -> Arc<CodexModelWindows> {
         match self.cached(service) {
             Some(windows) => windows,
-            None => self.refresh(service).await,
+            None => self.refresh(service, None).await,
         }
     }
 
-    /// The windows `service`'s catalog gives now, kept in place of an earlier read for a running
-    /// build, and the catalog handed to the calibration. A read that gave none is not kept, so the
-    /// next asks again. Never fails, as [`read_codex_service_model_windows`].
-    pub(crate) async fn refresh(&self, service: &Arc<CodexService>) -> Arc<CodexModelWindows> {
+    /// The windows the catalog of `service`'s account gives now, kept in place of an earlier read
+    /// for a running build, and the catalog handed to the calibration with `offered`, the picker's
+    /// list, where the read came with one. A read that gave none is not kept, so the next asks
+    /// again. Never fails, as [`read_codex_service_model_windows`].
+    pub(crate) async fn refresh(
+        &self,
+        service: &Arc<CodexService>,
+        offered: Option<&[ProviderModel]>,
+    ) -> Arc<CodexModelWindows> {
         let dump = read_codex_model_catalog_dump(service).await;
         let windows = Arc::new(read_codex_service_model_windows(
-            dump.as_deref()
+            dump.as_ref()
+                .map(|dump| dump.text.as_str())
                 .map_err(|error| error as &(dyn Error + 'static)),
             service,
         ));
@@ -172,20 +182,24 @@ impl CodexModelWindowCache {
         }
         let provider_version = version.report.raw_version;
         lock(&self.readings).insert(
-            service.home().codex_home.clone(),
+            dump.owner.clone(),
             CachedModelWindows {
                 provider_version: provider_version.clone(),
                 windows: Arc::clone(&windows),
             },
         );
-        self.compaction_limits.calibrate_catalog(
-            service,
-            &provider_version,
-            &CodexCatalogReading {
-                dump: Arc::from(dump),
-                windows: Arc::clone(&windows),
-            },
-        );
+        if let Some(offered) = offered {
+            self.compaction_limits.calibrate_catalog(
+                service,
+                &provider_version,
+                &CodexCatalogReading {
+                    owner: dump.owner,
+                    dump: Arc::from(dump.text),
+                    windows: Arc::clone(&windows),
+                },
+                offered,
+            );
+        }
         windows
     }
 }
@@ -367,7 +381,7 @@ fn catalog_unreadable(detail: &str) -> ModelCatalogUnreadable {
     ModelCatalogUnreadable {
         provider: DESCRIPTOR.provider_id(),
         reply_name: CODEX_CATALOG_DUMP_NAME,
-        detail: bound_failure_detail(detail, UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone()),
+        detail: detail.to_owned(),
     }
 }
 

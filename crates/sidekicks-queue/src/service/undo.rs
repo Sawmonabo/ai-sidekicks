@@ -11,18 +11,15 @@ use std::sync::{Arc, Weak};
 use sidekicks_contracts::event::envelope::SourcePosition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::event_cursor::SessionEventCursorUnresolvable;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{SessionRestoreResend, SessionRestoreTarget};
 use sidekicks_contracts::transcript::turn_attribution::RUN_START_POSITION;
-use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::rewind::{
-    ForkedBinding, RewindConversationParams, RewindConversationResult, RewindTargetAsk,
-    RewindTargetPresence,
+    ForkedBinding, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
 use sidekicks_provider::left_conversations::{
     LeftConversation, compose_fork_left_conversation_insert,
@@ -47,7 +44,7 @@ use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 
 use self::reach::cut_messages::read_cut_messages;
-use self::reach::{CutMessage, ReachRead, UndoReach};
+use self::reach::{AskedMessage, CutMessage, ReachRead, UndoReach};
 use super::RunQueue;
 use crate::delivery::LeadHoldId;
 use crate::error::QueueError;
@@ -256,24 +253,10 @@ impl RunQueue {
         binding_id: RuntimeBindingId,
         reach: &ReachRead,
     ) -> Result<ProviderCut, ConversationCutError> {
-        let read = |message_id: QueueItemId,
-                    turn_id: Option<ProviderTurnId>,
-                    opener_id: Option<QueueItemId>| {
-            driver_of(reach).read_rewind_target(RewindConversationParams {
-                session_id,
-                binding_id: binding_id.clone(),
-                target_message_id: message_id.to_string(),
-                target_turn_opener_id: opener_id.map(|opener_id| opener_id.to_string()),
-                target_turn_id: turn_id,
-            })
+        let read = |message: &AskedMessage| {
+            driver_of(reach).read_rewind_target(message.rewind_params(session_id, &binding_id))
         };
-        let presence = read(
-            reach.reach.message_id,
-            reach.message_turn_id.clone(),
-            reach.message_turn_opener_id,
-        )
-        .await
-        .map_err(QueueError::from)?;
+        let presence = read(&reach.cut_target).await.map_err(QueueError::from)?;
         match presence {
             RewindTargetPresence::Held | RewindTargetPresence::UnconfirmedCut => {
                 return Ok(ProviderCut::ToMake);
@@ -283,10 +266,7 @@ impl RunQueue {
         let Some(before) = self.read_message_before(session_id, reach).await? else {
             return Ok(ProviderCut::AlreadyMade);
         };
-        match read(before.message_id, before.turn_id, before.turn_opener_id)
-            .await
-            .map_err(QueueError::from)?
-        {
+        match read(&before).await.map_err(QueueError::from)? {
             RewindTargetPresence::Held => Ok(ProviderCut::AlreadyMade),
             // Read on a record the cut behind the reach's answer brought up to the provider's.
             RewindTargetPresence::CutAway | RewindTargetPresence::UnconfirmedCut => {
@@ -357,15 +337,9 @@ impl RunQueue {
             .read_cut_reach(session_id, reach, binding_id, &companions.check)
             .await?;
         let driver = Arc::clone(driver_of(reach));
-        let rewind = RewindConversationParams {
-            session_id,
-            binding_id: cut_reach.binding.id.clone(),
-            target_message_id: reach.reach.message_id.to_string(),
-            target_turn_opener_id: reach
-                .message_turn_opener_id
-                .map(|opener_id| opener_id.to_string()),
-            target_turn_id: reach.message_turn_id.clone(),
-        };
+        let rewind = reach
+            .cut_target
+            .rewind_params(session_id, &cut_reach.binding.id);
         let mut fork = None;
         if provider_cut == ProviderCut::ToMake {
             // The draft's words come from the daemon's own queue items, never the provider's.
@@ -510,8 +484,8 @@ impl RunQueue {
 
     // Closes the fork `driver` cut `session_id` onto, which no write recorded, and answers
     // `ForkUnrecorded` with `unrecorded`, or with the close's failure beside it where the fork
-    // still runs. The caller holds no lock the driver's close appends under, since Claude Code's
-    // close appends the closed runs' ends under the session's append lock.
+    // still runs. The caller holds no lock the driver's close appends under, since a driver's close
+    // may append the closed runs' ends under the session's append lock.
     async fn close_untaken_fork(
         &self,
         driver: Arc<dyn ProviderDriver>,

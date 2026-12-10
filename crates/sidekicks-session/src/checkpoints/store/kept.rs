@@ -48,21 +48,28 @@ const TURN_START_CHECKPOINT_SQL: &str = select_checkpoints!(
 
 // The first checkpoint of the newest turn of `@runId`, its newest epoch's last turn at its lowest
 // position, read on the run's rows of the session's checkpoint order; none where that turn ended
-// completed, probed on the turn ends' unique index. Any completed end counts, a damaged one too,
-// so a turn that worked is never taken.
+// completed, or ended before the run's newest refusal as too long for the context window, so an
+// earlier turn is never read for a refusal that opened none. The end is probed on the turn ends'
+// unique index, whose condition the category and the end types repeat so the probe can use it.
+// Any completed end counts, a damaged one too, so a turn that worked is never taken.
 static LAST_TURN_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT * FROM ({}) AS last
   WHERE NOT EXISTS (SELECT 1 FROM session_events AS ended
-    WHERE ended.category = '{}' AND ended.type IN ({}) AND ended.run_id = last.run_id
-      AND ended.turn_number = last.turn_number AND ended.type = '{}')",
+    WHERE ended.category = '{category}' AND ended.type IN ({ends}) AND ended.run_id = last.run_id
+      AND ended.turn_number = last.turn_number
+      AND (ended.type = '{completed}' OR ended.sequence < (SELECT max(refused.sequence)
+        FROM session_events AS refused
+        WHERE refused.session_id = last.session_id AND refused.run_id = last.run_id
+          AND refused.type = '{refused}')))",
         select_checkpoints!(
             "WHERE run_id = @runId AND session_id = @sessionId
   ORDER BY epoch DESC, turn_number DESC, position LIMIT 1"
         ),
-        EventCategory::RunLifecycle.as_str(),
-        sql_list_of(TURN_END_EVENT_TYPES),
-        SessionEventType::AgentTurnCompleted.as_str(),
+        category = EventCategory::RunLifecycle.as_str(),
+        ends = sql_list_of(TURN_END_EVENT_TYPES),
+        completed = SessionEventType::AgentTurnCompleted.as_str(),
+        refused = SessionEventType::AgentRunContextWindowExceeded.as_str(),
     )
 });
 
@@ -281,7 +288,8 @@ pub fn turn_start_checkpoint(
 }
 
 /// The first checkpoint of `run_id`'s newest turn, the one its opening or start wrote, `None` where
-/// the run holds none, that turn ended completed or a later undo cut it away, read from the log as
+/// the run holds none, that turn ended completed or before the run's newest refusal as too long
+/// for the context window, or a later undo cut it away, read from the log as
 /// far as `read_damaged_from_sequence` lets it read. Fails as [`list_checkpoints`] does.
 pub fn last_turn_checkpoint(
     connection: &Connection,

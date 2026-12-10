@@ -189,6 +189,8 @@ fn locked_down_config() -> Value {
         "features.hooks": false,
         "features.image_generation": false,
         "features.memories": false,
+        "memories.use_memories": false,
+        "memories.generate_memories": false,
         "features.multi_agent": false,
         "features.multi_agent_v2": false,
         "features.plugins": false,

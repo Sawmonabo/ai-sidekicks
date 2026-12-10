@@ -21,7 +21,7 @@ use sidekicks_contracts::provider::declaration::{
 };
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
-use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
@@ -58,7 +58,7 @@ use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
@@ -69,7 +69,6 @@ use sidekicks_provider::driver::run_control::{
     OverrideDenialParams, PauseRunParams, PickedSkill, ReattachHelpersParams, ResumeRunOutcome,
     ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
-use sidekicks_provider::driver::session_control::auth_probe::DriverAuthProbeResult;
 use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
     CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
@@ -166,12 +165,14 @@ pub use self::calibration::store::CODEX_CALIBRATION_STATEMENT_CAPACITY;
 pub use self::descriptor::DESCRIPTOR;
 
 /// Codex takes a message the run queue hands a running turn as a steer between its steps, has no
-/// verb that takes one back, keeps nothing past its run, and marks no message as priority.
+/// verb that takes one back, keeps nothing past its run, marks no message as priority, and holds
+/// no message for after the turn, so the queue keeps a next turn's message until the turn ends.
 const CODEX_MESSAGE_HANDING: MessageHanding = MessageHanding {
     hands_at: HandMoment::AtToolBoundary,
     can_withdraw: false,
     kept_by_process: false,
     reads_priority_message: false,
+    hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
 };
 
 /// The session options the Codex driver declares: none.
@@ -484,13 +485,6 @@ impl ProviderDriver for CodexDriver {
         self.get_capabilities().boxed()
     }
 
-    fn probe_auth(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<DriverAuthProbeResult, DriverError>> {
-        self.probe_auth(provider_account_id).boxed()
-    }
-
     fn read_mcp_servers(
         &self,
         request: McpServersReadRequest,
@@ -550,8 +544,12 @@ impl ProviderDriver for CodexDriver {
     fn compact_context(
         &self,
         params: CompactContextParams,
-    ) -> BoxFuture<'_, Result<SessionContextCompactResponse, DriverError>> {
+    ) -> BoxFuture<'_, Result<CompactionAnswer, DriverError>> {
         self.compact_context(params).boxed()
+    }
+
+    fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()> {
+        self.when_turn_changes(session_id)
     }
 
     fn list_provider_commands(
@@ -665,9 +663,9 @@ impl ProviderDriver for CodexDriver {
         self.views.declared_output_speed(*session_id)
     }
 
-    // Codex reports no permission mode of its own.
-    fn reported_level(&self, _session_id: &SessionId) -> Option<ProviderReportedLevel> {
-        None
+    // Codex reports a level only where it fell back from the profile the session's level asked for.
+    fn reported_level(&self, session_id: &SessionId) -> Option<ProviderReportedLevel> {
+        self.views.reported_level(*session_id)
     }
 
     fn read_rows(

@@ -340,7 +340,10 @@ interface McpLiveApplicationResult {
 // ---- Operations (12; JSON-RPC per ADR-009) ---- Reads:
 //   mcp.server.list      {refresh?: boolean} → {servers: McpServerInventoryEntry[],
 // failedProviders: {provider: ProviderId, cause: string}[], failedRoots: {provider: ProviderId,
-// root: PlacedPath, cause?: "noAccess"}[], providerPolicies?: McpProviderPolicy[]}
+// root: PlacedPath, cause?: "noAccess"}[], failedAccounts: {provider: ProviderId,
+// providerAccountId: ProviderAccountId, cause: "serversUnread" | "configNoAccess"}[],
+// failedConfigFiles: {provider: ProviderId, file: "personConfig" | "pluginList" |
+// "administratorServers"}[], providerPolicies?: McpProviderPolicy[]}
 // // each provider is read on its own: one whose read fails is left out of `servers` and named in
 // `failedProviders` with its cause, sanitized (no credential, URL query or path outside a web
 // address) and capped at the error message's length; the other providers' rows still list.
@@ -351,12 +354,28 @@ interface McpLiveApplicationResult {
 // system; absent otherwise. Claude Code's driver names a root whose `.claude.json` key cannot be
 // worked out, or whose `.mcp.json` the system refused it access to, which reads as holding no
 // servers; a refused shared or local settings file sets nothing and names no root, as Claude Code
-// reads it.
+// reads it. `failedAccounts` names each provider account part of whose MCP config could not be
+// read: `serversUnread` (its connectors and its organization's servers are left out) or
+// `configNoAccess` (the account's own config file was refused, so the servers it switches off in
+// each project are not shown off). `failedConfigFiles` names each provider-wide file the system
+// refused the provider access to: `personConfig` (its `user` and `local` servers are left out),
+// `pluginList` (every plugin's servers are left out) or `administratorServers` (the organization's
+// servers that file declares are left out; the provider starts without it, as without the file).
+// Neither carries system error text or a path.
 // `providerPolicies` holds each policy that bears on every server a provider runs, the page's
 // provider policy line; absent where none does
 //   mcp.server.read       McpServerBindingRef → {server: McpServerInventoryEntry} // a driver's
 // refusal answers by its code (`provider.unavailable`, `provider.timeout`); any other failure of
-// the provider's read is an internal error
+// the provider's read is an internal error. Here and on every method below that names a binding
+// (mcp.server.upsert, mcp.server.delete, mcp.server.enabled.update, mcp.toolOverride.update,
+// mcp.toolOverride.clear, mcp.server.signIn, mcp.server.signOut and mcp.server.reconnect), a
+// binding no provider lists is refused mcp.server.configUnreadable where the part of its provider's
+// config that may declare it could not be read: its root read in part, the person's config file
+// refused (for `user` and `local`), its account's servers unread (for a connector), the
+// administrator's file refused or any account's servers unread (for an organization's server), or
+// the plugin list refused (for a plugin's server); it is refused mcp.server.notFound otherwise. A
+// change whose binding's entry sits in a file the system refused access to is refused
+// mcp.server.configUnreadable.
 //   mcp.subscribe {} → AsyncIterable<EventEnvelope | McpServerBindingRef & {type:
 // "mcp.server.config.changed"} | McpServerStatusChangedNotice> // live-tail of every mcpGovernance
 // envelope as appended, a live notice after each edit to a binding (an add, a change, a switch, a
@@ -399,11 +418,14 @@ interface McpLiveApplicationResult {
 // MCP_REGISTRY_CHOICES_MAX_COUNT (`crates/sidekicks-mcp/src/registry_search.rs`), or holding one
 // past that cap or not text, carries none, and the input is asked as a typed place, so a cut list
 // never offers fewer values than the server names. A pick fills the add form; the person still adds
-// the server and types every secret. A search that cannot leave this machine (the registry's name
-// does not resolve, or a connect finds no route and this machine has a route to none of the
-// registry's addresses) is refused mcp.registry.noNetwork; one with no whole reply in time
-// provider.timeout; any other failure to read a page (a refused connection, a connect that found no
-// route while this machine still has a route to one of the registry's addresses, a bad status, a
+// the server and types every secret. A search that cannot leave this machine is refused
+// mcp.registry.noNetwork: the registry's name does not resolve and this machine has a route to no
+// internet address, or a connect finds no route and this machine has a route to none of the
+// registry's addresses or, where they cannot be looked up again within two seconds, to no internet
+// address (one probe address per family from the documentation ranges, asked of the route table
+// with no packet sent; an address family the system has turned off has no route). A route
+// anywhere, or a route check that fails, answers provider.unavailable; a search with no whole reply
+// in time provider.timeout; any other failure to read a page (a refused connection, a bad status, a
 // page past the size bound or one that does not read) provider.unavailable.
 // Non-reads (open to this machine's own client or any
 // linked device, with no policy check; every operation except mcp.server.reconnect carries the
@@ -456,10 +478,11 @@ interface McpLiveApplicationResult {
 // whole address the binding's entry declares, through the provider's driver, on every sign-in and
 // sign-out, so a changed variable takes effect at the next press; a new
 // mcp.server.signIn on a server whose sign-in is still waiting ends that wait and starts the next
-// attempt; a binding no provider lists is refused mcp.server.notFound first, a connector included;
-// next, a binding whose sign-in settings name an address for its authorization server's metadata
-// that is not an `https:` address (one that does not parse included) is refused
-// mcp.server.signInUnsupported with `data.fields.reason` `metadataAddressNotHttps`, before a
+// attempt; a binding no provider lists is refused first, as mcp.server.read above says, a
+// connector included; next, a binding whose sign-in settings name an address for its authorization
+// server's metadata that does not parse is refused mcp.server.signInUnsupported with
+// `data.fields.reason` `metadataAddressUnreadable`, and one that is not an `https:` address with
+// `metadataAddressNotHttps`, before a
 // connector, a WebSocket server or a program is refused, the entry is read, the owner's secret is
 // read or the administrator's helper runs; a binding or server no sign-in the daemon or a provider
 // can run reaches is refused with mcp.server.signInUnsupported, its `data.fields.reason`

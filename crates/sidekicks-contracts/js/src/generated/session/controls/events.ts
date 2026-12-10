@@ -150,9 +150,9 @@ export type SessionNoticePostedPayload =
            */
           source: ProviderWarningSource;
           /**
-           * The provider's words.
+           * The provider's words, absent only on a refusal it gave none for.
            */
-          text: string;
+          text?: string;
           /**
            * The provider's details, where it sent any.
            */
@@ -242,6 +242,9 @@ export type SessionNoticePostedPayload =
           | {
               startFailure: unknown;
             }
+          | {
+              isEndUnread: true;
+            }
         ) & {
           kind: "providerCrashLoop";
           /**
@@ -269,6 +272,11 @@ export type SessionNoticePostedPayload =
            * The failure its last restart gave, word for word, where no ending was read.
            */
           startFailure?: string;
+          /**
+           * `true` where no wait could read how its last process ended and no restart failed, so
+           * no other cause is known; absent otherwise.
+           */
+          isEndUnread?: boolean;
         })
       | {
           kind: "fastOutputUnavailable";

@@ -28,7 +28,6 @@ use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::run::state_entry::{ProviderProcessExit, RunStateEntry};
 use sidekicks_provider::run::turn_end::TurnOutcome;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -58,13 +57,6 @@ use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError
 // the interrupt was accepted: the first of the caller's companions, before the verdict's.
 const INTERRUPT_END_SINCE_GUARD_COMPANION_INDEX: usize = 0;
 
-// The failure a restart records when the words it was given fit nothing.
-static RESTART_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
-    LazyLock::new(|| {
-        FreeFormText::new("The run could not be resumed after the service restarted".to_owned())
-            .expect("the fallback is non-blank and within the cap")
-    });
-
 // A terminal record of the run past a version, read by the event's own run columns and the
 // stored category word, spelled as the unique index on terminal records spells its predicate.
 static SELECT_TERMINAL_SINCE_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -93,10 +85,10 @@ pub type WaitingMessagesEnd = fn(
 /// Who settles a run a restart or the person's stop of the service left live, and what that caller
 /// adds to each attempt's write.
 pub(super) enum SettleCaller<'detail> {
-    /// A restart's settle, whose `failed` end carries `failure_detail`.
+    /// A restart's settle, whose `failed` end carries the provider's own words where it gave any.
     Restart {
-        /// The words a `failed` end carries.
-        failure_detail: &'detail str,
+        /// The provider's words a `failed` end carries.
+        provider_words: Option<&'detail FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// A resume that found the run's turn gone, whose caller's companions, given once, ride each
     /// attempt's write.
@@ -115,10 +107,15 @@ pub(super) enum SettleCaller<'detail> {
 }
 
 impl SettleCaller<'_> {
-    // The words a `failed` end carries; only a restart's own table ends a run failed.
-    fn failure_detail(&self) -> Option<&str> {
+    // The provider's words a `failed` end carries, where it gave any; `None` for a caller that
+    // ends no run failed, since only a restart's own table does.
+    #[expect(
+        clippy::option_option,
+        reason = "the outer none is a caller that fails no run, the inner a provider that said nothing"
+    )]
+    fn restart_words(&self) -> Option<Option<&FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>> {
         match self {
-            Self::Restart { failure_detail } => Some(failure_detail),
+            Self::Restart { provider_words } => Some(*provider_words),
             Self::TurnGone { .. } | Self::Stop { .. } => None,
         }
     }
@@ -464,7 +461,7 @@ impl RunEngine {
     /// `decide_restart_settlement` decides, a run it leaves returned as it is: its end or a lead's
     /// pause reached, every pending interrupt applied, and its open turns' ends, each a limit's
     /// row names with that limit and every other with `daemonRestart`, guarded on no interrupt
-    /// appearing since, a `failed` end carrying `failure_detail`. `is_stopping` says whether a stop
+    /// appearing since, a `failed` end carrying `provider_words`, the provider's own, where it gave any. `is_stopping` says whether a stop
     /// wins over the run, read by the caller before any run of its session settled, since a lead's
     /// own settle discharges the stop its helper waits on. An interrupt that moved or appeared
     /// since the facts were read refuses the write, and the run and its facts are read again once.
@@ -476,14 +473,14 @@ impl RunEngine {
         &self,
         run: &LiveRun,
         is_stopping: bool,
-        failure_detail: &str,
+        provider_words: Option<&FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
         hold: Option<&SessionAppendHold>,
     ) -> Result<RunRead, RunEngineError> {
         self.settle_after_restart(
             run,
             decide_restart_settlement,
             is_stopping,
-            &SettleCaller::Restart { failure_detail },
+            &SettleCaller::Restart { provider_words },
             hold,
         )
         .await
@@ -616,8 +613,8 @@ impl RunEngine {
                     .expect("a refused settle is decided only on a refusal its read found waiting");
                 return refused_end(run_id, refusal.cause.clone());
             }
-            let failure_detail = caller
-                .failure_detail()
+            let provider_words = caller
+                .restart_words()
                 .expect("the Stop's table and a gone turn's end no run failed");
             RunStateChange {
                 failure_category: Some(RunFailureCategory::ProviderFailure),
@@ -627,10 +624,7 @@ impl RunEngine {
                     RunStateEntry::Failed {
                         intended_close: None,
                         failure_cause: None,
-                        provider_failure_detail: Some(bound_failure_detail(
-                            failure_detail,
-                            RESTART_FAILURE_FALLBACK.clone(),
-                        )),
+                        provider_failure_detail: provider_words.cloned(),
                         process_exit: None,
                     },
                 )

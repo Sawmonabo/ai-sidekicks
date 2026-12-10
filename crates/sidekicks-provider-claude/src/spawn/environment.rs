@@ -9,13 +9,15 @@
 
 use std::path::{Path, PathBuf};
 
+use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::service_log::provider_home_key;
 use sidekicks_provider::spawn_environment::{
-    ProviderEnvironmentRequest, SessionEnvironment, SpawnEnvironmentError,
-    WithheldEnvironmentNames, build_provider_process_environment,
+    ProviderEnvironmentRequest, ReservedEnvironmentNames, SessionEnvironment,
+    SpawnEnvironmentError, WithheldEnvironmentNames, build_provider_process_environment,
 };
 
 use crate::DESCRIPTOR;
@@ -123,6 +125,79 @@ pub(crate) enum ClaudeProcessHome<'a> {
     },
 }
 
+/// The daemon's services every Claude Code process's environment is composed over, which a
+/// session's spawn and an account's legs both lend.
+pub(crate) struct ClaudeEnvironmentSources<'a> {
+    /// The login shell's environment, every process's base.
+    pub(crate) base_environment: &'a [(String, String)],
+    /// The names no environment row may set.
+    pub(crate) reserved_names: &'a ReservedEnvironmentNames,
+    /// The daemon's data folder, which holds each home's scratch folder.
+    pub(crate) data_folder: &'a Path,
+}
+
+impl ClaudeEnvironmentSources<'_> {
+    /// The environment a process starts with on `home`, with the environment rows given and
+    /// `deny_env_vars` removed. Fails as the environment cannot be composed.
+    pub(crate) fn compose_on(
+        &self,
+        home: ClaudeProcessHome<'_>,
+        every_project_rows: &[EnvironmentRow],
+        project_rows: &[EnvironmentRow],
+        deny_env_vars: &[&str],
+    ) -> Result<Vec<(String, String)>, DriverError> {
+        let data_folder = self.data_folder.to_string_lossy();
+        compose_claude_process_environment(
+            ClaudeProcessEnvironmentRequest {
+                session: self.session_environment(every_project_rows, project_rows),
+                deny_env_vars,
+                home,
+                data_folder: &data_folder,
+            },
+            &[],
+        )
+        .map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
+    /// The environment a process would start with on no home of the daemon's, with the
+    /// environment rows given: the names a process's composition withholds withheld, with no
+    /// config, credential or scratch folder, so a read of a server's address fills its variables
+    /// as the process would. Fails as the environment cannot be composed: an inherited account
+    /// folder variable that is empty.
+    pub(crate) fn compose_without_home(
+        &self,
+        every_project_rows: &[EnvironmentRow],
+        project_rows: &[EnvironmentRow],
+    ) -> Result<Vec<(String, String)>, DriverError> {
+        build_provider_process_environment(
+            &ProviderEnvironmentRequest {
+                session: self.session_environment(every_project_rows, project_rows),
+                descriptor: &DESCRIPTOR,
+                deny_env_vars: &[],
+                credential_homes: &[],
+            },
+            &[],
+            CLAUDE_TELEMETRY_WITHHELD,
+        )
+        .map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
+    // The base environment with the rows given, under the native path rules.
+    fn session_environment<'rows>(
+        &'rows self,
+        every_project_rows: &'rows [EnvironmentRow],
+        project_rows: &'rows [EnvironmentRow],
+    ) -> SessionEnvironment<'rows> {
+        SessionEnvironment {
+            base: self.base_environment,
+            every_project_rows,
+            project_rows,
+            reserved_names: self.reserved_names,
+            rules: PathRules::NATIVE,
+        }
+    }
+}
+
 /// What one Claude Code process's environment is built from.
 pub(crate) struct ClaudeProcessEnvironmentRequest<'a> {
     /// The session's environment.
@@ -228,25 +303,6 @@ pub(crate) fn compose_claude_process_environment(
             credential_homes: &credential_homes,
         },
         additional_mandated_pairs,
-        CLAUDE_TELEMETRY_WITHHELD,
-    )
-}
-
-/// The environment a Claude Code process composes from `session` on no home of the daemon's: the
-/// names [`compose_claude_process_environment`] withholds withheld, with no config, credential or
-/// scratch folder, so a read fills an entry's variables as the process would. Fails as
-/// `build_provider_process_environment` does: an inherited account folder variable that is empty.
-pub(crate) fn compose_claude_environment_without_home(
-    session: SessionEnvironment<'_>,
-) -> Result<Vec<(String, String)>, SpawnEnvironmentError> {
-    build_provider_process_environment(
-        &ProviderEnvironmentRequest {
-            session,
-            descriptor: &DESCRIPTOR,
-            deny_env_vars: &[],
-            credential_homes: &[],
-        },
-        &[],
         CLAUDE_TELEMETRY_WITHHELD,
     )
 }

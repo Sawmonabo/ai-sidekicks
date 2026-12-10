@@ -321,7 +321,7 @@ impl ChangeRecord for SessionEventRecord {
                                 });
                                 continue;
                             };
-                            let run_id = attributed.run_id;
+                            let run_id = attributed.stamp.run_id;
                             let stored = stored.get(&i64::from(event.sequence));
                             let piece = match (content, stored) {
                                 (Some(content), Some(stored)) => Some(rows.place_piece(

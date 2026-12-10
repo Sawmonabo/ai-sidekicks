@@ -63,6 +63,7 @@ import type {
   AgentInterventionRejectedPayload,
   AgentInterventionRequestedPayload,
   AgentRunCompletedPayload,
+  AgentRunContextWindowExceededPayload,
   AgentRunFailedPayload,
   AgentRunInterruptedPayload,
   AgentRunParentCorrectedPayload,
@@ -94,6 +95,7 @@ import type {
   AgentQueueItemHandedBackPayload,
   AgentQueueItemNotDeliveredPayload,
   AgentQueueItemSupersededPayload,
+  UserMessageMovedPayload,
   UserMessageSentPayload,
 } from "../run/queue.js";
 import type { AgentRunQueuedPayload } from "../run/queued.js";
@@ -221,6 +223,7 @@ export const SESSION_EVENT_TYPES = [
   "agent.children.stopped",
   "agent.turn.failed",
   "agent.run.workerShuttingDown",
+  "agent.run.contextWindow.exceeded",
   "session.providerStatus.reported",
   "approval.rejected",
   "approval.canceled",
@@ -238,6 +241,7 @@ export const SESSION_EVENT_TYPES = [
   "question.canceled",
   "question.wait.settled",
   "user.message.sent",
+  "user.message.moved",
   "agent.queueItem.created",
   "agent.queueItem.admitted",
   "agent.queueItem.superseded",
@@ -496,6 +500,10 @@ export type SessionEvent =
       payload: AgentRunWorkerShuttingDownPayload;
     }
   | {
+      type: "agent.run.contextWindow.exceeded";
+      payload: AgentRunContextWindowExceededPayload;
+    }
+  | {
       type: "session.providerStatus.reported";
       payload: SessionProviderStatusReportedPayload;
     }
@@ -562,6 +570,10 @@ export type SessionEvent =
   | {
       type: "user.message.sent";
       payload: UserMessageSentPayload;
+    }
+  | {
+      type: "user.message.moved";
+      payload: UserMessageMovedPayload;
     }
   | {
       type: "agent.queueItem.created";

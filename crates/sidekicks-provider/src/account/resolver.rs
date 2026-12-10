@@ -44,13 +44,13 @@ use crate::driver::{
 /// registered account.
 pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize = 2;
 
+// The removal's marking write clears the mark, so a row marked for removal is never current.
 const SELECT_CURRENT_ACCOUNT_SQL: &str = "SELECT account_id FROM provider_accounts
-  WHERE provider = @provider AND is_default = 1 AND removal_intent = 0";
+  WHERE provider = @provider AND is_default = 1";
 
 // Holds only while the account the lead was resolved to is still its provider's current one.
 const CURRENT_ACCOUNT_GUARD_SQL: &str = "SELECT 1 FROM provider_accounts
-  WHERE account_id = @accountId AND provider = @provider AND is_default = 1
-    AND removal_intent = 0";
+  WHERE account_id = @accountId AND provider = @provider AND is_default = 1";
 
 /// The daemon's accounts reader, over its read connections, its keychain service for provider
 /// tokens, the registry's cache of each account's kind of sign-in and the lookup of each

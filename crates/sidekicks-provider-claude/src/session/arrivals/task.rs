@@ -230,7 +230,7 @@ impl ClaudeSessionTask {
                 .observe_lead_frame(session_id, frame_kind, text);
             services
                 .controls
-                .observe_lead_frame(session_id, frame_kind)
+                .observe_lead_frame(session_id, frame_kind, text)
                 .await;
             if let Some(handshake) = &observation.handshake {
                 if let Some(servers) = &handshake.mcp_servers {
@@ -632,7 +632,10 @@ impl ClaudeSessionTask {
             .waiting_changes()
             .clear_ended(&self.live)
             .await;
-        let held = services.delivery.end_session(&self.stream).await;
+        let held = services
+            .delivery
+            .end_session(&self.stream, self.live.process_identity)
+            .await;
         services.streams.remove(&self.stream);
         services
             .processes
@@ -725,6 +728,10 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
                     self.stream.forget_lead_helper_calls();
                     // Taken at every turn's end, so no turn's reading reaches a later compaction.
                     let compaction_end = self.stream.take_compaction_turn_end();
+                    if compaction_end.is_some() {
+                        let routes = &self.services.self_started.start.routes;
+                        routes.note_turn_freed(self.live.session_id);
+                    }
                     let settlement = &self.services.settlement;
                     settlement.settle_turn(&self.live, compaction_end).await;
                     self.services

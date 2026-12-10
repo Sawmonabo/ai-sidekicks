@@ -26,6 +26,9 @@ pub(crate) const CODEX_HOOK_TIMEOUT: Duration = Duration::from_secs(1_000_000_00
 /// How long a conversation no client holds stays loaded, so a moved one is free to resume soon.
 const CODEX_THREAD_UNLOAD_DELAY: Duration = Duration::from_secs(5);
 
+/// The config key of that delay, in whole seconds, which a conversation's own start may also set.
+const THREAD_UNLOAD_DELAY_KEY: &str = "thread_unload_delay_secs";
+
 /// The switch that turns Codex's own browser tool off.
 const CODEX_BROWSER_OFF_OVERRIDE: &str = "features.browser_use=false";
 
@@ -228,7 +231,16 @@ pub(crate) fn compose_codex_service_arguments(input: &CodexServiceCommandLineInp
 /// The switch that unloads a conversation no client holds `delay` after its last client left, in
 /// whole seconds; a later one on the same command line wins over an earlier one.
 pub(crate) fn compose_thread_unload_override(delay: Duration) -> String {
-    format!("thread_unload_delay_secs={}", delay.as_secs())
+    format!("{THREAD_UNLOAD_DELAY_KEY}={}", delay.as_secs())
+}
+
+/// The config entry a throwaway conversation of the driver's own starts with, which unloads it as
+/// soon as its last client leaves.
+pub(crate) fn compose_own_thread_unload() -> (String, serde_json::Value) {
+    (
+        THREAD_UNLOAD_DELAY_KEY.to_owned(),
+        serde_json::Value::from(0),
+    )
 }
 
 /// The `key=value` text of one `-c` switch, `value` written by TOML's own writer so any string,

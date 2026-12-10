@@ -7,7 +7,7 @@ use std::sync::Arc;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
-use sidekicks_platforms::DaemonRunFolder;
+use sidekicks_platforms::{DaemonRunFolder, TakenInOrphans};
 use sidekicks_provider::driver::ProviderRegistration;
 use sidekicks_store::credential_store::os::CredentialStoreAccess;
 use sidekicks_store::data_folder::lock::DataFolderLock;
@@ -49,6 +49,9 @@ pub(crate) struct DaemonStartOptions {
     /// The providers whose drivers the start builds, in their order: the one table of providers,
     /// or none for the isolated program.
     pub(crate) provider_registrations: &'static [ProviderRegistration],
+    /// The orphans the daemon's process takes in, which the start reaps from once its spawner
+    /// runs; `None` for a start inside a process that takes in none, such as a test's.
+    pub(crate) taken_in_orphans: Option<TakenInOrphans>,
 }
 
 /// Where the providers' base environment comes from: the real login-shell capture, or, for a start

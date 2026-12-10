@@ -3,6 +3,7 @@
 //! A call that waits on Codex waits only for a reply, which the service's reader answers, never
 //! for a frame of its own session, which sits behind it in the same queue.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -85,6 +86,8 @@ pub(crate) struct CodexSessionReading {
     /// The session's `Auto memory` switch, which a conversation the service loads again starts
     /// under.
     pub(crate) auto_memory: Option<bool>,
+    /// The session's working folder, where Codex reads the person's layers for that switch.
+    pub(crate) working_directory: PathBuf,
 }
 
 /// Runs `call` on the session's task, answering on the call's own reply, and settles the waits
@@ -371,5 +374,6 @@ fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> C
         execution_posture: record.execution_posture.clone(),
         provider_account_id: record.provider_account_id.clone(),
         auto_memory: record.thread_settings.auto_memory,
+        working_directory: record.thread_settings.working_directory.clone(),
     }
 }

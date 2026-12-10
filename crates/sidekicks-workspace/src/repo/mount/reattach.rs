@@ -342,7 +342,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         }
         let root_commit = self
             .resolver
-            .read_root_commit(&resolution.canonical_root)
+            .read_root_commit(mount.place.as_ref(), &resolution.canonical_root)
             .await?;
         let target = ReattachTarget {
             local_path: mount.local_path.clone(),

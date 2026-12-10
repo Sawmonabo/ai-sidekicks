@@ -16,6 +16,7 @@ use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::moved::UserMessageMovedPayload;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemAdmittedPayload, AgentQueueItemAdmittedState, AgentQueueItemCanceledPayload,
     AgentQueueItemCanceledState, AgentQueueItemCreatedPayload, AgentQueueItemNotDeliveredPayload,
@@ -373,7 +374,7 @@ impl QueueRecorder {
         now: &WireInstant,
     ) -> Result<(), QueueRecordError> {
         let (draft, statement) = outcome_draft_of(item, &outcome, now)?;
-        self.append_with(draft, vec![statement]).await?;
+        self.append_all(vec![draft], vec![statement]).await?;
         self.raise_committed(std::slice::from_ref(item), false);
         Ok(())
     }
@@ -389,36 +390,30 @@ impl QueueRecorder {
     ) -> Result<(), QueueRecordError> {
         let RunWriteCompanions {
             statements,
-            mut preceding_events,
+            preceding_events,
             ..
         } = ends;
-        let draft = preceding_events
-            .pop()
-            .expect("the ends written alone end at least one item");
-        self.appender
-            .append(
-                draft,
-                SessionEventLinkage {
-                    transactional_prelude: statements,
-                    preceding_events,
-                    ..SessionEventLinkage::default()
-                },
-            )
-            .await?;
+        // The ends written alone end at least one item.
+        self.append_all(preceding_events, statements).await?;
         Ok(())
     }
 
     /// Admits `item`, which reads not delivered, into `run_id`, the run whose turn took it after
-    /// all, with its event in one write. Fails as [`QueueRecordError`] says, refused when the item
-    /// no longer reads not delivered; nothing is written then.
+    /// all, with its event and, where that run is not the one it waited for, its move in one
+    /// write. Fails as [`QueueRecordError`] says, refused when the item no longer reads not
+    /// delivered; nothing is written then.
     pub(crate) async fn record_late_admission(
         &self,
         item: &QueueItemRecord,
         run_id: RunId,
         now: &WireInstant,
     ) -> Result<(), QueueRecordError> {
-        let draft = SessionEventDraft::of_session(item.session_id, &admitted_event(item, run_id))?;
-        self.append_with(draft, vec![admit_undelivered_statement(&item.id, now)])
+        let mut drafts = vec![SessionEventDraft::of_session(
+            item.session_id,
+            &admitted_event(item, run_id),
+        )?];
+        drafts.extend(moved_message_drafts(std::slice::from_ref(item), run_id)?);
+        self.append_all(drafts, vec![admit_undelivered_statement(&item.id, now)])
             .await?;
         self.raise_committed(std::slice::from_ref(item), false);
         Ok(())
@@ -433,15 +428,19 @@ impl QueueRecorder {
         now: &WireInstant,
     ) -> Result<(), QueueRecordError> {
         let draft = SessionEventDraft::of_session(item.session_id, &canceled_event(item))?;
-        self.append_with(draft, vec![cancel_undelivered_statement(&item.id, now)])
-            .await?;
+        self.append_all(
+            vec![draft],
+            vec![cancel_undelivered_statement(&item.id, now)],
+        )
+        .await?;
         self.raise_committed(std::slice::from_ref(item), false);
         Ok(())
     }
 
     /// Queues the run `queued` for the session's waiting `items`, pointing each at it, in one
-    /// write. Fails as [`QueueRecordError`] says, refused when a lead run is live or one of the
-    /// items has left `queued`; nothing is written then.
+    /// write with the move of each message among them. Fails as [`QueueRecordError`] says,
+    /// refused when a lead run is live or one of the items has left `queued`; nothing is written
+    /// then.
     pub(crate) async fn record_next_run(
         &self,
         queued: AgentRunQueuedPayload,
@@ -458,17 +457,19 @@ impl QueueRecorder {
                 .iter()
                 .map(|item| retarget_statement(&item.id, &run_id, now)),
         );
-        let draft =
-            SessionEventDraft::of_session(session_id, &SessionEvent::AgentRunQueued(queued))?;
-        self.append_with(draft, statements).await?;
-        // No item event records the retarget.
+        let mut drafts = vec![SessionEventDraft::of_session(
+            session_id,
+            &SessionEvent::AgentRunQueued(queued),
+        )?];
+        drafts.extend(moved_message_drafts(items, run_id)?);
+        self.append_all(drafts, statements).await?;
         self.raise_committed(items, true);
         Ok(())
     }
 
-    /// Points each of the waiting `items` at `run` in one write, which no event records. Fails as
-    /// [`QueueRecordError`] says, refused when the run no longer reads so or one of the items has
-    /// left `queued`; nothing is written then.
+    /// Points each of the waiting `items` at `run` in one write with the move of each message
+    /// among them. Fails as [`QueueRecordError`] says, refused when the run no longer reads so or
+    /// one of the items has left `queued`; nothing is written then.
     pub(crate) async fn record_retarget(
         &self,
         run: RetargetRun,
@@ -487,7 +488,12 @@ impl QueueRecorder {
                 .iter()
                 .map(|item| retarget_statement(&item.id, &run_id, now)),
         );
-        self.writer.write(statements).await?;
+        let drafts = moved_message_drafts(items, run_id)?;
+        if drafts.is_empty() {
+            self.writer.write(statements).await?;
+        } else {
+            self.append_all(drafts, statements).await?;
+        }
         // The retarget moves each item's `updated_at`, which its summary carries.
         self.raise_committed(items, true);
         Ok(())
@@ -531,16 +537,19 @@ impl QueueRecorder {
     }
 
     // Appends `draft` with `statements` before it in the same write.
-    async fn append_with(
+    // Appends `drafts`, in order, after `statements` in one write.
+    async fn append_all(
         &self,
-        draft: SessionEventDraft,
+        mut drafts: Vec<SessionEventDraft>,
         statements: Vec<WriteStatement>,
     ) -> Result<(), SessionEventAppendError> {
+        let draft = drafts.pop().expect("a write appends at least one event");
         self.appender
             .append(
                 draft,
                 SessionEventLinkage {
                     transactional_prelude: statements,
+                    preceding_events: drafts,
                     ..SessionEventLinkage::default()
                 },
             )
@@ -627,6 +636,31 @@ fn canceled_event(item: &QueueItemRecord) -> SessionEvent {
 }
 
 // The `agent.queueItem.admitted` event of `item` taken by `run_id`.
+// The `user.message.moved` of each message among `items` that waited for another run than
+// `run_id`, whose sent row goes with `run_id` from now on. A review or a compaction has no row.
+fn moved_message_drafts(
+    items: &[QueueItemRecord],
+    run_id: RunId,
+) -> Result<Vec<SessionEventDraft>, SessionEventDraftError> {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.body,
+                QueueItemBody::Message(_) | QueueItemBody::PlanMessage { .. }
+            ) && item.target_run_id != Some(run_id)
+        })
+        .map(|item| {
+            let moved = SessionEvent::UserMessageMoved(UserMessageMovedPayload {
+                session_id: item.session_id,
+                queue_item_id: item.id,
+                run_id,
+            });
+            SessionEventDraft::of_session(item.session_id, &moved)
+        })
+        .collect()
+}
+
 fn admitted_event(item: &QueueItemRecord, run_id: RunId) -> SessionEvent {
     SessionEvent::AgentQueueItemAdmitted(AgentQueueItemAdmittedPayload {
         session_id: item.session_id,

@@ -295,7 +295,7 @@ describe("a steer the background service could not deliver", () => {
         ? {
             ...QUEUED_STEER_RESPONSE,
             state: "notDelivered",
-            notDeliveredReason: { kind: "failed" },
+            notDeliveredReason: { kind: "failed", cause: "handFailed" },
           }
         : QUEUED_STEER_RESPONSE;
     };

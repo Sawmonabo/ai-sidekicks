@@ -41,7 +41,7 @@ use self::policy_requests::{PolicyRequests, deny_answer};
 use crate::exec_relay::executor_end::{
     ProcessLedger, compose_executor_ended_answer, compose_executor_ended_body_delta,
 };
-use crate::exec_relay::message::{RoutedParams, splice, text_of};
+use crate::exec_relay::message::{ClientParams, splice, text_of};
 use crate::exec_relay::methods::{
     ClientMethod, FS_CLOSE_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD, PROCESS_TERMINATE_METHOD,
     RelayIdKind,
@@ -346,12 +346,13 @@ impl CodexExecutor {
 
     /// `line`, a request the connection `connection` sent under `id` for `method`, with a new relay
     /// id in that id's place and, for a method that names an id of its own in `params`, the
-    /// relay's id in its place: minted for a method that mints one, and for any other the one
-    /// minted for it, or [`UNKNOWN_ID`] for an id the connection never minted. Both are slices of
-    /// `line` its parse read. The connection and its id are kept under the relay id until the
-    /// executor answers it, the connection goes or the executor's end answers it. Answers the line
-    /// with whether it minted a new relay id, which only its refusal then forgets. Fails with the
-    /// answer the connection gets instead, nothing then kept: the error naming the end once the
+    /// relay's id in its place, a passed method's as [`ClientMethod::named_id_in`] reads it: minted
+    /// for a method that mints one, and for any other the one minted for it, or [`UNKNOWN_ID`] for
+    /// an id the connection never minted, which a passed method sends as it named it. Both are
+    /// slices of `line` its parse read. The connection and its id are kept under the relay id until
+    /// the executor answers it, the connection goes or the executor's end answers it. Answers the
+    /// line with whether it minted a new relay id, which only its refusal then forgets. Fails with
+    /// the answer the connection gets instead, nothing then kept: the error naming the end once the
     /// executor ended, and a refusal for a mint under an own id whose earlier mint is unanswered,
     /// as the executor refuses an id already in use.
     pub(super) fn relay_client_request(
@@ -360,7 +361,7 @@ impl CodexExecutor {
         line: &str,
         id: &RawValue,
         method: ClientMethod,
-        params: Option<&RoutedParams<'_>>,
+        params: Option<&ClientParams<'_>>,
     ) -> Result<(String, bool), String> {
         let relay_request_id = format!(
             "\"{CLIENT_REQUEST_PREFIX}{}\"",
@@ -368,7 +369,7 @@ impl CodexExecutor {
         );
         let mut kept_id = None;
         let mut pending_id = None;
-        let relay_named = method.named_id().and_then(|named| {
+        let relay_named = method.named_id_in(params).and_then(|named| {
             let raw = params?.id_of(named.kind)?;
             let own_id = text_of(raw)?;
             let mut ids = lock(self.ids_of(named.kind));
@@ -386,6 +387,10 @@ impl CodexExecutor {
                 }
             } else {
                 let relay_id = ids.relay_id(connection, &own_id).to_owned();
+                // A method the relay does not know may name a new id of its own, sent as named.
+                if method == ClientMethod::Passed && relay_id == UNKNOWN_ID {
+                    return None;
+                }
                 if method == ClientMethod::FileClose && relay_id != UNKNOWN_ID {
                     kept_id = Some(relay_id.clone());
                 }
@@ -428,7 +433,10 @@ impl CodexExecutor {
                 method,
                 relay_id: kept_id,
                 streams: method == ClientMethod::HttpRequest
-                    && params.is_some_and(|params| params.stream_response),
+                    && params
+                        .and_then(|params| params.stream_response)
+                        .and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok())
+                        .unwrap_or(false),
             },
         );
         Ok((relayed, is_minted))

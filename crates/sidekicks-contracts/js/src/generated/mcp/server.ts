@@ -391,6 +391,30 @@ export type McpServerConfigInput =
        */
       envVars?: string[] | null;
       /**
+       * Only a server reached at an address carries it.
+       */
+      url?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      headers?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      bearerTokenEnvVar?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      envHttpHeaders?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      oauthScopes?: never;
+      /**
+       * Only a server reached at an address carries it.
+       */
+      oauthResource?: never;
+      /**
        * Whether the server is on; unset keeps the provider's value.
        */
       enabled?: boolean;
@@ -447,6 +471,22 @@ export type McpServerConfigInput =
        */
       oauthResource?: string | null;
       /**
+       * Only a program the provider starts carries it.
+       */
+      command?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      args?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      env?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      envVars?: never;
+      /**
        * Whether the server is on; unset keeps the provider's value.
        */
       enabled?: boolean;
@@ -502,6 +542,22 @@ export type McpServerConfigInput =
        * the member from the provider's entry.
        */
       oauthResource?: string | null;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      command?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      args?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      env?: never;
+      /**
+       * Only a program the provider starts carries it.
+       */
+      envVars?: never;
       /**
        * Whether the server is on; unset keeps the provider's value.
        */
@@ -772,7 +828,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -865,7 +921,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -958,7 +1014,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1047,7 +1103,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1136,7 +1192,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1221,7 +1277,7 @@ export type McpAnsweredInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1312,7 +1368,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1402,7 +1458,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1492,7 +1548,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1578,7 +1634,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1664,7 +1720,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1746,7 +1802,7 @@ export type McpStoreUnavailableInventoryEntry =
        */
       config: McpServerConfigView;
       /**
-       * The status folded over the legs.
+       * The status folded over the legs, or decided by a read outside every session.
        */
       status: McpServerStatus;
       /**
@@ -1818,6 +1874,14 @@ export type McpServerInventoryEntry = McpAnsweredInventoryEntry | McpStoreUnavai
  * Why a project root's MCP config could not be read.
  */
 export type McpRootReadFailureCause = "noAccess";
+/**
+ * Which part of a provider account's MCP config could not be read.
+ */
+export type McpAccountReadFailureCause = "serversUnread" | "configNoAccess";
+/**
+ * A provider-wide file that declares MCP servers, apart from any project's own.
+ */
+export type McpConfigFile = "personConfig" | "pluginList" | "administratorServers";
 /**
  * One part of a template, in the order the registry writes it, tagged on `kind`.
  */
@@ -3117,9 +3181,41 @@ export interface McpRootReadFailure {
   cause?: McpRootReadFailureCause;
 }
 /**
+ * A provider account part of whose MCP config could not be read. It carries no system error
+ * text; the daemon's log keeps that.
+ */
+export interface McpAccountReadFailure {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * The account.
+   */
+  providerAccountId: ProviderAccountId;
+  /**
+   * Which part could not be read.
+   */
+  cause: McpAccountReadFailureCause;
+}
+/**
+ * A provider-wide MCP config file the system refused a provider access to. It carries no system
+ * error text or path; the daemon's log keeps those.
+ */
+export interface McpConfigFileReadFailure {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * Which file.
+   */
+  file: McpConfigFile;
+}
+/**
  * What `mcp.server.list` answers with: the bindings of every provider whose read answered, each
- * provider whose read failed, and each project root part of whose config a provider could not
- * read.
+ * provider whose read failed, and each project root, account and provider-wide config file a
+ * provider could not read whole.
  */
 export interface McpServerListResponse {
   /**
@@ -3137,6 +3233,16 @@ export interface McpServerListResponse {
    * was read whole.
    */
   failedRoots: McpRootReadFailure[];
+  /**
+   * One entry per provider account part of whose MCP config could not be read, with which
+   * part. Empty when every account answered whole.
+   */
+  failedAccounts: McpAccountReadFailure[];
+  /**
+   * One entry per provider-wide config file the system refused a provider access to, whose
+   * servers `servers` leaves out. Empty when no such file was refused.
+   */
+  failedConfigFiles: McpConfigFileReadFailure[];
 }
 /**
  * What `mcp.server.read` answers with.

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -18,12 +17,11 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::SecretKeychain;
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::credential_store::test_keychain::{CountingKeychain, test_keychain};
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tokio::sync::Notify;
 
 use super::{ProviderTokenCustody, TokenAccountRegistration, TokenCustodyError, read_sealed_token};
+use crate::account::registry::tests::create_workflow_steps_table;
 use crate::account::registry::{
     AccountAdmission, MintedAccount, ProviderAccountRegistry, open_test_registry,
 };
@@ -70,7 +68,6 @@ struct Fixture {
     _database: TestDatabase,
     data_folder: tempfile::TempDir,
     registry: Arc<ProviderAccountRegistry>,
-    writer: Arc<DatabaseWriter>,
     keychain: Arc<CountingKeychain>,
     status_legs: Arc<ScriptedStatusLegs>,
     custody: Arc<ProviderTokenCustody>,
@@ -81,12 +78,13 @@ impl Fixture {
     async fn new() -> Self {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
-        let (registry, writer) = open_test_registry(
+        let (registry, _writer) = open_test_registry(
             &database,
             data_folder.path(),
             Arc::new(stand_in_descriptor_of),
         )
         .await;
+        create_workflow_steps_table(&database);
         let registry = Arc::new(registry);
         let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
         let keychain = Arc::new(CountingKeychain::new(keychain));
@@ -111,7 +109,6 @@ impl Fixture {
             _database: database,
             data_folder,
             registry,
-            writer,
             keychain,
             status_legs,
             custody,
@@ -145,18 +142,8 @@ impl Fixture {
     }
 
     async fn mark_removal_intent(&self, account_id: &ProviderAccountId) {
-        self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(concat!(
-                    "UPDATE provider_accounts SET removal_intent = 1 ",
-                    "WHERE account_id = @account_id",
-                )),
-                bindings: StatementBindings::Named(vec![text_binding(
-                    "@account_id",
-                    account_id.as_str(),
-                )]),
-                expected_row_count: Some(1),
-            }])
+        self.registry
+            .mark_removal_intent(account_id)
             .await
             .expect("the row is marked");
     }

@@ -4,17 +4,18 @@
 //! uuid it was written under until the `result` naming that uuid, its drop, a write of it that
 //! never left or the process's end, so a turn Claude Code runs meanwhile does not free it: the run
 //! leading such a turn holds the session's turn over the command, which holds it again once that
-//! run lets go. A turn Claude Code starts by itself is held for it from its `system/init` until its
+//! run lets go. A turn Claude Code starts by itself is held for it from its first frame until its
 //! run holds it or fails to open, so no turn of the daemon's takes it while that run opens; a
 //! command keeps its hold under it as under a run. A run's binding outlives its turn's hold, since
 //! a paused run takes its next turn on the same binding, and goes when the run ends; a run whose
-//! turn ended with a steer Claude Code has yet to take carries its hold through that turn's
+//! turn ended with a message Claude Code has yet to take carries its hold through that turn's
 //! settlement, into the turn Claude Code starts with it. A helper Claude Code started is a child
 //! run, routed by the provider's own agent id, which its frames and hook callbacks carry. A run
 //! apart from the session's process, such as a review of the staged changes, holds no turn there
-//! and is routed only to how it is stopped. Each change of a session's turn holder is kept with its
-//! wall-clock time, so a request the export reports later is joined to the run that held the turn
-//! when it began.
+//! and is routed only to how it is stopped. A queued run that the session's own `/compact` runs
+//! first for is routed to its session while the compaction's call runs, so its steers follow the
+//! command. Each change of a session's turn holder is kept with its wall-clock time, so a request
+//! the export reports later is joined to the run that held the turn when it began.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
@@ -26,9 +27,10 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::unix_time::read_unix_time_ms;
-use tokio::pin;
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
+
+mod child_runs;
 
 /// How many changes of one session's turn holder the routes keep for the export's time join; past
 /// it the oldest goes, and a request that began before every kept change counts on no run.
@@ -123,8 +125,8 @@ enum TurnHolder {
     /// until the `result` naming that uuid, its drop before its turn, a write of it that never
     /// left or the process's end, and kept through a cut of the conversation in place.
     Command { command_uuid: Uuid },
-    /// A turn Claude Code started by itself whose run is opening: held from its `system/init`
-    /// until that run holds it or fails to open, keeping a command waiting for its own turn.
+    /// A turn Claude Code started by itself whose run is opening: held from its first frame until
+    /// that run holds it or fails to open, keeping a command waiting for its own turn.
     ClaudeCodeOpening { waiting_command: Option<Uuid> },
 }
 
@@ -151,6 +153,18 @@ struct RouteTables {
     bindings: HashMap<RunId, (SessionId, RuntimeBindingId)>,
     children: HashMap<RunId, ClaudeChildRunRoute>,
     apart_stops: HashMap<RunId, ClaudeApartRunStop>,
+    // Each queued run a session's own `/compact` runs first for, with whether the command is
+    // written yet; the signal closes as the compaction's call ends.
+    compaction_runs: HashMap<RunId, (SessionId, watch::Receiver<bool>)>,
+}
+
+/// The route of a queued run that a session's own `/compact` runs first for, kept until it is
+/// dropped as the compaction's call ends.
+#[must_use = "the run is routed behind the compaction only while this stands"]
+pub(crate) struct ClaudeCompactionRun<'routes> {
+    routes: &'routes ClaudeRunRoutes,
+    run_id: RunId,
+    written: watch::Sender<bool>,
 }
 
 /// The run-to-session routes of the Claude driver's sessions. Its lock is never held across an
@@ -165,8 +179,8 @@ pub(crate) struct ClaudeRunRoutes {
 impl RouteTables {
     // Changes the session's turn where `change` says it did, counting the change, and answers what
     // `change` answers; a session whose turn is not kept answers as a free turn would, and its turn
-    // is kept only once something changes it, so a session gets no entry from a change that does
-    // nothing.
+    // is kept only once something changes it or a wait follows it, so a session gets no entry from
+    // a change that does nothing.
     fn change_turn<T>(
         &mut self,
         session_id: SessionId,
@@ -258,10 +272,17 @@ impl ClaudeRunRoutes {
     /// How many times the session's turn has changed hands or seen a run's end written, the mark
     /// [`Self::when_turn_changed_after`] waits past; 0 for a session whose turn is not kept.
     pub(crate) fn turn_mark(&self, session_id: SessionId) -> u64 {
-        self.lock()
-            .turns
+        let turns = &self.lock().turns;
+        turns
             .get(&session_id)
             .map_or(0, |turn| turn.borrow().changes)
+    }
+
+    /// The session's turn mark, its turn kept from now, free, where nothing kept it yet, so a wait
+    /// past the mark answers at the session's first change rather than at once.
+    pub(crate) fn follow_turn_mark(&self, session_id: SessionId) -> u64 {
+        let turns = &mut self.lock().turns;
+        turns.entry(session_id).or_default().borrow().changes
     }
 
     /// Answers `true` once the session's turn has changed hands or seen a run's end written since
@@ -298,9 +319,9 @@ impl ClaudeRunRoutes {
         }
     }
 
-    /// Counts a run's end written on the session, which frees its turn for the run engine though
-    /// the routes' holder does not change; a session whose turn is not kept has no waiter to wake.
-    pub(crate) fn note_run_end_written(&self, session_id: SessionId) {
+    /// Counts a turn freed though its holder does not change: a run's end written, or the end of the
+    /// session's own `/compact` at its turn's settlement. An unkept turn has no waiter to wake.
+    pub(crate) fn note_turn_freed(&self, session_id: SessionId) {
         if let Some(turn) = self.lock().turns.get(&session_id) {
             turn.send_modify(|state| state.changes += 1);
         }
@@ -444,7 +465,7 @@ impl ClaudeRunRoutes {
     }
 
     /// Holds the session's turn for a turn Claude Code started by itself while its run opens, from
-    /// that turn's `system/init` until the run takes it through [`Self::hold_turn`] or
+    /// that turn's first frame until the run takes it through [`Self::hold_turn`] or
     /// [`Self::release_opening_hold`] lets it go; a command holding the turn waits under it. Fails
     /// with [`TurnHeld`] when a run or another opening holds it.
     pub(crate) fn hold_turn_for_opening(&self, session_id: SessionId) -> Result<(), TurnHeld> {
@@ -474,8 +495,8 @@ impl ClaudeRunRoutes {
             });
     }
 
-    /// Releases the hold of the command written under `command_uuid`, whose turn will never come:
-    /// its text never reached Claude Code, or Claude Code dropped it before its turn started. A
+    /// Releases the hold of the command written under `command_uuid` that no `result` will end:
+    /// its text never reached Claude Code, Claude Code dropped it, or its turn ended unnamed. A
     /// run, or the opening of one, holding the turn over it keeps the turn without it; any other
     /// holder keeps the turn.
     pub(crate) fn release_command_turn(&self, session_id: SessionId, command_uuid: Uuid) {
@@ -735,74 +756,6 @@ impl ClaudeRunRoutes {
         }
     }
 
-    /// Binds a helper's child run to its session and the agent id Claude Code gave it.
-    pub(crate) fn bind_child_run(&self, run_id: RunId, route: ClaudeChildRunRoute) {
-        self.lock().children.insert(run_id, route);
-        self.child_bound.notify_waiters();
-    }
-
-    /// The child run of the helper Claude Code named `agent_id` on a session, waiting for its
-    /// binding when the helper's frames came ahead of it; dropping the future ends the wait.
-    pub(crate) async fn bound_child_run_for(&self, session_id: SessionId, agent_id: &str) -> RunId {
-        loop {
-            let bound = self.child_bound.notified();
-            pin!(bound);
-            // Registered before the read, so a binding between the two still wakes it.
-            bound.as_mut().enable();
-            if let Some(run_id) = self.child_run_for(session_id, agent_id) {
-                return run_id;
-            }
-            bound.await;
-        }
-    }
-
-    /// Drops a child run's route once its helper ended.
-    pub(crate) fn retire_child_run(&self, run_id: RunId) {
-        self.lock().children.remove(&run_id);
-    }
-
-    /// The child run of the helper Claude Code named `agent_id` on a session, if one is bound.
-    pub(crate) fn child_run_for(&self, session_id: SessionId, agent_id: &str) -> Option<RunId> {
-        self.lock()
-            .children
-            .iter()
-            .find(|(_, route)| {
-                route.session_id == session_id && route.agent_id.as_str() == agent_id
-            })
-            .map(|(run_id, _)| *run_id)
-    }
-
-    /// The child run of the helper Claude Code named `agent_id` on a session and its route, if one
-    /// is bound.
-    pub(crate) fn child_route_for(
-        &self,
-        session_id: SessionId,
-        agent_id: &str,
-    ) -> Option<(RunId, ClaudeChildRunRoute)> {
-        self.lock()
-            .children
-            .iter()
-            .find(|(_, route)| {
-                route.session_id == session_id && route.agent_id.as_str() == agent_id
-            })
-            .map(|(run_id, route)| (*run_id, route.clone()))
-    }
-
-    /// Whether a helper of the session still has its child run bound, so it has not ended.
-    pub(crate) fn has_child_run_on(&self, session_id: SessionId) -> bool {
-        self.lock()
-            .children
-            .values()
-            .any(|route| route.session_id == session_id)
-    }
-
-    /// Drops every child route on a session whose process is gone; its helpers went with it.
-    pub(crate) fn retire_child_routes(&self, session_id: SessionId) {
-        self.lock()
-            .children
-            .retain(|_, route| route.session_id != session_id);
-    }
-
     /// Binds a run apart from its session's process to how it is stopped, until its turn ends.
     pub(crate) fn bind_apart_run(&self, run_id: RunId, stop: ClaudeApartRunStop) {
         self.lock().apart_stops.insert(run_id, stop);
@@ -819,6 +772,34 @@ impl ClaudeRunRoutes {
         // Taken out under the lock and called after it, so the stop may reach the routes again.
         let stop = self.lock().apart_stops.remove(&run_id);
         stop.map(|stop| stop(is_end_written)).is_some()
+    }
+
+    /// Routes `run_id`, a queued run the session's own `/compact` runs first for, to `session_id`
+    /// until the answer is dropped, which the compaction's call does as it ends.
+    pub(crate) fn keep_compaction_run(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> ClaudeCompactionRun<'_> {
+        let (written, is_written) = watch::channel(false);
+        self.lock()
+            .compaction_runs
+            .insert(run_id, (session_id, is_written));
+        ClaudeCompactionRun {
+            routes: self,
+            run_id,
+            written,
+        }
+    }
+
+    /// The session whose own `/compact` runs first for the queued run `run_id`, with the signal
+    /// that reads `true` once the command is written and closes as the compaction's call ends;
+    /// `None` for any other run.
+    pub(crate) fn compaction_run_of(
+        &self,
+        run_id: RunId,
+    ) -> Option<(SessionId, watch::Receiver<bool>)> {
+        self.lock().compaction_runs.get(&run_id).cloned()
     }
 
     // The run holding the session's turn with its binding, where `is_wanted` takes its opener.
@@ -843,6 +824,19 @@ impl ClaudeRunRoutes {
         self.tables
             .lock()
             .expect("the run routes' lock is never held across a panic")
+    }
+}
+
+impl ClaudeCompactionRun<'_> {
+    /// Marks the session's `/compact` written, so the run's steers may follow it.
+    pub(crate) fn note_written(&self) {
+        self.written.send_replace(true);
+    }
+}
+
+impl Drop for ClaudeCompactionRun<'_> {
+    fn drop(&mut self) {
+        self.routes.lock().compaction_runs.remove(&self.run_id);
     }
 }
 

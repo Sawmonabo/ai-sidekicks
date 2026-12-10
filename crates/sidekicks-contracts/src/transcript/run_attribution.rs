@@ -4,32 +4,48 @@
 
 use serde_json::{Map, Value};
 
-/// The payload keys that name a run: `runId` everywhere, and `targetRunId` on interventions. Both
-/// are read, since a guard reading only `runId` would let intervention rows through the `general`
-/// arm.
-pub const TRANSCRIPT_RUN_ATTRIBUTION_PAYLOAD_KEYS: [&str; 2] = ["runId", "targetRunId"];
+/// The payload paths that name the run an event is its own, in the order they are read: `runId`,
+/// and the `runId` of an ask's `holder`, which a workflow wait's holder does not carry.
+pub const TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS: [&[&str]; 2] = [&["runId"], &["holder", "runId"]];
 
-/// The run a payload belongs to: the first non-empty string among `runId` and `targetRunId`, or
-/// `None` when it names none. An event belongs to a run exactly when this answers a run id.
+/// The payload key an intervention names the run it targets by, read after the own-run paths: it
+/// files the row under that run, so a guard skipping it would let intervention rows through the
+/// `general` arm.
+pub const TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY: &str = "targetRunId";
+
+/// The run a payload belongs to: its own run, else the run it targets, or `None` when it names
+/// none. An event belongs to a run exactly when this answers a run id.
 pub fn transcript_run_id_of(payload: Option<&Map<String, Value>>) -> Option<&str> {
-    TRANSCRIPT_RUN_ATTRIBUTION_PAYLOAD_KEYS
-        .iter()
-        .find_map(|payload_key| run_id_at(payload, payload_key))
+    transcript_own_run_id_of(payload)
+        .or_else(|| run_id_at(payload, &[TRANSCRIPT_TARGET_RUN_PAYLOAD_KEY]))
 }
 
-/// The run a payload names as its own, by `runId` alone. An intervention's `targetRunId` files its
-/// row under the run it targets but is not that run's own event.
+/// The run a payload names as its own: the first non-empty string at the own-run paths. An
+/// intervention's `targetRunId` files its row under the run it targets but is not that run's own
+/// event.
 pub fn transcript_own_run_id_of(payload: Option<&Map<String, Value>>) -> Option<&str> {
-    run_id_at(payload, "runId")
+    TRANSCRIPT_OWN_RUN_PAYLOAD_PATHS
+        .iter()
+        .find_map(|path| run_id_at(payload, path))
 }
 
-/// The non-empty string `payload` holds at `payload_key`.
+/// The member `payload` holds at `path`, one object member per step; `None` where a step is absent
+/// or reaches into a value that is no object.
+pub(crate) fn payload_member_at<'payload>(
+    payload: &'payload Map<String, Value>,
+    path: &[&str],
+) -> Option<&'payload Value> {
+    let (first, rest) = path.split_first()?;
+    rest.iter()
+        .try_fold(payload.get(*first)?, |member, key| member.get(*key))
+}
+
+/// The non-empty string `payload` holds at `path`.
 fn run_id_at<'payload>(
     payload: Option<&'payload Map<String, Value>>,
-    payload_key: &str,
+    path: &[&str],
 ) -> Option<&'payload str> {
-    payload?
-        .get(payload_key)?
+    payload_member_at(payload?, path)?
         .as_str()
         .filter(|run_id| !run_id.is_empty())
 }

@@ -296,7 +296,8 @@ fn run_daemon(
     install_tree_sitter_allocator();
     // Read once here, so the monotonic clock's zero is the start.
     monotonic_ns_now();
-    contain_daemon_descendants(start.instance()).map_err(ServiceStartError::Containment)?;
+    let taken_in_orphans =
+        contain_daemon_descendants(start.instance()).map_err(ServiceStartError::Containment)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(RUNTIME_WORKER_THREADS)
         .enable_all()
@@ -390,6 +391,7 @@ fn run_daemon(
             } else {
                 PROVIDER_REGISTRATIONS
             },
+            taken_in_orphans: Some(taken_in_orphans),
         }))
         .await;
         let ran = match started {

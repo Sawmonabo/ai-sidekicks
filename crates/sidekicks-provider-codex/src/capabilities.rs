@@ -4,19 +4,17 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::sync::LazyLock;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
-use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::capability::probe::{CapabilityProbeExchange, read_provider_capabilities};
 use sidekicks_provider::driver::capabilities::{DriverCapabilityFlag, DriverCapabilityFlags};
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::GetCapabilitiesResult;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
@@ -29,7 +27,7 @@ use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 use super::DESCRIPTOR;
 use super::capability_probe::CAPABILITY_PROBE_RULES;
 use super::tools::codex_tool_metadata;
-use super::transport::connection::CodexAppServerConnection;
+use super::transport::connection::{CodexAppServerConnection, CodexPageCursors};
 use crate::app_server_protocol::{MODEL_LIST_METHOD, ModelListParams};
 
 /// The capability contract's version, which the writer compares to see a change; it moves
@@ -42,13 +40,6 @@ const CODEX_MODEL_CATALOG_MAX_PAGES: usize = 20;
 
 /// The most rows, hidden ones included, a catalog read keeps across its pages.
 const CODEX_MODEL_CATALOG_MAX_ROWS: usize = 1000;
-
-/// Stands in for a catalog fault whose words are blank, which none is.
-static CATALOG_FAULT_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
-    LazyLock::new(|| {
-        FreeFormText::new("The model catalog could not be read.".to_owned())
-            .expect("the fallback is non-blank and within the cap")
-    });
 
 /// The name the catalog gives the tier that speeds output up; the tier's id is free-form.
 const CODEX_FAST_TIER_NAME: &str = "Fast";
@@ -79,7 +70,7 @@ pub(crate) struct CodexModelCatalogReader {
     provider: ProviderId,
     models: Vec<ProviderModel>,
     seen_ids: HashSet<String>,
-    seen_cursors: HashSet<String>,
+    seen_cursors: CodexPageCursors,
     pages_read: usize,
 }
 
@@ -187,17 +178,19 @@ impl CodexModelCatalogReader {
             self.read_row(row, place, diagnostics)?;
         }
         self.pages_read = page;
-        let Some(cursor) = next_cursor else {
+        let next = self
+            .seen_cursors
+            .next(MODEL_LIST_METHOD, next_cursor)
+            .map_err(|_repeated| {
+                self.unreadable(&format!(
+                    "page {page} answers a cursor an earlier page already answered"
+                ))
+            })?;
+        let Some(cursor) = next else {
             return Ok(None);
         };
         if page == CODEX_MODEL_CATALOG_MAX_PAGES {
             return Err(self.past_limits(page));
-        }
-        // A cursor answered twice would drive the read in a circle.
-        if !self.seen_cursors.insert(cursor.clone()) {
-            return Err(self.unreadable(&format!(
-                "page {page} answers the cursor {cursor:?}, which an earlier page already answered"
-            )));
         }
         Ok(Some(cursor))
     }
@@ -381,7 +374,7 @@ impl CodexModelCatalogReader {
         DriverError::from(ModelCatalogUnreadable {
             provider: self.provider.clone(),
             reply_name: MODEL_LIST_METHOD,
-            detail: bound_failure_detail(detail, CATALOG_FAULT_FALLBACK.clone()),
+            detail: detail.to_owned(),
         })
     }
 }
@@ -392,7 +385,7 @@ impl Default for CodexModelCatalogReader {
             provider: DESCRIPTOR.provider_id(),
             models: Vec::new(),
             seen_ids: HashSet::new(),
-            seen_cursors: HashSet::new(),
+            seen_cursors: CodexPageCursors::default(),
             pages_read: 0,
         }
     }

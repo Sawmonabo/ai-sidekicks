@@ -33,8 +33,8 @@ pub(super) const STDIO_TOOL_CALL_IDLE_TIMEOUT: Duration = Duration::from_mins(30
 /// notification, counted only while no question on the connection is open.
 pub(super) const HTTP_TOOL_CALL_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// The longest a tool call may run however often it reports progress, 100,000,000 ms, Claude
-/// Code's own bound, so no call Claude Code allows fails here.
+/// The longest a tool call may run however often it reports progress, 100,000,000 ms, the longest
+/// bound a provider sets, so no call a provider allows fails here.
 const TOOL_CALL_MAX_TOTAL_TIMEOUT: Duration = Duration::from_secs(100_000);
 
 /// The most pages one list is read to, the cap on a server whose list never ends: past it, the

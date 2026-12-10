@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use sidekicks_contracts::run::failure_cause::TooLongTurnCutFailure;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::SessionRestoreFailure;
 use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome};
@@ -95,7 +95,7 @@ pub(crate) enum ClaudeOwnDelivery {
         /// Answered once the settlement ran.
         settled: oneshot::Sender<()>,
     },
-    /// A steer a run carried its turn over for was withdrawn or never written.
+    /// A message a run carried its turn over for was withdrawn or never written.
     CarriedRelease {
         /// The run.
         run_id: RunId,
@@ -106,7 +106,7 @@ pub(crate) enum ClaudeOwnDelivery {
         /// The run.
         run_id: RunId,
         /// Why the conversation still holds the turn; `None` once the cut landed.
-        conversation_failure: Option<SessionRestoreFailure>,
+        cut_failure: Option<TooLongTurnCutFailure>,
         /// The messages the landed cut removed, by uuid.
         removed: Vec<String>,
         /// Answered once the run's end is delivered.

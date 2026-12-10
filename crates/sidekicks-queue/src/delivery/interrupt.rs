@@ -10,6 +10,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
+use sidekicks_session::interventions::interrupt_queue::InterruptChoice;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, placement_statements};
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -112,14 +113,16 @@ impl QueueDelivery {
     }
 
     /// Holds back every hand to `run_id` for the interrupt `intervention_id` until its
-    /// [`QueueDelivery::release_interrupt_hold`], a tool boundary's included, and waits out a hand
-    /// to it already inside its driver call, never the jobs queued on the chain. Called under
-    /// `hold`.
+    /// [`QueueDelivery::release_interrupt_hold`], a tool boundary's included, but a hand for the
+    /// run's next turn that the person's `choice` leaves the provider to run after the stopped
+    /// turn, and waits out a hand to it already inside its driver call, never the jobs queued on
+    /// the chain. Called under `hold`.
     pub(crate) async fn hold_for_interrupt(
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
         intervention_id: InterventionId,
+        choice: InterruptChoice,
     ) {
         self.hold_and_wait_out(
             hold,
@@ -128,7 +131,7 @@ impl QueueDelivery {
                     .interrupt_holds
                     .entry(run_id)
                     .or_default()
-                    .insert(intervention_id);
+                    .insert(intervention_id, choice);
             },
             |in_flight| *in_flight != Some(run_id),
         )
@@ -146,7 +149,7 @@ impl QueueDelivery {
         let Some(holders) = state.interrupt_holds.get_mut(&run_id) else {
             return InterruptHoldRelease::NotHeld;
         };
-        if !holders.remove(&intervention_id) {
+        if holders.remove(&intervention_id).is_none() {
             return InterruptHoldRelease::NotHeld;
         }
         if !holders.is_empty() {

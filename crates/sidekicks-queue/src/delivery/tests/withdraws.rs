@@ -9,7 +9,9 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use rstest::rstest;
 use sidekicks_contracts::run::control::AgentRunResumeRequest;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::queue::{
+    QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
+};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -80,7 +82,10 @@ async fn a_withdraw_past_its_deadline_reads_not_delivered_and_reaches_no_driver(
     assert_eq!(
         stored_item(&fixture, item.id).state,
         RecordedQueueItemState::NotDelivered {
-            reason: QueueItemNotDeliveredReason::Failed {}
+            reason: QueueItemNotDeliveredReason::Failed {
+                cause: QueueItemDeliveryFailureCause::NotReturned,
+                provider_failure_detail: None,
+            }
         }
     );
     assert!(is_handed, "a message not given back stays handed");

@@ -42,6 +42,11 @@ pub trait SessionProjectionFold: Send {
     fn closing_statements(&self) -> Vec<WriteStatement> {
         Vec::new()
     }
+
+    /// Told once each page's write that ran the fold's statements so far committed, while the
+    /// rebuild holds the session's appends, so what follows the rows outside the database learns
+    /// what they now hold; nothing for a fold no one outside follows.
+    fn committed(&self) {}
 }
 
 /// A fold's refusal of an event that contradicts what it already applied, in words a log line

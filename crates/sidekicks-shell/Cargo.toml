@@ -3,7 +3,7 @@ name = "sidekicks-shell"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "The terminal service: a session's shells, their control lease, output flow and the orphans a crash leaves."
+description = "The terminal service: shells, their control lease, output flow and crash orphans."
 license.workspace = true
 publish.workspace = true
 

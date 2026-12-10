@@ -46,7 +46,7 @@ pub(crate) async fn read_codex_loaded_servers(
     worktree: &Path,
 ) -> Result<CodexLoadedServers, CodexError> {
     let read = read_codex_config::<Value>(connection, Some(worktree), false).await?;
-    Ok(CodexLoadedServers::of_config(read.config))
+    Ok(CodexLoadedServers::of_read(read))
 }
 
 /// The `mcp_servers` table one start, resume or fork of `settings`' session carries over

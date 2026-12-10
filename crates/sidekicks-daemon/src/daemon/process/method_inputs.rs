@@ -78,6 +78,7 @@ use sidekicks_workspace::managed::service::managed_workspaces_folder;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent_tools::executor::OfferedSessionTools;
 use crate::daemon::artifact_methods::ArtifactMethods;
@@ -227,6 +228,8 @@ pub(crate) struct MethodInputsStart<'start> {
     pub(crate) stop_work: EraseStep,
     /// The erase's step that closes everything that holds a file in the data folder.
     pub(crate) close_data_folder: EraseStep,
+    /// The daemon's stop, which refuses every provider start once begun.
+    pub(crate) work_stop: CancellationToken,
 }
 
 /// What the start runs next and the stop ends, of what it built for the method tables.
@@ -321,6 +324,7 @@ pub(crate) async fn register_method_inputs(
         stop_intent,
         stop_work,
         close_data_folder,
+        work_stop,
     } = start;
     let wake_helper_spawner = spawner.clone();
     let resource_copy_spawner = spawner.clone();
@@ -473,6 +477,7 @@ pub(crate) async fn register_method_inputs(
         scheduler: Arc::clone(&scheduler),
         mcp_status: Arc::clone(&mcp.status),
         mcp_first_observations: mcp.first_observations,
+        stop: work_stop,
     })?;
     let mcp_sign_ins = build_sign_ins(&McpSignInStart {
         providers: &registry,
@@ -509,6 +514,9 @@ pub(crate) async fn register_method_inputs(
             .expect("the clock reads after year 0000"),
     })
     .await;
+    // Before the drivers' ports, the socket and the recovery pass, so every session open now is
+    // held before a driver can publish for it and no create or close races the read.
+    session.open_sessions.take_in_stored(&reads).await?;
     let mcp_client = Arc::new(McpClient::new(
         Arc::clone(&providers.ports.questions),
         version.clone(),
@@ -527,6 +535,7 @@ pub(crate) async fn register_method_inputs(
             queue_delivery: session.queue.delivery(),
             process_gone: session.queue.process_gone_listener(),
             continue_given_back: session.queue.continue_given_back_listener(),
+            lead_free_runner: session.queue.lead_free_runner(),
             permission_asks: Arc::clone(&session.approvals.asks),
             questions: Arc::clone(&session.questions),
             server_prompts: Arc::clone(&mcp_client) as _,

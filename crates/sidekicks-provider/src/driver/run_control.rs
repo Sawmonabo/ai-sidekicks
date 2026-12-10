@@ -30,6 +30,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
 
+use crate::driver::contract::params_and_results::RunOpeningItem;
 use crate::run::delivery::RunSetupRefusal;
 
 /// A skill picked for a message as its provider listed it: its name and the file the provider
@@ -44,38 +45,49 @@ pub struct PickedSkill {
     pub path: NonEmptyText,
 }
 
-/// Payload of a driver's steer: the queued message's content, its attachments, the skills the
-/// person picked for it and a target turn.
+/// Payload of a driver's steer: the queued item, a person's message or, handed only for after the
+/// turn, the provider's own review, with a target turn and where the provider reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SteerPayload {
-    /// The message's words; blank on a message of files alone.
-    pub content: MessageText,
-    /// The message's files in staging order; one the turn cannot resolve becomes an unresolved
-    /// marker in its own place, never dropped, and no count of the app's own bounds the list.
-    pub attachments: Vec<ArtifactId>,
-    /// The skills picked for the message, in the order picked.
-    pub skills: Vec<PickedSkill>,
+    /// The item: a message's words, files in staging order and picked skills, where a file the
+    /// turn cannot resolve becomes an unresolved marker in its own place and no count of the app's
+    /// own bounds the list; or a review, which opens the next turn as its own run.
+    pub item: RunOpeningItem,
     /// The provider turn the steer is meant for.
     pub expected_turn_id: Option<String>,
-    /// Whether the provider reads it before anything it holds, at the turn's next step: a
-    /// person's `Send now` on a provider that reads a priority message.
-    pub is_priority: bool,
+    /// Where the provider reads it among what it holds.
+    pub rank: SteerRank,
 }
 
-/// What the daemon asks a driver to do on a live run, one arm per verb: a steer delivers a message
+/// Where a provider reads a steered message among what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerRank {
+    /// Before anything it holds, at the turn's next step: a person's `Send now` on a provider that
+    /// reads a priority message.
+    Priority,
+    /// At the turn's next step, in the order handed.
+    NextStep,
+    /// Never in the running turn: at its end, as the next turn, ahead of any turn the provider
+    /// would start by itself then; sent only to a provider whose handing hands a next-turn message
+    /// during the turn, and the only rank a review is sent at.
+    AfterTurn,
+}
+
+/// What the daemon asks a driver to do on a live run, one arm per verb: a steer delivers an item
 /// the run queue holds, and an interrupt carries out an intervention. The idempotency key is
-/// passed through unchanged; a steer's is the message's own id.
+/// passed through unchanged; a steer's is the item's own id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyInterventionParams {
-    /// Delivers a message the run queue holds into the running turn.
+    /// Delivers an item the run queue holds: a message into the running turn or for after it, or
+    /// a review for after it.
     Steer {
         /// The run the message goes to.
         target_run_id: RunId,
         /// The run version the queue saw.
         expected_run_version: SafeInt<0>,
-        /// The message's own id.
+        /// The item's own id.
         client_idempotency_key: QueueItemId,
-        /// The message.
+        /// The item.
         payload: SteerPayload,
     },
     /// Carries out an interrupt.
@@ -139,16 +151,14 @@ pub enum InterventionResultStatus {
 }
 
 /// What a driver answers an intervention with. `fallback_action` names the fallback of a
-/// `Degraded` result; `delivered_run_id` names the run a delivered message went to when that is
-/// not its target; `canceled` names the waiting messages an interrupt took back from the provider.
+/// `Degraded` result; `canceled` names the waiting messages an interrupt took back from the
+/// provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyInterventionResponse {
     /// Whether it landed as asked.
     pub status: InterventionResultStatus,
     /// The fallback a degraded result took.
     pub fallback_action: Option<FreeFormText<PROVIDER_FALLBACK_ACTION_MAX_LEN>>,
-    /// The run a delivered message went to, when not the target.
-    pub delivered_run_id: Option<RunId>,
     /// The messages the provider held that an interrupt took back, none of which runs: the ids of
     /// its receipt that read as queue items, the driver dropping any other it does not recognize.
     pub canceled: Vec<QueueItemId>,

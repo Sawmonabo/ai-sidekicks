@@ -55,6 +55,7 @@ use sidekicks_session::interventions::service::test_fixture::test_intervention_s
 use sidekicks_session::questions::service::QuestionsService;
 use sidekicks_session::queue_store::QueueItemBody;
 use sidekicks_session::queue_store::test_items::{insert_item, words};
+use sidekicks_session::readings::OpenSessions;
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::test_fixture::{insert_run, test_engine_with};
 use sidekicks_session::run::live_count::count_live_runs_after_commits;
@@ -445,7 +446,9 @@ impl PassFixture {
         let mut projections: Vec<Box<dyn SessionProjection>> =
             vec![Box::new(PinnedEvents), Box::new(SkippedRunVersions)];
         if self.is_directory_rebuilt {
-            projections.push(Box::new(SessionDirectoryProjection));
+            projections.push(Box::new(SessionDirectoryProjection {
+                open_sessions: OpenSessions::new(&self.followers),
+            }));
         }
         let projection_rebuild = Arc::new(ProjectionRebuildService::new(
             Arc::clone(&reads),

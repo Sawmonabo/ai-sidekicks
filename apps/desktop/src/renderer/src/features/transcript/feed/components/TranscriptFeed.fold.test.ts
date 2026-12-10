@@ -5,6 +5,7 @@
 // Where a press on one header leaves that header needs real layout, so it is proven in the
 // browser tier.
 
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -80,7 +81,7 @@ describe("the transcript feed — find reaches a match a fold hides", () => {
         kind: "session.context.compacted",
         occurredAt: transcriptFixtureStampAt(3),
         payload: { sessionId: SESSION_ID, runId: LIVE_RUN_ID },
-        runStamp: { position: 3, epoch: 0 },
+        runStamp: { runId: LIVE_RUN_ID as RunId, position: 3, epoch: 0 },
       },
     ]);
     const feed = renderFeed(sessionStore, undefined, RowIdBody);
@@ -138,7 +139,7 @@ describe("the transcript feed — a compaction's summary", () => {
         kind: "session.context.compacted",
         occurredAt: transcriptFixtureStampAt(3 + offset),
         payload: { sessionId: SESSION_ID, runId: LIVE_RUN_ID, summary },
-        runStamp: { position: 3 + offset, epoch: 0 },
+        runStamp: { runId: LIVE_RUN_ID as RunId, position: 3 + offset, epoch: 0 },
       })),
     );
     const feed = renderFeed(sessionStore, undefined, RowIdBody);

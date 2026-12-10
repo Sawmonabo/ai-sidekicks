@@ -15,13 +15,14 @@ use crate::service::supervisor::CodexService;
 use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn, read_codex_turns};
+use crate::session::level_fallback::CodexProfileFallback;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{CodexThreadStatus, read_thread, read_thread_reasoning_effort};
 use crate::transport::connection::CodexAppServerConnection;
 
 /// What a resume reads back: the conversation's turns, the newest of them, whether the session
 /// held the conversation on the service before it, where the conversation stands, its declared
-/// tier and its effort.
+/// tier, its effort and the profile Codex runs it under in place of the one its level asked for.
 pub(super) struct CodexResumedThread {
     /// The conversation's turns, oldest first, each with its items not loaded.
     pub(super) listed_turns: Vec<CodexListedTurn>,
@@ -35,6 +36,8 @@ pub(super) struct CodexResumedThread {
     pub(super) declared_output_speed: Option<ProviderOutputSpeedState>,
     /// The effort the reply names.
     pub(super) reasoning_effort: Option<String>,
+    /// The profile Codex fell back to, `None` where it runs the one the level asked for.
+    pub(super) profile_fallback: Option<CodexProfileFallback>,
 }
 
 /// `thread/resume` of `thread_id` with `params`, and the reply. Fails as the request does, and
@@ -61,12 +64,14 @@ pub(super) async fn request_thread_resume(
 
 /// What the resume `reply` of the record's conversation reads back, its turns read page by page
 /// on `connection`, with the reply's newest turn, the live one where a turn runs, added where the
-/// pages lack it. Fails as the turns' read does.
+/// pages lack it, with `profile_fallback`, the profile a resume with the settings showed Codex fell
+/// back to. Fails as the turns' read does.
 pub(super) async fn read_resumed_thread(
     record: &CodexSessionRecord,
     connection: &CodexAppServerConnection,
     reply: &RawValue,
     was_held: bool,
+    profile_fallback: Option<CodexProfileFallback>,
 ) -> Result<CodexResumedThread, CodexError> {
     let mut listed_turns = read_codex_turns(connection, &record.thread_id).await?;
     let newest_turn = read_codex_resumed_newest_turn(reply);
@@ -83,6 +88,7 @@ pub(super) async fn read_resumed_thread(
         status: read_thread(reply, THREAD_RESUME_METHOD)?.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),
         reasoning_effort: read_thread_reasoning_effort(reply),
+        profile_fallback,
     })
 }
 

@@ -574,7 +574,7 @@ impl PermissionAsks {
                     RememberedScopeKind::Session => (Vec::new(), Vec::new()),
                 };
                 Some(ProviderAnswerRule {
-                    rule: rule_of(scope, ToolCallActionKind::from(&action)),
+                    rule: rule_of(scope, action.rule_kind()),
                     project_folders,
                     project_sessions,
                 })
@@ -627,7 +627,7 @@ impl PermissionAsks {
             });
         };
         let made_rule = ProviderAnswerRule {
-            rule: rule_of(scope, ToolCallActionKind::from(action)),
+            rule: rule_of(scope, action.rule_kind()),
             project_folders: Vec::new(),
             project_sessions: Vec::new(),
         };

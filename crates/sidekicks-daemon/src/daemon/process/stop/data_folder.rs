@@ -86,6 +86,9 @@ pub(in crate::daemon::process) async fn close_data_folder_contents(
             wait_within(remaining(), "turn captures' end", turn_capturing.finish()).await
         {
             failures.push(failure);
+            // Past the bound too, since nothing at the next start could tell a lock left in the
+            // person's repository from git's own; each is one index copy.
+            turn_capturing.wait_for_index_locks().await;
         }
     }
     if let Some(database) = process.database.take() {

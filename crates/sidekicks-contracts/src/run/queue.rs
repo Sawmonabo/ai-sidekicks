@@ -8,17 +8,21 @@ use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, IntoStaticStr, VariantArray};
 
 use self::hand_back::{AgentQueueItemHandedBackPayload, QueueItemHandBackReason};
+use self::moved::UserMessageMovedPayload;
 use self::refusals::{
     AgentQueueItemChangeRefusedDetails, AgentQueueItemChangeRefusedReason,
     SessionMessageTooLargeDetails,
 };
+use self::summary::{
+    AgentQueueItemListRequest, AgentQueueItemListResponse, AgentQueueItemSubscribeRequest,
+    QueueItemSummary, RunQueueStreamChange, RunQueueStreamFrame,
+};
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
-use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
+use crate::artifacts::attachment_reference::AttachmentReferenceList;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::internal::branded::branded_uuid_id;
-use crate::jsonrpc::streaming::stream_frame;
 use crate::method::KeyedRequest;
 use crate::plan::PlanId;
 use crate::provider::driver::compaction::CompactionNotApplied;
@@ -26,21 +30,20 @@ use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::question::QuestionId;
 use crate::repo::mount::WorkspaceId;
 use crate::run::id::RunId;
-use crate::session::controls::methods::SessionReviewTarget;
-use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::voice::MessageOrigin;
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
-use crate::wire::integer::SafeInt;
 use crate::wire::list::{ListKey, UniqueList};
 use crate::wire::text::{FreeFormText, NON_BLANK_NUL_FREE_PATTERN, NulFreeText, is_blank};
 use crate::wire::{Never, literal};
 
 pub mod hand_back;
+pub mod moved;
 pub mod refusals;
+pub mod summary;
 
 branded_uuid_id! {
     /// Identifies one queued message.
@@ -109,20 +112,70 @@ pub enum QueueItemState {
     strum(serialize_all = "camelCase")
 )]
 pub enum QueueItemNotDeliveredReason {
-    /// It waited past the delivery timeout.
+    /// A message that waited past the delivery timeout; a held compaction has no time limit.
     TimedOut {},
     /// Its delivery failed.
-    Failed {},
+    Failed {
+        /// Why it failed.
+        cause: QueueItemDeliveryFailureCause,
+        /// The provider's own words for the failure, unchanged, where it gave any.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+        provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    },
     /// The person's own `UserPromptSubmit` hook refused it.
     RefusedByHook {
-        /// The hook's own words.
-        words: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+        /// The hook's own words, where it gave any.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+        words: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// The held compaction did not compact.
     NotCompacted {
         /// Its refusal or failure, with the provider's words where it gave any.
         compaction: CompactionNotApplied,
     },
+}
+
+/// Why a waiting item's delivery failed, as a closed cause its row words for itself.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    IntoStaticStr,
+    VariantArray,
+)]
+#[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "camelCase")]
+pub enum QueueItemDeliveryFailureCause {
+    /// Its run's start failed before the provider took it.
+    StartFailed,
+    /// Its interrupted run's continue failed before the provider took it.
+    ContinueFailed,
+    /// Its hand to the running turn failed before the provider took it.
+    HandFailed,
+    /// Its take-back from the provider failed, so the provider may still hold it.
+    NotReturned,
+    /// The run it waited for was stopped, and nothing holds it to send again.
+    RunStopped,
+    /// The held compaction's call failed before the provider answered it.
+    CompactionCallFailed,
+    /// After a restart, the provider's record of its run could not be read.
+    ProviderRecordUnreadable,
 }
 
 /// Words: text that is never blank, such as a helper's ask or a plan message's opening.
@@ -572,6 +625,8 @@ macro_rules! queue_item_by_state {
     };
 }
 
+pub(crate) use queue_item_by_state;
+
 queue_item_by_state! {
     /// The queued item, as a send, a child's steer or a review's start answers, and, when a send
     /// again under the same key answers one whose delivery failed, the daemon's reason, or one the
@@ -583,186 +638,6 @@ queue_item_by_state! {
         #[garde(dive)]
         created_at: WireInstant,
     }
-}
-
-/// Reads a queue, the lead's or, with `childHandle`, a child's, in the daemon's order
-/// (`agent.queueItem.list`): the items in `state` when it is given, else every item waiting or not
-/// delivered.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AgentQueueItemListRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// The child whose queue to read; absent for the lead's.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "ChildHandle")]
-    pub child_handle: Option<ChildHandle>,
-    /// The state to read.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "QueueItemState")]
-    pub state: Option<QueueItemState>,
-}
-
-/// Declares one kind of queue item's view, inlined into `QueueItemSummary`'s arm: a union on
-/// `state` whose every arm repeats the members each kind carries, then the kind's own.
-macro_rules! queue_item_summary_by_state {
-    ($(#[doc = $doc:literal])+ $name:ident { $($members:tt)* }) => {
-        queue_item_by_state! {
-            $(#[doc = $doc])+
-            #[schemars(inline)]
-            $name {
-                /// The item.
-                id: QueueItemId,
-                /// Its place in its queue's order, lowest first.
-                position: SafeInt<0>,
-                $($members)*
-                /// Whether `Send now` marked it and no later order moved it off first place.
-                is_sent_now: bool,
-                /// When it was queued.
-                #[garde(dive)]
-                created_at: WireInstant,
-                /// When it last changed.
-                #[garde(dive)]
-                updated_at: WireInstant,
-            }
-        }
-    };
-}
-
-queue_item_summary_by_state! {
-    /// One queued message, as a pending row draws it: its words and files, its place in its
-    /// queue's order (lowest first, an edit taking the place of the message it replaced), the
-    /// child whose queue holds it (absent on the lead's), and, once its delivery has failed, the
-    /// daemon's reason.
-    QueueMessageSummary {
-        /// The words; blank on a message of files alone.
-        content: MessageText,
-        /// Each of the message's files in staging order as the daemon holds it, or marked where its
-        /// stored copy no longer reads.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Vec<MessageAttachmentSummary>")]
-        attachments: Option<Vec<MessageAttachmentSummary>>,
-        /// The child whose queue holds it; absent on the lead's.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "ChildHandle")]
-        child_handle: Option<ChildHandle>,
-    }
-}
-
-queue_item_summary_by_state! {
-    /// A review of the session's changes waiting on the lead's queue as the session's next item,
-    /// as a pending row draws it: what it covers, its place in the queue's order, and, once its
-    /// start has failed, the daemon's reason. Its report lands as the agent's reply.
-    QueueReviewSummary {
-        /// What the review covers.
-        target: SessionReviewTarget,
-    }
-}
-
-queue_item_summary_by_state! {
-    /// The person's compaction waiting on the lead's queue for the turn before it to end, as a
-    /// pending row draws it: its place in the queue's order and, once it was refused or failed,
-    /// the daemon's reason.
-    QueueCompactionSummary {}
-}
-
-queue_item_summary_by_state! {
-    /// A message the daemon sent for a plan's verdict, waiting on the lead's queue, as a pending
-    /// row draws it: the plan it carries out, its place in the queue's order, and, once its
-    /// delivery has failed, the daemon's reason.
-    QueuePlanMessageSummary {
-        /// The plan it carries out.
-        plan_message: PlanMessage,
-    }
-}
-
-/// One queue item as a pending row draws it, tagged on `kind`: a message the person sent, the
-/// provider's own review queued as the session's next item, the person's compaction held behind a
-/// running turn, or a message the daemon sent for a plan's verdict; each also tagged on `state`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub enum QueueItemSummary {
-    /// A message.
-    Message(#[garde(dive)] QueueMessageSummary),
-    /// A review.
-    Review(#[garde(dive)] QueueReviewSummary),
-    /// A compaction.
-    Compaction(#[garde(dive)] QueueCompactionSummary),
-    /// A plan message.
-    PlanMessage(#[garde(dive)] QueuePlanMessageSummary),
-}
-
-/// A queue's items in the daemon's order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AgentQueueItemListResponse {
-    /// The items.
-    #[garde(dive)]
-    pub items: Vec<QueueItemSummary>,
-}
-
-/// One change on a queue's stream: the item as it now stands, and the cursor of the
-/// `agent.queueItem.*` event that changed it, or, for a reorder, which no event records, the
-/// session's newest cursor when the change went out.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RunQueueStreamChange {
-    /// Where the change stands in the session's log.
-    #[garde(skip)]
-    pub cursor: EventCursor,
-    /// The item as it now stands.
-    #[garde(dive)]
-    pub item: QueueItemSummary,
-}
-
-stream_frame! {
-    /// One notify of `agent.queueItem.subscribe`: the queue's changes since the previous frame.
-    pub struct RunQueueStreamFrame(RunQueueStreamChange);
-}
-
-/// Opens a queue's stream, the lead's or, with `childHandle`, a child's
-/// (`agent.queueItem.subscribe`). With `after_cursor`, the stream first sends each item that
-/// changed after that cursor and every item still waiting, as it now stands, then follows live;
-/// without it, it follows from now.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AgentQueueItemSubscribeRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// The child whose queue to follow; absent for the lead's.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "ChildHandle")]
-    pub child_handle: Option<ChildHandle>,
-    /// The cursor to catch up from.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "EventCursor")]
-    pub after_cursor: Option<EventCursor>,
 }
 
 /// Removes a waiting message, from the lead's queue or, with `childHandle`, a child's
@@ -826,6 +701,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<QueueItemId>(),
         Definition::read::<QueueItemState>(),
+        Definition::read::<QueueItemDeliveryFailureCause>(),
         Definition::read::<QueueItemNotDeliveredReason>(),
         Definition::read::<QueueItemHandBackReason>(),
         Definition::read::<QueuedSkillPick>(),
@@ -833,6 +709,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PlanMessageKind>(),
         Definition::read::<PlanMessage>(),
         Definition::read::<UserMessageSentPayload>(),
+        Definition::read::<UserMessageMovedPayload>(),
         Definition::read::<AgentQueueItemCreatedPayload>(),
         Definition::read::<AgentQueueItemAdmittedPayload>(),
         Definition::read::<AgentQueueItemSupersededPayload>(),

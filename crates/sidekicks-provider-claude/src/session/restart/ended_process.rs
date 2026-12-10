@@ -4,11 +4,7 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-use sidekicks_contracts::command::ExitCode;
-use sidekicks_contracts::run::control::{ProcessExit, ProcessExitWithCode};
-use sidekicks_provider::driver::contract::error::bound_failure_detail;
-use sidekicks_provider::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
-use sidekicks_std::error_description::describe_error;
+use sidekicks_contracts::run::control::ProcessExit;
 
 use crate::session::process::ClaudeProcessEnd;
 use crate::session::state::LiveClaudeSession;
@@ -33,19 +29,17 @@ pub(crate) fn ended_conversation_of(live: &LiveClaudeSession) -> ClaudeEndedConv
     }
 }
 
-/// The exit a process's end crosses the wire with: a wait that failed reads as code 0, its error
-/// the output tail, since the process is gone either way.
-pub(crate) fn claude_process_exit_of(end: &ClaudeProcessEnd) -> ProcessExit {
+/// The exit a process's end crosses the wire with; `None` for an end no wait read, which is
+/// logged, since the process is gone with no code, signal or last lines anyone read.
+pub(crate) fn claude_process_exit_of(end: &ClaudeProcessEnd) -> Option<ProcessExit> {
     match end {
-        Ok(exit) => exit.clone(),
-        Err(error) => ProcessExit::Code(ProcessExitWithCode {
-            exit_code: ExitCode::new(0).expect("zero is a safe integer"),
-            signal: None,
-            silent_seconds: None,
-            output_tail: bound_failure_detail(
-                &describe_error(&**error as &(dyn Error + 'static)),
-                UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-            ),
-        }),
+        Ok(exit) => Some(exit.clone()),
+        Err(error) => {
+            tracing::warn!(
+                error = &**error as &(dyn Error + 'static),
+                "a Claude Code process ended with an end no wait read"
+            );
+            None
+        }
     }
 }

@@ -11,10 +11,12 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::CredentialGeneration;
 use sidekicks_contracts::provider::driver::usage_limit::ProviderUsageLimitCause;
-use sidekicks_contracts::run::failure_cause::{ProviderFailureOrigin, RunFailureCause};
-use sidekicks_contracts::session::restore::SessionRestoreFailure;
-use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_contracts::run::failure_cause::{
+    ProviderFailureOrigin, RunFailureCause, TooLongTurnCutFailure, TooLongTurnCutFailureCause,
+};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ProviderAccountReader;
+use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::session::rewind::revert_codex_conversation;
@@ -33,13 +35,10 @@ pub(crate) const CODEX_RATE_LIMIT_EXCEEDED_ERROR: &str = "rateLimitExceeded";
 /// The arm Codex fails a turn with when the flex service tier has no capacity; it does not retry.
 const CODEX_FLEX_UNAVAILABLE_ERROR: &str = "flexUnavailable";
 
-/// Why the conversation still holds a too-long turn where the failed cut gave no words.
-const TOO_LONG_TURN_NOT_CUT: &str = "The Codex conversation still holds the turn.";
-
 /// Cuts the turn `turn_id`, which Codex failed as too long for the model's window, out of the
 /// session's conversation on the session's task, and answers its failure's cause: the queue item
 /// of the person's message that opened it, absent where none did, and, where the cut did not land,
-/// why the conversation still holds it, in Codex's own words where Codex refused the cut.
+/// why: refused, with Codex's own words where it gave them, or a request that failed.
 pub(crate) async fn cut_too_long_codex_turn(
     record: &mut CodexSessionRecord,
     turn_id: &str,
@@ -49,21 +48,24 @@ pub(crate) async fn cut_too_long_codex_turn(
         .turn_opening_by_turn_id
         .get(turn_id)
         .and_then(|opening| FreeFormText::new(opening.opening.to_string()).ok());
-    let reason = match revert_codex_conversation(record, turn_id).await {
-        Ok(()) => None,
-        Err(error) => Some(match error.provider_refusal_words() {
-            Some(words) if !words.is_empty() => words.to_owned(),
-            Some(_) | None => error.to_string(),
-        }),
-    };
+    let cut_failure =
+        revert_codex_conversation(record, turn_id)
+            .await
+            .err()
+            .map(|error| match error.provider_refusal_words() {
+                Some(words) => TooLongTurnCutFailure {
+                    cause: TooLongTurnCutFailureCause::CutRefused,
+                    provider_failure_detail: read_provider_words(words),
+                },
+                None => TooLongTurnCutFailure {
+                    cause: TooLongTurnCutFailureCause::RequestFailed,
+                    provider_failure_detail: None,
+                },
+            });
     RunFailureCause::ContextWindowExceeded {
         origin: ProviderFailureOrigin::Value,
         returned_message_id,
-        conversation_failure: reason.map(|reason| SessionRestoreFailure {
-            reason: NonEmptyText::new(reason)
-                .or_else(|| NonEmptyText::new(TOO_LONG_TURN_NOT_CUT.to_owned()))
-                .expect("the fallback words are not empty"),
-        }),
+        cut_failure,
     }
 }
 

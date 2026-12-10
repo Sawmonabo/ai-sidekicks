@@ -15,7 +15,8 @@ use sidekicks_contracts::mcp::server::inventory::{
     McpToolSetting,
 };
 use sidekicks_contracts::mcp::server::requests::{
-    McpProviderReadFailure, McpRootReadFailure, McpServerListRequest, McpServerListResponse,
+    McpAccountReadFailure, McpConfigFileReadFailure, McpProviderReadFailure, McpRootReadFailure,
+    McpServerListRequest, McpServerListResponse,
 };
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus, McpToolName};
 use sidekicks_contracts::place::PlacedPath;
@@ -34,8 +35,8 @@ use sidekicks_provider::account::homes::{AccountHome, AccountHomesReadError, rea
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpFailedRoot, McpPluginVerdict, McpProbeReading, McpProbeScope, McpServerDeclaration,
-    McpServerToolDefaults, McpServersReadRequest,
+    McpPluginVerdict, McpProbeReading, McpProbeScope, McpServerDeclaration, McpServerToolDefaults,
+    McpServersReadRequest,
 };
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -43,6 +44,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_workspace::project::records::{ProjectReadError, ProjectRecords};
 
 use self::provider_read_ask::McpProviderReadAsk;
+use self::unread_config::McpUnreadConfig;
 use crate::binding::binding_arm;
 use crate::binding::resolver::{
     McpAccountsAsked, McpAttributionTable, McpBindingRow, attached_root_path, resolve_binding_rows,
@@ -57,6 +59,7 @@ use crate::status::machine_probe::{
 };
 
 mod provider_read_ask;
+pub(crate) mod unread_config;
 
 /// What the inventory reads: the providers' drivers, the database the accounts are read from, the
 /// attached projects, the binding store, the bindings' statuses, the attribution table each read
@@ -117,9 +120,18 @@ pub struct McpInventoryService {
     sources: McpInventorySources,
 }
 
-// One provider's rows, each keyed by its binding, and the roots its driver could not read whole,
-// each with why where the driver knows it.
-type McpProviderRows<Row> = (Vec<(McpBindingKey, Row)>, Vec<McpFailedRoot>);
+// One provider's rows, each keyed by its binding, and what part of its config the read could not
+// take.
+type McpProviderRows<Row> = (Vec<(McpBindingKey, Row)>, McpUnreadConfig);
+
+/// One provider's declarations as [`McpInventoryService::read_declarations`] reads them, with what
+/// part of its config the read could not take.
+pub(crate) struct McpProviderDeclarations {
+    /// Every declaration the read took.
+    pub(crate) declarations: Vec<McpServerDeclaration>,
+    /// What the read could not take, which may declare a binding missing from `declarations`.
+    pub(crate) unread: McpUnreadConfig,
+}
 
 /// The sources one read shares across its providers: each attached project with its root, the
 /// roots the read adds besides and every account.
@@ -137,10 +149,10 @@ impl McpInventoryService {
 
     /// Every binding each provider declares, in the providers' order, each provider read on its
     /// own: a provider whose driver's read fails, or one of whose stored accounts has an id that is
-    /// not one, is named with its cause beside the others' rows, and each root part of whose config
-    /// a driver could not read is named beside its provider's rows.
-    /// A refresh has each driver read again what it keeps between reads and probe every binding
-    /// it can, one probe per provider at a time: a refresh that finds its provider's probe running
+    /// not one, is named with its cause beside the others' rows, and each root, account or
+    /// provider-wide config file a driver could not read whole is named beside its provider's rows.
+    /// A refresh has each driver read again what it keeps between reads and probe every binding it
+    /// can, one probe per provider at a time: a refresh that finds its provider's probe running
     /// waits for it and reads what it recorded. Fails as a source every provider shares cannot be
     /// read.
     pub async fn list(
@@ -161,14 +173,31 @@ impl McpInventoryService {
         let mut servers = Vec::new();
         let mut failed_providers = Vec::new();
         let mut failed_roots = Vec::new();
+        let mut failed_accounts = Vec::new();
+        let mut failed_config_files = Vec::new();
         for (listed_provider, rows) in providers {
             match rows {
-                Ok((rows, roots)) => {
+                Ok((rows, unread)) => {
                     servers.extend(rows.into_iter().map(|(_key, entry)| entry));
-                    failed_roots.extend(roots.into_iter().map(|failed| McpRootReadFailure {
-                        provider: listed_provider.clone(),
-                        root: failed.root,
-                        cause: failed.cause,
+                    failed_roots.extend(unread.roots.into_iter().map(|failed| {
+                        McpRootReadFailure {
+                            provider: listed_provider.clone(),
+                            root: failed.root,
+                            cause: failed.cause,
+                        }
+                    }));
+                    failed_accounts.extend(unread.accounts.into_iter().map(|failed| {
+                        McpAccountReadFailure {
+                            provider: listed_provider.clone(),
+                            provider_account_id: failed.provider_account_id,
+                            cause: failed.cause,
+                        }
+                    }));
+                    failed_config_files.extend(unread.config_files.into_iter().map(|file| {
+                        McpConfigFileReadFailure {
+                            provider: listed_provider.clone(),
+                            file,
+                        }
                     }));
                 }
                 Err(McpInventoryError::Driver { provider, source }) => {
@@ -189,11 +218,15 @@ impl McpInventoryService {
             servers,
             failed_providers,
             failed_roots,
+            failed_accounts,
+            failed_config_files,
         })
     }
 
     /// The binding `binding` names. Refuses with [`McpRefusal::ServerNotFound`] where its
-    /// provider is not registered or does not declare it, and fails as a source cannot be read.
+    /// provider is not registered or does not declare it, unless the part of the provider's config
+    /// the read could not take may declare it, which answers
+    /// [`McpRefusal::ServerConfigUnreadable`]; fails as a source cannot be read.
     pub async fn read(
         &self,
         binding: &McpServerBindingRef,
@@ -231,33 +264,37 @@ impl McpInventoryService {
             .find(|(provider, _driver)| **provider == key.provider)
             .ok_or_else(not_found)?;
         let context = self.read_context().await?;
-        let (entries, _failed_roots) = self
+        let (entries, unread) = self
             .read_provider_rows(provider, driver.as_ref(), &context, ask)
             .await?;
         entries
             .into_iter()
             .find(|(entry_key, _entry)| *entry_key == key)
             .map(|(_key, entry)| entry)
-            .ok_or_else(|| not_found().into())
+            .ok_or_else(|| unread.refuse_unlisted(binding).into())
     }
 
     /// Every declaration `provider` holds across the attached roots and its accounts, read as a
-    /// list reads it, with no probe and no refresh; a provider that is not registered declares
-    /// none. Fails as a source or the provider's driver cannot be read.
+    /// list reads it, with no probe and no refresh, and what part of its config the read could
+    /// not take; a provider that is not registered declares none. Fails as a source or the
+    /// provider's driver cannot be read.
     pub(crate) async fn read_declarations(
         &self,
         provider: &ProviderId,
-    ) -> Result<Vec<McpServerDeclaration>, McpInventoryError> {
+    ) -> Result<McpProviderDeclarations, McpInventoryError> {
         let Some((provider, driver)) = self
             .sources
             .providers
             .drivers()
             .find(|(registered, _driver)| *registered == provider)
         else {
-            return Ok(Vec::new());
+            return Ok(McpProviderDeclarations {
+                declarations: Vec::new(),
+                unread: McpUnreadConfig::default(),
+            });
         };
         let context = self.read_context().await?;
-        let (rows, _failed_roots) = self
+        let (rows, unread) = self
             .read_resolved_rows(
                 provider,
                 driver.as_ref(),
@@ -265,10 +302,13 @@ impl McpInventoryService {
                 McpProviderReadAsk::declarations(),
             )
             .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(_key, row)| row.declaration)
-            .collect())
+        Ok(McpProviderDeclarations {
+            declarations: rows
+                .into_iter()
+                .map(|(_key, row)| row.declaration)
+                .collect(),
+            unread,
+        })
     }
 
     /// Every registered provider's declarations, in the registry's order, read as
@@ -283,7 +323,7 @@ impl McpInventoryService {
         context.extra_roots = extra_roots.to_vec();
         let mut declarations = Vec::new();
         for (provider, driver) in self.sources.providers.drivers() {
-            let (rows, _failed_roots) = self
+            let (rows, _unread) = self
                 .read_resolved_rows(
                     provider,
                     driver.as_ref(),
@@ -467,7 +507,7 @@ impl McpInventoryService {
         context: &McpInventoryContext,
         ask: McpProviderReadAsk<'_>,
     ) -> Result<McpProviderRows<McpServerInventoryEntry>, McpInventoryError> {
-        let (rows, failed_roots) = self
+        let (rows, unread) = self
             .read_resolved_rows(provider, driver, context, ask)
             .await?;
         let read_at = WireInstant::now();
@@ -478,11 +518,11 @@ impl McpInventoryService {
                 (key, entry)
             })
             .collect();
-        Ok((entries, failed_roots))
+        Ok((entries, unread))
     }
 
     // The read [`Self::read_provider_rows`] makes, each binding's row resolved and keyed before
-    // it becomes an entry, with the roots the driver could not read whole.
+    // it becomes an entry, with what part of the provider's config the driver could not read.
     async fn read_resolved_rows(
         &self,
         provider: &ProviderId,
@@ -558,7 +598,14 @@ impl McpInventoryService {
             let listed = rows.iter().map(|(key, _row)| key.clone()).collect();
             self.sources.tracker.forget_probes_of(provider, &listed);
         }
-        Ok((rows, reading.failed_roots))
+        Ok((
+            rows,
+            McpUnreadConfig {
+                roots: reading.failed_roots,
+                accounts: reading.failed_accounts,
+                config_files: reading.refused_config_files,
+            },
+        ))
     }
 
     /// Records in the status tracker each probe reading that observed its server, with its error

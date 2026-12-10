@@ -1,8 +1,8 @@
-// Which turn of its run each event of a scenario's log belongs to, stamped by the daemon's rules
-// (`@ai-sidekicks/contracts/transcript/turn-attribution`), so the fixture's stream changes and
-// `transcript.read` rows carry the attribution the live daemon sends. As the daemon's fold, it is
-// fed one ascending stretch of the log, a read's window or a stream's deliveries, and seeds a run
-// on first sight from the delivered log: where the run stands just before that event, and a cut
+// Which position of its run each event of a scenario's log belongs to, stamped by the daemon's
+// rules (`@ai-sidekicks/contracts/transcript/turn-attribution`), so the fixture's stream changes
+// and `transcript.read` rows carry the attribution the live daemon sends. As the daemon's fold, it
+// is fed one ascending stretch of the log, a read's window or a stream's deliveries, and seeds a
+// run on first sight from the delivered log: where the run stands just before that event, and a cut
 // for every rollback of it the log holds by then, so a row is marked by a rollback after it.
 //
 // The daemon also frees a run's fold at its terminal event and seeds it again from the log on the
@@ -88,8 +88,8 @@ export class ScenarioTurnAttribution {
     return { runId: rollback.runId, stamp: transcriptRunStampAt(fold.turns, boundary) };
   }
 
-  // The turn a row of the run belongs to. A row of a tool call ends its held opening, and a later
-  // row of that call reads the opening from the log, as the daemon's does.
+  // The run position a row of the run belongs to. A row of a tool call ends its held opening, and a
+  // later row of that call reads the opening from the log, as the daemon's does.
   #sourceOf(
     event: ProjectedSessionEvent,
     runId: string,
@@ -126,7 +126,7 @@ export class ScenarioTurnAttribution {
   }
 }
 
-/** One run's place in the fold: where it stands, its cuts, and the turn each open call began in. */
+/** One run's place in the fold: where it stands, its cuts, and where each open call began. */
 interface RunTurnFold {
   standing: EpochPosition;
   turns: SupersededTurns;
@@ -195,7 +195,7 @@ function supersededTurnsOf(log: readonly ProjectedSessionEvent[], runId: string)
 
 /**
  * Where the run's latest call `toolCallId` opened before `beforeSequence`, or `undefined` when no
- * such call opened: the source stamped on its opening, else the turn the run stood at then.
+ * such call opened: the source stamped on its opening, else the position the run stood at then.
  */
 function toolCallOpeningBefore(
   log: readonly ProjectedSessionEvent[],

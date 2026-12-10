@@ -3,7 +3,6 @@
 //! the message's words, which the agent opens itself. A picture past Claude Code's size limit is
 //! refused before it is read, in Claude Code's own words.
 
-use std::error::Error;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -16,7 +15,8 @@ use serde::de::value::StrDeserializer;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::attachments::{
-    AttachmentResolver, ProviderAttachment, compose_attachment_text, resolve_message_attachments,
+    AttachmentReadError, AttachmentResolver, ProviderAttachment, compose_attachment_text,
+    resolve_message_attachments,
 };
 
 use crate::session::transport::user_message::{
@@ -32,7 +32,7 @@ pub(crate) const CLAUDE_PICTURE_BASE64_LIMIT: u64 = 5_242_880;
 pub(crate) enum ClaudeAttachmentError {
     /// The stored copies could not be bound.
     #[error("the message's attachments could not be bound to their stored copies")]
-    Unbound(#[source] Box<dyn Error + Send + Sync>),
+    Unbound(#[source] AttachmentReadError),
     /// A picture is larger than Claude Code takes, in Claude Code's own refusal led by its name.
     #[error(
         "{file_name}: Image base64 size ({base64_size}) exceeds API limit \

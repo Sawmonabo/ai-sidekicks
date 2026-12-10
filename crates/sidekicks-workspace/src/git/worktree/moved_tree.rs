@@ -89,7 +89,7 @@ static MOVE_TREE_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 // The tree's runs still under way, with the folders each works in.
-const SELECT_TREE_RUNS_SQL: &str = "SELECT run_id, session_id, execution_root, checkout_root
+const SELECT_LIVE_TREE_RUNS_SQL: &str = "SELECT run_id, session_id, execution_root, checkout_root
    FROM run_execution_contexts
   WHERE worktree_id = @worktree_id AND released_at IS NULL
   ORDER BY created_at ASC, run_id ASC";
@@ -192,7 +192,7 @@ enum MovedTreeReadError {
 }
 
 // One run under way in the moved tree, as read.
-struct TreeRun {
+struct LiveTreeRun {
     run_id: String,
     session_id: SessionId,
     execution_root: String,
@@ -442,7 +442,7 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         let rows = results
             .get(TREE_RUNS_STATEMENT)
             .map_or(&[][..], |result| result.rows.as_slice());
-        match read_tree_runs(rows) {
+        match read_live_tree_runs(rows) {
             Ok(runs) => self.move_runs(moved, runs).await,
             Err(error) => tracing::warn!(
                 error = &error as &(dyn Error + 'static),
@@ -548,7 +548,7 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
 
     // Carries each run's folders into the new folder, then tells the projects list of the
     // sessions whose run moved.
-    async fn move_runs(&self, moved: &MovedTree, runs: Vec<TreeRun>) {
+    async fn move_runs(&self, moved: &MovedTree, runs: Vec<LiveTreeRun>) {
         let rebase = |path: &str| rebased_path(Path::new(path), &moved.old_root, &moved.new_root);
         let mut statements = Vec::with_capacity(runs.len());
         let mut sessions = Vec::with_capacity(runs.len());
@@ -613,7 +613,11 @@ fn tree_move_statements(moved: &MovedTree) -> Vec<WriteStatement> {
             ],
             Some(1),
         ),
-        statement(Cow::Borrowed(SELECT_TREE_RUNS_SQL), vec![worktree_id], None),
+        statement(
+            Cow::Borrowed(SELECT_LIVE_TREE_RUNS_SQL),
+            vec![worktree_id],
+            None,
+        ),
     ]
 }
 
@@ -636,10 +640,10 @@ fn is_tree_at(
         .is_some())
 }
 
-fn read_tree_runs(rows: &[Vec<Value>]) -> rusqlite::Result<Vec<TreeRun>> {
+fn read_live_tree_runs(rows: &[Vec<Value>]) -> rusqlite::Result<Vec<LiveTreeRun>> {
     rows.iter()
         .map(|row| {
-            Ok(TreeRun {
+            Ok(LiveTreeRun {
                 run_id: returned_text(row, 0)?.to_owned(),
                 session_id: returned_parsed(row, 1, SessionId::new)?,
                 execution_root: returned_text(row, 2)?.to_owned(),

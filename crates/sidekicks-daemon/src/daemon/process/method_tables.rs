@@ -297,10 +297,11 @@ pub(crate) fn register_method_tables(
         builder,
         Arc::clone(&services.session_controls.provider_sessions),
     )?;
+    let run_queue = Arc::clone(&services.session_controls.run_queue);
     register_session_controls(builder, services.session_controls)?;
     register_session_max_steps(builder, services.session_max_steps)?;
     register_mcp_servers(builder, services.mcp_servers)?;
-    register_session_goal_methods(builder, services.session_goals)?;
+    register_session_goal_methods(builder, services.session_goals, run_queue)?;
     register_session_tags(builder, services.tags)?;
     register_session_groups(builder, services.session_groups)?;
     register_session_links(builder, services.links, services.related_ranking)?;

@@ -15,6 +15,21 @@ pub struct MessageHanding {
     /// Whether the provider reads a message marked priority ahead of what it holds, at its turn's
     /// next step, so a person's `Send now` needs no interrupt.
     pub reads_priority_message: bool,
+    /// When the queue hands a message sent while the run waits on the person, which goes as the
+    /// run's next turn, and whether it hands a review waiting behind the running turn during it.
+    pub hands_next_turn_at: NextTurnHandMoment,
+}
+
+/// When the run queue hands a message for the run's next turn, sent while the run waits on the
+/// person, or a review waiting behind the running turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextTurnHandMoment {
+    /// At the turn's end: the queue holds it until then, and a review opens a run of its own.
+    AtTurnEnd,
+    /// During the turn, marked to wait for its end: the provider keeps it out of the running turn
+    /// and runs it next, ahead of any turn it would start by itself then, such as a due job's; a
+    /// review then runs as that turn, a run of its own.
+    DuringTurn,
 }
 
 /// When the run queue hands a waiting message to a running turn.

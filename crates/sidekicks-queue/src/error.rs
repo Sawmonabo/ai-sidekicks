@@ -2,6 +2,7 @@
 //! the daemon, every cause kept.
 
 use std::error::Error;
+use std::iter::successors;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -16,6 +17,7 @@ use sidekicks_session::queue_store::summary::QueueItemSummaryReadError;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::refusals::RunRefusal;
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::port_registration::PortRegistrationError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::writer::WriteError;
@@ -77,6 +79,9 @@ pub enum QueueError {
     /// of it, which only a drain that panicked does.
     #[error("the session's drain ended before it answered")]
     DrainEnded,
+    /// The queue stopped before a driver's call it was asked to run.
+    #[error("the run queue has stopped")]
+    Stopped,
     /// A port the queue reads through is not registered yet.
     #[error(transparent)]
     Port(#[from] PortRegistrationError),
@@ -92,6 +97,9 @@ pub enum QueueError {
     /// The person's messages of a turn too long for the context window could not be read.
     #[error("the messages of a turn too long for the context window could not be read")]
     RefusedTurn(#[source] Box<ConversationCutError>),
+    /// A change failed, and putting back what it had taken failed too; each failure is kept.
+    #[error(transparent)]
+    Unsettled(Box<CleanupFailures<QueueError>>),
 }
 
 impl From<RunRefusal> for QueueError {
@@ -101,17 +109,27 @@ impl From<RunRefusal> for QueueError {
 }
 
 impl From<QueueError> for HandlerError {
-    /// A refusal answers the call by its code, a driver's as the driver's own, and a process the
-    /// idle sleep could not hold up as `not_awake_answer` says; anything else is a fault inside the
-    /// daemon.
+    /// A refusal answers the call by its code, a driver's as `driver_failure_answer` says, and a
+    /// process the idle sleep could not hold up or wake as `not_awake_answer` says; anything else
+    /// is a fault inside the daemon.
     fn from(error: QueueError) -> Self {
         match error {
             QueueError::Refused(refusal) => Self::Refused(refusal),
-            QueueError::Driver(driver) => driver.into(),
+            QueueError::Driver(driver) => driver_failure_answer(driver),
             QueueError::RunDriver(run_driver) => run_driver.into(),
             QueueError::ProviderSession(provider_session) => provider_session.into(),
             QueueError::NotAwake(failure) => not_awake_answer(&failure),
             QueueError::LostFolder(lost_folder) => lost_folder.into(),
+            QueueError::Unsettled(failures) => {
+                let (failure, put_backs, operation) = failures.into_parts();
+                for put_back in &put_backs {
+                    tracing::error!(
+                        error = put_back as &(dyn Error + 'static),
+                        "putting back what {operation} had taken failed"
+                    );
+                }
+                failure.into()
+            }
             fault @ (QueueError::Read(_)
             | QueueError::Pool(_)
             | QueueError::EventRead(_)
@@ -123,19 +141,37 @@ impl From<QueueError> for HandlerError {
             | QueueError::Agent(_)
             | QueueError::Gate(_)
             | QueueError::DrainEnded
+            | QueueError::Stopped
             | QueueError::Port(_)
             | QueueError::Summaries(_)
-            | QueueError::RefusedTurn(_)) => Self::Internal(Box::new(fault)),
+            | QueueError::RefusedTurn(_)) => {
+                wake_failure_answer(&fault).unwrap_or_else(|| Self::Internal(Box::new(fault)))
+            }
         }
     }
 }
 
-// What a failed hold of the session's process answers: the idle sleep's refusal as itself, a
-// driver's failure as the driver's own, a process its resume did not bring up as that resume's
-// failure answers everywhere, one the provider left asleep or the daemon's stop left down as a
-// bare `provider.unavailable`, and a failed read or write of the idle sleep's own as a fault in
-// the daemon. A fault, and a refusal whose own answer keeps a failure, keep the shared one.
-fn not_awake_answer(failure: &Arc<IdleSleepError>) -> HandlerError {
+/// What a driver's failure answers: one that failed to wake the session's process as
+/// `not_awake_answer` says, any other as the driver's own.
+pub fn driver_failure_answer(driver: DriverError) -> HandlerError {
+    wake_failure_answer(&driver).unwrap_or_else(|| driver.into())
+}
+
+/// The answer of a failure whose causes hold a failed wake of the session's process, as
+/// `not_awake_answer` gives it; `None` when none of them is one.
+pub fn wake_failure_answer(failure: &(dyn Error + 'static)) -> Option<HandlerError> {
+    successors(Some(failure), |&cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<Arc<IdleSleepError>>())
+        .map(not_awake_answer)
+}
+
+/// What a failed wake or hold of the session's process answers: the idle sleep's refusal as
+/// itself, a driver's failure as the driver's own, a process its resume did not bring up as that
+/// resume's failure answers everywhere, one the provider left asleep or the daemon's stop left
+/// down as a bare `provider.unavailable`, and a failed read or write of the idle sleep's own as a
+/// fault in the daemon. A fault, and a refusal whose own answer keeps a failure, keep the shared
+/// one.
+pub fn not_awake_answer(failure: &Arc<IdleSleepError>) -> HandlerError {
     let underneath = || -> Box<dyn Error + Send + Sync> { Box::new(Arc::clone(failure)) };
     match &**failure {
         IdleSleepError::Refused(refusal) => {

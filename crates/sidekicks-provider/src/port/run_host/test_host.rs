@@ -100,6 +100,8 @@ pub enum EngineCall {
     EndTurnOnProcessExit(RunId),
     /// A run's turn ended as its session closed.
     EndTurnOnClose(RunId),
+    /// A run ended as a resume that found its turn gone ends it.
+    EndRunOnTurnGone(RunId),
 }
 
 /// A run engine that records each call and answers as the real one would on success: each
@@ -141,7 +143,8 @@ impl RecordingRunEngine {
                 | EngineCall::RecordDaemonTurnEnd(..)
                 | EngineCall::StartDaemonTurn(_)
                 | EngineCall::EndTurnOnProcessExit(_)
-                | EngineCall::EndTurnOnClose(_) => None,
+                | EngineCall::EndTurnOnClose(_)
+                | EngineCall::EndRunOnTurnGone(_) => None,
             })
             .collect()
     }
@@ -186,19 +189,22 @@ impl RecordingRunEngine {
             | EngineCall::RecordTurnEnd(..)
             | EngineCall::RecordDaemonTurnEnd(..)
             | EngineCall::EndTurnOnProcessExit(_)
-            | EngineCall::EndTurnOnClose(_) => None,
+            | EngineCall::EndTurnOnClose(_)
+            | EngineCall::EndRunOnTurnGone(_) => None,
         })
     }
 
-    /// The turns ended through the engine as their process exited or their session closed, in
-    /// order.
+    /// The turns ended through the engine as their process exited, their session closed or their
+    /// resume found them gone, in order.
     pub fn turn_ends(&self) -> Vec<EngineCall> {
         self.calls()
             .into_iter()
             .filter(|call| {
                 matches!(
                     call,
-                    EngineCall::EndTurnOnProcessExit(_) | EngineCall::EndTurnOnClose(_)
+                    EngineCall::EndTurnOnProcessExit(_)
+                        | EngineCall::EndTurnOnClose(_)
+                        | EngineCall::EndRunOnTurnGone(_)
                 )
             })
             .collect()
@@ -432,6 +438,11 @@ impl RunHost for RecordingRunEngine {
 
     fn end_turn_on_close(&self, run_id: RunId) -> BoxFuture<'_, Result<(), RunHostError>> {
         self.record(EngineCall::EndTurnOnClose(run_id));
+        async { Ok(()) }.boxed()
+    }
+
+    fn end_run_on_turn_gone(&self, run_id: RunId) -> BoxFuture<'_, Result<(), RunHostError>> {
+        self.record(EngineCall::EndRunOnTurnGone(run_id));
         async { Ok(()) }.boxed()
     }
 

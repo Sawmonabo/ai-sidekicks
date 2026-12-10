@@ -352,9 +352,9 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
   {
     atMs: 2_600,
     kind: "agent.run.rolledBack",
-    // `RunRolledBackEvent`'s members (`crates/sidekicks-contracts/js/src/run/control.ts`): the
-    // post-rollback progression value and the turn boundary the run landed at, which the
-    // superseded turns above it are measured against.
+    // `AgentRunRolledBackEvent`'s members (`@ai-sidekicks/contracts/run/control`): the run version
+    // after the rollback and the run position the run landed at, which the superseded turns above
+    // it are measured against.
     actorId: USER_YOU,
     payload: {
       sessionId: SESSION_ID,

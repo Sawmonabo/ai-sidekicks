@@ -13,7 +13,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_provider::driver::run_control::InterruptPendingChoice;
+use sidekicks_provider::driver::run_control::{InterruptPendingChoice, SteerRank};
 use sidekicks_session::interventions::interrupt_queue::{
     InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue, InterruptQueueError, SendNow,
     SendNowOutcome,
@@ -35,7 +35,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::RunQueue;
 use crate::delivery::run_end::stop_message_ends;
-use crate::delivery::{InterruptHoldRelease, QueueWithdrawal, reordered_of};
+use crate::delivery::{InterruptHoldRelease, LeadHand, QueueWithdrawal, reordered_of};
 use crate::error::QueueError;
 use crate::recorder::QueueRecordError;
 use crate::refusals::{
@@ -96,7 +96,7 @@ impl InterruptQueue for RunQueue {
             let session_id = self.session_of_run(run_id).await?;
             let hold = self.session_lock.hold_session(session_id).await;
             self.delivery
-                .hold_for_interrupt(&hold, run_id, intervention_id)
+                .hold_for_interrupt(&hold, run_id, intervention_id, choice)
                 .await;
             let Some(moved) = self.lifecycle.take_moved_leftovers(run_id) else {
                 return Ok(());
@@ -352,8 +352,7 @@ impl RunQueue {
         }
         // A review or a plan message is never handed into a turn: it goes first and marked, opening
         // the next run.
-        let takes_now = item.body.as_message().is_some()
-            && item_run_id == run_id
+        let takes_now = item_run_id == run_id
             && matches!(
                 run.state,
                 RunState::Running | RunState::WaitingForApproval | RunState::WaitingForInput
@@ -406,14 +405,16 @@ impl RunQueue {
             ));
         }
         self.recorder.raise_committed(&ordered, true);
-        let handed = if takes_now {
-            let item = QueueItemRecord {
-                sent_now_id: Some(sent.intervention_id),
-                ..item
-            };
-            self.delivery.hand_first(&hold, run_id, item).await
-        } else {
-            self.delivery.hand_waiting(&hold, item_run_id).await
+        let marked = QueueItemRecord {
+            sent_now_id: Some(sent.intervention_id),
+            ..item
+        };
+        let first = takes_now
+            .then(|| LeadHand::of(marked, SteerRank::Priority, |_| true))
+            .flatten();
+        let handed = match first {
+            Some(first) => self.delivery.hand_first(&hold, run_id, first).await,
+            None => self.delivery.hand_waiting(&hold, item_run_id).await,
         };
         if let Err(error) = handed {
             self.delivery.hand_waiting(&hold, item_run_id).await?;

@@ -237,7 +237,7 @@ impl LostFolderCheck {
                 )
                 .with_detail(SessionWorkingFolderIdentityMismatchDetails {
                     session_id,
-                    repo_mount_id,
+                    repo_mount_id: (!workspace.is_managed).then_some(repo_mount_id),
                     is_repository,
                 })
                 .into());
@@ -258,12 +258,14 @@ impl LostFolderCheck {
             })
             .await?;
         // A kept `healthy` verdict is not probed again, so a project folder gone since the last
-        // pass is read here, on the lost path alone, and named as out of reach.
+        // pass is read here, on the lost path alone, and named as out of reach; a project folder
+        // that is the root itself was just probed, so a hung one costs one probe's ceiling.
         let project_folder = match project_folder {
             Some(folder) => {
-                if !probe_filesystem_path(&folder, workspace.place.as_ref())
-                    .await
-                    .is_reachable
+                if folder == root
+                    || !probe_filesystem_path(&folder, workspace.place.as_ref())
+                        .await
+                        .is_reachable
                 {
                     return Err(project_unreachable(session_id, &workspace).into());
                 }

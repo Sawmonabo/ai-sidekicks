@@ -11,7 +11,7 @@
 //! refusals and drops reach no queue. A hook's refusal of the note is kept with the hook's own
 //! words, since nothing else records it.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -42,13 +42,6 @@ const CODEX_STEER_TURN_GONE_MESSAGES: [&str; 4] = [
     "compact turn",
 ];
 
-/// What a refused steer reads when its hook gave no words of its own.
-static BLOCKED_STEER_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
-    LazyLock::new(|| {
-        FreeFormText::new("A prompt hook refused this message.".to_owned())
-            .expect("the fallback is non-blank and within the cap")
-    });
-
 /// One steer registered on its record and waiting to be written, off the session's task.
 pub(crate) struct CodexSteerSend {
     connection: Arc<CodexAppServerConnection>,
@@ -65,12 +58,15 @@ pub(crate) struct CodexSteerSend {
 }
 
 /// What an ended turn's unechoed steers come to: those the person's own hook refused, each with its
-/// words, the app's helper move notes it refused, each with its words where it gave any, and those
+/// words where it gave any, the app's helper move notes it refused, each with its words where it gave any, and those
 /// a pause or a retry stopped the turn under, which the queue gives back.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CodexEndedTurnSteers {
-    /// The refused steers' messages and their hooks' words, in send order.
-    pub(crate) refused: Vec<(QueueItemId, FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>)>,
+    /// The refused steers' messages and their hooks' words where they gave any, in send order.
+    pub(crate) refused: Vec<(
+        QueueItemId,
+        Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    )>,
     /// The hooks' words for each refused helper move note, in send order; `None` where the hooks
     /// gave none.
     pub(crate) blocked_note_words: Vec<Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>>,
@@ -334,10 +330,9 @@ pub(crate) fn take_blocked_codex_steers(
             return true;
         };
         match steer.content {
-            CodexSteerContent::Message => refused.push((
-                steer.message_id,
-                read_provider_words(words).unwrap_or_else(|| BLOCKED_STEER_FALLBACK.clone()),
-            )),
+            CodexSteerContent::Message => {
+                refused.push((steer.message_id, read_provider_words(words)));
+            }
             CodexSteerContent::HelperMoveNote => {
                 blocked_note_words.push(read_provider_words(words));
             }

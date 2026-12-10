@@ -4,19 +4,15 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::Path;
-use std::sync::OnceLock;
 
 use super::is_refusal;
 use crate::linux::pinned_process::{GROUP_FIELD, SESSION_FIELD};
-use crate::linux::{is_gone, read_process_file, read_process_stat_fields};
+use crate::linux::process_containment::list_taken_in_orphans;
+use crate::linux::{is_children_listed, is_gone, read_process_stat_fields, read_thread_children};
 
 // The field of a `stat` file, numbered as proc(5) numbers them, that holds a process's controlling
 // terminal's device.
 const TERMINAL_FIELD: usize = 7;
-
-// Whether the kernel lists a thread's children (`CONFIG_PROC_CHILDREN`), read once.
-static IS_CHILDREN_LISTED: OnceLock<bool> = OnceLock::new();
 
 // One process of the foreground group, as the walk that found it read it.
 pub(super) struct GroupMember {
@@ -51,13 +47,10 @@ pub(super) fn list_group_members(leader: u32, group_id: u32) -> io::Result<Vec<G
             "the kernel lists no thread's children, so a terminal's foreground group is not found",
         ));
     }
-    let own_id = std::process::id();
     // A stack, so the leader's tree is walked first and the group's leader last.
     let mut pending = vec![(group_id, WalkStart::GroupLeader)];
-    // The kernel hands an orphan to its subreaper's first thread that is not exiting, the leader
-    // first, and this process's leader lives as long as the process does.
     pending.extend(
-        list_children(own_id, &[own_id])?
+        list_taken_in_orphans()?
             .into_iter()
             .map(|child| (child, WalkStart::OwnChild)),
     );
@@ -99,28 +92,13 @@ pub(super) fn list_group_members(leader: u32, group_id: u32) -> io::Result<Vec<G
     Ok(members)
 }
 
-// Whether the kernel lists a thread's children, read from this thread's own listing once; until it
-// is known to, a missing listing could not tell an ended thread from an unbuilt file.
-fn is_children_listed() -> io::Result<bool> {
-    if let Some(is_listed) = IS_CHILDREN_LISTED.get() {
-        return Ok(*is_listed);
-    }
-    let own_listing = format!("/proc/self/task/{}/children", nix::unistd::gettid());
-    let is_listed = Path::new(&own_listing).try_exists()?;
-    Ok(*IS_CHILDREN_LISTED.get_or_init(|| is_listed))
-}
-
 // The children of process `process_id`, listed by each of its threads `thread_ids`; none for a
 // thread that ended or whose children the kernel refuses to list.
 fn list_children(process_id: u32, thread_ids: &[u32]) -> io::Result<Vec<u32>> {
     let mut children = Vec::new();
     for thread_id in thread_ids {
-        match read_process_file(process_id, &format!("task/{thread_id}/children")) {
-            Ok(Some(listed)) => children.extend(
-                String::from_utf8_lossy(&listed)
-                    .split_whitespace()
-                    .filter_map(|child| child.parse::<u32>().ok()),
-            ),
+        match read_thread_children(process_id, *thread_id) {
+            Ok(Some(listed)) => children.extend(listed),
             Ok(None) => {}
             Err(error) if is_refusal(&error) => {}
             Err(error) => return Err(error),

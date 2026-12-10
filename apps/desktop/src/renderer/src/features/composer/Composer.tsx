@@ -5,8 +5,9 @@
 // session's held draft, whose words land in the line and whose skill picks and staged files ride
 // with them; it follows the session's context reading, which `/compact` waits on; it holds the one
 // send controller, with the commands the line runs, which Send draws and the command list sends a
-// picked row's line through; it contributes the lead's run controls to the palette; and it
-// answers Ctrl+B for its session.
+// picked row's line through; it holds the lead's run controls, which `Send now` acts through and a
+// child that alone follows the lead's run contributes to the palette; and it answers Ctrl+B for its
+// session.
 
 import { useMemo, useRef } from "react";
 
@@ -40,7 +41,8 @@ import { DraftLine } from "./draft-line/components/DraftLine.js";
 import { SendButton } from "./draft-line/components/SendButton.js";
 import { useComposerSendController } from "./draft-line/hooks/useComposerSendController.js";
 import type { ComposerSendCalls } from "./draft-line/send/dispatch.js";
-import { useLeadRunControlCommands } from "./run/controls/hooks/useLeadRunControlCommands.js";
+import { LeadRunControlCommands } from "./run/controls/components/LeadRunControlCommands.js";
+import { useLeadRunControls } from "./run/controls/hooks/useLeadRunControls.js";
 import { useServeComposerRequests } from "./hooks/useServeComposerRequests.js";
 import "./Composer.css";
 
@@ -88,8 +90,13 @@ export function MessageComposer(props: ComposerProps): React.JSX.Element {
   const backgroundRefusal = useMoveToBackground(props.bridge, props.sessionStore.sessionId);
   // One follow of the session's context reading for every part of the composer that reads it.
   const sessionContext = useFollowedSessionContext(props.bridge, props.sessionStore.sessionId);
-  const { sendNow } = useLeadRunControlCommands(props.bridge, props.sessionStore);
-  useServeComposerRequests(props.sessionStore, props.draftStore, heldDraft, sendNow);
+  const leadRunControls = useLeadRunControls(props.bridge, props.sessionStore);
+  useServeComposerRequests(
+    props.sessionStore,
+    props.draftStore,
+    heldDraft,
+    leadRunControls.sendNow,
+  );
   const sendCalls = useMemo(() => sendCallsOver(props.bridge), [props.bridge]);
   const workflowStartOperations = useMemo(
     () => workflowStartOperationsOver(props.bridge),
@@ -112,6 +119,10 @@ export function MessageComposer(props: ComposerProps): React.JSX.Element {
   });
   return (
     <section className="meridian-composer" aria-label="Message composer" ref={regionRef}>
+      <LeadRunControlCommands
+        sessionStore={props.sessionStore}
+        dispatchState={leadRunControls.dispatchState}
+      />
       <WorkflowStartPrefillQuestion prompt={prefillPrompt} />
       {staging === undefined ? null : (
         <ComposerAttachmentStrip

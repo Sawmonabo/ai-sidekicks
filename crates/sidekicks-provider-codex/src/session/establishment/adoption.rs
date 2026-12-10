@@ -64,12 +64,13 @@ use crate::session::history::{
     read_codex_resumed_newest_turn,
 };
 use crate::session::inbound::codex_session_inbound;
+use crate::session::level_fallback::CodexProfileFallback;
 use crate::session::owed_turn_ends::is_codex_turn_in_progress;
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
 use crate::thread::settings::{
     hook_rows::sends_codex_daemon_hook_rows,
-    memories::compose_codex_bare_thread_resume_with_memory_switch,
+    memories::{CodexMemorySwitch, compose_codex_bare_thread_resume_with_memory_switch},
     tool_servers::CodexDaemonToolServers,
 };
 use crate::thread::view::{CodexThreadStatus, request_thread_reading};
@@ -216,11 +217,11 @@ impl CodexSessionEstablishment {
         for registering in &registered {
             service.register_thread(registering.clone(), session_id);
         }
-        let reply = match self
+        let (reply, profile_fallback) = match self
             .request_adoption(&mut record, &service, &connection, is_loaded, is_moved)
             .await
         {
-            Ok(reply) => reply,
+            Ok(adopted) => adopted,
             Err(error) => {
                 release_registered(&service, &record, &registered);
                 return Err(error);
@@ -241,7 +242,8 @@ impl CodexSessionEstablishment {
             );
         }
         let adopted = async {
-            let resumed = read_resumed_thread(&record, &connection, &reply, false).await?;
+            let resumed =
+                read_resumed_thread(&record, &connection, &reply, false, profile_fallback).await?;
             read_helper_newest_turns(&connection, session_id, &mut helpers).await;
             let runs = answer_live_runs(&params.live_runs, &resumed, &helpers);
             let result =
@@ -273,6 +275,7 @@ impl CodexSessionEstablishment {
             .collect();
         record.declared_output_speed = resumed.declared_output_speed.take();
         record.reasoning_effort = resumed.reasoning_effort.take();
+        record.note_running_profile(resumed.profile_fallback.take());
         let binding = CodexRunBinding {
             session_id,
             binding_id: params.binding_id.clone(),
@@ -349,7 +352,8 @@ impl CodexSessionEstablishment {
     // client holds. A conversation loaded anew takes fresh entries in place of the adopted ones.
     // One Codex refuses while another service still writes the conversation is sent again once,
     // after the services the start drained let go of it within that bound; refused again, it
-    // fails naming the services that may still write it. Answers the reply.
+    // fails naming the services that may still write it. Answers the reply, with the profile Codex
+    // fell back to where a resume with the settings shows one.
     async fn request_adoption(
         &self,
         record: &mut CodexSessionRecord,
@@ -357,7 +361,7 @@ impl CodexSessionEstablishment {
         connection: &CodexAppServerConnection,
         mut is_loaded: bool,
         is_moved: bool,
-    ) -> Result<Box<RawValue>, CodexError> {
+    ) -> Result<(Box<RawValue>, Option<CodexProfileFallback>), CodexError> {
         let deadline = Instant::now() + CODEX_UNLOAD_TIMEOUT;
         let mut writers_let_go = None;
         loop {
@@ -365,7 +369,9 @@ impl CodexSessionEstablishment {
                 // Codex applies no setting to a loaded conversation, so none is sent; its running
                 // turn comes with its items, a wait on its helpers among them.
                 let thread_id = &record.thread_id;
-                request_bare_thread_resume(connection, thread_id, None, TurnItemsView::Full).await
+                request_bare_thread_resume(connection, thread_id, None, TurnItemsView::Full)
+                    .await
+                    .map(|reply| (reply, None))
             } else {
                 // The adoption holds no conversation of the session's before its resume.
                 self.request_resume_with_settings(
@@ -453,7 +459,8 @@ impl CodexSessionEstablishment {
     // end, as a pause asked of it would. A lead waiting on the person, and a pausing or paused one
     // with no turn Codex runs and no stop pending, binds no turn, since a cut turn's listed end
     // would end the run, but keeps its deliveries' binding for the person's continue; that
-    // binding leaves with the run's routes, at its next turn's end or the session's close. Any
+    // binding leaves with the run's routes, at its next turn's end, once a turn Codex started
+    // takes the session, or at the session's close. Any
     // other lead Codex holds no turn of binds nothing: its turns are the daemon's to end. A run in
     // `continued` is skipped: its cut turns are ended in the log.
     fn bind_listed_turns(
@@ -485,7 +492,10 @@ impl CodexSessionEstablishment {
                 ProviderTurnAnswer::StillRunning | ProviderTurnAnswer::EndedByProvider => {
                     bind_open_turns(record, run, listed_turns)
                 }
-                ProviderTurnAnswer::Waiting => true,
+                ProviderTurnAnswer::Waiting => {
+                    record.held_lead_run_id = Some(run.run_id);
+                    true
+                }
                 ProviderTurnAnswer::Gone => {
                     !run.is_stopping
                         && matches!(run.run_state, RunState::Pausing | RunState::Paused)
@@ -500,16 +510,20 @@ impl CodexSessionEstablishment {
 }
 
 /// `thread/resume` of `thread_id` as it stands, with no setting but the session's memory switch
-/// where `auto_memory` is set, asking for its newest turn with its items as `items_view` asks, and
-/// the reply. Fails as the request does, and when the reply names another conversation.
+/// where `memory` is set, asking for its newest turn with its items as `items_view` asks, and the
+/// reply. Fails as the request does, and when the reply names another conversation.
 pub(crate) async fn request_bare_thread_resume(
     connection: &CodexAppServerConnection,
     thread_id: &str,
-    auto_memory: Option<bool>,
+    memory: Option<CodexMemorySwitch<'_>>,
     items_view: TurnItemsView,
 ) -> Result<Box<RawValue>, CodexError> {
-    let mut bare =
-        compose_codex_bare_thread_resume_with_memory_switch(thread_id.to_owned(), auto_memory);
+    let mut bare = compose_codex_bare_thread_resume_with_memory_switch(
+        connection,
+        thread_id.to_owned(),
+        memory,
+    )
+    .await?;
     bare.initial_turns_page = Some(compose_codex_newest_turn_page(items_view));
     request_thread_resume(connection, thread_id, &bare).await
 }

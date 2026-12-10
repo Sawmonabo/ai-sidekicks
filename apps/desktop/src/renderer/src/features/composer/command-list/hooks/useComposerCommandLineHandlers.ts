@@ -7,7 +7,7 @@ import { useMemo } from "react";
 
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { FollowedSessionContext } from "../../followed-session-context.js";
-import { useCompactCommand } from "../compaction/hooks/useCompactCommand.js";
+import { useCompactCommand } from "./useCompactCommand.js";
 import type { ComposerCommandLineHandlers } from "../line-handlers.js";
 import { useWorkflowStartHandlers } from "../workflow/hooks/useWorkflowStartHandlers.js";
 import type { WorkflowStartOperations } from "../workflow/start-from-line.js";

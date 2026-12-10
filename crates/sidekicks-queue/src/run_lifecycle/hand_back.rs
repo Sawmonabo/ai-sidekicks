@@ -1,26 +1,24 @@
-//! The hand-back of a turn too long for the context window: once its run has failed, each of the
-//! person's messages that turn took goes back to them as a failed send, and where the provider cut
-//! the turn back out of its conversation the run is rolled back to before it in the same write. The
-//! moves never wait on the rollback: one that cannot be written leaves them written alone. A run's
-//! end settles it, and the start settles again each one a crash or a refused write left since its
-//! session's last completed lead turn.
+//! The hand-back of a turn too long for the context window: once its run has ended, failed on it
+//! or ended another way first, each of the person's messages that turn took goes back to them as a
+//! failed send, and where the provider's cut of the turn is known to have landed the run is rolled
+//! back to before it in the same write. The moves never wait on the rollback: one that cannot be
+//! written leaves them written alone. A run's end settles it, and the start, and the next lead
+//! turn's send, settle again each one a crash or a refused write left since its session's last
+//! completed lead turn.
 
 use std::error::Error;
 use std::sync::Arc;
 
-use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::hand_back::QueueItemHandBackReason;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_session::checkpoints::store::Checkpoint;
 use sidekicks_session::queue_store::{QueueItemRecord, RecordedQueueItemState};
-use sidekicks_session::run::read::read_run_failure_cause;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
-use sidekicks_store::events::session::read::session_read_bound;
 
 use super::QueueRunLifecycle;
 use crate::delivery::run_end::hand_back_companions;
@@ -32,9 +30,9 @@ use crate::service::undo::reach::refused_turn::read_refused_turn;
 
 pub(crate) mod refused_runs;
 
-// What a failed run's hand-back writes: the messages it hands back and, where the provider cut the
-// turn out of its conversation and no rollback of the run follows the failure yet, the checkpoint
-// the run goes back to before.
+// What a refused run's hand-back writes: the messages it hands back and, where the provider cut
+// the turn out of its conversation and no rollback of the run follows the failure yet, the
+// checkpoint the run goes back to before.
 struct RefusedTurn {
     items: Vec<QueueItemRecord>,
     cut_at: Option<Checkpoint>,
@@ -42,8 +40,8 @@ struct RefusedTurn {
 
 impl QueueRunLifecycle {
     /// Under `hold`: hands back the messages of `run_id`'s turn its provider refused as too long
-    /// for the context window, where the run's failure names one. A refused read or write is
-    /// written to the service log at error level, and settled again at the next start.
+    /// for the context window, where the run's failure or its refusal names one. A refused read or
+    /// write is written to the service log at error level, and settled again at the next start.
     pub(crate) async fn settle_hand_back(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) {
         let session_id = *hold.key();
         if let Err(error) = self.hand_back(hold, run_id).await {
@@ -56,10 +54,10 @@ impl QueueRunLifecycle {
         }
     }
 
-    /// Under `hold`: reads what `run_id`'s failure hands back and writes it, the moves with the
-    /// run's rollback to before the turn where the provider cut it, else, or where the rollback is
-    /// refused, alone; nothing where no message of the turn still reads taken and no rollback is
-    /// owed. Fails as the read or the moves' write fails.
+    /// Under `hold`: reads what `run_id`'s refused turn hands back and writes it, the moves with
+    /// the run's rollback to before the turn where the provider cut it, else, or where the
+    /// rollback is refused, alone; nothing where no message of the turn still reads taken and no
+    /// rollback is owed. Fails as the read or the moves' write fails.
     pub(crate) async fn hand_back(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -77,7 +75,7 @@ impl QueueRunLifecycle {
                 .roll_back(
                     cut_before(checkpoint),
                     Vec::new(),
-                    companions_of(&refused.items)?,
+                    companions_of(&refused.items, run_id)?,
                     &append_hold,
                 )
                 .await;
@@ -100,7 +98,7 @@ impl QueueRunLifecycle {
         }
         self.deps
             .recorder
-            .record_ends(companions_of(&refused.items)?)
+            .record_ends(companions_of(&refused.items, run_id)?)
             .await
             .map_err(QueueError::from)?;
         self.deps.recorder.raise_committed(&refused.items, false);
@@ -109,8 +107,7 @@ impl QueueRunLifecycle {
 
     // The messages of `run_id`'s refused turn that still read taken, with the checkpoint its
     // rollback goes back to before where the provider cut the turn and no rollback of the run
-    // follows the failure yet; `None` where the run's failure names no turn too long for the
-    // context window, or where nothing is owed.
+    // follows the refusal yet; `None` where the run is no refused run, or where nothing is owed.
     async fn read_refused_turn(
         &self,
         session_id: SessionId,
@@ -120,13 +117,9 @@ impl QueueRunLifecycle {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| -> Result<_, QueueError> {
-                let read_bound = session_read_bound(&*read_damaged, &session_id, None);
-                let cause = read_run_failure_cause(reader, &session_id, &run_id, read_bound)
-                    .map_err(QueueError::from)?;
-                let Some(RunFailureCause::ContextWindowExceeded {
-                    conversation_failure,
-                    ..
-                }) = cause
+                let Some(refused) =
+                    refused_runs::read_refused_run(reader, &*read_damaged, session_id, run_id)
+                        .map_err(QueueError::from)?
                 else {
                     return Ok(None);
                 };
@@ -135,20 +128,12 @@ impl QueueRunLifecycle {
                 else {
                     return Ok(None);
                 };
-                let is_rolled_back = refused_runs::is_rolled_back_after_failure(
-                    reader,
-                    &*read_damaged,
-                    session_id,
-                    run_id,
-                )
-                .map_err(QueueError::from)?;
                 let items: Vec<QueueItemRecord> = turn
                     .messages
                     .into_iter()
                     .filter(|item| item.state == RecordedQueueItemState::Admitted)
                     .collect();
-                let cut_at =
-                    (conversation_failure.is_none() && !is_rolled_back).then_some(turn.checkpoint);
+                let cut_at = (refused.is_cut && !refused.is_rolled_back).then_some(turn.checkpoint);
                 if items.is_empty() && cut_at.is_none() {
                     return Ok(None);
                 }
@@ -176,14 +161,33 @@ fn refused_turn_error(error: ConversationCutError) -> QueueError {
     }
 }
 
-/// The moves of `items` to handed back, too long for the context window, with their events, for
-/// one write. Fails when an item's event cannot be drafted.
-pub(crate) fn companions_of(items: &[QueueItemRecord]) -> Result<RunWriteCompanions, QueueError> {
-    hand_back_companions(
-        items,
+/// The moves of `items` to handed back with their events, for one write: those `refused_run_id`
+/// took as too long for the context window, and those of a later run its cut took with it as cut
+/// with that turn. Fails when an item's event cannot be drafted.
+pub(crate) fn companions_of(
+    items: &[QueueItemRecord],
+    refused_run_id: RunId,
+) -> Result<RunWriteCompanions, QueueError> {
+    let now = WireInstant::now();
+    let (refused, later): (Vec<QueueItemRecord>, Vec<QueueItemRecord>) = items
+        .iter()
+        .cloned()
+        .partition(|item| item.target_run_id == Some(refused_run_id));
+    let mut companions = hand_back_companions(
+        &refused,
         &QueueItemHandBackReason::ContextWindowExceeded {},
-        &WireInstant::now(),
+        &now,
     )
-    .map_err(QueueRecordError::from)
-    .map_err(QueueError::from)
+    .map_err(QueueRecordError::from)?;
+    let cut_with = hand_back_companions(
+        &later,
+        &QueueItemHandBackReason::CutWithEarlierTooLongTurn {},
+        &now,
+    )
+    .map_err(QueueRecordError::from)?;
+    companions.statements.extend(cut_with.statements);
+    companions
+        .preceding_events
+        .extend(cut_with.preceding_events);
+    Ok(companions)
 }

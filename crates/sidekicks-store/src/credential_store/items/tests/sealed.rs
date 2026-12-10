@@ -546,7 +546,7 @@ async fn the_erase_deletes_a_sealed_file_opening_nothing() {
 #[rstest]
 #[case::service_missing(
     SealNow::answers(TestSealAnswer::Absent), Held::Nowhere,
-    Ok(SecretsPlace::PlainFile { reason: Reason::NoSealService }), Some(NO_SEAL_SERVICE), true
+    Ok(SecretsPlace::PlainFile { reason: Some(Reason::NoSealService) }), Some(NO_SEAL_SERVICE), true
 )]
 #[case::service_failing(
     refuses("io.systemd.System", Some(5)),

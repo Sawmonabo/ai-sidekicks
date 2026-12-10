@@ -13,20 +13,25 @@ use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
-use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 
 use crate::git::worktree::rows::{newest_branch_context_join, standing_worktree_state_predicate};
-use crate::row_guards::{CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH};
+use crate::row_guards::{
+    CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
+};
 
 /// The session's live workspace the run names, else its newest, when a detach left an older one
 /// archived, among the session's own or, for a run-owned workspace, its run's; with its mount's
-/// anchor, place and whether the mount is a chat's own.
+/// anchor, place and whether the mount is a chat's own, and the tree its preparation is making.
 pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT workspace.id, workspace.repo_mount_id, workspace.execution_mode, workspace.state,
         workspace.fs_root, json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'),
         json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}'), mount.place,
-        mount.managed_session_id IS NOT NULL
+        mount.managed_session_id IS NOT NULL,
+        json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}')
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
@@ -47,6 +52,14 @@ static SELECT_TREE_BRANCH_SQL: LazyLock<String> = LazyLock::new(|| {
    {newest}
   WHERE tree.fs_root = @execution_root AND {standing}",
         newest = newest_branch_context_join("tree"),
+        standing = standing_worktree_state_predicate("tree"),
+    )
+});
+
+// The folder of the daemon's standing tree with an id.
+static SELECT_STANDING_TREE_ROOT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT fs_root FROM worktrees AS tree WHERE tree.id = @worktree_id AND {standing}",
         standing = standing_worktree_state_predicate("tree"),
     )
 });
@@ -72,6 +85,9 @@ pub(crate) struct RunWorkspace {
     pub(crate) place: Option<Place>,
     /// A chat's own folder, whose runs write no context.
     pub(crate) is_managed: bool,
+    /// The tree its worktree preparation is making, named before git makes it; `None` when none
+    /// is being made.
+    pub(crate) preparing_worktree_id: Option<WorktreeId>,
 }
 
 impl RunWorkspace {
@@ -138,6 +154,9 @@ pub(crate) fn read_run_workspace(
                     mount_common_folder: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
                     place: place_column(row, 7)?,
                     is_managed: row.get(8)?,
+                    preparing_worktree_id: optional_text_column(row, 9, |text| {
+                        WorktreeId::new(&text)
+                    })?,
                 })
             },
         )
@@ -157,6 +176,22 @@ pub(crate) fn read_tree_branch(
         return Ok(None);
     };
     read_tree_at(connection, fs_root)
+}
+
+/// The folder of the daemon's standing tree `worktree_id`; `None` where it does not stand, not
+/// made yet, undone or retired. Fails where the rows cannot be read.
+pub(crate) fn read_standing_tree_root(
+    connection: &Connection,
+    worktree_id: WorktreeId,
+) -> Result<Option<PathBuf>, RunBindingReadError> {
+    Ok(connection
+        .prepare_cached(&SELECT_STANDING_TREE_ROOT_SQL)?
+        .query_row(
+            named_params! { "@worktree_id": worktree_id.text().as_str() },
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(PathBuf::from))
 }
 
 /// The daemon's standing tree whose recorded folder is exactly `folder` and the branch it is on;

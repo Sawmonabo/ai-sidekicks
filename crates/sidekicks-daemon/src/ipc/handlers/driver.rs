@@ -57,10 +57,6 @@ use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_
 
 use crate::orchestration::session_directory::SessionDirectory;
 
-/// The statements the driver methods prepare on a read connection themselves: the session's row
-/// and the lead's binding. An agent's live bindings are read through the live-binding set.
-pub(crate) const DRIVER_METHODS_STATEMENT_CAPACITY: usize = 2;
-
 /// What the driver methods read and act through.
 pub(crate) struct DriverMethodSources {
     /// The read pool every read borrows a connection from.

@@ -12,10 +12,11 @@
 // request's params reads as its code's words on every arm, since its message says only that the
 // params broke a contract, and no screen draws a sentence the service wrote for its own log.
 //
-// The JSON-RPC arm comes first among the wire arms. `JsonRpcRemoteError`
-// (`crates/sidekicks-client-addon/js/src/transport/json-rpc.ts`) carries a numeric JSON-RPC `code`,
-// while the project's dotted code rides at `data.type`, which the contracts say callers must
-// discriminate on. A top-level string `code` is the already-flattened form.
+// The JSON-RPC arm comes first among the wire arms. A daemon call rejects with the wire's
+// `JsonRpcError` (`@ai-sidekicks/contracts/jsonrpc/message`), the shape the client addon gives
+// every failure: a numeric JSON-RPC `code`, while the project's dotted code rides at `data.type`,
+// which the contracts say callers must discriminate on. A top-level string `code` is the
+// already-flattened form.
 
 import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 

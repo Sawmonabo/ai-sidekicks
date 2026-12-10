@@ -9,7 +9,6 @@ use crate::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::provider::driver::usage_limit::ProviderUsageLimitResetBoundary;
-use crate::session::restore::SessionRestoreFailure;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::literal;
 use crate::wire::text::FreeFormText;
@@ -136,14 +135,14 @@ pub enum RunFailureCause {
         #[schemars(with = "FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>")]
         returned_message_id: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
         /// Present exactly when the provider's conversation still holds the refused turn, the
-        /// cut not having landed, with the provider's own reason where it gave one.
+        /// cut not having landed: why, with the provider's own words where it gave them.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::wire::present"
         )]
-        #[schemars(with = "SessionRestoreFailure")]
-        conversation_failure: Option<SessionRestoreFailure>,
+        #[schemars(with = "TooLongTurnCutFailure")]
+        cut_failure: Option<TooLongTurnCutFailure>,
     },
     /// A turn sent on the flex speed that the provider failed for want of flex capacity, which it
     /// does not retry: the same turn can go again on flex, or once on the standard speed.
@@ -159,6 +158,40 @@ pub enum RunFailureCause {
     },
 }
 
+/// Why the cut of a turn too long for the context window did not land, as a closed cause the
+/// window words for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum TooLongTurnCutFailureCause {
+    /// The provider answered the cut and refused it.
+    CutRefused,
+    /// The provider's process ended before it answered the cut.
+    ProcessEnded,
+    /// Another cut or an interrupt of the app's own was under way, so no cut of the turn was sent.
+    AnotherCutUnderWay,
+    /// The provider named no message for the turn, so nothing names where a cut would go back to.
+    TurnUnnamed,
+    /// The cut's request, or the read of the provider's record after its refusal, failed.
+    RequestFailed,
+}
+
+/// The cut of a turn too long for the context window that did not land: its closed cause, and
+/// the provider's own words where it gave them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TooLongTurnCutFailure {
+    /// Why the cut did not land.
+    pub cause: TooLongTurnCutFailureCause,
+    /// The provider's own words, where it gave them.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+    pub provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+}
+
 /// The TypeScript module of a run's failure cause.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "run/failure-cause",
@@ -166,6 +199,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           provider's own normalized into it by its driver.",
     definitions: &[
         Definition::read::<RunRefusedOrigin>(),
+        Definition::read::<TooLongTurnCutFailureCause>(),
+        Definition::read::<TooLongTurnCutFailure>(),
         Definition::read::<RunFailureCause>(),
     ],
     constants: &[],

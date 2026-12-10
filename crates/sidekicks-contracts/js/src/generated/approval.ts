@@ -242,6 +242,11 @@ export type ApprovalProjectionRow =
        */
       action?: ApprovalAction;
       /**
+       * The held tool call's id, where the provider named one, as the call's own
+       * transcript row carries it.
+       */
+      toolCallId?: ToolCallId;
+      /**
        * False where the provider forbids a standing allow; the card then draws only
        * `Decline` and `Approve once`.
        */
@@ -325,6 +330,11 @@ export type ApprovalProjectionRow =
        * fixed-width block; absent on a workflow gate's ask, which holds no action.
        */
       action?: ApprovalAction;
+      /**
+       * The held tool call's id, where the provider named one, as the call's own
+       * transcript row carries it.
+       */
+      toolCallId?: ToolCallId;
       /**
        * False where the provider forbids a standing allow; the card then draws only
        * `Decline` and `Approve once`.
@@ -410,6 +420,11 @@ export type ApprovalProjectionRow =
        */
       action?: ApprovalAction;
       /**
+       * The held tool call's id, where the provider named one, as the call's own
+       * transcript row carries it.
+       */
+      toolCallId?: ToolCallId;
+      /**
        * False where the provider forbids a standing allow; the card then draws only
        * `Decline` and `Approve once`.
        */
@@ -494,6 +509,11 @@ export type ApprovalProjectionRow =
        */
       action?: ApprovalAction;
       /**
+       * The held tool call's id, where the provider named one, as the call's own
+       * transcript row carries it.
+       */
+      toolCallId?: ToolCallId;
+      /**
        * False where the provider forbids a standing allow; the card then draws only
        * `Decline` and `Approve once`.
        */
@@ -536,7 +556,7 @@ export type ApprovalProjectionRow =
 
 /**
  * What an ask would do and to what, each target whole as the driver read it from the provider's
- * ask; an ask never carries the kind `search`.
+ * ask.
  */
 export interface ApprovalAction {
   /**
@@ -545,8 +565,9 @@ export interface ApprovalAction {
   kind: ToolCallActionKind;
   /**
    * What it would do it to, never cut, joined or trimmed: the command line, the input, the path
-   * read, the host or the tool's name as the one entry, and each path a file change touches as
-   * an entry of its own.
+   * read, the address reached, or its host where the provider sent no address, or the tool's
+   * name as the one entry; each path a file change touches as an entry of its own; a search's
+   * pattern, then the folder it searches where the provider named one.
    */
   targets: string[];
 }
@@ -596,13 +617,19 @@ export interface ApprovalResolveResponse {
   resolvedAt: WireInstant;
 }
 /**
- * `approval.list`: the session's asks, optionally narrowed by state or category.
+ * `approval.list`: one page of the session's asks, oldest first, optionally narrowed by state or
+ * category; past the first page, the previous page's `nextCursor`.
  */
 export interface ApprovalListRequest {
   /**
    * The session.
    */
   sessionId: SessionId;
+  /**
+   * Continue after this ask, the previous page's last; one the session does not hold is
+   * refused as `approval.notFound`.
+   */
+  afterCursor?: ApprovalRequestId;
   /**
    * Only asks in this state.
    */
@@ -613,13 +640,17 @@ export interface ApprovalListRequest {
   category?: ApprovalCategory;
 }
 /**
- * The session's asks.
+ * One page of the session's asks, each listed once across pages.
  */
 export interface ApprovalListResponse {
   /**
-   * The asks.
+   * The asks, oldest first, as many as fit one page.
    */
   approvals: ApprovalProjectionRow[];
+  /**
+   * Where the next page starts, this page's last ask; absent on the last page.
+   */
+  nextCursor?: ApprovalRequestId;
 }
 /**
  * `approval.rule.list`: the rules in force on one session, its own and its project's.

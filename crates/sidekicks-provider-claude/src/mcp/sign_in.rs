@@ -445,8 +445,9 @@ pub(crate) async fn remove_left_claude_sign_ins(
 impl From<ClaudeSignInError> for DriverError {
     /// A sign-in that ran out of time, an answer that does not read, or a sign-in Claude Code did
     /// not save whole is the sign-in's failure of that kind; a process that ended, or reported an
-    /// error, before the sign-in finished answers `provider.unavailable` with its words bounded as
-    /// `providerFailureDetail`; every other failure is the daemon's own.
+    /// error, before the sign-in finished answers `provider.unavailable`, an error it reported
+    /// with Claude Code's words as `providerFailureDetail`; every other failure is the daemon's
+    /// own.
     fn from(error: ClaudeSignInError) -> Self {
         match error {
             ClaudeSignInError::Unfinished => {
@@ -459,10 +460,16 @@ impl From<ClaudeSignInError> for DriverError {
                 Self::SignInFailed(ProviderSignInFailure::SignInNotSaved)
             }
             ended @ (ClaudeSignInError::ProcessReported(_) | ClaudeSignInError::ProcessEnded) => {
+                let words = if let ClaudeSignInError::ProcessReported(reported) = &ended {
+                    Some(reported.0.clone())
+                } else {
+                    None
+                };
                 Self::from(provider_failure_refusal(
                     &DESCRIPTOR.provider_id(),
                     "Claude Code's MCP sign-in process failed before the sign-in finished",
                     RefusalCode::ProviderUnavailable,
+                    words.as_deref(),
                     ended,
                 ))
             }

@@ -19,7 +19,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 // Plan-003 Phase-2 write seam (semver / non-empty + length + NUL), not here. The contract checks
 // (serde shapes and garde checks) run ONLY on provider-declared `ProviderToolMetadata`, the one
 // surface here parsed from UNTRUSTED provider output (the trust boundary). The results
-// `DriverResumeResult`, `MoveSessionToForkResult`, `DriverGoalResult` and `DriverAuthProbeResult`,
+// `DriverResumeResult`, `MoveSessionToForkResult` and `DriverGoalResult`,
 // the `CallbackToolInvocation` the `sidekicks` tool route builds, and the driver-normalized
 // `McpServerStatusEmission`, are plain Rust values built from provider output already read: they
 // have no serde shape, and their free-form text is bounded by its type. `resumeSession` returns
@@ -34,7 +34,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 // (`ProviderToolMetadata.name`/`.description`, `ApplyInterventionResponse.fallbackAction`,
 // `DriverResumeResult.bindingId`/`.providerFailureDetail`,
 // `MoveSessionToForkResult.fallbackAction`, `DriverGoalResult.fallbackAction`,
-// `DriverAuthProbeResult.detail`, `CallbackToolInvocation.toolName`/`.toolCallId`,
+// `CallbackToolInvocation.toolName`/`.toolCallId`,
 // `McpServerStatusEmission.serverName`
 // and `ProviderCommandEntry.name`/`.description`/`.scope`/`.argumentHint`/`.server` plus
 // `ProviderOutputSpeedState.declared`/`.reason`, the ones that reach a client: both shapes are
@@ -83,7 +83,6 @@ interface ProviderDriver {
   // model, the levels this system runs.
   listModes(params: ListModesParams): Promise<ProviderMode[]>;
   getCapabilities(): Promise<GetCapabilitiesResult>;
-  probeAuth(): Promise<DriverAuthProbeResult>;
   // Compose the hand-over brief a session on a DIFFERENT provider is started from, on a throwaway
   // copy of the old session and never on the live one; required of every driver (Spec-004
   // §Interfaces And Contracts; Spec-014 §Continuity, and what is declared rather than dropped). It
@@ -801,7 +800,8 @@ type DriverResumeResult =
   | {
       status: "failed";
       recoveryCondition: RecoveryCondition;
-      providerFailureDetail: string;
+      failure: string; // why the resume failed, in the daemon's words
+      providerFailureDetail?: string; // the provider's own words, where it gave any
     };
 
 // Named once, referenced at every carrying surface: REQUIRED form on `DriverResumeResult.failed`

@@ -280,8 +280,8 @@ refusal_codes! {
     /// keychain's `locked` or `unavailable`, or `receiptKeyLost`, which a retry under the same
     /// idempotency key answers again.
     McpBindingStoreUnavailable = "mcp.bindingStoreUnavailable" (Unavailable, 503);
-    /// The registry search could not leave this machine: the registry's name did not resolve, or
-    /// this machine has no route to any of the registry's addresses.
+    /// The registry search could not leave this machine: it has no route to any of the
+    /// registry's addresses or, where the registry's name does not resolve, to the internet.
     McpRegistryNoNetwork = "mcp.registry.noNetwork" (Unavailable, 503);
     /// The provider's own config does not load, so nothing was written and only an edit of the file
     /// fixes it; the message is the provider's words, with no config value (`data.fields`:
@@ -290,6 +290,11 @@ refusal_codes! {
     /// The submitted server configuration failed validation, or the provider refused the entry
     /// when the write reached it.
     McpServerConfigInvalid = "mcp.server.configInvalid" (InvalidArgument, 400);
+    /// The binding's config could not be read, so nothing was read, changed or signed: no provider
+    /// lists it and the part of its provider's config that may declare it could not be read, or
+    /// the system refused access to the file that holds its entry (`data.fields`: `provider`,
+    /// `scope` and `serverName`).
+    McpServerConfigUnreadable = "mcp.server.configUnreadable" (FailedPrecondition, 409);
     /// A write to a provider's own configuration lost to a concurrent edit: a `user`-scope write's
     /// expected version was refused as stale, returned at once with no retry and carrying both
     /// version tokens so the caller can re-inspect; the provider's config file no longer holds
@@ -312,16 +317,17 @@ refusal_codes! {
     McpServerSignInFailed = "mcp.server.signInFailed" (Unavailable, 503);
     /// The daemon cannot sign in to the server, or sign out of it (`data.fields`: `provider`,
     /// `scope`, `serverName` and `reason`, an `McpServerSignInUnsupportedReason`): it is not
-    /// reached at an address, its sign-in settings name a metadata address that is not `https:`,
-    /// its address does not read, or it publishes no sign-in route or none the daemon can use.
+    /// reached at an address, its sign-in settings name a metadata address that does not parse or
+    /// is not `https:`, its address does not read, or it publishes no sign-in route or none the
+    /// daemon can use.
     McpServerSignInUnsupported = "mcp.server.signInUnsupported" (Unimplemented, 422);
+    /// The keychain refused to delete the server's sign-in, so it stays held and in use
+    /// (`data.fields`: `provider`, `scope`, `serverName`, and the keychain's `cause`).
+    McpServerSignOutFailed = "mcp.server.signOutFailed" (Unavailable, 503);
     /// A `fresh` verdict handed the plan off but a step after that did not finish; the plan stays
     /// handed off and the next `fresh` runs the unfinished steps again (`data.fields`:
     /// `PlanHandOffUnfinishedDetails`).
     PlanHandOffUnfinished = "plan.handOffUnfinished" (FailedPrecondition, 409);
-    /// The keychain refused to delete the server's sign-in, so it stays held and in use
-    /// (`data.fields`: `provider`, `scope`, `serverName`, and the keychain's `cause`).
-    McpServerSignOutFailed = "mcp.server.signOutFailed" (Unavailable, 503);
     /// `plan.resolve` named a plan the daemon does not hold.
     PlanNotFound = "plan.notFound" (NotFound, 404);
     /// An address Preview will not open.

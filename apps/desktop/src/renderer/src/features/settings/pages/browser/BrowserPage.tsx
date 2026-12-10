@@ -11,7 +11,7 @@ import {
   MachineSettingSwitchRow,
   type MachineSettingSwitchRowProps,
   type MachineSettingsSwitchMember,
-} from "#renderer/features/settings/components/MachineSettingSwitchRow.js";
+} from "../../components/MachineSettingSwitchRow.js";
 import { useSettingsFileLoadingDelay } from "../../machine/hooks/useSettingsFileLoadingDelay.js";
 import type { SettingsControl } from "../../types.js";
 import { BROWSER_CONTROLS } from "./controls.js";

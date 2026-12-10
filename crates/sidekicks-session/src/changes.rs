@@ -238,15 +238,9 @@ impl SessionChanges {
                 }))
             })
             .await?;
-        // The person's answer waits on no provider: the name is pushed on a task of its own. A
-        // cleared name is pushed by the naming pass that names the session again.
+        // A cleared name is pushed by the naming pass that names the session again.
         if is_written && name.is_some() {
-            let pool = Arc::clone(&self.pool);
-            let providers = Arc::clone(&self.providers);
-            let name_push_lock = Arc::clone(&self.name_push_lock);
-            self.name_pushes.spawn(async move {
-                push_current_name(&pool, &providers, &name_push_lock, session_id).await;
-            });
+            self.spawn_name_push(session_id);
         }
         Ok(SessionRenameResponse { session_id, name })
     }
@@ -254,9 +248,9 @@ impl SessionChanges {
     /// Names the session only while it is unnamed and takes changes, deciding that inside the
     /// write, so a name written in the meantime always wins; the name is trimmed of whitespace and
     /// cut to the name bound, and one left empty writes nothing. Returns whether it named the
-    /// session, once each provider that ran the session was told the session's name as it then
-    /// reads, a failed telling logged. Fails with [`SessionChangeError::Name`] for a name holding
-    /// a NUL, else as `rename` does but never refused for the session's state.
+    /// session; each provider that ran the session is then told its name on a task of its own, a
+    /// failed telling logged. Fails with [`SessionChangeError::Name`] for a name holding a NUL,
+    /// else as `rename` does but never refused for the session's state.
     pub(crate) async fn name_unnamed(
         &self,
         session_id: SessionId,
@@ -280,15 +274,20 @@ impl SessionChanges {
             })
             .await?;
         if is_written {
-            push_current_name(
-                &self.pool,
-                &self.providers,
-                &self.name_push_lock,
-                session_id,
-            )
-            .await;
+            self.spawn_name_push(session_id);
         }
         Ok(is_written)
+    }
+
+    // Tells each provider that ran `session_id` its name as it then reads, on a task the stop
+    // waits for, so no caller waits on a provider.
+    fn spawn_name_push(&self, session_id: SessionId) {
+        let pool = Arc::clone(&self.pool);
+        let providers = Arc::clone(&self.providers);
+        let name_push_lock = Arc::clone(&self.name_push_lock);
+        self.name_pushes.spawn(async move {
+            push_current_name(&pool, &providers, &name_push_lock, session_id).await;
+        });
     }
 
     /// Moves a session into the archived ones, leaving its provider process as it was: an active

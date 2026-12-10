@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -20,10 +20,11 @@ use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 
+use super::answers::{UNADMITTED_ASK_REASON, compose_claude_ask_deny};
 use super::pending::{HeldRequest, RequestTables};
 use super::{
-    ClaudeInboundRequests, ClaudeRequestSession, close_recording, record_hand_off_failure,
-    write_answer,
+    AdmitRefusal, ClaudeInboundRequests, ClaudeRequestSession, close_recording,
+    record_hand_off_failure, write_answer,
 };
 use crate::DESCRIPTOR;
 use crate::run::routes::ClaudeBoundRun;
@@ -58,8 +59,8 @@ impl ClaudeInboundRequests {
 
     // Holds the plan the request carries, Claude Code's `plan` text and the plan file it wrote
     // beside it, under a plan id minted before the take, so a verdict finds it once admitted. One
-    // with no plan text, no plan record registered or a take that fails is refused, unless Claude
-    // Code let it go meanwhile; once the take returns, the held requests of the plans its record
+    // with no plan text, no plan record registered, no admission on its run or a take that fails is
+    // refused, unless Claude Code let it go meanwhile; once the take returns, the held requests of the plans its record
     // set aside are answered to wait, since the newer one stands in their place.
     pub(super) async fn hold_plan(
         &self,
@@ -73,7 +74,7 @@ impl ClaudeInboundRequests {
         let account_id = session.stream.provider_account_id().clone();
         let plan_id = mint_plan_id();
         let held = HeldRequest::Plan { plan_id };
-        let Ok((admitted, admission, _let_go)) = self
+        let (admitted, admission) = match self
             .admit(
                 session,
                 &request_id,
@@ -83,8 +84,19 @@ impl ClaudeInboundRequests {
                 PLAN_REQUEST_WIRE,
             )
             .await
-        else {
-            return;
+        {
+            Ok((admitted, admission, _let_go)) => (admitted, admission),
+            // Its run did not take it, yet Claude Code still waits on it, so the plan is denied.
+            Err(AdmitRefusal::Refused) => {
+                self.answer(
+                    session,
+                    request_id,
+                    &compose_claude_ask_deny(UNADMITTED_ASK_REASON),
+                )
+                .await;
+                return;
+            }
+            Err(AdmitRefusal::LetGo) => return,
         };
         let text = input
             .get("plan")
@@ -207,7 +219,7 @@ async fn deny_plan_request(
     admission: u64,
     message: &str,
 ) {
-    let denial = json!({"behavior": "deny", "message": message});
+    let denial = compose_claude_ask_deny(message);
     if let Err(error) =
         write_answer(tables, channel, session_id, request_id, admission, &denial).await
     {

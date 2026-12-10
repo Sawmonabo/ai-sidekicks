@@ -5,13 +5,15 @@
 //! no event records, moves the queue's order mark, and a reader behind the mark reads the waiting
 //! items again in their new order, a page at a time, at the session's newest cursor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState, RunQueueStreamChange};
+use sidekicks_contracts::run::queue::summary::RunQueueStreamChange;
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::session::event_cursor::{
     EventCursor, EventCursorPositionOutOfRange, START_OF_LOG_POSITION, encode_event_cursor,
 };
@@ -415,18 +417,20 @@ pub fn read_queue_changes_after(
 }
 
 /// The changes of one page of `rows` of a queue of `session_id`, in their order, as its stream
-/// sends them: the page's files are read in one call to `resolver`, which nothing asks when no
-/// message carries a file. Fails with [`QueueItemSummaryReadError`] when the files cannot be read.
-pub async fn compose_queue_changes(
+/// sends them, each waiting compaction `compacting` holds read as running: the page's files are
+/// read in one call to `resolver`, which nothing asks when no message carries a file. Fails with
+/// [`QueueItemSummaryReadError`] when the files cannot be read.
+pub async fn compose_queue_changes<Hasher: BuildHasher>(
     resolver: &dyn AttachmentResolver,
     session_id: &SessionId,
     rows: Vec<QueueChangeRow>,
+    compacting: &HashSet<QueueItemId, Hasher>,
 ) -> Result<Vec<QueueChange>, QueueItemSummaryReadError> {
     let (records, cursors): (Vec<QueueItemRecord>, Vec<(EventCursor, QueueChangeCursor)>) = rows
         .into_iter()
         .map(|row| (row.record, (row.cursor, row.resume_cursor)))
         .unzip();
-    let items = read_queue_item_summaries(resolver, session_id, records).await?;
+    let items = read_queue_item_summaries(resolver, session_id, records, compacting).await?;
     Ok(items
         .into_iter()
         .zip(cursors)

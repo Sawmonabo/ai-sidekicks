@@ -595,8 +595,8 @@ type ProviderAccountUsageListResponse =
 // `failureReason`, so wherever it is drawn it reads `Sign-in did not finish` with `Sign in` still
 // there. A start that meets a switch onto the account or its home's reset waits for that act to let
 // go of the account, which the switch's landing or the reset's end bounds, then starts. A Codex
-// browser start whose callback port is held by a program the app does not run is refused
-// `provider.account.signInInFlight`, because the app cannot end it.
+// browser start whose callback port is held by a program the app does not run fails as Codex
+// refused it, `provider.unavailable` with Codex's words as its failure detail.
 // `{accountId}` signs in an account already registered; `{provider}` adds one. The second arm mints
 // the account id and its home, holds the attempt in memory, and inserts the row only once the
 // health observation reports the provider's identity, its billing mode `unknown` (drawn `Billing

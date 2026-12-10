@@ -115,13 +115,16 @@ pub(crate) enum ClaudePictureMediaType {
     Webp,
 }
 
-/// The priority a person's `Send now` is written with; every other message carries none, which
-/// Claude Code reads at the running turn's next step.
+/// The priority a message is written with when Claude Code should not read it at the running
+/// turn's next step, which a message carrying none gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ClaudeMessagePriority {
-    /// At once, stopping what the turn is doing.
+    /// At once, stopping what the turn is doing: a person's `Send now`.
     Now,
+    /// Never in the running turn: at its end, as the next turn, ahead of a job that came due
+    /// meanwhile.
+    Later,
 }
 
 /// How far a failed write got: nothing written, or anything at or after the hand-off, since a

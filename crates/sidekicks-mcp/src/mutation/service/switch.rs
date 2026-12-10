@@ -76,12 +76,13 @@ impl McpMutationService {
                 hold,
             } => (receipt_key, request_digest, hold),
         };
-        let declarations = self.parts.read_declarations(&binding).await?;
+        let read = self.parts.read_declarations(&binding).await?;
         let check = McpMutationCheck::SetEnabled { binding: &binding };
         check_mutation(
             &check,
             self.parts.descriptor(&binding),
-            &bindings_of(&declarations),
+            &bindings_of(&read.declarations),
+            &read.unread,
         )?;
         let key = McpBindingKey::of(&binding);
         let mut intent = McpIntentReceipt {
@@ -98,7 +99,8 @@ impl McpMutationService {
                 project_id: self.parts.attached_project_at(&binding, &root).await?,
                 root,
             }),
-            None => declarations
+            None => read
+                .declarations
                 .iter()
                 .any(|declaration| {
                     declaration.binding == binding && declaration.is_switch_kept_by_daemon
@@ -146,7 +148,7 @@ impl McpMutationParts {
             .read_declarations(&intent.binding.provider)
             .await
         {
-            Ok(declarations) => Some(declarations.iter().any(|declaration| {
+            Ok(read) => Some(read.declarations.iter().any(|declaration| {
                 declaration.is_switch_kept_by_daemon
                     && McpBindingKey::of(&declaration.binding) == intent.binding
             })),
@@ -392,6 +394,8 @@ mod tests {
                 account_servers: Vec::new(),
                 probe_readings: Vec::new(),
                 failed_roots: Vec::new(),
+                failed_accounts: Vec::new(),
+                refused_config_files: Vec::new(),
             })))
         });
         let fixture = Fixture::new(vec![Arc::new(driver)], None).await;

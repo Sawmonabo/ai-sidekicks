@@ -31,6 +31,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::task::JoinHandle;
 
+use crate::DESCRIPTOR;
 use crate::account::sign_in::FinishedSignInReads;
 use crate::account::token_refresh::{CodexRenewalFlights, CodexTokenRenewer};
 use crate::rate_limits::CodexRateLimitFiling;
@@ -153,6 +154,23 @@ impl ProviderAccountLegs for CodexAccountLegs {
         async { Ok(Vec::new()) }.boxed()
     }
 
+    fn join_kept_services<'call>(
+        &'call self,
+        registry: &'call ProviderAccountRegistry,
+    ) -> BoxFuture<'call, Result<Vec<DriverError>, DriverError>> {
+        async move {
+            let accounts: Vec<ProviderAccountId> = registry
+                .list(Some(DESCRIPTOR.provider_id()))
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?
+                .into_iter()
+                .map(|account| account.account_id)
+                .collect();
+            Ok(self.registry.join_kept_services(&accounts).await)
+        }
+        .boxed()
+    }
+
     fn observe_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderObserveLegs>> {
         Some(self)
     }
@@ -271,16 +289,6 @@ impl ProviderSwitchLegs for CodexAccountLegs {
         accepted: SwitchMovesAccepted,
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
         switch::move_codex_sessions(self, to, sessions, actor, accepted).boxed()
-    }
-
-    // Every conversation's binding names the Codex home that holds it from its start, so there is
-    // nothing to keep.
-    fn keep_conversation_homes(
-        &self,
-        _folders: ProviderAccountFolders,
-        _sessions: Vec<SessionToMove>,
-    ) -> BoxFuture<'_, Vec<(SessionId, DriverError)>> {
-        futures::future::ready(Vec::new()).boxed()
     }
 }
 
