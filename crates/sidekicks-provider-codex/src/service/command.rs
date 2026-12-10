@@ -12,7 +12,7 @@ use sidekicks_platforms::{
 };
 use tokio::process::Command;
 
-use crate::service::home::{CodexHomeKind, resolve_codex_account_home};
+use crate::service::home::{CodexHomeKind, CodexServiceHome, resolve_codex_account_home};
 use crate::service::process::CodexProcessLaunch;
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::CodexService;
@@ -162,39 +162,19 @@ pub(crate) async fn run_codex_command_to_exit(
 }
 
 /// The model catalog `service`'s account sees, as `codex debug models` prints it, run by the
-/// Codex command resolved now for the home that holds the account's sign-in, with that home's own
-/// switches: the account's own home for the switching service, which keeps the sign-in it carries
-/// in its memory alone, else the service's home. Fails with the resolve's driver error, as the
-/// launch's composition fails, with `CodexError::Transport` on a switching service that carries
-/// no account, and with `CodexError::Transport` carrying the command's failure.
+/// Codex command resolved now for the home [`resolve_command_home`] gives, with that home's own
+/// switches. Fails as that resolve fails, with the resolve's driver error, as the launch's
+/// composition fails, and with `CodexError::Transport` carrying the command's failure.
 pub(crate) async fn read_codex_model_catalog_dump(
     service: &CodexService,
 ) -> Result<CodexCatalogDump, CodexError> {
     let dependencies = service.dependencies();
     let owner = CodexCatalogOwner::of(service);
-    let home = match &service.home().kind {
-        CodexHomeKind::Switching => {
-            let CodexCatalogOwner::Account(provider_account_id) = &owner else {
-                return Err(CodexError::Transport {
-                    detail: "The switching Codex service carries no account, so no account's \
-                             model catalog can be read."
-                        .to_owned(),
-                    cause: None,
-                });
-            };
-            Cow::Owned(
-                resolve_codex_account_home(&dependencies.provider_accounts, provider_account_id)
-                    .await
-                    .map_err(CodexError::Driver)?,
-            )
-        }
-        CodexHomeKind::Account(_)
-        | CodexHomeKind::ApiKeyAccount(_)
-        | CodexHomeKind::PersonalFolder
-        | CodexHomeKind::CapabilityRead
-        | CodexHomeKind::McpSignIn
-        | CodexHomeKind::TokenStatusRead => Cow::Borrowed(service.home()),
+    let provider_account_id = match &owner {
+        CodexCatalogOwner::Account(provider_account_id) => Some(provider_account_id),
+        CodexCatalogOwner::Home(_) => None,
     };
+    let home = resolve_command_home(service, provider_account_id).await?;
     let executable = dependencies
         .program
         .resolve(&home)
@@ -212,6 +192,41 @@ pub(crate) async fn read_codex_model_catalog_dump(
             cause: Some(Box::new(error)),
         })?;
     Ok(CodexCatalogDump { owner, text })
+}
+
+/// The home a short Codex command for `service` runs on to sign in as `provider_account_id`: on
+/// the switching home, which keeps the sign-in it carries in its memory alone, that account's own
+/// home; else `service`'s home. Fails with `CodexError::Transport` on the switching home with no
+/// account, and with the driver error of the account's home's resolve.
+pub(crate) async fn resolve_command_home<'service>(
+    service: &'service CodexService,
+    provider_account_id: Option<&ProviderAccountId>,
+) -> Result<Cow<'service, CodexServiceHome>, CodexError> {
+    match &service.home().kind {
+        CodexHomeKind::Switching => {
+            let Some(provider_account_id) = provider_account_id else {
+                return Err(CodexError::Transport {
+                    detail: "The switching Codex service carries no account, so a Codex command \
+                             cannot sign in on it."
+                        .to_owned(),
+                    cause: None,
+                });
+            };
+            resolve_codex_account_home(
+                &service.dependencies().provider_accounts,
+                provider_account_id,
+            )
+            .await
+            .map(Cow::Owned)
+            .map_err(CodexError::Driver)
+        }
+        CodexHomeKind::Account(_)
+        | CodexHomeKind::ApiKeyAccount(_)
+        | CodexHomeKind::PersonalFolder
+        | CodexHomeKind::CapabilityRead
+        | CodexHomeKind::McpSignIn
+        | CodexHomeKind::TokenStatusRead => Ok(Cow::Borrowed(service.home())),
+    }
 }
 
 /// Starts `command` on `spawner`'s thread leading a tree of its own, so its stop, and its drop

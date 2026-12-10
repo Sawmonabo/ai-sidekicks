@@ -1,7 +1,8 @@
-//! The one-shot naming pass: one ephemeral `codex exec` of the account's home in an empty folder
-//! of its own, locked down as the title conversation is, its answer read from a file and its
-//! spend filed as the session's own: each response its export to the daemon stated, or, where it
-//! exported none, its printed turn's counts.
+//! The one-shot naming pass: one ephemeral `codex exec` on the home holding the account's sign-in
+//! (the account's own home, also for a session on the switching home) in an empty folder of its
+//! own, locked down as the title conversation is, its answer read from a file and its spend filed
+//! as the session's own: each response its export to the daemon stated, or, where it exported
+//! none, its printed turn's counts.
 
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use super::{
     list_mcp_server_names, lockdown, make_pass_folder, read_title, title_schema,
 };
 use crate::exec_turn::{ExecTurnEnd, read_exec_turn};
-use crate::service::command::{CodexCommandError, run_codex_command};
+use crate::service::command::{CodexCommandError, resolve_command_home, run_codex_command};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::start::{CodexNativeLaunch, compose_codex_native_launch};
 use crate::session::errors::CodexError;
@@ -196,16 +197,20 @@ async fn compose_title_exec(
             cause: Some(Box::new(error)),
         })?;
     let dependencies = service.dependencies();
+    let home = tokio::select! {
+        () = tokio::time::sleep_until(deadline) => return Ok(None),
+        home = resolve_command_home(service, Some(provider_account_id)) => home?,
+    };
     let executable = tokio::select! {
         () = tokio::time::sleep_until(deadline) => return Ok(None),
-        executable = dependencies.program.resolve(service.home()) => {
+        executable = dependencies.program.resolve(&home) => {
             executable.map_err(CodexError::Driver)?
         }
     };
     let server_names = list_mcp_server_names(
         dependencies,
         &executable,
-        &service.home().kind,
+        &home.kind,
         time_left().min(CODEX_SERVER_LIST_DEADLINE),
     )
     .await?;
@@ -231,7 +236,7 @@ async fn compose_title_exec(
     }));
     let telemetry = compose_exec_telemetry(
         &dependencies.exports,
-        &service.home().kind,
+        &home.kind,
         dependencies.telemetry_target.port().map(Arc::as_ref),
         provider_account_id,
     )
@@ -239,7 +244,7 @@ async fn compose_title_exec(
         detail: "The telemetry token of Codex's naming pass could not be minted.".to_owned(),
         cause: Some(Box::new(error)),
     })?;
-    let mut arguments = telemetry.exec_switches(&service.home().kind);
+    let mut arguments = telemetry.exec_switches(&home.kind);
     arguments.extend(lockdown::write_exec_overrides(overrides));
     arguments.extend([
         "exec".to_owned(),

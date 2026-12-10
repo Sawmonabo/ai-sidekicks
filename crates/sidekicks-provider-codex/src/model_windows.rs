@@ -52,9 +52,12 @@ pub(crate) struct CodexModelWindow {
 /// Each model's windows by its slug.
 pub(crate) type CodexModelWindows = HashMap<String, CodexModelWindow>;
 
-/// One read of a home's catalog: the dump as Codex printed it and each model's windows in it.
+/// One read of an account's catalog, or a home's on no account: whose catalog it is, the dump as
+/// Codex printed it and each model's windows in it.
 #[derive(Clone)]
 pub(crate) struct CodexCatalogReading {
+    /// Whose catalog the dump is.
+    pub(crate) owner: CodexCatalogOwner,
     /// The dump, as `codex debug models` printed it.
     pub(crate) dump: Arc<str>,
     /// Each model's windows the dump gives.
@@ -182,7 +185,7 @@ impl CodexModelWindowCache {
         }
         let provider_version = version.report.raw_version;
         lock(&self.readings).insert(
-            dump.owner,
+            dump.owner.clone(),
             CachedModelWindows {
                 provider_version: provider_version.clone(),
                 windows: Arc::clone(&windows),
@@ -193,6 +196,7 @@ impl CodexModelWindowCache {
                 service,
                 &provider_version,
                 &CodexCatalogReading {
+                    owner: dump.owner,
                     dump: Arc::from(dump.text),
                     windows: Arc::clone(&windows),
                 },
