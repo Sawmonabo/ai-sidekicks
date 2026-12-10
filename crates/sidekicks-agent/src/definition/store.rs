@@ -1,0 +1,627 @@
+//! The store over `agent_definitions`: create, update, delete and list, each write one write. The
+//! store mints every definition's id and writes the name's full-Unicode fold beside it; its read
+//! of the name's holder only names a conflict ahead of the write, and the unique index over the
+//! fold decides it.
+
+use std::borrow::Cow;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
+use sidekicks_contracts::agent::definition::binding::AgentListedBindings;
+use sidekicks_contracts::agent::definition::{
+    AgentAccentHue, AgentDefinitionId, AgentHooks, AgentMemoryScope, ToolName,
+};
+use sidekicks_contracts::name_fold::fold_name;
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_store::database::connection::read_pool::{
+    DatabaseReadError, DatabaseReadPool, ReadLength,
+};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_safe_int_column, optional_text_column, text_column,
+};
+use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+
+use crate::errors::AgentDefinitionRefusal;
+
+/// The statements the store's reads prepare on a read connection: one definition, every
+/// definition, and the holder of a name.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the daemon's read pool the agent definition handlers read through"
+    )
+)]
+pub(in crate::definition) const AGENT_DEFINITION_STORE_STATEMENT_CAPACITY: usize = 3;
+
+const ORIGIN_OURS: &str = "ours";
+const ORIGIN_PLUGIN: &str = "plugin";
+const SCOPE_GLOBAL: &str = "global";
+const SCOPE_PROJECT: &str = "project";
+
+const DEFINITION_COLUMNS: &str = "id, name, description, icon, accent_hue, origin, plugin_name,
+    scope_ref, source_path, orphaned, hooks, memory_scope, bindings, turn_cap, instructions, goal,
+    tool_allowlist, created_at, updated_at";
+
+const INSERT_DEFINITION_SQL: &str = "INSERT INTO agent_definitions (
+    id, name, name_folded, description, icon, accent_hue, origin, plugin_name, scope, scope_ref,
+    source_path, hooks, memory_scope, bindings, turn_cap, instructions, goal, tool_allowlist,
+    created_at, updated_at
+  ) VALUES (
+    @id, @name, @name_folded, @description, @icon, @accent_hue, @origin, @plugin_name, @scope,
+    @scope_ref, @source_path, @hooks, @memory_scope, @bindings, @turn_cap, @instructions, @goal,
+    @tool_allowlist, @created_at, @created_at
+  )";
+
+// The origin, scope and file stay: a rename or an edit never moves a definition to another place.
+const UPDATE_DEFINITION_SQL: &str = "UPDATE agent_definitions SET
+    name = @name, name_folded = @name_folded, description = @description, icon = @icon,
+    accent_hue = @accent_hue, hooks = @hooks, memory_scope = @memory_scope, bindings = @bindings,
+    turn_cap = @turn_cap, instructions = @instructions, goal = @goal,
+    tool_allowlist = @tool_allowlist, updated_at = @updated_at
+  WHERE id = @id";
+
+// Matches only the row still at the file the delete read, so a row moved since keeps its file.
+const DELETE_DEFINITION_SQL: &str =
+    "DELETE FROM agent_definitions WHERE id = @id AND source_path = @source_path";
+
+const NAME_HOLDER_SQL: &str = "SELECT id FROM agent_definitions
+  WHERE origin = @origin AND plugin_name = @plugin_name AND scope = @scope
+    AND scope_ref = @scope_ref AND name_folded = @name_folded AND id <> @except_id
+  LIMIT 1";
+
+// No definition holds the empty id, so a create's name check excludes none.
+const NO_DEFINITION_EXCLUDED: &str = "";
+
+/// Where a definition's file lives: ours, a provider's own, or a plugin's, which is read-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::definition) enum DefinitionOrigin {
+    /// This product's own agent file.
+    Ours,
+    /// The provider's own agent file.
+    Provider(ProviderId),
+    /// A plugin's agent file, under the installing plugin's name.
+    Plugin(NonEmptyText),
+}
+
+/// Where a definition sits: its origin, and the project it belongs to, `None` for every project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::definition) struct DefinitionPlace {
+    /// The origin.
+    pub(in crate::definition) origin: DefinitionOrigin,
+    /// The project, `None` at global scope.
+    pub(in crate::definition) project_id: Option<ProjectId>,
+}
+
+/// What a person or a file sets on a definition; the store adds the id, the fold and the times.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::definition) struct DefinitionFields {
+    /// The name, unique by case fold within one origin and scope.
+    pub(in crate::definition) name: ToolName,
+    /// The description.
+    pub(in crate::definition) description: String,
+    /// A glyph key, `None` for the generic agent mark.
+    pub(in crate::definition) icon: Option<NonEmptyText>,
+    /// A hue, `None` for none chosen.
+    pub(in crate::definition) accent_hue: Option<AgentAccentHue>,
+    /// The default binding and its overrides.
+    pub(in crate::definition) bindings: AgentListedBindings,
+    /// The instructions.
+    pub(in crate::definition) instructions: String,
+    /// The goal, `None` for none.
+    pub(in crate::definition) goal: Option<String>,
+    /// `None` for the driver's defaults, empty for no tools, else exactly those.
+    pub(in crate::definition) tool_allowlist: Option<Vec<ToolName>>,
+    /// The turn cap, `None` for none.
+    pub(in crate::definition) turn_cap: Option<SafeInt<1>>,
+    /// The agent's own hooks, `None` for none.
+    pub(in crate::definition) hooks: Option<AgentHooks>,
+    /// Where its memory lives, `None` for no memory.
+    pub(in crate::definition) memory_scope: Option<AgentMemoryScope>,
+}
+
+/// One stored definition.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::definition) struct StoredDefinition {
+    /// The id the store minted, kept across every rename.
+    pub(in crate::definition) definition_id: AgentDefinitionId,
+    /// Where it sits.
+    pub(in crate::definition) place: DefinitionPlace,
+    /// Its file, or on an orphaned row the last path the file was known at.
+    pub(in crate::definition) source_path: PathBuf,
+    /// Whether its file went outside the app and the row is neither reattached nor discarded.
+    pub(in crate::definition) is_orphaned: bool,
+    /// What it sets.
+    pub(in crate::definition) fields: DefinitionFields,
+    /// When it was created.
+    pub(in crate::definition) created_at: WireInstant,
+    /// When it last changed.
+    pub(in crate::definition) updated_at: WireInstant,
+}
+
+/// Why a definition's read or write failed; a refused or failed write kept nothing.
+#[derive(Debug, thiserror::Error)]
+pub(in crate::definition) enum AgentDefinitionStoreError {
+    /// The definition is not on this machine, or its name is held in its place.
+    #[error(transparent)]
+    Refused(#[from] AgentDefinitionRefusal),
+    /// The writer did not keep the write.
+    #[error("the saved agents' write was not kept")]
+    Write(#[from] WriteError),
+    /// SQLite refused a read, or a stored value did not read as its type; the registry is
+    /// unreadable.
+    #[error("a read of the saved agents failed")]
+    Database(#[from] rusqlite::Error),
+    /// The read pool is closed or a connection did not open; the registry is unreadable.
+    #[error(transparent)]
+    Pool(#[from] DatabaseReadError),
+    /// A JSON column's value could not be written.
+    #[error("a saved agent's value could not be put in its column")]
+    Json(#[from] serde_json::Error),
+    /// The definition's own file could not be deleted; its record stands.
+    #[error("deleting the agent file {} failed", path.display())]
+    DeleteFile {
+        /// The file.
+        path: PathBuf,
+        /// The file system's failure.
+        #[source]
+        failure: io::Error,
+    },
+}
+
+/// Creates, updates, deletes and lists saved agent definitions, reading through the daemon's read
+/// pool and writing through its writer.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the agent definition handlers and the agent file watch"
+    )
+)]
+pub(in crate::definition) struct AgentDefinitionStore {
+    pool: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
+}
+
+impl AgentDefinitionStore {
+    /// The store reading through `pool`, which prepares
+    /// [`AGENT_DEFINITION_STORE_STATEMENT_CAPACITY`] statements, and writing through `writer`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the agent definition handlers and the agent file watch"
+        )
+    )]
+    pub(in crate::definition) fn new(
+        pool: Arc<DatabaseReadPool>,
+        writer: Arc<DatabaseWriter>,
+    ) -> Self {
+        Self { pool, writer }
+    }
+
+    /// Stores a new definition at `place` whose file is `source_path`, under a freshly minted id.
+    /// Fails with [`AgentDefinitionRefusal::NameConflict`] when another definition in that place
+    /// holds the name by case fold, writing nothing.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the agent definition handlers and the agent file watch"
+        )
+    )]
+    pub(in crate::definition) async fn create(
+        &self,
+        place: DefinitionPlace,
+        source_path: &Path,
+        fields: DefinitionFields,
+    ) -> Result<StoredDefinition, AgentDefinitionStoreError> {
+        let name_folded = fold_name(fields.name.as_str());
+        self.refuse_held_name(&place, &fields.name, &name_folded, None)
+            .await?;
+        let definition_id =
+            AgentDefinitionId::try_from(mint_uuid_v7()).expect("a minted UUID is a definition id");
+        let created_at = WireInstant::now();
+        let place_columns = PlaceColumns::of(&place);
+        let mut bindings = field_bindings(&fields, &name_folded)?;
+        bindings.extend([
+            text_binding("@id", definition_id.text().as_str()),
+            text_binding("@origin", &place_columns.origin),
+            text_binding("@plugin_name", &place_columns.plugin_name),
+            text_binding("@scope", place_columns.scope),
+            text_binding("@scope_ref", &place_columns.scope_ref),
+            text_binding("@source_path", &source_path.to_string_lossy()),
+            text_binding("@created_at", created_at.as_str()),
+        ]);
+        let insert = WriteStatement {
+            sql: Cow::Borrowed(INSERT_DEFINITION_SQL),
+            bindings: StatementBindings::Named(bindings),
+            expected_row_count: None,
+        };
+        if let Err(error) = self.writer.write(vec![insert]).await {
+            return Err(self
+                .refusal_for_write(error, &place, &fields.name, &name_folded, None)
+                .await);
+        }
+        Ok(StoredDefinition {
+            definition_id,
+            place,
+            source_path: source_path.to_path_buf(),
+            is_orphaned: false,
+            fields,
+            created_at: created_at.clone(),
+            updated_at: created_at,
+        })
+    }
+
+    /// Replaces what `definition_id` sets, keeping its id, place and file; a rename rewrites the
+    /// fold. Fails with [`AgentDefinitionRefusal::NotFound`] for a definition not on this machine
+    /// and with [`AgentDefinitionRefusal::NameConflict`] for a name another definition in its
+    /// place holds, writing nothing.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the agent definition handlers and the agent file watch"
+        )
+    )]
+    pub(in crate::definition) async fn update(
+        &self,
+        definition_id: AgentDefinitionId,
+        fields: DefinitionFields,
+    ) -> Result<StoredDefinition, AgentDefinitionStoreError> {
+        let stored = self.read_existing(definition_id).await?;
+        let name_folded = fold_name(fields.name.as_str());
+        self.refuse_held_name(
+            &stored.place,
+            &fields.name,
+            &name_folded,
+            Some(definition_id),
+        )
+        .await?;
+        let updated_at = WireInstant::now();
+        let mut bindings = field_bindings(&fields, &name_folded)?;
+        bindings.extend([
+            text_binding("@id", definition_id.text().as_str()),
+            text_binding("@updated_at", updated_at.as_str()),
+        ]);
+        let update = WriteStatement {
+            sql: Cow::Borrowed(UPDATE_DEFINITION_SQL),
+            bindings: StatementBindings::Named(bindings),
+            expected_row_count: Some(1),
+        };
+        if let Err(error) = self.writer.write(vec![update]).await {
+            if error.refused_statement_index().is_some() {
+                return Err(AgentDefinitionRefusal::NotFound { definition_id }.into());
+            }
+            return Err(self
+                .refusal_for_write(
+                    error,
+                    &stored.place,
+                    &fields.name,
+                    &name_folded,
+                    Some(definition_id),
+                )
+                .await);
+        }
+        Ok(StoredDefinition {
+            fields,
+            updated_at,
+            ..stored
+        })
+    }
+
+    /// Deletes `definition_id`'s record and, for our own or a provider's definition whose file is
+    /// still in place, the one file the record names; a plugin's file is never touched. The file
+    /// goes first, so a failed record delete leaves the record orphaned rather than a file with no
+    /// record. Fails with [`AgentDefinitionRefusal::NotFound`] for a definition not on this
+    /// machine, and with [`AgentDefinitionStoreError::DeleteFile`] when the file stays, keeping
+    /// the record.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the agent definition handlers"))]
+    pub(in crate::definition) async fn delete(
+        &self,
+        definition_id: AgentDefinitionId,
+    ) -> Result<(), AgentDefinitionStoreError> {
+        let stored = self.read_existing(definition_id).await?;
+        let owns_file = match stored.place.origin {
+            DefinitionOrigin::Ours | DefinitionOrigin::Provider(_) => !stored.is_orphaned,
+            DefinitionOrigin::Plugin(_) => false,
+        };
+        if owns_file {
+            delete_agent_file(&stored.source_path).await?;
+        }
+        let delete = WriteStatement {
+            sql: Cow::Borrowed(DELETE_DEFINITION_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@id", definition_id.text().as_str()),
+                text_binding("@source_path", &stored.source_path.to_string_lossy()),
+            ]),
+            expected_row_count: Some(1),
+        };
+        match self.writer.write(vec![delete]).await {
+            Ok(_) => Ok(()),
+            Err(error) if error.refused_statement_index().is_some() => {
+                Err(AgentDefinitionRefusal::NotFound { definition_id }.into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Every stored definition, by folded name. A failure is the registry being unreadable.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the agent definition handlers and the agent file watch"
+        )
+    )]
+    pub(in crate::definition) async fn list(
+        &self,
+    ) -> Result<Vec<StoredDefinition>, AgentDefinitionStoreError> {
+        self.pool
+            .read(ReadLength::Long, |connection| {
+                let mut statement = connection.prepare_cached(&format!(
+                    "SELECT {DEFINITION_COLUMNS} FROM agent_definitions ORDER BY name_folded, id"
+                ))?;
+                let definitions = statement
+                    .query_map([], read_definition_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(definitions)
+            })
+            .await
+    }
+
+    // The stored definition, or the not-found refusal.
+    async fn read_existing(
+        &self,
+        definition_id: AgentDefinitionId,
+    ) -> Result<StoredDefinition, AgentDefinitionStoreError> {
+        let stored = self
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                let mut statement = connection.prepare_cached(&format!(
+                    "SELECT {DEFINITION_COLUMNS} FROM agent_definitions WHERE id = @id"
+                ))?;
+                let stored = statement
+                    .query_row(
+                        named_params! { "@id": definition_id.text().as_str() },
+                        read_definition_row,
+                    )
+                    .optional()?;
+                Ok::<_, AgentDefinitionStoreError>(stored)
+            })
+            .await?;
+        stored.ok_or_else(|| AgentDefinitionRefusal::NotFound { definition_id }.into())
+    }
+
+    // Names a conflict before the write; the unique index still decides one this read misses.
+    async fn refuse_held_name(
+        &self,
+        place: &DefinitionPlace,
+        name: &ToolName,
+        name_folded: &str,
+        except: Option<AgentDefinitionId>,
+    ) -> Result<(), AgentDefinitionStoreError> {
+        match self.read_name_holder(place, name_folded, except).await? {
+            None => Ok(()),
+            Some(holder) => Err(AgentDefinitionRefusal::NameConflict {
+                name: name.clone(),
+                existing_definition_id: Some(holder),
+            }
+            .into()),
+        }
+    }
+
+    async fn read_name_holder(
+        &self,
+        place: &DefinitionPlace,
+        name_folded: &str,
+        except: Option<AgentDefinitionId>,
+    ) -> Result<Option<AgentDefinitionId>, AgentDefinitionStoreError> {
+        let place_columns = PlaceColumns::of(place);
+        let name_folded = name_folded.to_owned();
+        self.pool
+            .read(ReadLength::Short, move |connection| {
+                Ok(read_name_holder(
+                    connection,
+                    &place_columns,
+                    &name_folded,
+                    except,
+                )?)
+            })
+            .await
+    }
+
+    // The refusal for a write SQLite failed: the name index's refusal is the name conflict,
+    // naming the holder it can still read; any other failure stands as it came.
+    async fn refusal_for_write(
+        &self,
+        error: WriteError,
+        place: &DefinitionPlace,
+        name: &ToolName,
+        name_folded: &str,
+        except: Option<AgentDefinitionId>,
+    ) -> AgentDefinitionStoreError {
+        if !is_name_index_refusal(&error) {
+            return error.into();
+        }
+        match self.read_name_holder(place, name_folded, except).await {
+            Ok(existing_definition_id) => AgentDefinitionRefusal::NameConflict {
+                name: name.clone(),
+                existing_definition_id,
+            }
+            .into(),
+            Err(read_failure) => read_failure,
+        }
+    }
+}
+
+/// A place as the table's columns spell it.
+struct PlaceColumns {
+    origin: String,
+    plugin_name: String,
+    scope: &'static str,
+    scope_ref: String,
+}
+
+impl PlaceColumns {
+    fn of(place: &DefinitionPlace) -> Self {
+        let (origin, plugin_name) = match &place.origin {
+            DefinitionOrigin::Ours => (ORIGIN_OURS.to_owned(), String::new()),
+            DefinitionOrigin::Provider(provider) => (provider.as_str().to_owned(), String::new()),
+            DefinitionOrigin::Plugin(plugin) => {
+                (ORIGIN_PLUGIN.to_owned(), plugin.as_str().to_owned())
+            }
+        };
+        let (scope, scope_ref) = match &place.project_id {
+            None => (SCOPE_GLOBAL, String::new()),
+            Some(project_id) => (SCOPE_PROJECT, project_id.text().as_str().to_owned()),
+        };
+        Self {
+            origin,
+            plugin_name,
+            scope,
+            scope_ref,
+        }
+    }
+}
+
+fn read_name_holder(
+    connection: &Connection,
+    place: &PlaceColumns,
+    name_folded: &str,
+    except: Option<AgentDefinitionId>,
+) -> rusqlite::Result<Option<AgentDefinitionId>> {
+    let except_text = except.map(|id| id.text());
+    let mut statement = connection.prepare_cached(NAME_HOLDER_SQL)?;
+    statement
+        .query_row(
+            named_params! {
+                "@origin": place.origin,
+                "@plugin_name": place.plugin_name,
+                "@scope": place.scope,
+                "@scope_ref": place.scope_ref,
+                "@name_folded": name_folded,
+                "@except_id": except_text.as_ref().map_or(NO_DEFINITION_EXCLUDED, |id| id.as_str()),
+            },
+            |row| text_column(row, 0, closed_word::<AgentDefinitionId>),
+        )
+        .optional()
+}
+
+// Whether SQLite failed the write because the name index refused the folded name; the primary
+// key is its own constraint code, so only the name index answers this one.
+fn is_name_index_refusal(error: &WriteError) -> bool {
+    error.failed_statement().is_some_and(|(_index, failure)| {
+        failure.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+    })
+}
+
+// The bindings of what `fields` sets, shared by the insert and the update.
+fn field_bindings(
+    fields: &DefinitionFields,
+    name_folded: &str,
+) -> Result<Vec<(Cow<'static, str>, Value)>, serde_json::Error> {
+    let tool_allowlist = fields
+        .tool_allowlist
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let hooks = fields
+        .hooks
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let accent_hue = fields.accent_hue.map(word_text).transpose()?;
+    let memory_scope = fields.memory_scope.map(word_text).transpose()?;
+    let turn_cap = fields.turn_cap.map_or(Value::Null, |cap| {
+        Value::Integer(i64::try_from(cap.get()).expect("a safe integer fits SQLite's integer"))
+    });
+    Ok(vec![
+        text_binding("@name", fields.name.as_str()),
+        text_binding("@name_folded", name_folded),
+        text_binding("@description", &fields.description),
+        nullable_text_binding("@icon", fields.icon.as_ref().map(NonEmptyText::as_str)),
+        nullable_text_binding("@accent_hue", accent_hue.as_deref()),
+        nullable_text_binding("@hooks", hooks.as_deref()),
+        nullable_text_binding("@memory_scope", memory_scope.as_deref()),
+        text_binding("@bindings", &serde_json::to_string(&fields.bindings)?),
+        (Cow::Borrowed("@turn_cap"), turn_cap),
+        text_binding("@instructions", &fields.instructions),
+        nullable_text_binding("@goal", fields.goal.as_deref()),
+        nullable_text_binding("@tool_allowlist", tool_allowlist.as_deref()),
+    ])
+}
+
+// A closed set's member as its serde spelling, which the column's CHECK lists.
+fn word_text(word: impl serde::Serialize) -> Result<String, serde_json::Error> {
+    Ok(serde_json::to_value(word)?
+        .as_str()
+        .expect("a closed set's member serializes as a string")
+        .to_owned())
+}
+
+// Deletes the definition's own file; one already gone outside the app is the delete done.
+async fn delete_agent_file(path: &Path) -> Result<(), AgentDefinitionStoreError> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(failure) => Err(AgentDefinitionStoreError::DeleteFile {
+            path: path.to_path_buf(),
+            failure,
+        }),
+    }
+}
+
+// One row of `DEFINITION_COLUMNS`.
+fn read_definition_row(row: &Row<'_>) -> rusqlite::Result<StoredDefinition> {
+    let origin: String = row.get(5)?;
+    let origin = match origin.as_str() {
+        ORIGIN_OURS => DefinitionOrigin::Ours,
+        ORIGIN_PLUGIN => DefinitionOrigin::Plugin(text_column(row, 6, closed_word)?),
+        _ => DefinitionOrigin::Provider(text_column(row, 5, closed_word)?),
+    };
+    let scope_ref: String = row.get(7)?;
+    let project_id = if scope_ref.is_empty() {
+        None
+    } else {
+        Some(text_column(row, 7, closed_word)?)
+    };
+    let source_path: String = row.get(8)?;
+    let orphaned: i64 = row.get(9)?;
+    Ok(StoredDefinition {
+        definition_id: text_column(row, 0, closed_word)?,
+        place: DefinitionPlace { origin, project_id },
+        source_path: PathBuf::from(source_path),
+        is_orphaned: orphaned == 1,
+        fields: DefinitionFields {
+            name: text_column(row, 1, closed_word)?,
+            description: row.get(2)?,
+            icon: optional_text_column(row, 3, closed_word)?,
+            accent_hue: optional_text_column(row, 4, closed_word)?,
+            bindings: text_column(row, 12, |text| serde_json::from_str(&text))?,
+            instructions: row.get(14)?,
+            goal: row.get(15)?,
+            tool_allowlist: optional_text_column(row, 16, |text| serde_json::from_str(&text))?,
+            turn_cap: optional_safe_int_column(row, 13)?,
+            hooks: optional_text_column(row, 10, |text| serde_json::from_str(&text))?,
+            memory_scope: optional_text_column(row, 11, closed_word)?,
+        },
+        created_at: text_column(row, 17, closed_word)?,
+        updated_at: text_column(row, 18, closed_word)?,
+    })
+}
+
+#[cfg(test)]
+mod tests;

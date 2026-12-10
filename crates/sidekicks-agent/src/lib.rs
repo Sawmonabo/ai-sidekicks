@@ -4,6 +4,7 @@
 //! declares.
 
 pub mod definition;
+pub mod errors;
 pub mod plugin;
 pub mod skill;
 pub mod tools;

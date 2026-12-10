@@ -5,7 +5,7 @@ use sidekicks_store::database::schema::SchemaParts;
 
 /// The daemon's whole schema: the approvals', the workflows', the plans', the attention, the
 /// checkpoint tables, the sessions' limits, the agents' and the agent tree's lists, the sessions'
-/// messaging, the agent verbs' handles, then the shared-ports table.
+/// messaging, the saved agents, the agent verbs' handles, then the shared-ports table.
 pub fn schema_parts() -> SchemaParts {
     sidekicks_approval::schema::schema_parts()
         .with_parts(sidekicks_workflow::schema::schema_parts())
@@ -17,6 +17,7 @@ pub fn schema_parts() -> SchemaParts {
         .with_parts(sidekicks_session::agents::schema::schema_parts())
         .with_parts(sidekicks_session::agent_tree::schema::schema_parts())
         .with_parts(sidekicks_session::messaging::schema::schema_parts())
+        .with_parts(sidekicks_agent::definition::schema::schema_parts())
         .with_part(crate::agent_tools::bridge::schema::schema_part())
         .with_part(crate::remote::shared_ports::schema::schema_part())
 }
