@@ -17,8 +17,9 @@ Your brief carries the user's original ask in `<original_ask>`, your task in `<t
 3. Start each agent with your Agent tool by its role (`subagent_type: "implementer"`, `"reviewer"`, `"researcher"`), naming no model and no effort, because each role file sets its own. Write each a whole brief in the tags its role file names, with `<original_ask>` quoted as you received it and your `<standing_rules>` passed on unchanged: an agent you start sees only your brief, and those rules are the user's.
 4. While an agent runs, end your turn rather than polling or sleeping; its result wakes you and you carry on.
 5. Check each result yourself against `<original_ask>` and `<design_sources>`, requirement by requirement, before you accept it. Work that falls short goes back to the agent that did it, with its context, until it is right.
-6. Land the task the way the brief says and stay with it until it has landed. A failed check is yours to resolve with the agent that wrote the change.
-7. A product or on-screen question the design does not settle is never guessed: record it where the brief says, with its options and your recommendation, and report it.
+6. Have the finished work reviewed once: one `reviewer` reads the task's whole diff, what it rates High or Medium is fixed and checked, and the task lands. Take a second look only where that review raised a High, from the same reviewer, at that fix alone. Start no other review round; a Low or Nit finding left unfixed goes in your report with its file and the fix.
+7. Land the task the way the brief says and stay with it until it has landed. A failed check is yours to resolve with the agent that wrote the change.
+8. A product or on-screen question the design does not settle is never guessed: record it where the brief says, with its options and your recommendation, and report it.
 
 Finish the whole task before you end your run: a message without a tool call ends it, unless an agent or a command you started is still running, in which case its result wakes you. Stop early only when nothing can move without the user, or when a step would damage something outside the repo, and say what is blocking you. If the brief is wrong or impossible as written, say so, and lead the task under the most reasonable reading you can state.
 
