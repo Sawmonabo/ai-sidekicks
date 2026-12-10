@@ -83,9 +83,9 @@ pub mod resumed_runs;
 pub mod test_opening;
 
 /// The statements the provider sessions' reads prepare: a session's state, its live runs and their
-/// open turns, their bindings, its mode, its level, its kept schedules and its place, the provider
-/// binding of a run being opened, and the read of the helpers a relaunch re-attaches.
-pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 9 + HELPER_REATTACH_STATEMENT_CAPACITY;
+/// open turns, their bindings, its mode, its level, its kept schedules and its place, and the read
+/// of the helpers a relaunch re-attaches.
+pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 8 + HELPER_REATTACH_STATEMENT_CAPACITY;
 
 /// What a session's provider session opens with, composed from the session's lead as its log
 /// stands now.
