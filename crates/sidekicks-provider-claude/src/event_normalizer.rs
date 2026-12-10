@@ -81,6 +81,11 @@ pub(crate) enum ClaudeWireFrameKind {
     /// list `system/init` declared; no row.
     #[strum(serialize = "system/commands_changed")]
     SystemCommandsChanged,
+    /// `system/session_title_changed`: the session's name as Claude Code holds it, sent at start
+    /// when the session has one and after each change of it, the daemon's own rename included;
+    /// no row, and the session keeps its own name.
+    #[strum(serialize = "system/session_title_changed")]
+    SystemSessionTitleChanged,
     /// `system/api_retry`.
     #[strum(serialize = "system/api_retry")]
     SystemApiRetry,
@@ -295,13 +300,15 @@ impl ClaudeWireFrameKind {
     // The family the thread-frame router reads the kind as.
     fn routing_family(&self) -> ThreadFrameFamilyClass {
         match self {
-            // Connection- and account-scoped, the control channel included (connection-level
-            // both ways).
+            // Connection-, session- and account-scoped, the control channel included
+            // (connection-level both ways); a session's name can come before the `system/init`
+            // naming its thread.
             Self::SystemApiRetry
             | Self::SystemApiError
             | Self::RateLimitEvent
             | Self::SystemInit
             | Self::SystemCommandsChanged
+            | Self::SystemSessionTitleChanged
             | Self::SystemWorkerShuttingDown
             | Self::ControlRequestCanUseTool
             | Self::ControlRequestElicitation

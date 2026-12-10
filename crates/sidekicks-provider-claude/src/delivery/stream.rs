@@ -174,6 +174,10 @@ impl ClaudeDeliveryStream {
         let Some(kind) = ClaudeWireFrameKind::read(frame_kind) else {
             return after;
         };
+        // The session's name belongs to no turn.
+        if kind == ClaudeWireFrameKind::SystemSessionTitleChanged {
+            return after;
+        }
         let is_helper_frame = matches!(routed.route, ThreadFrameRoute::ChildTranscript { .. });
         if !is_helper_frame
             && !matches!(
@@ -512,8 +516,10 @@ impl ClaudeDeliveryStream {
                     self.user(session, &lead, &message).await;
                 }
             }
-            // Read above: the tasks, a sent message's fate, the quota and the turn's end.
-            ClaudeWireFrameKind::SystemTaskStarted
+            // Read above: the session's name, the tasks, a sent message's fate, the quota and the
+            // turn's end.
+            ClaudeWireFrameKind::SystemSessionTitleChanged
+            | ClaudeWireFrameKind::SystemTaskStarted
             | ClaudeWireFrameKind::SystemTaskUpdated
             | ClaudeWireFrameKind::SystemTaskProgress
             | ClaudeWireFrameKind::SystemTaskNotification
