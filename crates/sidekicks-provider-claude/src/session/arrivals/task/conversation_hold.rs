@@ -162,6 +162,9 @@ impl ClaudeSessionTask {
                 .open_for_frame(live, &self.stream, frame_kind, text, false)
                 .await;
         }
+        // Claim the slot before the failure frees the turn, so a waiting start cannot write to
+        // this process. The close waits for this task before it retires the run's route.
+        services.restarts.close_other_conversation(live);
         let is_failed = services
             .delivery
             .fail_other_conversation(&self.stream, lead, frame_kind)
@@ -170,6 +173,5 @@ impl ClaudeSessionTask {
             let what = "Claude Code did not reopen the conversation and no run failed for it";
             self_started_turns::report(live, frame_kind, what, cause);
         }
-        services.restarts.close_other_conversation(live);
     }
 }

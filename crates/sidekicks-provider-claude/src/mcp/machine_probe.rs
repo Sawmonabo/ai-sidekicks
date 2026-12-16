@@ -287,7 +287,7 @@ pub(crate) async fn probe_claude_mcp_servers(
                                     &error,
                                     FAILURE_TEXT_MAX_CODE_POINTS,
                                 )),
-                                tool_names: Vec::new(),
+                                tools: Vec::new(),
                             });
                             continue;
                         }
@@ -632,7 +632,7 @@ fn unknown_status() -> ProbeStatus {
     ProbeStatus {
         reading: McpServerReading::Observed(McpServerStatus::Unknown),
         failure_text: None,
-        tool_names: Vec::new(),
+        tools: Vec::new(),
         is_final: true,
     }
 }

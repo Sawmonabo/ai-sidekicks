@@ -133,7 +133,7 @@ impl ClaudeDeliveryStream {
             session
                 .lock()
                 .settle_run_ended_outside_turn(routes, lead.run_id);
-            routes.note_run_end_written(session.session_id);
+            routes.note_turn_freed(session.session_id);
         }
         true
     }

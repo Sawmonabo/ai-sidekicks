@@ -3,12 +3,14 @@
 //! answer handed to the session directory.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::error_causes::{failed_resume, failed_resume_error};
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
@@ -16,7 +18,8 @@ use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_std::mutex_lock::lock;
 
-use super::ClaudeSessionRestarts;
+use super::{ClaudeRelaunchMark, ClaudeSessionRestarts};
+use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::ClaudeResumeAnswer;
 use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::slots::ClaudeCloseStart;
@@ -24,6 +27,65 @@ use crate::session::state::LiveClaudeSession;
 use crate::session::ultracode::relaunch_claude_options;
 
 impl ClaudeSessionRestarts {
+    /// Applies launch-only changes before the next turn, keeping the conversation and binding.
+    /// Skips a replaced process and reports any resume failure to the caller and the directory.
+    pub(crate) async fn relaunch_for_start_change(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+    ) -> Result<(), DriverError> {
+        let session_id = live.session_id;
+        // The runs keep their binding, so the session directory records no new one.
+        let Some(ClaudeResumeAnswer { result, .. }) = self.relaunch(live, false).await else {
+            return Ok(());
+        };
+        let DriverResumeResult::Failed {
+            failure,
+            provider_failure_detail,
+            ..
+        } = &result
+        else {
+            return Ok(());
+        };
+        self.report_gone(session_id);
+        let failure = failed_resume_error(failure, provider_failure_detail.as_ref());
+        if let Err(error) = self.report_relaunch(session_id, result).await {
+            record_unheard_claude_failure(
+                DriverDiagnosticKind::ProcessReportFailed,
+                session_id,
+                "the record of a failed relaunch",
+                &error,
+            );
+        }
+        Err(failure)
+    }
+
+    /// Resumes the conversation after closing its process, opening a binding if `is_recorded`.
+    /// Returns `None` if the process was replaced or the daemon is stopping.
+    pub(super) async fn relaunch(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+        is_recorded: bool,
+    ) -> Option<ClaudeResumeAnswer> {
+        let (_relaunching, relaunch) = self.retire_for_relaunch(live).await?;
+        Some(
+            self.resume(relaunch, is_recorded, ClaudeResumedConversation::Kept)
+                .await,
+        )
+    }
+
+    /// Drains the old process before an account change or restart and holds the relaunch mark
+    /// until the caller drops it. Returns `None` for a replaced process or a stopping daemon.
+    pub(super) async fn retire_for_relaunch(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+    ) -> Option<(ClaudeRelaunchMark<'_>, Option<ResumeSessionParams>)> {
+        let close = self.begin_own_close(live)?;
+        let relaunching = self.mark_relaunching(live.session_id);
+        let relaunch = compose_claude_relaunch(live);
+        self.retire_keeping_conversation(close, live).await;
+        Some((relaunching, relaunch))
+    }
+
     /// Resumes through the establishment, which is gone only once the driver is, under a binding
     /// the session directory opened first where `is_recorded`, so what the resumed process delivers
     /// at once is taken; the process reports its MCP servers on the status sink the directory

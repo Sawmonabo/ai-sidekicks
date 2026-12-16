@@ -3,8 +3,8 @@
 //! session's process is stopped, its conversation forked through the Agent SDK up to the entry
 //! before the message, and Claude Code restarted on the fork, marked a copy, under a binding the
 //! daemon records after its fence; a cut before the conversation's first message starts a new
-//! conversation instead, since nothing is left to keep. Every check that can refuse runs before the stop, and a failure
-//! after it resumes the source conversation, so the session is never left with no process.
+//! conversation instead, since nothing is left to keep. Every check that can refuse runs before
+//! the stop. A failure after it resumes the source conversation.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::rewind::{ForkedBinding, RewindConversationResult};
@@ -280,9 +281,10 @@ async fn restart_on(
             spawned_version,
         }),
         DriverResumeResult::Failed {
+            failure,
             provider_failure_detail,
             ..
-        } => Err(provider_failure_detail.as_str().to_owned()),
+        } => Err(provider_failure_detail.map_or(failure, FreeFormText::into_string)),
         DriverResumeResult::Deferred { .. } => {
             Err("the restart on the fork started no process".to_owned())
         }

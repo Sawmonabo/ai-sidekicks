@@ -156,6 +156,13 @@ async fn a_delete_runs_on_the_newest_sdk_file_held_when_the_installed_version_is
     }
     std::fs::create_dir_all(sdk_folder.join("2.1.11")).expect("a stopped fetch's folder is made");
 
+    assert!(
+        matches!(
+            calls.ready().await,
+            Err(AgentSdkReadyError::VersionReadFailed(_))
+        ),
+        "reads and forks require the SDK for the installed version"
+    );
     let ready = calls
         .ready_for_delete()
         .await

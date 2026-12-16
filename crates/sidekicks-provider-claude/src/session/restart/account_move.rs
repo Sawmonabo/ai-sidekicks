@@ -245,7 +245,9 @@ impl ClaudeSessionRestarts {
                 relaunch.provider_account_id = provider_account_id.clone();
             }
         }
-        let answer = self.resume(relaunch, true, ClaudeResumedConversation::Kept).await;
+        let answer = self
+            .resume(relaunch, true, ClaudeResumedConversation::Kept)
+            .await;
         drop(relaunching);
         let target = provider_account_id.clone();
         let relaunched = match &answer.result {

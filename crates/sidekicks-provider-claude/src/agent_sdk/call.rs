@@ -246,6 +246,14 @@ impl ClaudeAgentSdkCalls {
         });
     }
 
+    /// Waits up to two minutes for bun and the SDK matching the installed Claude Code. A read
+    /// or fork fails if either is unavailable, even when another SDK version is on disk.
+    pub(crate) async fn ready(&self) -> Result<AgentSdkReady, AgentSdkReadyError> {
+        let deadline = Instant::now() + AGENT_SDK_READY_BOUND;
+        self.ready_with_module(deadline, self.installed_version_module(deadline))
+            .await
+    }
+
     /// bun and the SDK's file a delete runs on, all waited for within one bound of two minutes:
     /// the file for the installed version, the version waited for only until the first read of it,
     /// at the daemon's start or a session's start, ends, and the file only while a try of its
@@ -256,10 +264,6 @@ impl ClaudeAgentSdkCalls {
     /// and with bun's step once the bound passes.
     pub(crate) async fn ready_for_delete(&self) -> Result<AgentSdkReady, AgentSdkReadyError> {
         let deadline = Instant::now() + AGENT_SDK_READY_BOUND;
-        let bun_program = self
-            .bun_program
-            .require_port()
-            .map_err(AgentSdkReadyError::BunUnregistered)?;
         let module = async {
             let unpaired = match self.installed_version_module(deadline).await {
                 Ok(module) => return Ok(module),
@@ -284,6 +288,18 @@ impl ClaudeAgentSdkCalls {
                 }
             }
         };
+        self.ready_with_module(deadline, module).await
+    }
+
+    async fn ready_with_module(
+        &self,
+        deadline: Instant,
+        module: impl Future<Output = Result<AgentSdkModule, AgentSdkReadyError>>,
+    ) -> Result<AgentSdkReady, AgentSdkReadyError> {
+        let bun_program = self
+            .bun_program
+            .require_port()
+            .map_err(AgentSdkReadyError::BunUnregistered)?;
         let bun = async {
             match timeout_at(deadline, bun_program.bun_program()).await {
                 Ok(installed) => installed.map_err(AgentSdkReadyError::Bun),

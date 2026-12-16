@@ -206,6 +206,7 @@ async fn hand_over_on_blocking_thread(
     let (own_folder, place) = (own_folder.to_path_buf(), account_folder.to_path_buf());
     run_on_blocking_thread(move || Ok(hand_over_claude_own_setup(&own_folder, &place)))
         .await
+        .map_err(io::Error::from)
         .map_err(failure_at(account_folder))?
 }
 

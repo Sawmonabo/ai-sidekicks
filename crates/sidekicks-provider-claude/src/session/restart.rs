@@ -25,7 +25,7 @@ use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::error_causes::{failed_resume_error, session_process_unavailable};
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, ProviderBuildChange, ResumeSessionParams,
@@ -49,17 +49,14 @@ use crate::DESCRIPTOR;
 use crate::delivery::claude_delivery_origin;
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::errors::record_unheard_claude_failure;
+use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::session::establishment::resume::ClaudeResumedConversation;
-use crate::session::establishment::{ClaudeResumeAnswer, ClaudeSessionEstablishment};
-use crate::session::slots::{
-    ClaudeCloseStart, ClaudeSessionSlots, ClaudeSlotClose, ClaudeSlotReading,
-};
+use crate::session::slots::{ClaudeSessionSlots, ClaudeSlotClose, ClaudeSlotReading};
 use crate::session::state::{ClaudeLiveSettings, ClaudeSlotSettled, LiveClaudeSession};
 use crate::session::waiting_changes::ClaudeWaitingChanges;
 
 pub(crate) mod account_move;
 pub(crate) mod ended_process;
-
 pub(crate) mod relaunch;
 
 // Every session's crash window and the sessions the driver brings back itself.
@@ -388,40 +385,6 @@ impl ClaudeSessionRestarts {
         });
     }
 
-    /// Relaunches `live`'s process before a turn that needs a start value changed which the
-    /// process cannot change itself, a step bound or a value held from its launch, on the same
-    /// conversation and binding. Does nothing once the process is no longer the session's; fails
-    /// with the resume's failure, which the session directory records too.
-    pub(crate) async fn relaunch_for_start_change(
-        &self,
-        live: &Arc<LiveClaudeSession>,
-    ) -> Result<(), DriverError> {
-        let session_id = live.session_id;
-        // The runs keep their binding, so the session directory records no new one.
-        let Some(ClaudeResumeAnswer { result, .. }) = self.relaunch(live, false).await else {
-            return Ok(());
-        };
-        let DriverResumeResult::Failed {
-            failure,
-            provider_failure_detail,
-            ..
-        } = &result
-        else {
-            return Ok(());
-        };
-        self.report_gone(session_id);
-        let failure = failed_resume_error(failure, provider_failure_detail.as_ref());
-        if let Err(error) = self.report_relaunch(session_id, result).await {
-            record_unheard_claude_failure(
-                DriverDiagnosticKind::ProcessReportFailed,
-                session_id,
-                "the record of a failed relaunch",
-                &error,
-            );
-        }
-        Err(failure)
-    }
-
     /// Drops every restart and build move still waiting and starts none from here, as the daemon
     /// stops.
     pub(crate) fn stop(&self) {
@@ -663,35 +626,6 @@ impl ClaudeSessionRestarts {
         self.retire_keeping_conversation(close, live).await;
     }
 
-    // Ends `live`'s process the way a close does and resumes its conversation, under a binding the
-    // session directory opens first where `is_recorded`, since it records it; `None`, with
-    // nothing ended, once the process is no longer the session's or the daemon stops.
-    async fn relaunch(
-        &self,
-        live: &Arc<LiveClaudeSession>,
-        is_recorded: bool,
-    ) -> Option<ClaudeResumeAnswer> {
-        let (_relaunching, relaunch) = self.retire_for_relaunch(live).await?;
-        Some(
-            self.resume(relaunch, is_recorded, ClaudeResumedConversation::Kept)
-                .await,
-        )
-    }
-
-    // Ends `live`'s process the way a close does, its conversation kept, and answers the resume
-    // composed from it, beside the mark that holds the session relaunching until it drops; `None`,
-    // with nothing ended, once the process is no longer the session's or the daemon stops.
-    async fn retire_for_relaunch(
-        &self,
-        live: &Arc<LiveClaudeSession>,
-    ) -> Option<(ClaudeRelaunchMark<'_>, Option<ResumeSessionParams>)> {
-        let close = self.begin_own_close(live)?;
-        let relaunching = self.mark_relaunching(live.session_id);
-        let relaunch = compose_claude_relaunch(live);
-        self.retire_keeping_conversation(close, live).await;
-        Some((relaunching, relaunch))
-    }
-
     /// Stops `live`'s process, whose resume ran another conversation, while it is still the
     /// session's: off the session's task, whose end the close waits on, ending the turn it runs at
     /// once rather than at the close's deadline, and never restarted, since resuming the same
@@ -711,20 +645,10 @@ impl ClaudeSessionRestarts {
     /// Takes `live`'s slot for a close that keeps its conversation; `None` once the process is no
     /// longer the session's or the daemon stops.
     pub(crate) fn begin_own_close(&self, live: &Arc<LiveClaudeSession>) -> Option<ClaudeSlotClose> {
-        let is_own = self
-            .slots
-            .live_session(live.session_id)
-            .is_some_and(|held| Arc::ptr_eq(&held.channel, &live.channel));
-        if lock(&self.table).is_stopped || !is_own {
+        if self.is_stopped() {
             return None;
         }
-        match self.slots.begin_close(live.session_id) {
-            ClaudeCloseStart::Closing(close) => Some(close),
-            // A create, resume or close took the session first and owns it now.
-            ClaudeCloseStart::Empty | ClaudeCloseStart::Wait(_) | ClaudeCloseStart::Resting(_) => {
-                None
-            }
-        }
+        self.slots.begin_close_of(live)
     }
 
     // Ends the process `close` holds, its conversation kept where a later read finds its file.

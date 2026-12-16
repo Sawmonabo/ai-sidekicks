@@ -200,7 +200,7 @@ async fn a_login_refusal_after_the_move_hands_the_previous_account_back() {
             "type": "command_lifecycle",
             "command_uuid": opening["uuid"],
             "state": "started",
-            "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+            "session_id": relaunched.frame_session_id(),
         }),
     );
 
