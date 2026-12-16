@@ -125,6 +125,7 @@ interface StepSeed {
 function steps(runId: WorkflowRunId, seeds: readonly StepSeed[]): WorkflowStep[] {
   return seeds.map((seed, index): WorkflowStep => {
     const previous = seeds[index - 1];
+    const stopped = seed.status === "stopped";
     const finished = seed.finishedMinutesAgo !== undefined;
     return {
       workflowRunId: runId,
@@ -145,8 +146,12 @@ function steps(runId: WorkflowRunId, seeds: readonly StepSeed[]): WorkflowStep[]
       startedAt: minutesAgo(seed.startedMinutesAgo),
       ...(finished ? { finishedAt: minutesAgo(seed.finishedMinutesAgo ?? 0) } : {}),
       inputRef: inline({ from: previous?.nodeId ?? "trigger" }),
-      outputRef: seed.outputRef ?? (finished ? inline({ ok: true, node: seed.nodeId }) : inline()),
-      logRef: inline(`started ${seed.nodeId}`, ...(finished ? [`finished ${seed.nodeId}`] : [])),
+      outputRef:
+        seed.outputRef ??
+        (finished && !stopped ? inline({ ok: true, node: seed.nodeId }) : inline()),
+      logRef: stopped
+        ? inline()
+        : inline(`started ${seed.nodeId}`, ...(finished ? [`finished ${seed.nodeId}`] : [])),
       totalMemoryWaitMs: 0,
       ...(seed.usdMicros === undefined ? {} : { cost: cost(seed.usdMicros) }),
       ...(seed.error === undefined ? {} : { error: seed.error }),
@@ -189,6 +194,8 @@ function statusOfStep(seed: StepSeed): StepStatus {
       return { status: "waitingMemory", ...answered };
     case "succeeded":
       return { status: "succeeded", ...answered };
+    case "stopped":
+      return { status: "stopped" };
     case "skipped":
       return { status: "skipped", ...answered };
     case "canceled":
@@ -256,8 +263,6 @@ interface RunSeed {
   readonly startedBy: WorkflowStartedBy;
   readonly startedMinutesAgo: number;
   readonly finishedMinutesAgo?: number;
-  /** A failed run parked on its failed step, which has not ended: it carries no end. */
-  readonly isParked?: boolean;
   readonly steps: readonly StepSeed[];
   readonly liveStep?: WorkflowLiveStep;
   readonly chainRoot?: WorkflowChainRoot;
@@ -301,12 +306,11 @@ export function buildRunRecord(seed: RunSeed): WorkflowRunRecord {
   }
   const runSteps = steps(workflowRunId, seed.steps);
   const spent = runSteps.reduce((total, step) => total + (step.cost?.usdMicros ?? 0), 0);
-  const isFinished = seed.finishedMinutesAgo !== undefined && seed.isParked !== true;
   const isCaptured = seed.executionContextCaptured ?? true;
   return {
     definitionName,
     startedMinutesAgo: seed.startedMinutesAgo,
-    ...(seed.finishedMinutesAgo === undefined || !isFinished
+    ...(seed.finishedMinutesAgo === undefined
       ? {}
       : { durationMs: (seed.startedMinutesAgo - seed.finishedMinutesAgo) * 60_000 }),
     read: {
@@ -314,7 +318,7 @@ export function buildRunRecord(seed: RunSeed): WorkflowRunRecord {
       sessionId: seed.sessionId ?? WORKFLOW_OWN_SESSION,
       definitionId: seed.definitionId,
       workflowVersionId,
-      ...endOfRun(seed, isFinished, isCaptured),
+      ...endOfRun(seed, isCaptured),
       mode: seed.mode,
       triggerKind: TRIGGER_KIND_BY_STARTER[seed.startedBy.kind],
       startedBy: seed.startedBy,
@@ -343,15 +347,10 @@ type RunEnd = WorkflowRunReadResponse extends infer Read
     : never
   : never;
 
-// A run's status with its end, its error and what only its status carries: a going run carries
-// the step it is on and no end, a failed run parked on its failed step carries no end, an ended run
-// carries its end and, where its checkout was recorded, the snapshot Review opens, and only a
-// failed, canceled or crashed run says why.
-function endOfRun(seed: RunSeed, isFinished: boolean, isCaptured: boolean): RunEnd {
+// Only ended runs carry an end and, where captured, the snapshot Review opens.
+function endOfRun(seed: RunSeed, isCaptured: boolean): RunEnd {
   const finishedAt =
-    seed.finishedMinutesAgo === undefined || !isFinished
-      ? undefined
-      : minutesAgo(seed.finishedMinutesAgo);
+    seed.finishedMinutesAgo === undefined ? undefined : minutesAgo(seed.finishedMinutesAgo);
   const ended = (): string => {
     if (finishedAt === undefined) {
       throw new RangeError(`run ${seed.id} has ended, so it names when`);
@@ -359,7 +358,7 @@ function endOfRun(seed: RunSeed, isFinished: boolean, isCaptured: boolean): RunE
     return finishedAt;
   };
   const error = seed.error === undefined ? {} : { error: seed.error };
-  const review = isFinished && isCaptured ? { review: { state: "pinned", epoch: 1 } as const } : {};
+  const review = isCaptured ? { review: { state: "pinned", epoch: 1 } as const } : {};
   const live = seed.liveStep === undefined ? {} : { liveStep: seed.liveStep };
   if (seed.error !== undefined && !["failed", "canceled", "crashed"].includes(seed.status)) {
     throw new RangeError(`run ${seed.id} did not fail, so it carries no error`);
@@ -377,6 +376,8 @@ function endOfRun(seed: RunSeed, isFinished: boolean, isCaptured: boolean): RunE
       return finishedAt === undefined
         ? { status: "failed", ...error }
         : { status: "failed", finishedAt, ...error, ...review };
+    case "stopped":
+      return { status: "stopped" };
     case "canceled":
       return { status: "canceled", finishedAt: ended(), ...error, ...review };
     case "crashed":

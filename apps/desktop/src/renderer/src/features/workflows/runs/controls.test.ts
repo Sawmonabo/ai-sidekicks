@@ -1,8 +1,5 @@
-// `Retry from this step` acts only on the latest execution of a node whose step failed, on a run
-// no longer going: a run still going, a step that did not fail and an earlier pass a later one
-// superseded each refuse in their own words, so the panel never offers a retry that cannot act.
-// A run whose waits all need the person's answer waits on you, so its header draws `Cancel`
-// alone; a spent account's wait is what a Resume lifts.
+// Retry applies to a node's latest failed or stopped attempt once the run is no longer going.
+// A run waiting only for an answer offers Cancel alone. Resume lifts a spent account's wait.
 
 import { describe, expect, it } from "vitest";
 

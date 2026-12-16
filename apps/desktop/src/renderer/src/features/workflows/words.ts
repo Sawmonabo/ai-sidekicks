@@ -35,6 +35,7 @@ export const RUN_STATUS_WORDS: Readonly<Record<WorkflowRunStatus, string>> = {
   waiting: "Waiting",
   succeeded: "Succeeded",
   failed: "Failed",
+  stopped: "Stopped",
   canceled: "Canceled",
   crashed: "Crashed",
 };
@@ -56,6 +57,7 @@ export const STEP_STATUS_WORDS: Readonly<Record<WorkflowStepStatus, string>> = {
   waitingMemory: "Waiting for memory",
   succeeded: "Succeeded",
   failed: "Failed",
+  stopped: "Stopped",
   skipped: "Skipped",
   canceled: "Canceled",
 };
@@ -113,6 +115,24 @@ export function spentAccountWords(
  */
 export function nodeKindWords(kind: WorkflowNodeKindId): string {
   return readFrozenRecord(WORKFLOW_NODE_KIND_NAMES, kind) ?? codeWords(kind);
+}
+
+/**
+ * A step named by its node's kind, the kind's own last word split into lowercase words:
+ * `human.approval` reads `The approval step` and `developer.runTests` `The run tests step`. Until
+ * the pinned version is read, `A step`.
+ */
+export function stepSubject(kind: string | undefined): string {
+  if (kind === undefined) {
+    return "A step";
+  }
+  const words = codeWords(kind.slice(kind.lastIndexOf(".") + 1));
+  return `The ${words.charAt(0).toLowerCase()}${words.slice(1)} step`;
+}
+
+/** Why the service stopped the step, shown on the run and the step itself. */
+export function restartLabel(kind: string | undefined): string {
+  return `Restart during ${stepSubject(kind).toLowerCase()}`;
 }
 
 /** Who or what started a run, in the words its row and its header read. */

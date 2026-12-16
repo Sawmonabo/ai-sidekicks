@@ -46,8 +46,7 @@ export function runHeaderControlAvailability(
 }
 
 /**
- * Whether `Retry from this step` may act on this step: only the latest execution of a node whose
- * step failed, on a run that is no longer going.
+ * Retry acts on a node's latest execution if it failed or stopped and the run is no longer going.
  */
 export function retryAvailability(
   run: WorkflowRunReadResponse,
@@ -56,7 +55,7 @@ export function retryAvailability(
   if (isGoing(run.status)) {
     return { kind: "refused", reason: "Retry · this run is still going" };
   }
-  if (step.status !== "failed") {
+  if (step.status !== "failed" && step.status !== "stopped") {
     return { kind: "refused", reason: "Retry · this step did not fail" };
   }
   const isSuperseded = run.steps.some(
@@ -65,14 +64,9 @@ export function retryAvailability(
   return isSuperseded ? { kind: "refused", reason: "Retry · this step has a later run" } : ALLOWED;
 }
 
-/**
- * Whether a row's `Delete run` may act: a run still going, or a failed run parked on its failed
- * step, which carries no duration because it has not ended, is refused until it ends or is
- * canceled.
- */
+/** Only a run that has ended carries a duration and can be deleted. */
 export function deleteRunAvailability(run: WorkflowRunSummary): RunControlAvailability {
-  const isParkedOnFailure = run.status === "failed" && run.durationMs === undefined;
-  return isGoing(run.status) || isParkedOnFailure ? DELETE_REFUSED : ALLOWED;
+  return run.durationMs === undefined ? DELETE_REFUSED : ALLOWED;
 }
 
 /** Whether a run with this status is still going: new, running or waiting. */
@@ -83,8 +77,7 @@ export function isGoing(status: WorkflowRunStatus): boolean {
 /**
  * Whether a run waits on you: waiting, and every waiting step waits on a person's answer or its
  * chain's question, which the answer lifts and a Resume does not. A spent account's wait and a
- * failed park are what a Resume lifts, so neither counts. Such a run's header is cut down to its
- * name, the step you act in, its facts, `Cancel` and its state.
+ * park on a failed or stopped step can be resumed.
  */
 export function isAwaitingAnswer(run: WorkflowRunReadResponse): boolean {
   return (
@@ -95,16 +88,17 @@ export function isAwaitingAnswer(run: WorkflowRunReadResponse): boolean {
   );
 }
 
-/**
- * Whether the run is parked, waiting to be resumed: a waiting run, or a failed run that has not
- * ended because it waits on its failed step.
- */
+/** A stopped run is always parked. A failed run can also have ended. */
 function isParked(run: WorkflowRunReadResponse): boolean {
-  return run.status === "waiting" || (run.status === "failed" && run.finishedAt === undefined);
+  return (
+    run.status === "waiting" ||
+    run.status === "stopped" ||
+    (run.status === "failed" && run.finishedAt === undefined)
+  );
 }
 
 function cancelAvailability(run: WorkflowRunReadResponse): RunControlAvailability {
-  return isGoing(run.status) || isParked(run) ? ALLOWED : CANCEL_REFUSED;
+  return run.finishedAt === undefined ? ALLOWED : CANCEL_REFUSED;
 }
 
 function resumeAvailability(run: WorkflowRunReadResponse): RunControlAvailability {

@@ -20,7 +20,7 @@ import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import { costWithPayer, type PayerReading } from "#renderer/features/workflows/runs/cost.js";
-import { STEP_STATUS_WORDS } from "#renderer/features/workflows/words.js";
+import { restartLabel, STEP_STATUS_WORDS } from "#renderer/features/workflows/words.js";
 import {
   retryAvailability,
   type RunControlAvailability,
@@ -151,12 +151,16 @@ function StepBody(props: StepPanelProps & { readonly step: WorkflowStep }): Reac
   const { run, step, bridge } = props;
   const [tab, setTab] = useState<StepTab>(step.status === "failed" ? "error" : "output");
   const [view, setView] = useState<StepPayloadView>("table");
+  const kind = props.nodeKind(step.nodeId);
   const sources = sourceWords(run, step, props.nodeName);
   const childRunId = step.childWorkflowRunId;
   const label = `${STEP_TAB_LABELS[tab]} of ${props.nodeName(step.nodeId)}`;
 
   return (
     <>
+      {step.status === "stopped" ? (
+        <p className="meridian-workflow-step__note">{restartLabel(kind)}</p>
+      ) : null}
       {sources.map((source, index) => (
         <p key={index} className="meridian-workflow-step__note">
           <FigureSentence parts={source} />
@@ -176,7 +180,7 @@ function StepBody(props: StepPanelProps & { readonly step: WorkflowStep }): Reac
       <StepBlocker
         run={run}
         step={step}
-        nodeKind={props.nodeKind(step.nodeId)}
+        nodeKind={kind}
         answer={props.answers.get(stepKeyText(step))}
         nowMs={props.nowMs}
         bridge={bridge}
@@ -249,10 +253,10 @@ function StepActs(props: StepPanelProps & { readonly step: WorkflowStep | undefi
   const goneFixSessionLine = useGoneSessionLine("step-fix-session");
   // Each press is a new retry, so each carries a key of its own.
   const retry = useWorkflowCall(
-    (failed: WorkflowStep) =>
+    (source: WorkflowStep) =>
       callDaemon(bridge, "workflow.run.retry", {
         workflowRunId: run.workflowRunId,
-        fromNodeId: failed.nodeId,
+        fromNodeId: source.nodeId,
         clientIdempotencyKey: crypto.randomUUID(),
       }),
     (retried) => {

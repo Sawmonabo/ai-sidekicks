@@ -136,7 +136,7 @@ describe("the workflows screen — the runs table's filters", () => {
       expect(screen.getByRole("columnheader", { name: "Started by" })).toBeTruthy();
     });
     await act(async () => {
-      fireEvent.change(screen.getByLabelText("Status"), { target: { value: "failed" } });
+      fireEvent.change(screen.getByLabelText("Status"), { target: { value: "stopped" } });
       await crossMacrotaskBoundary();
     });
     first.unmount();
@@ -147,9 +147,9 @@ describe("the workflows screen — the runs table's filters", () => {
     });
 
     await advanceScenarioUntil(reloaded.engine, () => {
-      expect(screen.getByLabelText<HTMLSelectElement>("Status").value).toBe("failed");
+      expect(screen.getByLabelText<HTMLSelectElement>("Status").value).toBe("stopped");
       expect(reloaded.calls.filter(isRunsTableRead).at(-1)?.params).toMatchObject({
-        status: ["failed"],
+        status: ["stopped"],
       });
     });
   });

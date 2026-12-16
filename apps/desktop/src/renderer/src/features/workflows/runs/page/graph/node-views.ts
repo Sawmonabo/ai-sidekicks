@@ -68,14 +68,14 @@ const IS_LIVE_STATUS: Readonly<Record<WorkflowStepStatus, boolean>> = {
   waitingMemory: true,
   succeeded: false,
   failed: false,
+  stopped: false,
   skipped: false,
   canceled: false,
 };
 
 /**
  * Whether a step in each status ran through to an output of its own: a success, or a skip,
- * which passes a disabled node's input on or hands on no items. A failed or canceled step's
- * output is not what its node gave.
+ * which passes a disabled node's input on or hands on no items.
  */
 const HAS_OWN_OUTPUT: Readonly<Record<WorkflowStepStatus, boolean>> = {
   pending: false,
@@ -84,6 +84,7 @@ const HAS_OWN_OUTPUT: Readonly<Record<WorkflowStepStatus, boolean>> = {
   waitingMemory: false,
   succeeded: true,
   failed: false,
+  stopped: false,
   skipped: true,
   canceled: false,
 };

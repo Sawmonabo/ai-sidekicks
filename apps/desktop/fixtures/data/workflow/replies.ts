@@ -78,6 +78,7 @@ import { minutesAgo } from "./clock.js";
 import {
   WORKFLOW_DEFINITION_RECORDS,
   WORKFLOW_RUN_RECORDS,
+  isGoing,
   isParked,
   summaryOfRun,
 } from "./run/records.js";
@@ -184,14 +185,14 @@ export const WORKFLOW_REPLIES: readonly ScenarioReply[] = [
       sessionId: WORKFLOW_OWN_SESSION,
       status: "new",
     }),
-    noticesFor: runChanged,
+    noticesFor: (_request, answer) => runChanged(answer),
   },
   {
     call: "workflow.run.retry",
     afterMs: 200,
     resultFor: (request, _at, _ordinal, answered, readStamp) =>
       answerRetry(request, { answered, readStamp }),
-    noticesFor: runChanged,
+    noticesFor: (_request, answer) => runChanged(answer),
   },
   {
     call: "workflow.run.rerun",
@@ -384,6 +385,7 @@ function answerRunRead(request: unknown, playback: WorkflowPlayback): WorkflowRu
 
 function answerAttention(playback: WorkflowPlayback): WorkflowRunAttentionListResponse {
   const waiting = currentRuns(playback)
+    .filter(isGoing)
     .flatMap((run) => {
       const step = run.read.steps.find((candidate) => candidate.status === "waiting");
       return step?.waitCause === undefined ? [] : [{ run, step, cause: step.waitCause }];
@@ -552,13 +554,16 @@ function answerResume(request: unknown, playback: WorkflowPlayback): WorkflowRun
 function answerRetry(request: unknown, playback: WorkflowPlayback): WorkflowRunRetryResponse {
   const run = requireRun(request, playback);
   const fromNodeId = readString(request, "fromNodeId");
-  if (run.read.status === "new" || run.read.status === "running" || run.read.status === "waiting") {
+  if (isGoing(run)) {
     const details = { reason: "sourceRunning" } satisfies WorkflowRunStillRunningDetails;
     throw refusal(WORKFLOW_RUN_STILL_RUNNING_CODE, "This run is still going.", details);
   }
-  const latest = run.read.steps.filter((step) => step.nodeId === fromNodeId).at(-1);
-  if (latest?.status !== "failed") {
-    throw refusal(WORKFLOW_INVALID_TRANSITION_CODE, "Only a step that failed can be retried.");
+  const latest = run.read.steps.findLast((step) => step.nodeId === fromNodeId);
+  if (latest === undefined) {
+    throw refusal(WORKFLOW_STEP_NOT_FOUND_CODE, "No step of that node ran.");
+  }
+  if (latest.status !== "failed" && latest.status !== "stopped") {
+    throw refusal(WORKFLOW_INVALID_TRANSITION_CODE, "The latest step did not fail or stop.");
   }
   return {
     workflowRunId: mintedRunId("retry", playback.answered("workflow.run.retry").length),

@@ -42,9 +42,8 @@ export interface RunsTableProps {
  * chip, the trigger, who or what started it, when, how long it took, how many steps it ran and
  * what it cost with the account that paid, and one act, `Delete run`, beside the `Keep` mark of a
  * kept run. A going run's step cell says where it is — `4 of 9 · run tests` — and its time cell
- * counts the time so far, and both go back to the finished figures when it ends; a failed run
- * parked on its failed step draws no time. A run parked on a spent account names the instant it
- * resumes itself, or that none is armed.
+ * counts the time so far. A run parked on a failed or stopped step draws no time. A run parked
+ * on a spent account names the instant it resumes itself, or that none is armed.
  */
 export function RunsTable(props: RunsTableProps): React.JSX.Element {
   // One observer holds every going row's live dot still while it is scrolled out of view.
@@ -225,8 +224,7 @@ function DeleteRunConfirm(props: {
 }
 
 // How long the run took, as the daemon sent it, or while it is going how long so far, which the app
-// counts on the window's clock; nothing for a failed run parked on its failed step, which has
-// neither ended nor kept going.
+// counts on the window's clock. A run parked on a failed or stopped step has neither.
 function rowDuration(run: WorkflowRunSummary, nowMs: number): readonly FigureSentencePart[] {
   if (run.durationMs !== undefined) {
     return [{ wire: formatUnitDuration(run.durationMs) }];

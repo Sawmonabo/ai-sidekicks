@@ -38,8 +38,8 @@ export interface RunPageHold {
 /**
  * One run's page: its record, kept current by the frames that name it; the version it pinned;
  * which step the panel shows; and the answers given. A run waiting on a person opens with
- * the panel on the step that waits, and a failed run on the step that failed. A run the daemon
- * does not have is reported once, so the screen can open the list with its one line.
+ * the panel on the step that waits. A failed or stopped run opens on the step that failed or
+ * stopped. A missing run is reported once so the screen can open the list with its one line.
  */
 export function useRunPage(options: {
   readonly sources: WorkflowReadSources;
@@ -131,10 +131,10 @@ export function useRunPage(options: {
   };
 }
 
-/** The node the panel opens on: the step waiting on a person, or a failed run's failed step. */
+/** The node the panel opens on, where a step needs an answer, a fix or a restart. */
 function openingNode(run: WorkflowRunReadResponse | undefined): string | undefined {
-  return run?.status === "failed"
-    ? latestStepWith(run.steps, "failed")?.nodeId
+  return run?.status === "failed" || run?.status === "stopped"
+    ? latestStepWith(run.steps, run.status)?.nodeId
     : personWaitNode(run)?.nodeId;
 }
 

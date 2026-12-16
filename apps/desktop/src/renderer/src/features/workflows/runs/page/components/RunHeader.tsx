@@ -20,20 +20,8 @@ import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowC
 import { runDurationWords } from "../../duration.js";
 import { costWithPayer, type PayerReading } from "../../cost.js";
 import { TRIGGER_KIND_WORDS, startedByWords } from "#renderer/features/workflows/words.js";
-import {
-  isAwaitingAnswer,
-  isGoing,
-  runHeaderControlAvailability,
-  runHeaderControls,
-} from "../../controls.js";
-import {
-  runHeaderLines,
-  runLiveLine,
-  runNameWords,
-  runWaitingStepLine,
-  type RunHeaderNames,
-  type RunWaitingStepLine,
-} from "../header-lines.js";
+import { isGoing, runHeaderControlAvailability, runHeaderControls } from "../../controls.js";
+import { runHeaderLines, runLiveLine } from "../header-lines.js";
 import { latestStepWith } from "../../steps.js";
 import { RunControl } from "#renderer/features/workflows/components/RunControl.js";
 import { OpenInReview, type ReviewOpener } from "./OpenInReview.js";
@@ -75,10 +63,8 @@ export interface RunHeaderProps {
 }
 
 /**
- * A run's header: what happened and what it needs, the run's facts and links, its three
- * controls and `Open in Review` once it has finished, and while it is going, the live line
- * directly above the graph. A run that waits on you is cut down to its name, the step you act in,
- * its facts on one line, its links, `Cancel` and its state.
+ * A run's facts, controls and links. A person's wait or a restart puts the reason under the
+ * name and the state beside the controls.
  */
 export function RunHeader(props: RunHeaderProps): React.JSX.Element {
   const { run, bridge } = props;
@@ -113,9 +99,14 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
     isPartOfDayShown: false,
   });
   const providerSections = useProviderSections();
-  // A run that waits on you moves on only at your answer, so its header keeps what you act on.
-  const isWaitingOnYou = isAwaitingAnswer(run);
-  const liveLine = isWaitingOnYou ? undefined : runLiveLine(run);
+  const lines = runHeaderLines(run, {
+    nodeKind: props.nodeKind,
+    nodeName: props.nodeName,
+    providerSections,
+    workflowName: props.workflowName,
+  });
+  const isQuiet = "step" in lines;
+  const liveLine = isQuiet ? undefined : runLiveLine(run);
   const durationWords = runDurationUntil(run, isTicking, nowMs);
   const waiting = latestStepWith(run.steps, "waiting");
   const statusChip = <RunStatusChip status={run.status} waitCause={waiting?.waitCause} />;
@@ -124,41 +115,46 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
       <Chip label={`version v${formatCount(props.versionNumber)} pinned`} />
     );
   const controls = runHeaderControls(run);
-  // A run that waits on you leaves `the user` out of `Started by`, keeping any chain link.
-  const isStarterWordsShown = !isWaitingOnYou || startedBy.kind !== "user";
+  // The quiet header leaves `the user` out of `Started by`, keeping any chain link.
+  const isStarterWordsShown = !isQuiet || startedBy.kind !== "user";
 
   return (
     <header className="meridian-workflow-run__header">
-      {isWaitingOnYou ? (
-        <div className="meridian-workflow-run__lines">
-          <h2 className="meridian-workflow-run__happened">{runNameWords(props.workflowName)}</h2>
-          <WaitingStepLine
-            line={runWaitingStepLine(run, props.nodeName)}
-            nowMs={nowMs}
-            locale={clockLocale}
-          />
-        </div>
-      ) : (
-        <HappenedAndNeeds
-          run={run}
-          names={{
-            nodeKind: props.nodeKind,
-            nodeName: props.nodeName,
-            providerSections,
-            workflowName: props.workflowName,
-          }}
-        />
-      )}
+      <div className="meridian-workflow-run__lines">
+        {isQuiet ? (
+          <>
+            <h2 className="meridian-workflow-run__happened">{lines.name}</h2>
+            <p className="meridian-workflow-run__step-line">
+              <FigureSentence parts={lines.step} />
+              {lines.until === undefined ? null : (
+                <>
+                  {" "}
+                  <DayClockFigure at={lines.until} nowMs={nowMs} locale={clockLocale} />
+                </>
+              )}
+            </p>
+          </>
+        ) : (
+          <>
+            <span className="meridian-workflow-run__eyebrow">What happened</span>
+            <h2 className="meridian-workflow-run__happened">
+              <FigureSentence parts={lines.happened} />
+            </h2>
+            <span className="meridian-workflow-run__eyebrow">What it needs</span>
+            <p className="meridian-workflow-run__needs">{lines.needs}</p>
+          </>
+        )}
+      </div>
       <dl
         className={
-          isWaitingOnYou
+          isQuiet
             ? "meridian-workflow-run__facts meridian-workflow-run__facts--line"
             : "meridian-workflow-run__facts"
         }
       >
-        {isWaitingOnYou ? null : <Fact term="Status">{statusChip}</Fact>}
-        {/* On a run that waits on you the name is the first line, so only its version stays. */}
-        {isWaitingOnYou ? (
+        {isQuiet ? null : <Fact term="Status">{statusChip}</Fact>}
+        {/* When the name is the first line, only its version stays here. */}
+        {isQuiet ? (
           versionChip === null ? null : (
             <Fact term="Workflow">{versionChip}</Fact>
           )
@@ -264,7 +260,7 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
           />
         ) : null}
         {/* The state is said once: beside the controls here, as a fact on a full header. */}
-        {isWaitingOnYou ? statusChip : null}
+        {isQuiet ? statusChip : null}
         {review === undefined ? null : (
           <OpenInReview
             snapshots={review}
@@ -296,43 +292,6 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
         </p>
       )}
     </header>
-  );
-}
-
-/** What happened and what it needs, each under its eyebrow. */
-function HappenedAndNeeds(props: {
-  readonly run: WorkflowRunReadResponse;
-  readonly names: RunHeaderNames;
-}): React.JSX.Element {
-  const lines = runHeaderLines(props.run, props.names);
-  return (
-    <div className="meridian-workflow-run__lines">
-      <span className="meridian-workflow-run__eyebrow">What happened</span>
-      <h2 className="meridian-workflow-run__happened">
-        <FigureSentence parts={lines.happened} />
-      </h2>
-      <span className="meridian-workflow-run__eyebrow">What it needs</span>
-      <p className="meridian-workflow-run__needs">{lines.needs}</p>
-    </div>
-  );
-}
-
-function WaitingStepLine(props: {
-  readonly line: RunWaitingStepLine;
-  readonly nowMs: number;
-  readonly locale: string;
-}): React.JSX.Element {
-  const { until } = props.line;
-  return (
-    <p className="meridian-workflow-run__step-line">
-      <FigureSentence parts={props.line.words} />
-      {until === undefined ? null : (
-        <>
-          {" "}
-          <DayClockFigure at={until} nowMs={props.nowMs} locale={props.locale} />
-        </>
-      )}
-    </p>
   );
 }
 
@@ -402,8 +361,8 @@ function fixSessionLinkWords(
 
 /**
  * How long the run took, or while it is going how long it has taken so far, the app's own span
- * between the daemon's instants or to the window's clock; `undefined` for a failed run parked on
- * its step, which has neither ended nor kept going.
+ * between the daemon's instants or to the window's clock. A run parked on a failed or stopped
+ * step has no duration.
  */
 function runDurationUntil(
   run: WorkflowRunReadResponse,

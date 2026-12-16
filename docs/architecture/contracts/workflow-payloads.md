@@ -260,10 +260,10 @@ type WorkflowRun = {
 } &
   // `error` says why a run that failed, was canceled or crashed did so: kept when the run cap
   // (`max_duration`, SA-2) or the retry bound (`max_retries`) fails the run, and carrying a
-  // person's cancellation reason as its message, stored as `workflow_runs.error_json`. A going or
-  // succeeded run carries none.
-  (| { status: "new" | "running" | "waiting" }
-    | { status: "failed" | "stopped"; finishedAt?: string; error?: WorkflowStepError }
+  // person's cancellation reason as its message, stored as `workflow_runs.error_json`. A stopped
+  // run is parked and carries neither an error nor a finish time.
+  (| { status: "new" | "running" | "waiting" | "stopped"; finishedAt?: never; error?: never }
+    | { status: "failed"; finishedAt?: string; error?: WorkflowStepError }
     | { status: "succeeded"; finishedAt: string }
     | { status: "canceled" | "crashed"; finishedAt: string; error?: WorkflowStepError }
   );
@@ -351,8 +351,8 @@ interface WorkflowRunCancelResponse {
   // cancel against a run that has ended, or whose ending a step's failure, the run cap or its
   // last step settling already decided, refuses `workflow.run.notCancelable`, because
   // reporting success for a run that had already ended would misinform the person about
-  // what their action did. A run parked on a failed step reads `failed` while it waits
-  // and has not ended, so a cancel acts on it.
+  // what their action did. A run parked on a failed or stopped step has not ended,
+  // so a cancel acts on it.
   alreadyCanceled: boolean;
 }
 
@@ -668,10 +668,10 @@ interface WorkflowRunCanceledPayload extends WorkflowRunEventPayload {
 interface WorkflowRunCrashedPayload extends WorkflowRunEventPayload {
   error?: WorkflowStepError;
 }
-type WorkflowRunStoppedPayload = WorkflowRunEventPayload; // parked on a step the stop cut
+type WorkflowRunStoppedPayload = WorkflowRunEventPayload; // parked after a restart, no error
 // workflow.run.failed — the run failed on a step. `parked`: a step failed under `onError: stop`,
-// its own event carries the cause, and the run holds with no `finished_at` until it is resumed,
-// canceled or deleted. `ended`: the run ended on its failure, and the event names the step its
+// its own event carries the cause, and the run holds with no `finished_at` until it is resumed
+// or canceled. `ended`: the run ended on its failure, and the event names the step its
 // ending sits on and the run's `error`, the ending step's own or, where the run passed its cap,
 // the cap's; a parked run carries neither.
 type WorkflowRunFailedPayload = WorkflowRunEventPayload &
@@ -764,7 +764,7 @@ interface WorkflowPhaseWaitingOnMemoryPayload extends WorkflowStepEventPayload {
 // partial run reused names the step of its node in an earlier run whose data it carries, with the
 // version that run executed, and the hash of the pin that step ran on where it recorded one; it
 // never names a step of its own run. Each finished, failed, canceled or skipped event lists the
-// steps its write readied. A step's started event precedes its finished, failed or canceled event.
+// steps its write readied. An interrupted attempt ends with workflow.step.stopped.
 interface WorkflowStepStartedPayload extends WorkflowStepEventPayload {
   inputRef: WorkflowPayloadRef;
   permissionLevel?: PermissionLevel;
@@ -793,7 +793,7 @@ interface WorkflowStepCanceledPayload extends WorkflowStepEventPayload {
   cancellationReason: WorkflowPhaseCancellationReason | null;
   readied: WorkflowReadiedStep[];
 }
-type WorkflowStepStoppedPayload = WorkflowStepEventPayload; // cut by the stop, no error, no log
+type WorkflowStepStoppedPayload = WorkflowStepEventPayload; // ended at restart, no error or log
 interface WorkflowStepSkippedPayload extends WorkflowStepEventPayload {
   reason: "noItems" | "disabled" | "reused";
   sources: Array<{ nodeId: WorkflowNodeId; outputIndex: number; executionIndex: number } | null>;
@@ -848,7 +848,7 @@ Daemon JSON-RPC; the `workflow` root, each name following the wire-name grammar,
 | `workflow.version.list` | `query` | `WorkflowVersionListRequest` → `WorkflowVersionListResponse` | The chain one run's pinned version belongs to, addressed by that version id |
 | `workflow.step.read` | `query` | `WorkflowStepReadRequest` → `WorkflowStepReadResponse` | One step's input, output or log by ref, paged and redacted |
 | `workflow.step.tabArtifact.create` | `mutation` | `WorkflowStepTabArtifactCreateRequest` → `WorkflowStepTabArtifactCreateResponse` | Stores what one step-panel tab holds — an inline payload, the step's cost or its error — as an artifact through `ArtifactPublish`, answering its id |
-| `workflow.run.retry` | `mutation` | `WorkflowRunRetryRequest` → `WorkflowRunRetryResponse` | Re-runs from a named step with the prior run's data pinned upstream; mints a new run in `retry` mode, its started event naming the retried run; refuses `workflow.run.stillRunning` or `workflow.invalidTransition` |
+| `workflow.run.retry` | `mutation` | `WorkflowRunRetryRequest` → `WorkflowRunRetryResponse` | Starts a new `retry` run with the source run's upstream data pinned and its id in the started event. Refuses `workflow.run.stillRunning` while the source is going, `workflow.step.notFound` if the named node has no step, or `workflow.invalidTransition` unless its latest attempt failed or stopped. |
 | `workflow.run.rerun` | `mutation` | `WorkflowRunRerunRequest` → `WorkflowRunStartResponse` | Starts a new run of the named run's own pinned version with the input and mode it was started with, in its session; emits `workflow.run.started`; the person's own start, judged by no policy, offered in every state of the source run |
 | `workflow.node.execute` | `mutation` | `WorkflowNodeExecuteRequest` → `WorkflowNodeExecuteResponse` | Executes one node, or it and its ancestors, against pinned or prior input, in the trigger's `Repository`, or, on a `chat` or `subWorkflow` trigger, the one `projectId` names; the daemon computes the filtered run. Keyed by `clientIdempotencyKey`, as `workflow.run.start` is; `input` carries the trigger's items, absent to reuse the trigger's earlier data; emits `workflow.run.started` naming the node run. Refuses what the start refuses (`workflow.version.notFound`, `workflow.run.startDenied`, `workflow.run.repositoryRequired`, `workflow.run.inputRequired`, `workflow.run.idempotencyConflict` and the rest) and `workflow.node.notFound` for a node its version lacks |
 | `workflow.results.post` | `mutation` | `WorkflowResultsPostRequest` → `WorkflowResultsPostResponse` | Posts a run's results into the session the verb was typed in, which the daemon checks is the caller's own; the agent's tool takes no session, the daemon deriving it from the invoking turn; refuses `workflow.invalidTransition` for an unfinished run |
@@ -867,7 +867,7 @@ Daemon JSON-RPC; the `workflow` root, each name following the wire-name grammar,
 | `workflow.version.diff.read` | `query` | `WorkflowVersionDiffReadRequest` → `WorkflowVersionDiffReadResponse` | The structural difference between two versions, over the hashed body only |
 | `workflow.run.delete` | `mutation` | `WorkflowRunDeleteRequest` → `WorkflowRunDeleteResponse` | Deletes one run with its step data and snapshots, appending `workflow.run.deleted` in the write that deletes its rows; refuses `workflow.run.notDeletable` on a `new`, `running` or `waiting` run, on a run parked on a failed or stopped step, and on a chain's first run while a later run of its chain is one of those |
 | `workflow.run.purge.preview` | `query` | `WorkflowRunPurgeRequest` → `WorkflowRunPurgePreviewResponse` | What "Delete runs older than…" would remove, counted before it runs |
-| `workflow.run.purge` | `mutation` | `WorkflowRunPurgeRequest` → `WorkflowRunPurgeResponse` | Deletes the runs older than an instant, each with its own `workflow.run.deleted`; runs marked Keep, `new`, `running` and `waiting` runs, failed runs parked on their failed step, and a chain's first run while a later run of its chain is one of those are untouched |
+| `workflow.run.purge` | `mutation` | `WorkflowRunPurgeRequest` → `WorkflowRunPurgeResponse` | Deletes the runs older than an instant, each with its own `workflow.run.deleted`; runs marked Keep, `new`, `running` and `waiting` runs, runs parked on a failed or stopped step, and a chain's first run while a later run of its chain is one of those are untouched |
 | `workflow.run.keep.update` | `mutation` | `WorkflowRunKeepSet` → `WorkflowRunKeepSet` | Marks a run Keep, which deleting old runs leaves, or clears the mark |
 | `workflow.fixSession.create` | `mutation` | `WorkflowStepKey` → `WorkflowFixSessionCreateResponse` | Opens a fresh session to fix a failed step, which the run links to; refuses `workflow.invalidTransition` on a step that did not fail |
 | `workflow.humanForm.read` | `query` | `WorkflowStepKey` → `WorkflowHumanFormReadResponse` | A waiting form: prompt, fields, the saved draft and the submit revision; refuses `workflow.step.notWaiting` |

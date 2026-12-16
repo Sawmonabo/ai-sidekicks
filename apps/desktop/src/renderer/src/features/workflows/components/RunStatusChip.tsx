@@ -36,6 +36,7 @@ function toneOf(status: WorkflowRunStatus, waitCause: WorkflowWaitCause | undefi
       return "failure";
     case "new":
     case "succeeded":
+    case "stopped":
     case "canceled":
       return "neutral";
   }

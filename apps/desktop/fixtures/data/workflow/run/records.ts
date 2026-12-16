@@ -52,6 +52,7 @@ export const WORKFLOW_RUN_IDS = {
   sweptParent: "019b7a10-0280-75e5-8510-ada11a5a4012",
   sweptChild: "019b7a10-0280-75e5-8510-ada11a5a4013",
   processExited: "019b7a10-0280-75e5-8510-ada11a5a4014",
+  stopped: "019b7a10-0280-75e5-8510-ada11a5a4015",
 } as const;
 
 /** The question the fixture's reply wait holds, answered through `question.resolve`. */
@@ -283,8 +284,6 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
     mode: "trigger",
     startedBy: FILE_EVENT,
     startedMinutesAgo: 200,
-    finishedMinutesAgo: 190,
-    isParked: true,
     steps: [
       { nodeId: "watch", status: "succeeded", startedMinutesAgo: 200, finishedMinutesAgo: 200 },
       { nodeId: "read", status: "succeeded", startedMinutesAgo: 200, finishedMinutesAgo: 199 },
@@ -318,6 +317,19 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
         error: { message: "The release build exited with code 2." },
         processExit: { exitCode: 2, outputTail: RELEASE_BUILD_OUTPUT_TAIL },
       },
+    ],
+  }),
+  buildRunRecord({
+    id: WORKFLOW_RUN_IDS.stopped,
+    definitionId: RELEASE,
+    versionNumber: 2,
+    status: "stopped",
+    mode: "manual",
+    startedBy: WORKFLOW_STARTED_BY_PERSON,
+    startedMinutesAgo: 340,
+    steps: [
+      { nodeId: "manual", status: "succeeded", startedMinutesAgo: 340, finishedMinutesAgo: 340 },
+      { nodeId: "build", status: "stopped", startedMinutesAgo: 340, finishedMinutesAgo: 337 },
     ],
   }),
   buildRunRecord({
@@ -520,10 +532,11 @@ export function isGoing(run: WorkflowRunRecord): boolean {
   return GOING_RUN_STATUSES.some((going) => going === run.read.status);
 }
 
-/** Whether the run is parked, waiting to be resumed: a waiting run, or a failed run not ended. */
+/** The run waits or is parked on a failed or stopped step. */
 export function isParked(run: WorkflowRunRecord): boolean {
   return (
     run.read.status === "waiting" ||
+    run.read.status === "stopped" ||
     (run.read.status === "failed" && run.read.finishedAt === undefined)
   );
 }
@@ -571,6 +584,8 @@ function statusOfRun(run: WorkflowRunRecord, waitingStep: WorkflowStep | undefin
       return { status: "succeeded", durationMs: run.durationMs ?? 0 };
     case "failed":
       return { status: "failed", ...took };
+    case "stopped":
+      return { status: "stopped" };
     case "canceled":
       return { status: "canceled", durationMs: run.durationMs ?? 0 };
     case "crashed":

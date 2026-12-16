@@ -44,7 +44,7 @@ The workflow model describes how reusable, multi-step execution templates are de
 - `Agent` (from the [Agent And Run Model](./agent-and-run-model.md)) provides the execution persona for a step's work. A multi-agent step runs its lead and helpers as an orchestration run in the workflow run's own session.
 - `Artifact` holds a step payload over 64 KiB, stored with `artifactType: 'workflowOutput'`, the step row keeping its reference; a smaller payload is inline on the step row. Artifacts an agent publishes are outputs of the runs a step created, not of the workflow run itself.
 - `Approval` primitives from Plan-009 are used by `human.approval` steps, and every resolution is recorded in `workflow_gate_resolutions`.
-- `SessionEvent` transcript captures workflow lifecycle events (`workflow.phase.started`, `workflow.phase.completed`, `workflow.phase.failed`, `workflow.phase.suspended`, `workflow.step.canceled`, `workflow.run.resumed`, `workflow.run.canceled`, `workflow.gate.resolved`). The list is illustrative; the full set of `workflow.*` types is in [Spec-015 §Workflow Transcript Integration](../specs/015-workflow-authoring-and-execution.md#workflow-transcript-integration).
+- `SessionEvent` transcript captures workflow lifecycle events (`workflow.phase.started`, `workflow.phase.completed`, `workflow.phase.failed`, `workflow.phase.suspended`, `workflow.step.canceled`, `workflow.step.stopped`, `workflow.run.stopped`, `workflow.run.resumed`, `workflow.run.canceled`, `workflow.gate.resolved`). The list is illustrative; the full set of `workflow.*` types is in [Spec-015 §Workflow Transcript Integration](../specs/015-workflow-authoring-and-execution.md#workflow-transcript-integration).
 
 ## State Model
 
@@ -56,9 +56,12 @@ The workflow model describes how reusable, multi-step execution templates are de
 | `running` | At least one step is executing, or the run is advancing between steps. |
 | `waiting` | A step of the run is waiting — on a person (an approval, a form or a chat reply), on a child run held behind its chain's question, or on a spent provider account — and the run is neither progressing nor finished. The wait's cause, and the resume instant where one was armed, are per-step state ([Spec-015 §Park integrity and cancelability (SA-39)](../specs/015-workflow-authoring-and-execution.md#park-integrity-and-cancelability-sa-39)). A step held by the memory gate before it starts reads `waitingMemory` and leaves the run `running`. |
 | `succeeded` | Every step reached a terminal state and the run finished successfully. |
-| `failed` | A step failed and its node's `onError` is `stop` (after the retries its node allows), a `flow.stopError` step ran, or a set run cap elapsed. A run parked on a failed step reads `failed` while it waits, with `Resume` and `Cancel` both open. |
+| `failed` | A step failed under `onError: stop` after its retries and parked the run, or the run ended on a failure such as `flow.stopError` or a run cap. Only the ended run has a `finishedAt`. |
+| `stopped` | A restart interrupted a step and parked the run. The step attempt ended without an error. The run has neither `finishedAt` nor an error. |
 | `canceled` | The workflow run was explicitly canceled by a user or system action, through `workflow.run.cancel` ([Spec-015 §Run control (SA-42)](../specs/015-workflow-authoring-and-execution.md#run-control-sa-42)). |
-| `crashed` | The daemon restarted while the run was `new` or `running`, or in a state the sweep does not recognize, so the run was swept to this state on the next start. A run in `waiting` is never swept and is never pruned. |
+| `crashed` | Recovery could not replay the run or found nothing left to run and no recorded ending. |
+
+Before any step is admitted the run reads `new`. After admission it reads `running` while work runs, waits for memory or is ready and no step has parked the run. Otherwise a waiting step takes precedence over a park, and a failed park takes precedence over a stopped one. Both parks allow `Resume` and `Cancel` and protect the unfinished run from deletion and purge.
 
 Allowed transitions:
 
@@ -67,13 +70,15 @@ Allowed transitions:
 - `running -> failed` (a failed step whose `onError` is `stop`, a `flow.stopError` step, or a set run cap elapsing)
 - `running -> waiting` (a step waits on a person, on a child run held behind its chain's question, or on a provider usage-limit reset)
 - `waiting -> running` (the wait is answered, a person resumes a parked run, or a durable auto-resume schedule fires)
-- `waiting -> failed` (a waiting step reaches its `Timeout` and its node's `onError` is `stop`; time a step waits never counts against the run cap)
-- `failed -> running` (`Resume` on a run parked on a failed step runs that step again)
+- `waiting -> failed` (a wait times out under `onError: stop` or the last wait clears with a failed step parked)
+- `running -> stopped`, `waiting -> stopped` (a restart interrupted a step or could not restore its wait, and no remaining wait or failed park takes precedence)
+- `stopped -> failed` (a sibling failure parks the same run)
+- `failed -> running`, `stopped -> running` (`Resume` starts a fresh attempt of each parked step and each sibling canceled by the park)
 - `running -> canceled` (explicit cancellation)
 - `waiting -> canceled` (a parked run is cancelable from `waiting` without precondition)
 - `new -> canceled` (canceled before execution begins)
-- `failed -> canceled` (`Cancel` on a run parked on a failed step, waiting on `Resume`)
-- `new -> crashed`, `running -> crashed` (swept on daemon start)
+- `failed -> canceled`, `stopped -> canceled` (`Cancel` ends a parked run)
+- An unfinished run can end `crashed` if recovery cannot replay it or finds no work and no ending.
 
 ### Workflow Definition (no state machine)
 
@@ -103,7 +108,7 @@ WorkflowDefinition (1)
 
 - A workflow run may be canceled even if some steps have already succeeded. Their outputs remain addressable, and the suspension events in the log keep each wait's cause, while each waiting step reads `canceled` with its live wait members — its `waitCause`, its instants and its spent account — cleared.
 - A workflow whose trigger feeds a single node is valid. A node that waits on a person holds the run `waiting` until it is answered; any other node runs and the run ends.
-- A waiting run survives a daemon restart or a client reconnect with its parks, its step state persisted in `workflow_steps`, one row per step attempt. A run that was `new` or `running` when the daemon stopped is swept to `crashed` on the next start, and the person retries it from a step or runs it again; no step resumes mid-attempt.
+- On restart, the daemon replays the run, restores its waits, keeps settled attempts and continues ready work. A recorded cancellation still takes effect. An interrupted attempt settles `stopped`. `Resume` keeps the run and its completed work. `Retry from this step` starts a separate run from the named node if its latest attempt failed or stopped and the source run is no longer going.
 - A full-tier Code step or a shell step whose sandbox cannot start at the Sandboxed level refuses with `workflow.sandboxUnavailable`, and the run takes the step's own `onError` from there; it never runs unprotected.
 
 ## Related Specs

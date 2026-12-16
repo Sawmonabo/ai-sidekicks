@@ -1,8 +1,5 @@
-// What a run's header says in words: the two lines it opens with, what happened and then what
-// it needs, and while the run is going the live line at its foot; or, on a run that waits on you,
-// its name and the line naming the step you act in. Each is composed from the run's status and
-// its blocking or failing step, so every kind of stop is written the same way and none is kept by
-// hand. A waiting run's cause is read in the first line and nowhere else.
+// A run waiting on a person or stopped by a restart names the step under the workflow name.
+// Other runs say what happened and what they need, with a live line while work continues.
 
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { WorkflowWaitCause } from "@ai-sidekicks/contracts/workflow/run/status";
@@ -12,18 +9,11 @@ import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/r
 
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { codeWords } from "#renderer/lib/code-words.js";
 import { costFigure } from "../cost.js";
-import { spentAccountWords, WAIT_CAUSE_WORDS } from "../../words.js";
-import { isGoing } from "../controls.js";
+import { restartLabel, spentAccountWords, stepSubject, WAIT_CAUSE_WORDS } from "../../words.js";
+import { isAwaitingAnswer, isGoing } from "../controls.js";
 import { isPersonWaitCause, latestStepWith } from "../steps.js";
 import { isPersonWaitKind } from "./step/receipts.js";
-
-/** The header's two opening lines; what happened carries the daemon's counts as wire figures. */
-export interface RunHeaderLines {
-  readonly happened: readonly FigureSentencePart[];
-  readonly needs: string;
-}
 
 /** One stretch of the live line; `isAttention` marks the one blocker that needs a person. */
 export interface RunLiveLinePart {
@@ -34,16 +24,13 @@ export interface RunLiveLinePart {
   readonly isAttention: boolean;
 }
 
-/** The line under a waiting run's name: the step you act in, and the instant it waits until. */
-export interface RunWaitingStepLine {
-  /** `Step 9 of 12 · Approve the post`, the daemon's counts as wire figures. */
-  readonly words: readonly FigureSentencePart[];
-  /** The step's deadline, the daemon's stamp, drawn after `until`; `undefined` with none. */
-  readonly until: string | undefined;
-}
+/** The header's opening lines. The step line carries a deadline only for a timed wait. */
+type RunHeaderLines =
+  | { readonly name: string; readonly step: readonly FigureSentencePart[]; readonly until?: string }
+  | { readonly happened: readonly FigureSentencePart[]; readonly needs: string };
 
 /** What the header's lines name a run's steps and the run itself by. */
-export interface RunHeaderNames {
+interface RunHeaderNames {
   /** A step's node kind in the pinned version, `undefined` until the version is read. */
   readonly nodeKind: (nodeId: string) => string | undefined;
   /** A step's node name in the pinned version. */
@@ -60,16 +47,12 @@ const FIX_AND_RESUME = "Fix it and press Resume, or cancel the run";
 /** What a run that has nothing left to do needs. */
 const NOTHING_FINISHED = "Nothing · this run is finished";
 
-/**
- * The two lines a run's header opens with, such as `The run tests step failed twice` over
- * `Fix it and press Resume, or cancel the run`. A stopped step is named by its node's kind; the
- * run by its workflow's name.
- */
+/** The workflow's name and the reason it stopped, or what happened and what it needs. */
 export function runHeaderLines(
   run: WorkflowRunReadResponse,
   names: RunHeaderNames,
 ): RunHeaderLines {
-  const runName = runNameWords(names.workflowName);
+  const runName = names.workflowName ?? "This run";
   switch (run.status) {
     case "new":
       return {
@@ -79,7 +62,14 @@ export function runHeaderLines(
     case "running":
       return { happened: [`${runName} is running`], needs: "Nothing · it is still going" };
     case "waiting":
-      return waitingLines(run, names, runName);
+      return isAwaitingAnswer(run)
+        ? runWaitingStepLine(run, names.nodeName, runName)
+        : waitingLines(run, names, runName);
+    case "stopped": {
+      const step = latestStepWith(run.steps, "stopped");
+      const kind = step === undefined ? undefined : names.nodeKind(step.nodeId);
+      return { name: runName, step: [restartLabel(kind)] };
+    }
     case "failed":
       return failedLines(run, latestStepWith(run.steps, "failed"), names);
     case "succeeded":
@@ -92,44 +82,6 @@ export function runHeaderLines(
         needs: "Nothing · re-run it when you want it again",
       };
   }
-}
-
-/** The run's name, its workflow's, which reads `This run` until the workflow is read. */
-export function runNameWords(workflowName: string | undefined): string {
-  return workflowName ?? "This run";
-}
-
-/**
- * The line under the name of a run that waits on you: the run's place from its live step, the
- * name of the step that waits, and that step's deadline where it has one, such as `Step 9 of 12 ·
- * Approve the post` until `1:56 PM`. A run with no live step reads the step's name alone. The run
- * read refuses a waiting run with no waiting step, so a missing one here is a broken contract and
- * throws.
- */
-export function runWaitingStepLine(
-  run: WorkflowRunReadResponse,
-  nodeName: (nodeId: string) => string,
-): RunWaitingStepLine {
-  const step = latestStepWith(run.steps, "waiting");
-  if (step === undefined) {
-    throw new Error(`The waiting run ${run.workflowRunId} carries no step that waits.`);
-  }
-  const place: readonly FigureSentencePart[] =
-    run.liveStep === undefined
-      ? []
-      : [
-          "Step ",
-          { wire: formatCount(run.liveStep.index) },
-          " of ",
-          { wire: formatCount(run.liveStep.total) },
-          " · ",
-        ];
-  const deadlineAt = step.waitDeadlineAt;
-  const name = nodeName(step.nodeId);
-  return {
-    words: deadlineAt === undefined ? [...place, name] : [...place, name, " · until"],
-    until: deadlineAt,
-  };
 }
 
 /**
@@ -168,6 +120,39 @@ export function runLiveLine(run: WorkflowRunReadResponse): readonly RunLiveLineP
 /** How far a chain has run, `100 runs from one start`, the daemon's count as a wire figure. */
 export function chainRunsWords(runCount: number): readonly FigureSentencePart[] {
   return [{ wire: formatCount(runCount) }, " runs from one start"];
+}
+
+/**
+ * The line under the name of a run that waits on you: the run's place from its live step, the
+ * name of the step that waits, and that step's deadline where it has one, such as `Step 9 of 12 ·
+ * Approve the post` until `1:56 PM`. A run with no live step reads the step's name alone. The run
+ * read refuses a waiting run with no waiting step, so a missing one here is a broken contract and
+ * throws.
+ */
+function runWaitingStepLine(
+  run: WorkflowRunReadResponse,
+  nodeName: (nodeId: string) => string,
+  runName: string,
+): RunHeaderLines {
+  const step = latestStepWith(run.steps, "waiting");
+  if (step === undefined) {
+    throw new Error(`The waiting run ${run.workflowRunId} carries no step that waits.`);
+  }
+  const place: readonly FigureSentencePart[] =
+    run.liveStep === undefined
+      ? []
+      : [
+          "Step ",
+          { wire: formatCount(run.liveStep.index) },
+          " of ",
+          { wire: formatCount(run.liveStep.total) },
+          " · ",
+        ];
+  const deadlineAt = step.waitDeadlineAt;
+  const name = nodeName(step.nodeId);
+  return deadlineAt === undefined
+    ? { name: runName, step: [...place, name] }
+    : { name: runName, step: [...place, name, " · until"], until: deadlineAt };
 }
 
 /**
@@ -260,19 +245,6 @@ function failedLines(
     happened: [`${subject} failed `, ...failedTimes(step.attempt)],
     needs: FIX_AND_RESUME,
   };
-}
-
-/**
- * A step named by its node's kind, the kind's own last word split into lowercase words:
- * `human.approval` reads `The approval step` and `developer.runTests` `The run tests step`. Until
- * the pinned version is read, `A step`.
- */
-function stepSubject(kind: string | undefined): string {
-  if (kind === undefined) {
-    return "A step";
-  }
-  const words = codeWords(kind.slice(kind.lastIndexOf(".") + 1));
-  return `The ${words.charAt(0).toLowerCase()}${words.slice(1)} step`;
 }
 
 /** `once`, `twice`, `three times`, `four times`, then the count as a wire figure. */

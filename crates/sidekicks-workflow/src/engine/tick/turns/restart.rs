@@ -206,13 +206,8 @@ impl EngineTick {
         Ok(kept)
     }
 
-    /// Makes the kept steps of `replayed` live and queues its sweep. A running step fails as
-    /// crashed, which parks a run whose ending is undecided; a wave's members settle as their
-    /// wave. A held or pending step of a stopped run, or one a merge's win lost, is canceled, a
-    /// park's kept for the Resume; any other run's held step is held again and its pending step
-    /// dispatched, each taking back the agent run it made, and a retry attempt waits out what is
-    /// left of its wait. A waiting step keeps its wait. Every agent run a step the sweep settles
-    /// had made is stopped. A run left with no step ends crashed in the same write.
+    /// Restores the replayed steps and queues the sweep. An interrupted step outside a
+    /// cancellation wave stops without error and parks a run whose ending is undecided.
     async fn sweep(
         &mut self,
         replayed: ReplayedRun,

@@ -11,6 +11,7 @@ import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { WORKFLOW_REPLY_QUESTION, WORKFLOW_RUN_IDS } from "#fixtures/data/workflow/run/records.js";
+import { mintedRunId } from "#fixtures/data/workflow/run/writes.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { advanceScenarioUntil } from "#test/helpers/scenario/manual-clock.js";
 import { workflowRunsRoute } from "#renderer/routing/readers.js";
@@ -45,7 +46,7 @@ async function pressEscape(target: Element): Promise<void> {
 }
 
 describe("a run's page", () => {
-  it("opens a failed run on its error, and Escape closes the panel before leaving for the list", async () => {
+  it("opens on a failed or stopped step and lets a stopped run resume in place", async () => {
     const mounted = await mountWorkflowsScreen({
       route: workflowRunsRoute(WORKFLOW_RUN_IDS.failed),
     });
@@ -63,6 +64,42 @@ describe("a run's page", () => {
     }
     await pressEscape(document.activeElement);
     expect(openRunId(mounted)).toBeUndefined();
+
+    const stopped = workflowRunsRoute(WORKFLOW_RUN_IDS.stopped);
+    await navigate(mounted, stopped);
+    await advanceScenarioUntil(mounted.engine, () => {
+      expect(screen.getAllByText("Restart during the shell step")).toHaveLength(2);
+    });
+    expect(screen.queryByText("What happened")).toBeNull();
+    expect(screen.queryByText("What it needs")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Fix in a fresh session" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Output" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("button", { name: "Re-run" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Cancel" }).getAttribute("aria-disabled")).toBe(
+      "false",
+    );
+    expect(
+      Array.from(
+        document.querySelectorAll(".meridian-chip--neutral"),
+        (chip) => chip.textContent,
+      ).filter((text) => text === "Stopped"),
+    ).toHaveLength(2);
+
+    // A retry starts a different run. Returning to the parked run still offers Resume.
+    await press("Retry from this step");
+    await advanceScenarioUntil(mounted.engine, () => {
+      expect(openRunId(mounted)).toBe(mintedRunId("retry", 0));
+    });
+    await navigate(mounted, stopped);
+    await advanceScenarioUntil(mounted.engine, () => {
+      expect(screen.getAllByText("Restart during the shell step")).toHaveLength(2);
+    });
+    await press("Resume");
+    await advanceScenarioUntil(mounted.engine, () => {
+      expect(screen.getByRole("option", { name: "Attempt 2", selected: true })).toBeDefined();
+    });
+    expect(openRunId(mounted)).toBe(WORKFLOW_RUN_IDS.stopped);
+    expect(screen.queryByText("Restart during the shell step")).toBeNull();
   });
 
   it("leaves for the list on Escape from a control that stands disabled and focusable", async () => {

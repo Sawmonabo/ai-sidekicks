@@ -23,7 +23,6 @@ import {
   WORKFLOW_DEFINITION_RECORDS,
   WORKFLOW_RUN_RECORDS,
   WORKFLOW_STARTED_BY_PERSON,
-  isGoing,
   isParked,
 } from "./records.js";
 import { WORKFLOW_FIX_SESSION, WORKFLOW_OWN_SESSION, type WorkflowRunRecord } from "./seeds.js";
@@ -67,6 +66,7 @@ export function runsBeforeBulkDeletes(answered: AnsweredRequests): readonly Work
     return mintedRun(mintedRunId("retry", index), source.workflowVersionId, {
       mode: "retry",
       triggerKind: source.triggerKind,
+      sessionId: source.sessionId,
     });
   });
   // A re-run runs its source's version again, in the mode and trigger kind it started on; its
@@ -112,7 +112,7 @@ function applyWrites(run: WorkflowRunRecord, answered: AnsweredRequests): Workfl
   for (const answer of answered("question.resolve")) {
     applied = answerQuestion(applied, answer);
   }
-  if (forRun("workflow.run.resume").length > 0 && !isEnded(applied)) {
+  if (forRun("workflow.run.resume").length > 0 && isParked(applied)) {
     applied = resumed(applied);
   }
   if (forRun("workflow.run.cancel").length > 0 && applied.read.status !== "succeeded") {
@@ -214,24 +214,23 @@ function resumed(run: WorkflowRunRecord): WorkflowRunRecord {
     }
     return withoutWait(step, "running");
   });
-  const failed = steps.findLast((step) => step.status === "failed");
-  const rerun: WorkflowStep[] = [];
-  if (run.read.status === "failed" && failed !== undefined) {
+  const parked = steps.findLast((step) => step.status === "failed" || step.status === "stopped");
+  if (parked !== undefined) {
     const {
       finishedAt: _stepFinished,
       error: _stepError,
       ...again
-    } = withoutWait(failed, "running");
-    rerun.push({
+    } = withoutWait(parked, "running");
+    steps.push({
       ...again,
-      attempt: failed.attempt + 1,
+      attempt: parked.attempt + 1,
       executionIndex: steps.length,
       startedAt: NOW,
     });
   }
   const { finishedAt: _finished, error: _error, review: _review, ...read } = run.read;
   const { durationMs: _duration, ...rest } = run;
-  return { ...rest, read: { ...read, status: "running", steps: [...steps, ...rerun] } };
+  return { ...rest, read: { ...read, status: "running", steps } };
 }
 
 function canceled(run: WorkflowRunRecord): WorkflowRunRecord {
@@ -309,8 +308,8 @@ function mintedRun(
 }
 
 /**
- * Whether a delete of the run is refused while `runs` stand: it is going or parked on its failed
- * step, or it is a chain's first run and a later run of its chain is either.
+ * A delete is refused while the run is unfinished, or while a later run in the chain it started
+ * is unfinished. This includes runs parked on failed or stopped steps.
  */
 export function isDeleteRefused(
   run: WorkflowRunRecord,
@@ -320,9 +319,9 @@ export function isDeleteRefused(
     (later) =>
       later.read.chainRoot.runId === run.read.workflowRunId &&
       later.read.workflowRunId !== run.read.workflowRunId &&
-      (isGoing(later) || isParked(later)),
+      later.read.finishedAt === undefined,
   );
-  return isGoing(run) || isParked(run) || isHeldByLaterRun;
+  return run.read.finishedAt === undefined || isHeldByLaterRun;
 }
 
 /** Whether a bulk delete at this cutoff takes the run from `runs`: older, not kept, not refused. */
@@ -337,15 +336,6 @@ export function isBulkDeletable(
 /** When the run started, as epoch milliseconds on the playback's clock. */
 export function startedAtMs(run: WorkflowRunRecord): number {
   return WORKFLOW_FIXTURE_NOW_MS - run.startedMinutesAgo * 60_000;
-}
-
-/** Whether the run has ended for good: succeeded, crashed or canceled. */
-export function isEnded(run: WorkflowRunRecord): boolean {
-  return (
-    run.read.status === "succeeded" ||
-    run.read.status === "crashed" ||
-    run.read.status === "canceled"
-  );
 }
 
 /** The digit that tells apart the runs a start, a retry and a re-run mint. */
