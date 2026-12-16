@@ -17,7 +17,7 @@ export const RETRY_WAITS_MS: readonly number[] = [0, ...SERVICE_START_BACKOFF_MS
  * How many times a failed read is retried by itself before it waits for an event: one retry after
  * each wait but the first, since a read that just failed is never retried at once.
  */
-export const TIMED_RETRY_COUNT = RETRY_WAITS_MS.length - 1;
+export const TIMED_RETRY_COUNT: number = RETRY_WAITS_MS.length - 1;
 
 /** Where a failed read stands: still retried by itself, or with its own retries spent. */
 export type RetryStanding = "retrying" | "spent";

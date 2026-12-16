@@ -25,11 +25,7 @@ import type { RunControlDispatcher } from "../../run/controls/services/dispatch.
 
 import "./SteerBox.css";
 
-/**
- * What the steer box is given: the session and the child whose queue takes the message, the agent
- * it is named for, the provider running it, the run controls' dispatcher it sends through, and
- * where its draft and its sends are kept.
- */
+/** The child the box steers, the dispatcher and where the box keeps its draft and pending sends. */
 export interface SteerBoxProps {
   readonly sessionId: string;
   /** The daemon's handle for the child the box steers. */

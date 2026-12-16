@@ -40,14 +40,14 @@ export interface DisposableController {
 }
 
 /**
- * How one controller ends, and how one already ended is recognized. A module-level object, since
+ * Ends a controller if the view opened one and recognizes one already ended. A module-level object, since
  * a literal minted in a render would change identity every pass and restart the lifetime beneath
  * it. `isClosed` travels with the terminal `dispose`; re-derived in an effect, the seam would
  * commit the disposed controller and call `dispose()` on it a second time.
  */
-export const CONTROLLER_DISPOSAL: SubjectScopedDisposal<DisposableController> = {
+export const CONTROLLER_DISPOSAL: SubjectScopedDisposal<DisposableController | undefined> = {
   dispose: (controller) => {
-    controller.dispose();
+    controller?.dispose();
   },
-  isClosed: (controller) => controller.isDisposed,
+  isClosed: (controller) => controller?.isDisposed === true,
 };

@@ -2,7 +2,7 @@ import { useMemo } from "react";
 
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import type { SubjectKey } from "#renderer/lib/subject-scoped/holder.js";
-import type { SubjectScopedDisposal } from "#renderer/lib/subject-scoped/disposal.js";
+import { CONTROLLER_DISPOSAL } from "#renderer/lib/subject-scoped/disposal.js";
 import type { TransportReconnectObservable } from "#renderer/lib/transport-reconnect.js";
 import type { PushDrivenRead, PushDrivenReadState } from "../push-driven.js";
 import { NO_TRIGGERING_EVENT_KINDS, type ReadTriggerTarget } from "../triggers.js";
@@ -50,7 +50,7 @@ export function useWindowTriggeredRead<TValue>(
     subject,
     key,
     open,
-    HELD_READ_DISPOSAL,
+    CONTROLLER_DISPOSAL,
   );
   const triggerTarget = useMemo<ReadTriggerTarget>(
     () => ({
@@ -64,15 +64,3 @@ export function useWindowTriggeredRead<TValue>(
   useWindowReadTriggers(triggerTarget, transportReconnect);
   return { read, state: usePushDrivenRead(read) };
 }
-
-/**
- * A read ends with its view, and a disposed one is replaced rather than reused: the controller
- * disposal's rule, here over a read that is absent while nothing on screen draws it, which the
- * controller disposal's type does not admit.
- */
-const HELD_READ_DISPOSAL: SubjectScopedDisposal<PushDrivenRead<unknown> | undefined> = {
-  dispose: (read) => {
-    read?.dispose();
-  },
-  isClosed: (read) => read?.isDisposed === true,
-};

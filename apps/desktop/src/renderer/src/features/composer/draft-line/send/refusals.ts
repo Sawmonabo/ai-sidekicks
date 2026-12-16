@@ -3,7 +3,6 @@
 // so nothing here reads one. A failed send's line reads its refusal's code as words, never the
 // service's sentence, which can name an id.
 
-
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -39,4 +38,3 @@ export function unparsableIdentifier(): Refusal {
 export function sendFailedLabel(refusal: ExtendedRefusal): string {
   return `Send failed · ${refusalCause(refusal.code, refusal.reason, refusal.detail)}`;
 }
-

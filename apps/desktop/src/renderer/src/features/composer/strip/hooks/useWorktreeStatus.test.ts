@@ -31,9 +31,14 @@ describe("the worktree read", () => {
       async (call, passThrough) =>
         call.method === "worktree.status.read" ? await statusRead.invoke() : await passThrough(),
     );
+    const initialProps: WorktreeStatusAsk = {
+      isOpen: true,
+      openingCount: 1,
+      pendingPath: undefined,
+    };
     const { result, rerender } = renderHook(
       (ask: WorktreeStatusAsk) => useWorktreeStatus(bridge, PROJECT, SESSION_ID, ask),
-      { initialProps: { isOpen: true, openingCount: 1, pendingPath: undefined } },
+      { initialProps },
     );
     // The call goes out once the method's checks have loaded.
     await vi.waitFor(() => {
