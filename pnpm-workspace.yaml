@@ -1,5 +1,4 @@
 packages:
-  - "packages/*"
   - "apps/*"
   - "crates/*/js"
 
@@ -9,58 +8,15 @@ packages:
 minimumReleaseAge: 1440
 blockExoticSubdeps: true
 
-# Deprecation warnings muted for two packages our libraries pull in, each the exact version in the
-# lockfile so a different version still warns. `lodash.isequal` comes from `electron-updater`, whose
-# maintainers keep it on purpose; `node-domexception` comes from `google-auth-library` through
-# gaxios, node-fetch 3 and fetch-blob. Both work, and no release of either library drops them.
+# electron-updater uses this exact release. A different version still warns.
 allowedDeprecatedVersions:
   lodash.isequal: "4.5.0"
-  node-domexception: "1.0.0"
 
-# Strict build-script allowlist. `allowBuilds` (pnpm 10.26+) replaces the deprecated
-# `pnpm.onlyBuiltDependencies` / `ignoredBuiltDependencies`. Only allowlisted packages may run
-# install-time scripts (paired with `strict-dep-builds=true` in .npmrc). Listing a package, true or
-# false, marks it as reviewed for strictDepBuilds: unlisted packages are disallowed by default and,
-# with strictDepBuilds set, an error is printed. Both true and false are explicit decisions.
+# Only reviewed dependencies can run install scripts. An unlisted script fails installation.
 allowBuilds:
-  # Denied, deliberately. 13.0.3 declares no install script of its own, so the script pnpm would run
-  # here is the implicit `node-gyp rebuild` npm synthesizes for any package shipping a
-  # `binding.gyp`. Upstream's binding.gyp makes that a no-op (`force_build%: 0`,
-  # `prebuild_exists%: '<!(node lib/binding.js)'`: the target takes no sources when a host prebuild
-  # exists), and the Node-API prebuild is resolved at require time by `lib/binding.js` from
-  # `prebuilds/<platform>-<arch>.node` with no install step. So approving it buys nothing and costs
-  # a full node-gyp configure on every install.
-  #
-  # It also breaks Windows outright. Configure runs before gyp evaluates that condition, and on
-  # `windows-latest` node-gyp 11.5.0 cannot parse the image's Visual Studio 18 Enterprise install
-  # ("unknown version undefined", after a PowerShell probe that overflows its stdio buffer), so
-  # `pnpm install` exits 1 on a platform whose prebuild is sitting in the tarball unused. With the
-  # build approved, linux-x64, linux-arm64, darwin-arm64 and darwin-x64 install and win32-x64 fails;
-  # denied, all five install.
-  better-sqlite3: false
   lefthook: true
-  # Cloudflare Workers tooling (wrangler):
-  # - workerd: local Workers runtime invoked by `wrangler dev`. Approve: required.
-  # - esbuild: Worker-bundle compiler invoked by wrangler. Approve: required.
-  workerd: true
+  # The daemon bundles its JavaScript engines with esbuild.
   esbuild: true
-  # Runtime-daemon PTY backend dependencies:
-  # - node-pty: prebuild-install pulls a platform-specific .node binding for the in-process PTY
-  #   backend. Required on every dev and CI platform (the daemon's local NodePtyHost cannot
-  #   construct without it).
-  # - koffi: FFI bindings NodePtyHost uses on Windows to call `kernel32!GenerateConsoleCtrlEvent`
-  #   for the Windows kill semantics, an optional dependency of the daemon. Its native binary comes
-  #   from a per-platform `@koromix/koffi-<os>-<cpu>` package; the install script checks that koffi
-  #   loads and builds it from source with CMake when no prebuilt package fits the platform.
-  node-pty: true
-  koffi: true
-  # The workflow Code node's full tier runs steps on Bun:
-  # - bun: the package's own `bin/bun.exe` is a placeholder until its postinstall replaces it with
-  #   the binary from the matching `@oven/bun-<platform>` optional package, about 60 MB on
-  #   darwin-arm64 and 62 to 86 MB per platform. When that package is missing the script runs
-  #   `npm install` for it, and failing that downloads its tarball from registry.npmjs.org.
-  #   Approve: required, or the daemon has no Bun to run a step with.
-  bun: true
   # apps/desktop Electron substrate:
   # - electron: the binary is downloaded by `apps/desktop/scripts/materialize-electron.ts`, the
   #   desktop package's `postinstall`, because Electron 42 and later ship no install script of their
@@ -111,12 +67,10 @@ allowBuilds:
 # drift for a dependency several packages declare. Consumers reference the default catalog as
 # `"zod": "catalog:"` and a named one as `"vitest": "catalog:testing"`.
 catalog:
-  # One version across every package: the contracts build their schemas with it and every other
-  # package parses with those schemas, so two versions would be two schema runtimes.
+  # The desktop and the contracts tests share one schema library.
   zod: 4.6.5
-  # The daemon's workflow content hash and the PASETO primitives both hash with it, so the
-  # workspace resolves one copy.
-  "@noble/hashes": 2.4.0
+  # The Worker and the daemon use the same passkey verifier.
+  "@simplewebauthn/server": 14.0.3
 catalogs:
   testing:
     # Exact pins, moved in lockstep. `@vitest/coverage-v8` declares an exact peer on its runner
@@ -156,7 +110,6 @@ patchedDependencies:
   "@xyflow/system@0.0.83": patches/@xyflow__system@0.0.83.patch
   anser@2.3.5: patches/anser@2.3.5.patch
   hast-util-to-text@4.0.2: patches/hast-util-to-text@4.0.2.patch
-  node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch
   overlayscrollbars@2.16.0: patches/overlayscrollbars@2.16.0.patch
   satteri@0.11.7: patches/satteri@0.11.7.patch
   signalsmith-stretch@1.3.2: patches/signalsmith-stretch@1.3.2.patch

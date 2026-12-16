@@ -37,6 +37,7 @@ function isRefusedKey(coseKey) {
   return false;
 }
 
+/** Checks the attestation and returns a credential the machine can verify, or a refusal. */
 export async function verifyRegistration(checkJson) {
   try {
     const result = await verifyRegistrationResponse(JSON.parse(checkJson));
@@ -59,6 +60,7 @@ export async function verifyRegistration(checkJson) {
   }
 }
 
+/** Checks the assertion and returns the new counter on success, or a refusal. */
 export async function verifyAuthentication(checkJson) {
   try {
     const check = JSON.parse(checkJson);

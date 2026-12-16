@@ -24,9 +24,7 @@ const config: ViteUserConfig = defineConfig({
     // instruments this process, not that one, so `src/main/**` and `src/preload/**` would report
     // ~0% and drag the number toward a figure that measures the harness rather than the code. Widen
     // the include only once the main process is exercised in-process.
-    coverage: sharedCoverageOptions({
-      include: ["src/renderer/**/*.{ts,tsx}"],
-    }),
+    coverage: sharedCoverageOptions(["src/renderer/**/*.{ts,tsx}"]),
     projects: [
       {
         test: {

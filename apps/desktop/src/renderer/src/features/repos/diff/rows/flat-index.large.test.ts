@@ -183,8 +183,8 @@ function pathologicalPatchText(): string {
   }
   const sideLength = body.length / 2;
   return [
-    "--- packages/runtime-daemon/src/module-00.ts",
-    "+++ packages/runtime-daemon/src/module-00.ts",
+    "--- src/module-00.ts",
+    "+++ src/module-00.ts",
     `@@ -1,${String(sideLength)} +1,${String(sideLength)} @@`,
     ...body,
     "",

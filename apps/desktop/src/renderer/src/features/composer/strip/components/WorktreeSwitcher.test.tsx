@@ -3,7 +3,7 @@
 // carries no move takes both away, whichever window asked for it. A move the service drops because
 // its tree was removed leaves the chip too, and its tree's row says why once the popover opens.
 
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import type { ProjectId, ProjectListEntry } from "@ai-sidekicks/contracts/project";
@@ -100,7 +100,8 @@ describe("the worktree chip's pending move", () => {
 
     expect(chip.textContent).toBe("main");
     fireEvent.click(chip);
-    expect(await screen.findByText("Couldn't move · feature was removed")).toBeTruthy();
+    const row = await screen.findByRole("listitem");
+    expect(within(row).getByText("Couldn't move · feature was removed")).toBeTruthy();
     expect(screen.queryByText(ROW_NOTE)).toBeNull();
   });
 });

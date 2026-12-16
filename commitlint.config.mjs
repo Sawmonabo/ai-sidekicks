@@ -40,6 +40,8 @@ export default {
         "recovery",
         // Cross-cutting nouns
         "repo",
+        "architecture",
+        "docs",
         "crates",
         "deps",
         "ci",

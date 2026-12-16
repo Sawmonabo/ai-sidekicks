@@ -13,7 +13,7 @@ import {
   registryCarriesAccount,
 } from "./axis.js";
 import { providerSectionsFixture } from "#renderer/store/providers/sections.test-support.js";
-import { account, registryAccountId, resolvedTo, served } from "./reading.test-support.js";
+import { account, registryAccountId, resolvedTo, served } from "#test/helpers/provider-accounts.js";
 
 /** The providers the service lists. */
 const PROVIDER_SECTIONS = providerSectionsFixture();

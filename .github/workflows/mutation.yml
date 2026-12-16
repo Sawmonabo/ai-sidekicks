@@ -97,9 +97,6 @@ jobs:
           node-version-file: .nvmrc
           cache: "pnpm"
 
-      - name: Restore the daemon's SQLite shell
-        uses: ./.github/actions/restore-sqlite-shell
-
       - name: Install dependencies
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"

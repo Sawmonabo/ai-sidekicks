@@ -17,7 +17,7 @@ Features: [README.md](README.md). What is left to build and in what order: [`doc
 pnpm 10.33.2, Node ≥ 24.21, and the Rust toolchain `rust-toolchain.toml` pins, which rustup installs. Never `npm` (the workspace uses pnpm's `catalog:` protocol, which npm cannot read).
 
 - Run `pnpm install` in each new worktree before building Rust. It installs the Git hooks and builds the JavaScript and grammars the daemon embeds. After editing those inputs, run `pnpm --filter @ai-sidekicks/daemon-engines build` before building the daemon directly.
-- `pnpm typecheck` · `pnpm lint` · `pnpm test` · `pnpm build` · `pnpm format` — Turbo runs `build`, `lint` and `test` over `crates/` through Cargo beside the pnpm packages, and `pnpm format` also runs `cargo fmt` over the crates that stay (`tools/format-rust.mjs`); `pnpm typecheck`, `pnpm lint`, `pnpm test` and `pnpm format` leave out the packages the port deletes, and `pnpm build` still builds them
+- `pnpm typecheck` · `pnpm lint` · `pnpm test` · `pnpm build` · `pnpm format` — Turbo runs the builds, lints and tests for both workspaces. `pnpm format` runs Prettier and `cargo fmt --all`.
 - On a development machine every `cargo` command runs through `mbx`, the shared compile cache and scheduler, whose policy is the tracked `.mbx.toml`; CI builds through plain Cargo. The setup is [the Rust build cache runbook](docs/operations/rust-build-cache-runbook.md)
 
 ## How work lands
@@ -34,7 +34,7 @@ Branch off `develop` as `<type>/<topic>`, open a PR, squash-merge. CI runs on ev
 
 ## Engineering rules
 
-This is a greenfield product with no released version and no external users, which sets the bar for how code changes. None of these rules reaches into a package the port deletes (`packages/runtime-daemon`, `apps/cli`, `packages/crypto-paseto`, `packages/search-index`, `packages/sidecar-rust-pty`, the TypeScript worker in `packages/control-plane`): nothing there is edited, fixed, checked, tested or reused, and a caller there that a change breaks stays broken.
+This is a greenfield product with no released version and no external users, which sets the bar for how code changes.
 
 1. **Fix in place. No backwards compatibility, no migrations, no deprecation shims.** When a type, schema, table or API changes, change it and every caller in the same PR. A `v2` beside a `v1`, a compat adapter or a data migration is a defect. Kept code is brought forward: its owner, names, comments, types, tests and docs say what it is now; nothing is left in an old shape for a later build to sort out.
 2. **Search before you write.** Before adding a helper, type, hook or component, find the existing one (`rg` across `crates/` and `apps/`, the language server's references and definitions) and reuse or extend it. Two functions that do the same thing is a defect. Code two places need lives once, in a module named for what it does, in the package that owns the concept or one both callers import.
@@ -127,7 +127,6 @@ A Cargo workspace and a pnpm workspace, both built with Turbo.
 
 - `apps/desktop/` — the Electron app (main, preload, React renderer).
 - `crates/` — every Rust crate, each folder named as its crate, and a crate's TypeScript in its `js/` folder under its `@ai-sidekicks/*` name; [`crates/AGENTS.md`](crates/AGENTS.md#layout-and-names) says what each holds.
-- `packages/` — the packages the port deletes.
 - `tools/` — repository scripts: the test runner wrapper, mutation shards and pre-commit worktree lock, tested in `tools/__tests__/`, plus the coverage table and the WebAssembly packages' `dist/` layout.
 - `docs/` — see [Docs](#docs), plus `vision.md` and `reference/` (provider wire references, and `commands.md`, every command and program name).
 - `.claude/`, `.codex/` — tool config. `.github/workflows/` — CI, docs checks, secret scan. `patches/` — pnpm patches.

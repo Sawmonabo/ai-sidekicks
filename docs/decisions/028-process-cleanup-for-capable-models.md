@@ -84,7 +84,7 @@ The clearest signal is that most of the harness was tests of the harness — wor
 ## Reversibility Assessment
 
 - **Reversal cost:** hours per item. Every deleted checker is one `git revert` away, and none of them held state.
-- **Blast radius:** the harness and the instruction files. No product code under `packages/` or `apps/` changes.
+- **Blast radius:** the harness and the instruction files. No product code under `crates/` or `apps/` changes.
 - **Migration path:** restore the file from history, re-wire its hook or CI step. Nothing was migrated away from, so nothing needs migrating back.
 - **Point of no return:** none. The one thing that decays is the corpus: the longer the status words sit unread, the less true they get. That makes restoring the status machinery progressively less useful, not harder.
 

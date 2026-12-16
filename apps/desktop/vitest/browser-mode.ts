@@ -95,6 +95,7 @@ const BROWSER_MODE_LAUNCH_OPTIONS = {
  */
 export function browserModeOptions(): {
   enabled: true;
+  api: { host: string; port: number; strictPort: boolean };
   provider: ReturnType<typeof playwright>;
   headless: true;
   screenshotFailures: false;
@@ -103,6 +104,8 @@ export function browserModeOptions(): {
 } {
   return {
     enabled: true,
+    // A wildcard port check can fail on WSL even when the loopback address is free.
+    api: { host: "127.0.0.1", port: 24690, strictPort: true },
     provider: playwright({ launchOptions: BROWSER_MODE_LAUNCH_OPTIONS }),
     headless: true,
     screenshotFailures: false,

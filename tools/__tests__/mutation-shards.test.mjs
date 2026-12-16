@@ -34,8 +34,7 @@ function fixtureRepository() {
   writeFileSync(join(source, "__tests__", "sample.test.ts"), "");
   // The repository's own config, so its exclusions are the ones the plan must apply.
   copyFileSync(STRYKER_CONFIG, join(root, "stryker.config.json"));
-  mkdirSync(join(source, "session"));
-  writeFileSync(join(source, "session", "daemon-schema.ts"), "export const schema = '';\n");
+  writeFileSync(join(source, "sample.test-d.ts"), "");
   mkdirSync(join(root, "crates", "sample", "js", ".stryker"));
   writeFileSync(
     join(root, "crates", "sample", "js", ".stryker", "incremental.json"),

@@ -17,7 +17,7 @@ import { ServedProviderSections } from "#renderer/store/providers/ServedProvider
 import { withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 import { LIVE_ANNOUNCEMENT_HOLD_MS } from "#renderer/components/LiveAnnouncer/caps.js";
 import { ManualClock } from "#renderer/lib/clock.js";
-import { account } from "#renderer/lib/provider-binding/account/reading.test-support.js";
+import { account } from "#test/helpers/provider-accounts.js";
 import { liveRegionText } from "#test/helpers/live-region.js";
 import { settle } from "#test/helpers/settle.js";
 import { TokenRegistrationForm } from "./TokenRegistrationForm.js";

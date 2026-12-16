@@ -18,7 +18,7 @@ import { withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 import { ServedProviderSections } from "#renderer/store/providers/ServedProviderSections.test-support.js";
 import { TokenRegistrationForm } from "#renderer/features/settings/pages/providers/components/Token/TokenRegistrationForm.js";
 import type { ProviderAccountRegisterCall } from "#renderer/features/settings/pages/providers/sign-in/flow.js";
-import { account } from "#renderer/lib/provider-binding/account/reading.test-support.js";
+import { account } from "#test/helpers/provider-accounts.js";
 
 /** A secret no fixture, scenario, or component copy could produce by accident. */
 const TYPED_TOKEN = "zzq-never-echoed-token-8213";

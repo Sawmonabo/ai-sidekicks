@@ -142,7 +142,7 @@ const APPROVAL_REQUEST_SCRIPT: readonly ScriptEntry[] = [
       scope: "session",
       requestedBy: AGENT_IMPLEMENTER,
       resourceDescriptor: {
-        path: "packages/runtime-daemon/src/store/migrations/0012.sql",
+        path: "crates/sidekicks-store/src/database/schema/event_log.rs",
         bytes: 4096,
       },
     },

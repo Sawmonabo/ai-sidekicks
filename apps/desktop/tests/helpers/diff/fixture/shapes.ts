@@ -1,7 +1,7 @@
 // The change-set shapes the diff views are built and measured against, and the named fixtures a
 // case reaches for by name.
 //
-// This module says what shapes exist; the patch text is `patch.test-support.ts`'s and
+// This module says what shapes exist; the patch text is `patch.ts`'s and
 // the model is `model.ts`'s. Shapes are generated rather than transcribed, and size is a
 // parameter, so one builder serves a two-line unit case and the forty-file endurance case.
 

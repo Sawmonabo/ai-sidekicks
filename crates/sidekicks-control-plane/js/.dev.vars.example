@@ -1,0 +1,10 @@
+# Copy to .dev.vars for local development. Leave the gate closed until the keys are set.
+CONTROL_PLANE_BOOTSTRAP_ENABLED=0
+ENVIRONMENT=development
+
+# Use separate local PASERK keys for signing (k4.secret) and encryption (k4.local).
+TOKEN_SIGNING_KEY=
+TOKEN_ENCRYPTION_KEY=
+RELYING_PARTY_ID=localhost
+RELYING_PARTY_ORIGINS=https://localhost
+APPLE_APP_IDENTIFIER=

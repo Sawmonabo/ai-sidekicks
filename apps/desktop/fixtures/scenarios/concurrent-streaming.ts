@@ -400,7 +400,7 @@ export function composeConcurrentStreamingLanes(
       kind: "approval.requested",
       members: {
         requestedBy: AGENT_IMPLEMENTER,
-        resourceDescriptor: { path: "packages/runtime-daemon/src/session/lifecycle.ts" },
+        resourceDescriptor: { path: "crates/sidekicks-session/src/create.rs" },
       },
     }),
     lane.transition(RUN_IMPLEMENTER, {

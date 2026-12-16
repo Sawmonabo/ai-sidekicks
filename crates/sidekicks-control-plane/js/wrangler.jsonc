@@ -1,0 +1,47 @@
+{
+  "name": "sidekicks-control-plane",
+  "main": "dist/index.js",
+  "compatibility_date": "2026-04-30",
+  "workers_dev": false,
+  "preview_urls": false,
+  "build": {
+    "cwd": "..",
+    "command": "worker-build --release --out-dir js/dist",
+    "watch_dir": ["../src", "passkey.mjs"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "ACCOUNT", "class_name": "AccountObject" }]
+  },
+  "migrations": [{ "tag": "account", "new_sqlite_classes": ["AccountObject"] }],
+  "secrets": {
+    "required": [
+      "CONTROL_PLANE_BOOTSTRAP_ENABLED",
+      "ENVIRONMENT",
+      "TOKEN_SIGNING_KEY",
+      "TOKEN_ENCRYPTION_KEY",
+      "RELYING_PARTY_ID",
+      "RELYING_PARTY_ORIGINS",
+      "APPLE_APP_IDENTIFIER"
+    ]
+  },
+  "env": {
+    "production": {
+      "name": "sidekicks-control-plane-production",
+      "workers_dev": false,
+      "preview_urls": false,
+      "vars": { "ENVIRONMENT": "production" },
+      "durable_objects": {
+        "bindings": [{ "name": "ACCOUNT", "class_name": "AccountObject" }]
+      },
+      "secrets": {
+        "required": [
+          "TOKEN_SIGNING_KEY",
+          "TOKEN_ENCRYPTION_KEY",
+          "RELYING_PARTY_ID",
+          "RELYING_PARTY_ORIGINS",
+          "APPLE_APP_IDENTIFIER"
+        ]
+      }
+    }
+  }
+}

@@ -65,7 +65,7 @@ describe("the form is keyed by the child it steers", () => {
       { wrapper: LiveAnnouncerProvider },
     );
     typeInto(steerField(container), "stop and re-read the diff");
-    expect(committed.at(-1)).toBe("stop and re-read the diff");
+    expect(bodyValue(container)).toBe("stop and re-read the diff");
 
     committed.length = 0;
     await act(async () => {
@@ -77,6 +77,8 @@ describe("the form is keyed by the child it steers", () => {
       );
     });
     expect(committed[0]).toBe("");
+    rerender(<TargetSwitchHarness childHandle={STEERED_CHILD_HANDLE} />);
+    expect(bodyValue(container)).toBe("stop and re-read the diff");
   });
 
   it("negative control: a re-render for the same child keeps what was typed", () => {

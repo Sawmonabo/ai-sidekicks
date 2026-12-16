@@ -12,9 +12,6 @@
 //
 // Ban list: `electron`, every `node:*` specifier, the bare Node built-ins (`fs`, `child_process`,
 // `net`, `os`, `path`, `process`), and relative-path escapes into `**/main/**` and `**/preload/**`.
-// `@ai-sidekicks/runtime-daemon` and `@ai-sidekicks/control-plane` are banned too: the renderer
-// reaches both only through the bridge, and a per-component source scan cannot see a violation
-// reached through a local helper, while lint traverses every renderer file.
 //
 // This config spreads the root `eslint.config.mjs` first, so it inherits the `@eslint/js` and
 // `typescript-eslint` baselines, the repo-wide `ignores`, the shared `languageOptions` and the enum
@@ -99,20 +96,6 @@ const RENDERER_RESTRICTED_PATHS = [
       "The renderer is untrusted: Node built-in `process` is " +
       "forbidden in renderer source. Route through the preload bridge.",
   },
-  {
-    name: "@ai-sidekicks/runtime-daemon",
-    message:
-      "The renderer is untrusted: the daemon package must NEVER be " +
-      "imported from renderer source (directly or through a local helper). " +
-      "Route through the preload bridge (`window.desktopBridge.daemon`).",
-  },
-  {
-    name: "@ai-sidekicks/control-plane",
-    message:
-      "The renderer is untrusted: the control-plane package must NEVER be imported " +
-      "from renderer source (directly or through a local helper). The control " +
-      "plane is reached through the background service, never from renderer source.",
-  },
 ];
 
 /** Why renderer source may not import main or preload code, however the specifier reaches it. */
@@ -148,14 +131,6 @@ const RENDERER_RESTRICTED_PATTERNS = [
     message:
       "The renderer is untrusted: `node:*` protocol imports (and their subpaths, e.g. " +
       "`node:fs/promises`) are forbidden in renderer source. Route through the preload bridge.",
-  },
-  {
-    // Subpaths of the two banned workspace packages, which the `paths` entries do not cover
-    // (`@ai-sidekicks/control-plane/router`). Same `**` semantics as the `electron/**` group.
-    group: ["@ai-sidekicks/runtime-daemon/**", "@ai-sidekicks/control-plane/**"],
-    message:
-      "The renderer is untrusted: daemon / control-plane package subpaths are forbidden " +
-      "in renderer source. Route through the preload bridge (`window.desktopBridge`).",
   },
   {
     // Escape into the main and preload subtrees by a relative path (`../main/x`). `**` matches
@@ -389,18 +364,6 @@ const desktopConfig = defineConfig(
                 "must never be imported here. Put main-process code in " +
                 "`src/main/**` and share only data and pure functions.",
             },
-            {
-              name: "@ai-sidekicks/runtime-daemon",
-              message:
-                "`src/shared/**` is bundled into the renderer: the daemon package " +
-                "must never be imported here. Route through the preload bridge.",
-            },
-            {
-              name: "@ai-sidekicks/control-plane",
-              message:
-                "`src/shared/**` is bundled into the renderer: the control-plane " +
-                "package must never be imported here. Route through the preload bridge.",
-            },
           ],
           patterns: [
             {
@@ -414,12 +377,6 @@ const desktopConfig = defineConfig(
               message:
                 "`src/shared/**` is bundled into the renderer: `node:*` " +
                 "protocol imports (and their subpaths) are forbidden here.",
-            },
-            {
-              group: ["@ai-sidekicks/runtime-daemon/**", "@ai-sidekicks/control-plane/**"],
-              message:
-                "Daemon / control-plane subpaths are forbidden in " +
-                "`src/shared/**`, which is bundled into the renderer.",
             },
             {
               group: ["**/main/**", "**/preload/**"],

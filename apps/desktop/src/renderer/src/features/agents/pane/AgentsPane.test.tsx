@@ -15,6 +15,7 @@ import type {
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { AgentChildRunStopAllRequest } from "@ai-sidekicks/contracts/run/children";
 
+import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { ManualClock } from "#renderer/lib/clock.js";
 import { REFRESH_MAX_WAIT_MS } from "#renderer/lib/reads/refresh/caps.js";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
@@ -61,7 +62,9 @@ async function renderPane(calls: AgentsPaneCalls): Promise<ReturnType<typeof ren
   const { bridge } = unscriptedBridge("sidekicks-pane");
   const rendered = render(
     <PlatformBridgeProvider bridge={bridge} clock={clock}>
-      <AgentsPane bridge={bridge} sessionStore={sessionStore} calls={calls} />
+      <LiveAnnouncerProvider clock={clock}>
+        <AgentsPane bridge={bridge} sessionStore={sessionStore} calls={calls} />
+      </LiveAnnouncerProvider>
     </PlatformBridgeProvider>,
   );
   await act(async () => {

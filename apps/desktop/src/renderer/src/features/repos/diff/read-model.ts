@@ -30,8 +30,6 @@ export function diffModelFromRead(response: GitDiffReadResponse): DiffModel {
  * the call's first file on, in order. A page the one before ended inside a file (its `next` offset
  * past zero) opens with the rest of that file's patch or raw text. Throws where such a page opens
  * with a file of another arm, which no daemon sends.
- *
- * @consumedBy the transcript's diff card, once it reads a call's left-out patches
  */
 export function diffModelFromPatchList(
   pages: readonly TranscriptPatchListResponse[],

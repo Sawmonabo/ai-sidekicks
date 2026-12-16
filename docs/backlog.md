@@ -202,16 +202,6 @@ Each item names what it is waiting for and what would close it. Delete an item w
 - Named gate: a `workers-rs` release that fixes the debug build. Nothing in-tree blocks.
 - Exit Criteria: (a) the control plane on that release; (b) the release-only build removed, so a local run may use a debug build; (c) until then, each newest-release pass checks cloudflare/workers-rs#1086's state.
 
-## BL-176: `worker-build` reading an npm manifest in the crate root
-
-- Status: `blocked` (external-world wait — a `workers-rs` release carrying the fix for [cloudflare/workers-rs#1087](https://github.com/cloudflare/workers-rs/issues/1087))
-- Priority: `P3`
-- Owner: `unassigned`
-- References: [ADR-013](./decisions/013-control-plane-api.md) (the control plane on `axum` and `worker`), [cloudflare/workers-rs#1087](https://github.com/cloudflare/workers-rs/issues/1087) (the report)
-- Summary: The control plane's Worker needs an npm manifest for its passkey module, and `worker-build` fails when the crate folder holds a `package.json` with dependencies (`invalid type: map, expected a string`), because it reads the manifest wasm-bindgen copies as a flat map of names to versions. The control plane keeps its npm manifest outside the crate root.
-- Named gate: a `workers-rs` release that reads such a manifest. Nothing in-tree blocks.
-- Exit Criteria: (a) the control plane on that release; (b) the workaround removed, so the npm manifest may sit in the crate root; (c) until then, each newest-release pass checks cloudflare/workers-rs#1087's state.
-
 ## BL-177: mimalloc on Windows
 
 - Status: `blocked` (external-world wait — a `libmimalloc-sys` release bundling mimalloc 3.4.0 or newer, which [purpleprotocol/mimalloc_rust#169](https://github.com/purpleprotocol/mimalloc_rust/pull/169) carries)

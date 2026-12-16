@@ -97,13 +97,6 @@ const repositoryConfig = defineConfig(
       "**/.agents/tmp/**",
       // The contracts' TypeScript, which the contracts generator writes and no one edits.
       "crates/sidekicks-contracts/js/src/generated/**",
-      // The packages the Rust port deletes, unchecked until the change that deletes each one.
-      "apps/cli/**",
-      "packages/control-plane/**",
-      "packages/crypto-paseto/**",
-      "packages/runtime-daemon/**",
-      "packages/search-index/**",
-      "packages/sidecar-rust-pty/**",
     ],
   },
   js.configs.recommended,
@@ -315,7 +308,7 @@ const repositoryConfig = defineConfig(
   // `src/*.ts` (package.json `files: ["dist"]`); `__tests__/**` run on Node under vitest, where
   // `Buffer` legitimately exists, so they are excluded. (`ignores` beside `files` is local to this
   // block, not a global ignore.) Contracts is the bottom of the workspace graph, so it imports no
-  // other workspace package; every other package imports it.
+  // other workspace package.
   {
     files: ["crates/sidekicks-contracts/js/src/**/*.ts"],
     ignores: ["crates/sidekicks-contracts/js/src/**/__tests__/**"],

@@ -9,7 +9,7 @@ useDefault = true
 # `Ed25519PrivateKeyf3a91c7d...` would be passed through — and a match- or
 # line-scoped target waives surrounding text nobody argued is safe.
 [allowlist]
-description = "AWS KMS Ed25519 keyspec enum constant + crypto-algorithm prose tokens + Ed25519PrivateKey type name + PASETO v4 RFC test vectors"
+description = "AWS KMS Ed25519 keyspec enum constant + crypto-algorithm prose tokens + Ed25519PrivateKey type name"
 condition = "OR"
 regexTarget = "secret"
 regexes = [
@@ -17,7 +17,4 @@ regexes = [
   '''^XChaCha20-Poly1305-wrapped$''',
   '''^Argon2id-encrypted$''',
   '''^Ed25519PrivateKey$''',
-]
-paths = [
-  '''packages/crypto-paseto/src/__fixtures__/v4\.json''',
 ]

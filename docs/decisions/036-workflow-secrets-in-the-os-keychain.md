@@ -95,7 +95,7 @@ The decision has six parts.
 ### Option B: Keychain first, an encrypted daemon-owned file second (Rejected)
 
 - **What:** A file per secret encrypted with a key derived from a passphrase, used where no keychain is available.
-- **Steel man:** Headless Linux, containers and locked-keychain hosts keep working. The primitives (`@noble/ciphers`, `@noble/hashes`) are already installed.
+- **Steel man:** Headless Linux, containers and locked-keychain hosts keep working.
 - **Why rejected:** The file's key needs a passphrase typed when the daemon starts, so on the hosts it was meant for an unattended run either waits on a person or the file is encrypted under a key stored beside it. A widely used editor offers the same fallback as "weaker encryption" when no OS keyring can be found (VS Code's secret storage service); the product declines it.
 
 ### Option C: The main process's `safeStorage` (Rejected)

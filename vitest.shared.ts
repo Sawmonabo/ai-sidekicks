@@ -12,21 +12,7 @@ type CoverageOptions = NonNullable<TestUserConfig["coverage"]>;
  */
 export const WORKSPACE_SOURCE_CONDITIONS: string[] = ["@ai-sidekicks/source", "import", "default"];
 
-/** A package's changes to the shared coverage options. */
-export interface SharedCoverageOverrides {
-  /**
-   * Source files measured, relative to the package root; defaults to the whole TypeScript source
-   * tree. A config that declares `projects` narrows it to what the measured project owns.
-   */
-  readonly include?: readonly string[];
-  /** Package-specific exclusions appended to the shared list. */
-  readonly exclude?: readonly string[];
-}
-
-/**
- * Exclusions shared by every package: test material, build output, and the two schema modules,
- * each one SQL string that runs whole or not at all through the measured migration runner.
- */
+/** Test material, declarations, build outputs and installed dependencies. */
 const SHARED_COVERAGE_EXCLUDES: readonly string[] = [
   "**/__tests__/**",
   "**/*.test.{ts,tsx}",
@@ -35,22 +21,14 @@ const SHARED_COVERAGE_EXCLUDES: readonly string[] = [
   "**/dist/**",
   "**/out/**",
   "**/node_modules/**",
-  "src/session/daemon-schema.ts",
-  "src/database/schema.ts",
 ];
 
-interface TestTimeouts {
-  readonly testTimeout?: number;
-  readonly hookTimeout?: number;
-}
+type TestTimeouts = Pick<TestUserConfig, "testTimeout" | "hookTimeout">;
 
-/**
- * The package's own test and hook limits, lifted to five minutes in a Stryker mutation run, where
- * instrumented code runs many times slower. Stryker's per-mutant timeout still ends a hang.
- */
-export function sharedTestTimeouts(limits: TestTimeouts = {}): TestTimeouts {
+/** Allow extra time for instrumented mutation runs. Stryker still bounds each mutant. */
+export function sharedTestTimeouts(): TestTimeouts {
   return process.env["STRYKER_MUTATOR_WORKER"] === undefined
-    ? limits
+    ? {}
     : { testTimeout: 300_000, hookTimeout: 300_000 };
 }
 
@@ -58,11 +36,13 @@ export function sharedTestTimeouts(limits: TestTimeouts = {}): TestTimeouts {
  * The v8 coverage options every package uses. `include` is explicit because Vitest 4 otherwise
  * measures only files a test imported, which hides untested files.
  */
-export function sharedCoverageOptions(overrides: SharedCoverageOverrides = {}): CoverageOptions {
+export function sharedCoverageOptions(
+  include: readonly string[] = ["src/**/*.{ts,tsx}"],
+): CoverageOptions {
   return {
     provider: "v8",
-    include: [...(overrides.include ?? ["src/**/*.{ts,tsx}"])],
-    exclude: [...SHARED_COVERAGE_EXCLUDES, ...(overrides.exclude ?? [])],
+    include: [...include],
+    exclude: [...SHARED_COVERAGE_EXCLUDES],
     // `json-summary` feeds CI's per-package table; `json` and `lcov` are the kept reports.
     reporter: ["text-summary", "json-summary", "json", "lcov"],
     reportsDirectory: "./coverage",

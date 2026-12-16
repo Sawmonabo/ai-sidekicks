@@ -1,16 +1,7 @@
-// Diff models the diff views are built and measured against, until a wire produces one.
-//
-// Nothing in the running app produces a `DiffModel` (no daemon method returns patch bytes), so
-// this fixture stands in for the producer. It is deleted when a wire supplies patch bytes, along
-// with `shapes.ts`, `patch.test-support.ts` and their imports;
-// `patch-parse.ts` is the real producer and stays. Only tests import it, so it cannot ship.
-//
-// It generates a patch and parses it rather than building the model by hand, so the tiers measure
-// the parser a wire will call: line numbers advance on the base and head sides as the format says,
-// and intraline segments are jsdiff's word diff. This module adds only the hidden context above
-// each hunk, which the unified format cannot represent.
+// Build model fixtures by parsing generated patches, so diff views see real line numbers
+// and intraline segments. Only hidden context needs to be supplied outside the patch.
 
-import { buildPatchText } from "./patch.test-support.js";
+import { buildPatchText } from "./patch.js";
 import type { DiffFixtureShape } from "./shapes.js";
 import type { DiffModel, DiffLine } from "#renderer/features/repos/diff/model.js";
 import { wholeLineSegments } from "#renderer/features/repos/diff/model.js";

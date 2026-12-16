@@ -1,16 +1,9 @@
 [workspace]
 # The edition-2024 default, which a virtual workspace must state.
 resolver = "3"
-# `packages/search-index` and `packages/sidecar-rust-pty` move into `crates/` with the code that
-# replaces them. The fuzz targets are a member so they share the lock and the reader list; a build
-# from the root without `--workspace` leaves them out.
-members = [
-  "crates/*",
-  "crates/sidekicks-artifact/fuzz",
-  "packages/search-index",
-  "packages/sidecar-rust-pty",
-]
-default-members = ["crates/*", "packages/search-index", "packages/sidecar-rust-pty"]
+# Keep the fuzz targets on the workspace lockfile without building them by default.
+members = ["crates/*", "crates/sidekicks-artifact/fuzz"]
+default-members = ["crates/*"]
 
 [workspace.package]
 version = "0.0.0"

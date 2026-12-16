@@ -35,17 +35,6 @@
   // nothing catches it: it is removed by reading.
   "tags": ["-consumedBy"],
 
-  // The packages the Rust port deletes, unchecked until the change that deletes each one.
-  "ignoreWorkspaces": [
-    "apps/cli",
-    "packages/control-plane",
-    "packages/crypto-paseto",
-    "packages/runtime-daemon",
-    "packages/search-index"
-  ],
-
-  // The root workspace is declared with empty globs on purpose: knip then reads its manifest for
-  // dependency resolution while contributing no findings of its own.
   "workspaces": {
     ".": {
       // The repo's own scripts: each is run, never imported, so each is an entry and an export in
@@ -165,8 +154,6 @@
         "src/renderer/src/features/composer/approval/hooks/useApprovalArrivalAnnouncement.ts",
         // An agent's question card.
         "src/renderer/src/features/composer/question-card/SessionQuestionCard.tsx",
-        // A child agent's steer box, under the flow of that agent's own view.
-        "src/renderer/src/features/composer/steer/components/SteerBox.tsx",
         // The inspector's Artifacts section and its rows.
         "src/renderer/src/features/inspector/artifacts/components/ArtifactRow.tsx",
         "src/renderer/src/features/inspector/artifacts/components/ArtifactsSection.tsx",
@@ -199,8 +186,6 @@
         "src/renderer/src/features/sessions/components/SessionRowGroup.tsx",
         "src/renderer/src/features/sessions/rows/list-degradation.ts",
         "src/renderer/src/features/sessions/rows/session-directory-rows.ts",
-        // The New session control and its picker, mounted by the sessions list.
-        "src/renderer/src/features/sessions/new-session/components/NewSessionControl.tsx",
         // The session header's title read and its fixture answer.
         "src/renderer/src/features/sessions/header/hooks/useSessionHeaderRead.ts",
         "src/renderer/src/services/daemon/session/identity.fixture.ts",
@@ -211,6 +196,8 @@
         // The window's one attention read, for the rail's bell, its Notifications list and the
         // sessions list.
         "src/renderer/src/store/attention/AttentionProvider.tsx",
+        // The attention provider retries failed directory reads on focus.
+        "src/renderer/src/store/session/directory/useRereadFailedDirectoryOnWindowFocus.ts",
         "src/renderer/src/store/attention/hooks/useAttention.ts",
         // What the Notifications list says of the attention read when a later read changes it.
         "src/renderer/src/layout/NotificationsList/hooks/useAttentionSettlementAnnouncement.ts",
@@ -228,10 +215,7 @@
       ]
     },
 
-    // The crates' TypeScript packages declare no source `entry`: knip reads each one's entries from
-    // its own manifest (`exports`, whose `@ai-sidekicks/source` condition points at `src/`), and its
-    // plugins add the rest: every package's `vitest.config.ts` test files. Each ignore below names
-    // a dependency knip cannot see being used, with the reason.
+    // The library manifests name the source entries, and Vitest adds the tests.
     "crates/sidekicks-contracts/js": {
       // Every contracts module is a package entry (`exports` maps `./*` onto `src/generated/` and
       // each hand-written module's own key onto its file under `src/`), so without this an export
@@ -253,6 +237,10 @@
       // the per-platform packages napi-rs publishes for other projects, and this one publishes
       // none. The negation drops it from the entries `exports` adds.
       "entry": ["!index.js"]
+    },
+    "crates/sidekicks-control-plane/js": {
+      // The Rust passkey verifier imports this module through wasm-bindgen.
+      "entry": ["passkey.mjs"]
     },
     "crates/sidekicks-daemon/js": {
       // Libraries installed ahead of the engine module that imports each, with what will import it.

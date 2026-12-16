@@ -10,8 +10,7 @@
   // A separate config, not a widened tsconfig.json: adding `vitest/globals` to the production
   // renderer config would leak `vi`, `expect` and `describe` into the production typegraph, so a
   // `vi.fn()` in a production source file would typecheck and fail only at bundle time. It mirrors
-  // `apps/desktop/tsconfig.test.json` (Node-context tests) and
-  // `packages/runtime-daemon/tsconfig.test.json`.
+  // `apps/desktop/tsconfig.test.json` (Node-context tests).
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,

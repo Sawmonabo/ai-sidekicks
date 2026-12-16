@@ -6,12 +6,11 @@
 import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ArtifactReadResponse } from "@ai-sidekicks/contracts/artifacts/operations";
 import {
   LISTED_ONE_ROW,
   OTHER_ARTIFACT_ID,
-  SERVED_SUMMARY,
   artifactOperations,
+  inlineRead,
   readThrough,
   settleAct,
 } from "#test/helpers/artifact-list-readers.js";
@@ -22,11 +21,6 @@ import {
 } from "#test/helpers/render-artifact-payload-section.js";
 
 const DIFF_PAYLOAD = new TextEncoder().encode("diff --git a/one b/one");
-
-/** A served read of the row the section opens on, its bytes inline. */
-function inlineRead(payload: Uint8Array): ArtifactReadResponse {
-  return { manifest: SERVED_SUMMARY, versionNumber: 1, versionCount: 1, payload };
-}
 
 beforeEach(() => {
   vi.useFakeTimers();

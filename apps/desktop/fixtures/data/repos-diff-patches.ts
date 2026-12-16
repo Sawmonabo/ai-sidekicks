@@ -17,11 +17,11 @@
  * renderer deriving its notes from `hunks.length` would report as nothing having happened.
  */
 export const RUN_ATTRIBUTED_DIFF_PATCH: string =
-  `diff --git a/packages/runtime-daemon/src/rate-limit/lease-store.ts ` +
-  `b/packages/runtime-daemon/src/rate-limit/lease-store.ts
+  `diff --git a/src/rate-limit/lease-store.ts ` +
+  `b/src/rate-limit/lease-store.ts
 index 1f0a3c9..8b41d02 100644
---- a/packages/runtime-daemon/src/rate-limit/lease-store.ts
-+++ b/packages/runtime-daemon/src/rate-limit/lease-store.ts
+--- a/src/rate-limit/lease-store.ts
++++ b/src/rate-limit/lease-store.ts
 @@ -14,9 +14,12 @@ export class SubscriptionLeaseStore {
    readonly #capacity: number;
 
@@ -40,7 +40,7 @@ index 1f0a3c9..8b41d02 100644
 +      return { status: "granted", leaseId: this.#insert(sessionId) };
 +    });
    }
-@@ -41,6 +43,7 @@ export class SubscriptionLeaseStore {
+@@ -41,6 +44,7 @@ export class SubscriptionLeaseStore {
    }
 
    async #pruneExpired(sessionId: string): Promise<void> {
@@ -49,11 +49,11 @@ index 1f0a3c9..8b41d02 100644
    }
  }
 ` +
-  `diff --git a/packages/runtime-daemon/src/rate-limit/lease-clock.ts ` +
-  `b/packages/runtime-daemon/src/rate-limit/lease-timing.ts
+  `diff --git a/src/rate-limit/lease-clock.ts ` +
+  `b/src/rate-limit/lease-timing.ts
 similarity index 100%
-rename from packages/runtime-daemon/src/rate-limit/lease-clock.ts
-rename to packages/runtime-daemon/src/rate-limit/lease-timing.ts
+rename from src/rate-limit/lease-clock.ts
+rename to src/rate-limit/lease-timing.ts
 `;
 
 /**

@@ -67,7 +67,7 @@ describe("McpServersPage — Add a server", () => {
 
     // The first server on an empty list: the list read again after the answer holds a server.
     press("Add a server");
-    sendServer("notes", "notes-mcp");
+    sendServer(FILESYSTEM.serverName, "npx");
     served = [FILESYSTEM];
     await act(async () => {
       heldSends[0]?.resolve(PARTIAL_APPLICATION);
@@ -75,8 +75,10 @@ describe("McpServersPage — Add a server", () => {
     });
     await settleScheduledRead(clock);
     expect(container.querySelectorAll(".meridian-mcp__entry")).toHaveLength(1);
-    // A server the service took draws no line under the buttons: its new row shows it.
-    expect(adding()?.querySelector(".meridian-mcp__outcome")?.textContent ?? "").toBe("");
+    // The row shows the addition. Only the session the change missed needs a line.
+    expect(adding()?.querySelector(".meridian-mcp__outcome")?.textContent).toBe(
+      "Tidy the docs is still running with the old setting",
+    );
     press("Add a server");
     expect(form()).not.toBeNull();
 

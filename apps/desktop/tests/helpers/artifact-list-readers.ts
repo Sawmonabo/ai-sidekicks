@@ -67,28 +67,18 @@ export const SERVED_VERSION: Pick<ArtifactReadResponse, "versionNumber" | "versi
 /** One served list of exactly the row above. */
 export const LISTED_ONE_ROW: readonly ArtifactManifest[] = [SERVED_SUMMARY];
 
-/**
- * A served payload read on the inline arm, its bytes written as `text` in `form`: base64 for
- * bytes that are no text, UTF-8 for text.
- */
-export function inlineRead(text: string, form: "base64" | "utf8"): ArtifactReadResponse {
-  return { manifest: SERVED_SUMMARY, ...SERVED_VERSION, payload: bytesOf(text, form) };
+/** A payload delivered directly with its manifest. */
+export function inlineRead(payload: Uint8Array): ArtifactReadResponse {
+  return { manifest: SERVED_SUMMARY, ...SERVED_VERSION, payload };
 }
 
-/** One served inline payload of `text` for a named artifact. */
+/** The same inline payload with a named artifact's handle. */
 export function inlinePayloadRead(artifactId: string, text: string): ArtifactReadResponse {
   return {
+    ...inlineRead(new TextEncoder().encode(text)),
     manifest: { ...SERVED_SUMMARY, id: artifactId as ArtifactId },
-    ...SERVED_VERSION,
-    payloadHandle: "sha256:2b4c",
-    payload: bytesOf(text, "utf8"),
+    payloadHandle: SERVED_SUMMARY.digest,
   };
-}
-
-function bytesOf(text: string, form: "base64" | "utf8"): Uint8Array {
-  return form === "utf8"
-    ? new TextEncoder().encode(text)
-    : Uint8Array.from(atob(text), (character) => character.charCodeAt(0));
 }
 
 /**

@@ -21,7 +21,7 @@ import {
   type AccountOperations,
   type ReadAccountList,
 } from "./ProvidersPage.js";
-import { listedFixtureAccounts } from "#renderer/lib/provider-binding/account/reading.test-support.js";
+import { listedFixtureAccounts } from "#test/helpers/provider-accounts.js";
 
 /** Provider-published limit identifiers, which the page must never draw. */
 export const WIRE_LIMIT_IDS = ["weekly_all", "weekly_opus", "weekly_code"] as const;

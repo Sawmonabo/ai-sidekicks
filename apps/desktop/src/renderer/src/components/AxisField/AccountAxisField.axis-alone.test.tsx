@@ -4,12 +4,7 @@ import { fireEvent, render } from "@testing-library/react";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { describe, expect, it, vi } from "vitest";
 
-import {
-  account,
-  registryAccountId,
-  resolvedTo,
-  served,
-} from "#renderer/lib/provider-binding/account/reading.test-support.js";
+import { account, registryAccountId, resolvedTo, served } from "#test/helpers/provider-accounts.js";
 import { providerSectionsFixture } from "#renderer/store/providers/sections.test-support.js";
 import { AccountAxisField, type AccountAxisFieldProps } from "./AccountAxisField.js";
 import { LiveAnnouncerProvider } from "../LiveAnnouncer/LiveAnnouncerProvider.js";

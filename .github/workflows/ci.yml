@@ -195,9 +195,6 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: "pnpm"
 
-      - name: Restore the daemon's SQLite shell
-        uses: ./.github/actions/restore-sqlite-shell
-
       - name: Install dependencies
         id: install
         run: pnpm install --frozen-lockfile
@@ -225,12 +222,7 @@ jobs:
       - name: Format check (full repo)
         run: pnpm -w exec prettier --check .
 
-      # Two Rust crates build here with this Rust: the session search's addon, which the desktop's
-      # typecheck builds with the TypeScript daemon it starts, and the compression module, built for
-      # WebAssembly. The action installs the newest stable Rust with that target once, before Turbo
-      # runs both builds at the same time; left to `rust-toolchain.toml`, each Cargo run would
-      # install it and the two would collide. The crates' tests run through `cargo nextest`, which
-      # the action installs too.
+      # Install the WebAssembly target once before concurrent Cargo builds start.
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
@@ -279,14 +271,9 @@ jobs:
           tar -xzf "${RUNNER_TEMP}/${ASSET}.tar.gz" -C "${CARGO_HOME:-$HOME/.cargo}/bin" --strip-components 1 "${ASSET}/wasm-bindgen"
           wasm-bindgen --version
 
-      # Every workspace but two kinds. The desktop: the `desktop` job's bundle leg builds it
-      # whenever a file its filter names changes, so building it here too would build it twice. The
-      # packages the Rust port deletes, two crates among them: Turbo builds one only for a package
-      # that still depends on it, and `--continue` with the later steps' condition keeps a red build
-      # of one from stopping the checks of the packages that do not depend on it. A step that needs
-      # the installed packages, or serves only the tests, runs only when the install passed.
+      # The desktop's bundle job builds it separately.
       - name: Build (excluding desktop)
-        run: pnpm turbo run build --continue --filter='!@ai-sidekicks/desktop' --filter='!@ai-sidekicks/runtime-daemon' --filter='!@ai-sidekicks/cli' --filter='!@ai-sidekicks/crypto-paseto' --filter='!@ai-sidekicks/search-index' --filter='!@ai-sidekicks/control-plane' --filter='!search-index' --filter='!sidecar-rust-pty' ${{ github.event_name == 'pull_request' && '--cache=local:rw,remote:r' || '' }}
+        run: pnpm turbo run build --continue --filter='!@ai-sidekicks/desktop' ${{ github.event_name == 'pull_request' && '--cache=local:rw,remote:r' || '' }}
 
       - name: Typecheck
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
@@ -321,14 +308,10 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      # The desktop package runs in the `desktop` matrix job, one tier per runner. Under turbo's
-      # default concurrency (10), `@ai-sidekicks/desktop#test:smoke`, the one project that spawns a
-      # full Electron tree and asserts a wall-clock boot deadline, would share a 4-vCPU runner with
-      # `client-sdk#test` and the renderer suite. A filtered run tests each selected crate by
-      # itself, so the two crates the Rust port deletes are left out by name.
+      # Each desktop tier runs on a separate runner.
       - name: Test (excluding desktop)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: pnpm turbo run test --continue --filter='!@ai-sidekicks/desktop' --filter='!search-index' --filter='!sidecar-rust-pty' ${{ github.event_name == 'pull_request' && '--cache=local:rw,remote:r' || '' }}
+        run: pnpm turbo run test --continue --filter='!@ai-sidekicks/desktop' ${{ github.event_name == 'pull_request' && '--cache=local:rw,remote:r' || '' }}
 
       # Public-surface validation of the workspace libraries, run against the packed tarball so it
       # sees what a consumer would install:
@@ -339,9 +322,7 @@ jobs:
       #     packages with no CJS export, so node10 and node16-cjs are ignored (a CJS consumer must
       #     dynamic-import) while node16-from-ESM and bundler stay enforced.
       #
-      # Libraries are found from `crates/*/js/package.json`, so a new package needs no list edit;
-      # `apps/*` are applications and out of scope, and the daemon's engines are bundled into the
-      # daemon, not a library.
+      # The daemon's engines and Worker bindings have no public exports.
       - name: Validate package public surface (publint + attw)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
@@ -351,7 +332,7 @@ jobs:
             dir=$(dirname "$pj")
             pkg=$(basename "$(dirname "$dir")")
             case "$pkg" in
-              sidekicks-daemon) continue ;;
+              sidekicks-daemon|sidekicks-control-plane) continue ;;
             esac
             echo "::group::$pkg — publint --strict + attw (esm-only)"
             ( cd "$dir" && pnpm exec publint --strict ) || { echo "::error::publint failed for $pkg"; fail=1; }
@@ -459,9 +440,6 @@ jobs:
           node-version-file: .nvmrc
           cache: "pnpm"
 
-      - name: Restore the daemon's SQLite shell
-        uses: ./.github/actions/restore-sqlite-shell
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -481,11 +459,7 @@ jobs:
         with:
           window-manager: ${{ contains(matrix.tier, 'e2e') }}
 
-      # A tier's turbo edges build the daemon with the session search's addon and the desktop with
-      # the compression module, both compiled from Rust. The remote cache above returns them
-      # while their inputs are unchanged; on a miss they compile with this toolchain, not whichever
-      # the runner image carries, and the WebAssembly target is installed once here, never by two
-      # Cargo runs at the same time. The newest stable Rust.
+      # Each tier builds the client addon and WebAssembly modules on a cache miss.
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
@@ -567,9 +541,6 @@ jobs:
           node-version-file: .nvmrc
           cache: "pnpm"
 
-      - name: Restore the daemon's SQLite shell
-        uses: ./.github/actions/restore-sqlite-shell
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -580,9 +551,6 @@ jobs:
       - name: Set up Electron on a display
         uses: ./.github/actions/setup-electron-display
 
-      # The fixture bundle's edges build the daemon's session search addon and the compression
-      # module, both compiled from Rust on a cache miss; the WebAssembly target is installed once
-      # here, never by two Cargo runs at the same time. The newest stable Rust.
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
@@ -636,9 +604,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: "pnpm"
-
-      - name: Restore the daemon's SQLite shell
-        uses: ./.github/actions/restore-sqlite-shell
 
       - name: Install dependencies
         env:
@@ -698,9 +663,6 @@ jobs:
           node-version-file: .nvmrc
           cache: "pnpm"
 
-      - name: Restore the daemon's SQLite shell
-        uses: ./.github/actions/restore-sqlite-shell
-
       # `ELECTRON_SKIP_BINARY_DOWNLOAD` because this job never launches Electron: the desktop
       # `test:coverage` is `vitest run --project=renderer`, a happy-dom project, and the smoke
       # project that spawns the binary is not in the coverage set. Otherwise the `apps/desktop`
@@ -712,13 +674,10 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # The workspace builds the coverage run depends on come from the remote cache while their
-      # inputs are unchanged, the session search's addon among them. SHA-pinned.
+      # inputs are unchanged. SHA-pinned.
       - name: Turborepo remote cache (GitHub Actions cache backend)
         uses: rharkor/caching-for-turbo@2238fae6eb9a9936f92356f54cb3660200d105e7 # v2.5.1
 
-      # On a cache miss the daemon's build compiles the session search's addon and the desktop's
-      # compiles the compression module, both from Rust; the WebAssembly target is installed
-      # once here, never by two Cargo runs at the same time. The newest stable Rust.
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
