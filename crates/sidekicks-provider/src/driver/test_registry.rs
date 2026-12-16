@@ -70,7 +70,7 @@ use crate::driver::{
     ProviderAccountReader, ProviderRegistration,
 };
 use crate::port::session_message_reading_publisher::{
-    SessionMessageReading, SessionMessageReadingPublisher,
+    DeliveryNotes, SessionMessageReading, SessionMessageReadingPublisher,
 };
 use crate::process_registry::ProviderProcessRegistry;
 use crate::run::posture::ExecutionPostureService;
@@ -474,6 +474,8 @@ pub fn new_message_id() -> QueueItemId {
 }
 
 impl MessageTakenListener for RecordedQueue {
+    fn on_tool_boundary(&self, _boundary: crate::driver::run_control::RunToolBoundary) {}
+
     fn message_taken(&self, _session_id: SessionId, message_id: &str, _run_id: RunId) {
         lock(&self.taken).push(message_id.to_owned());
         self.changed.notify_one();
@@ -500,6 +502,17 @@ impl MessageGivenBackListener for RecordedQueue {
 }
 
 impl SessionMessageReadingPublisher for RecordedQueue {
+    fn has_notes(&self, _session_id: SessionId) -> bool {
+        false
+    }
+
+    fn take_notes(
+        &self,
+        _session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Option<DeliveryNotes<'_>>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn publish(&self, reading: SessionMessageReading) {
         lock(&self.readings).push(reading);
         self.changed.notify_one();

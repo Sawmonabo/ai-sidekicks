@@ -90,6 +90,7 @@ async fn a_frame_to_a_sleeping_session_wakes_it_and_arrives_from_the_daemon_s_in
             "session schedule stores",
         )))),
         Arc::clone(&readings),
+        Arc::default(),
     ));
     inboxes.bind(session_id).await;
     let recording = Arc::new(RecordingPorts::default());

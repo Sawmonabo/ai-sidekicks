@@ -11,7 +11,7 @@
 //!   start.
 
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rusqlite::Connection;
 use sidekicks_contracts::run::id::RunId;
@@ -171,14 +171,18 @@ fn receipt_to_sweep(
 }
 
 // Resumes one receipt and writes its end, logging an end left unwritten.
-async fn sweep_receipt(client: &McpClient, dispatch: &McpToolDispatch, swept: SweptReceipt) {
+async fn sweep_receipt(
+    client: &Arc<McpClient>,
+    dispatch: &Arc<McpToolDispatch>,
+    swept: SweptReceipt,
+) {
     let SweptReceipt {
         receipt,
         session_id,
         is_stopped,
     } = swept;
     let (receipt_id, run_id, is_backgrounded) =
-        (receipt.id, receipt.run_id, receipt.is_backgrounded);
+        (receipt.id, receipt.run_id, receipt.background.is_some());
     let standing = match (session_id, &receipt.task) {
         (Some(session_id), Some(task)) => client.standing_connection(session_id, &task.server_name),
         // No task names a server to stand on, and a run no session owns has none open; reading
@@ -187,6 +191,22 @@ async fn sweep_receipt(client: &McpClient, dispatch: &McpToolDispatch, swept: Sw
             McpStandingConnection::already_closed(client.stopping.clone())
         }
     };
+    if !is_stopped
+        && let Some(session_id) = session_id
+        && let Some(call) = &receipt.background
+        && let Some(proxy) = client.proxy.port().and_then(Weak::upgrade)
+    {
+        let resumed = super::agent::AgentDispatch {
+            client: Arc::clone(client),
+            dispatch: Arc::clone(dispatch),
+            standing,
+            run_id,
+            status: proxy.call_status(session_id, call.tool_call_id.clone()),
+            server: None,
+        };
+        resumed.resume(receipt, proxy.calls.as_ref()).await;
+        return;
+    }
     let cancellation = CancellationToken::new();
     if is_stopped {
         // The stop asked for before the restart.
@@ -208,6 +228,17 @@ async fn sweep_receipt(client: &McpClient, dispatch: &McpToolDispatch, swept: Sw
             return;
         }
     };
+    if is_backgrounded && (is_stopped || session_id.is_none()) && dispatched.settled_write.is_none()
+    {
+        if let Err(error) = dispatched
+            .receipts
+            .complete_at_session_close(receipt_id, dispatched.outcome)
+            .await
+        {
+            tracing::warn!(%error, "a closed session's background call could not be settled");
+        }
+        return;
+    }
     let (_, written) = dispatched.complete().await;
     match written {
         Ok(()) | Err(McpCallCompletionError::Settled) => {}

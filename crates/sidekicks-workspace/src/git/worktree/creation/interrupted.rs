@@ -123,6 +123,9 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             Ok(row) => row,
             Err(failure) => return vec![failure.into()],
         };
+        // Checking out an existing branch records it as its own base. The tree belongs
+        // to this creation but that branch predates it.
+        let created_branch = row.branch_name != row.base_ref;
         let folder = PathBuf::from(row.fs_root.as_str());
         let is_present = match crate::wsl::entry_kind(&self.deps.git, place.as_ref(), &folder)
             .await
@@ -170,10 +173,12 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                     return self.mark_row_failed(worktree_id).await;
                 }
             };
-            failures.extend(
-                delete_new_branch(&self.deps.git, place, repository, row.branch_name.as_str())
-                    .await,
-            );
+            if created_branch {
+                failures.extend(
+                    delete_new_branch(&self.deps.git, place, repository, row.branch_name.as_str())
+                        .await,
+                );
+            }
             if !failures.is_empty() {
                 return failures;
             }
@@ -205,17 +210,20 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                     let mut failures =
                         remove_tree_being_added(&self.deps.git, place, &folder, record_folder)
                             .await;
-                    failures.extend(
-                        delete_new_branch(
-                            &self.deps.git,
-                            place,
-                            repository,
-                            row.branch_name.as_str(),
-                        )
-                        .await,
-                    );
+                    if created_branch {
+                        failures.extend(
+                            delete_new_branch(
+                                &self.deps.git,
+                                place,
+                                repository,
+                                row.branch_name.as_str(),
+                            )
+                            .await,
+                        );
+                    }
                     failures
                 }
+                RecordBeingAdded::Absent if !created_branch => Vec::new(),
                 // git makes the `-b` branch before the record, so a kill between leaves the branch
                 // alone, which goes while it still names its base.
                 RecordBeingAdded::Absent => {

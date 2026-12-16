@@ -6,6 +6,7 @@
 //! its own inbox, which wakes it where it sleeps; a session the person runs in a terminal also has
 //! its reply awaited from before the write and is asked for an idle notice after it.
 
+use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,19 +20,20 @@ use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::connect_socket;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionMessageTarget,
-    no_session_named,
+    PERSON_CLOCK_TIME_FORMAT, SessionMessageDelivery, SessionMessageKind, SessionMessageSent,
+    SessionMessageTarget, message_with_files, no_session_named,
 };
 use tokio::io::AsyncWriteExt as _;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
 use uuid::Uuid;
 
 use crate::inbox::forward::SOCKET_ADDRESS_PREFIX;
+use crate::inbox::held_wait::compose_claude_wait_end_text;
 use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::inbox::receipts::{ELEMENT_CLOSING, ELEMENT_OPENING, HOP_CHAIN_SEPARATOR};
 use crate::live_sessions::{ClaudeLiveSession, read_live_sessions};
+use crate::run::start::{ClaudeDaemonTurnOpening, ClaudeRunStart};
 use crate::session::conversation_file::peer_replies::{ClaudePeerReplies, ClaudePeerReplyWait};
-use crate::session::restart::ClaudeSessionRestarts;
 
 /// The frame version Claude Code's own sender writes.
 const FRAME_VERSION: u8 = 1;
@@ -94,42 +96,64 @@ pub(crate) enum ClaudeInboxDeliveryError {
     /// The inbox refused the connection or the write, in the system's words.
     #[error("{0}")]
     Refused(#[source] io::Error),
-    /// The delivery is a wake-up or a reminder, which Claude Code is never sent: its waits hold
-    /// the call, and it keeps reminders of its own.
-    #[error("Claude Code is sent no wake-up or reminder: its waits hold the call")]
-    NotAMessage,
 }
 
 /// Delivers `delivery`, another session's message, into a Claude Code session from the daemon's
-/// inbox: a hosted session's to its own inbox, after the relaunch `restarts` holds its process owes
+/// inbox: a hosted session's to its own inbox, after the relaunch its process owes
 /// where it is due, a terminal session's to the socket its registry file names, found in the
 /// registry folders `registry_folders` reads, its reply kept awaited until its idle notice.
 /// Answers `Refused` with the no-session words where a terminal receiver is gone and with the
-/// system's words where its inbox refused the frame. Fails for a wake-up or a reminder, as the
+/// system's words where its inbox refused the frame. Fails as the
 /// relaunch or the registry folders' read fails, and as the reply's wait fails.
 pub(crate) async fn deliver_claude_session_message(
     inboxes: &ClaudeSessionInboxes,
-    restarts: &ClaudeSessionRestarts,
+    start: &ClaudeRunStart,
     registry_folders: BoxFuture<'_, Result<Vec<PathBuf>, DriverError>>,
     delivery: &SessionMessageDelivery,
 ) -> Result<SessionMessageSent, DriverError> {
-    let SessionMessageKind::Message {
-        body,
-        sender_level,
-        hop_chain,
-    } = &delivery.kind
-    else {
-        return Err(DriverError::Internal(Box::new(
-            ClaudeInboxDeliveryError::NotAMessage,
-        )));
+    inboxes
+        .bind_daemon_inbox()
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let (body, sender_level, hop_chain) = match &delivery.kind {
+        SessionMessageKind::Message {
+            body,
+            sender_level,
+            hop_chain,
+        } => (
+            message_with_files(body, &delivery.attachments),
+            *sender_level,
+            hop_chain.as_slice(),
+        ),
+        SessionMessageKind::Answer { body } => {
+            (Cow::Borrowed(body.as_str()), PermissionLevel::Ask, &[][..])
+        }
+        SessionMessageKind::WakeUp(end) => (
+            Cow::Owned(compose_claude_wait_end_text(&delivery.sender_name, end)),
+            PermissionLevel::Ask,
+            &[][..],
+        ),
+        SessionMessageKind::Reminder {
+            set_at,
+            due_at,
+            note,
+        } => (
+            Cow::Owned(format!(
+                "The reminder you set at {} for {} is due:\n{note}",
+                set_at.strftime(PERSON_CLOCK_TIME_FORMAT),
+                due_at.strftime(PERSON_CLOCK_TIME_FORMAT)
+            )),
+            PermissionLevel::Ask,
+            &[][..],
+        ),
     };
     let message = ClaudePeerMessage {
         message_id: Uuid::from(delivery.message_id),
         sender_session_id: delivery.sender_session_id,
         sender_name: &delivery.sender_name,
-        sender_level: *sender_level,
+        sender_level,
         hop_chain,
-        body,
+        body: &body,
     };
     let daemon_inbox = inboxes.daemon_inbox_address();
     let peer_replies = inboxes.peer_replies();
@@ -137,13 +161,35 @@ pub(crate) async fn deliver_claude_session_message(
         SessionMessageTarget::Hosted(session_id) => {
             // A message into an idle session starts Claude Code's own turn, so the relaunch its
             // process owes goes first where it is due.
-            restarts.relaunch_owed_before_turn(*session_id).await?;
+            start.wake_if_asleep(*session_id).await?;
+            start
+                .restarts
+                .relaunch_owed_before_turn(*session_id)
+                .await?;
             let inbox = inboxes.session_inbox_address(*session_id);
+            let run_id = start
+                .routes
+                .lead_run_on(*session_id)
+                .map(|lead| lead.run_id);
+            inboxes.hosted.sending(*session_id, run_id, delivery);
+            if start.slots.live_session(*session_id).is_none() {
+                let from = format!("{SOCKET_ADDRESS_PREFIX}{}", daemon_inbox.as_str());
+                let opening = ClaudeDaemonTurnOpening::Peer {
+                    inbox: PathBuf::from(inbox.as_str()),
+                    frame: compose_message_frame(&from, &message),
+                };
+                start
+                    .start_daemon_turn(*session_id, opening)
+                    .await
+                    .inspect_err(|_| inboxes.hosted.forget(&delivery.message_id.to_string()))?;
+                return Ok(SessionMessageSent::Sent);
+            }
             let receiver = ClaudeInboxReceiver::Hosted {
                 inbox: Path::new(inbox.as_str()),
             };
             deliver_claude_peer_message(daemon_inbox.as_str(), peer_replies, receiver, &message)
                 .await
+                .inspect_err(|_| inboxes.hosted.forget(&delivery.message_id.to_string()))
         }
         SessionMessageTarget::Terminal(provider_session_id) => {
             let sessions = read_live_sessions(&registry_folders.await?).await;
@@ -223,16 +269,15 @@ pub(crate) async fn deliver_claude_peer_message(
             write_frame(inbox, &frame)
                 .await
                 .map_err(ClaudeInboxDeliveryError::Refused)?;
-            let notice_request = json!({
-                "msgV": FRAME_VERSION,
-                "type": "control",
-                "action": IDLE_NOTICE_REQUEST_ACTION,
-                "msg_id": notice_id.to_string(),
-                "from": from,
-                "from_mode": sender_mode(message.sender_level),
-            });
             // The message is in, so the delivery stands; only the wait for its reply is lost.
-            if let Err(error) = write_frame(inbox, &notice_request).await {
+            if let Err(error) = request_idle_notice(
+                inbox,
+                daemon_inbox,
+                &notice_id.to_string(),
+                message.sender_level,
+            )
+            .await
+            {
                 tracing::warn!(
                     error = &error as &(dyn std::error::Error + 'static),
                     "a terminal session's idle notice could not be asked for, so its reply to a \
@@ -245,6 +290,24 @@ pub(crate) async fn deliver_claude_peer_message(
             })
         }
     }
+}
+
+/// Requests the next idle transition, including a receiver already idle when the request arrives.
+pub(crate) async fn request_idle_notice(
+    inbox: &Path,
+    daemon_inbox: &str,
+    notice_id: &str,
+    level: PermissionLevel,
+) -> io::Result<()> {
+    let request = json!({
+        "msgV": FRAME_VERSION,
+        "type": "control",
+        "action": IDLE_NOTICE_REQUEST_ACTION,
+        "msg_id": notice_id,
+        "from": format!("{SOCKET_ADDRESS_PREFIX}{daemon_inbox}"),
+        "from_mode": sender_mode(level),
+    });
+    write_frame(inbox, &request).await
 }
 
 // The `user` frame carrying `message` from `from`, under the daemon's id as both its `uuid` and
@@ -326,9 +389,9 @@ fn sender_mode(level: PermissionLevel) -> &'static str {
     }
 }
 
-// Writes `frame` as one line on a connection of its own to `inbox`, as Claude Code's own sender
-// does, and closes it; Claude Code writes nothing back on it.
-async fn write_frame(inbox: &Path, frame: &Value) -> io::Result<()> {
+/// Writes `frame` as one line on a connection of its own to `inbox`, as Claude Code's own sender
+/// does, and closes it. Claude Code writes nothing back on it.
+pub(crate) async fn write_frame(inbox: &Path, frame: &Value) -> io::Result<()> {
     let mut line = serde_json::to_vec(frame).expect("a frame serializes");
     line.push(b'\n');
     let mut connection = connect_socket(inbox).await?;

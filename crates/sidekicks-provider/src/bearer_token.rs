@@ -37,7 +37,7 @@ impl BearerToken {
     /// The token a process the daemon handed it to still presents after the daemon restarted,
     /// read back from the daemon's private record of that process; `None` for text that is not a
     /// token's lowercase hex.
-    pub(crate) fn kept(text: &str) -> Option<Self> {
+    pub fn kept(text: &str) -> Option<Self> {
         let mut bytes = Zeroizing::new([0_u8; TOKEN_BYTES]);
         let decoded = base16ct::lower::decode(text, &mut bytes[..]).ok()?.len();
         (decoded == TOKEN_BYTES).then_some(Self(bytes))

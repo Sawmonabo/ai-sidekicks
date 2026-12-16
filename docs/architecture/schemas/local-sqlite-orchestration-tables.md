@@ -175,12 +175,31 @@ CREATE TABLE session_paused_message_queue (
   UNIQUE (target_session_id, source_event_id)  -- one hold per send, so a re-delivery attempt after a restart queues nothing twice
 ) STRICT;
 
+CREATE INDEX idx_paused_messages_source ON session_paused_message_queue(source_session_id);
+
+-- One entry for each send still waiting for a report from its provider. Both its words and
+-- its latest state live in the log. A restart follows the same turn from those two events.
+CREATE TABLE session_open_sends (
+  message_id         TEXT PRIMARY KEY,
+  source_session_id  TEXT NOT NULL,
+  target_session_id  TEXT NOT NULL,
+  source_event_id    TEXT NOT NULL,
+  latest_event_id    TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX idx_open_sends_source ON session_open_sends(source_session_id);
+CREATE INDEX idx_open_sends_target ON session_open_sends(target_session_id);
+
 -- What each session waits on: one row per awaited session of one waiting call, so the call is
 -- answered or woken at the first of them to finish or need the person, and still is after a restart.
 CREATE TABLE session_waits (
   session_id          TEXT NOT NULL,   -- the waiting session
   tool_call_id        TEXT NOT NULL,   -- the provider's id of the call that waits
   awaited_session_id  TEXT NOT NULL,
+  target              TEXT NOT NULL,   -- the caller's run and wake id, the name it saw and the provider to ask about a terminal
+  message_id          TEXT UNIQUE,     -- the wait on a send or start
+  received            INTEGER NOT NULL DEFAULT 0 CHECK (received IN (0, 1)),
+  turn_record         TEXT,            -- the receiving run or terminal turn, written with its receipt
   form                TEXT NOT NULL
                       CHECK (form IN ('held', 'answeredThenWoken')),  -- how the caller's provider waits: the call held open and answered with the awaited session's result, or answered at once and the waiting session woken with a new turn
   created_at          TEXT NOT NULL,

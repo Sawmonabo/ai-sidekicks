@@ -480,7 +480,9 @@ impl ClaudeDriver {
         ));
         let goal_endings = Arc::new(ClaudeGoalEndings::default());
         let pricing = Arc::clone(self.exports.pricing());
+        let hosted = Arc::new(crate::delivery::peer_arrival::ClaudeHostedMessages::default());
         let delivery = Arc::new(ClaudeDeliveryStream::new(ClaudeStreamDependencies {
+            hosted: Arc::clone(&hosted),
             engine: Arc::clone(engine),
             dispatch: Arc::clone(dispatch),
             routes: Arc::clone(&routes),
@@ -538,6 +540,7 @@ impl ClaudeDriver {
                 slots.clone(),
                 Arc::clone(&idle_sleep),
                 Arc::clone(&ports.session_message_readings),
+                Arc::clone(&hosted),
             ));
             let run_start = ClaudeRunStart {
                 slots: slots.clone(),

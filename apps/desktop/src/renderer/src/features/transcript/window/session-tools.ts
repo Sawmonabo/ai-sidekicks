@@ -1,0 +1,118 @@
+import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
+import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/session/messaging";
+import type { SessionToolUpdatedPayload } from "@ai-sidekicks/contracts/session/tool";
+import type {
+  ProjectedTranscriptRow,
+  SessionToolActivity,
+} from "#renderer/store/session/entities/vocabulary.js";
+import { projectedPayload, readWireCount } from "#renderer/store/session/events/wire-payload.js";
+import type { PublishedKeyedList } from "./published-keyed-list.js";
+
+/** Join the provider's timing, the tool's answer and delivery changes on one transcript row. */
+export class SessionToolRows {
+  readonly #calls = new Map<string, number>();
+  readonly #messages = new Map<string, number>();
+  readonly #waiting = new Map<string, SessionMessageUpdatedPayload>();
+  readonly #rows: PublishedKeyedList<Row, Row>;
+  #queue: number | undefined;
+
+  public constructor(rows: PublishedKeyedList<Row, Row>) {
+    this.#rows = rows;
+  }
+
+  /** Attach an update to an earlier row or publish it here when the opening is outside the page. */
+  public admit(row: Row): Row {
+    const payload = projectedPayload(row);
+    if (row.type === "session.message.updated") {
+      return this.#message(row, payload as unknown as SessionMessageUpdatedPayload);
+    }
+    if (row.type === "session.tool.updated") {
+      const call = payload as unknown as SessionToolUpdatedPayload;
+      return this.#merge(row, { call }, this.#callPosition(row, call));
+    }
+    if (
+      row.type !== TOOL_CALL_OPENING_EVENT_TYPE &&
+      row.type !== "agent.toolCall.failed" &&
+      row.type !== "agent.toolCall.completed"
+    )
+      return row;
+    const run = payload["runId"];
+    const id = payload["toolCallId"];
+    if (typeof run !== "string" || typeof id !== "string") return row;
+    const key = callKey(row, run, id);
+    const position = this.#calls.get(key);
+    if (position === undefined) {
+      if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) this.#calls.set(key, this.#rows.length);
+      return row;
+    }
+    const opening = this.#rows.at(position)!;
+    if (opening.sessionTool === undefined) return row;
+    const durationMs = readWireCount(payload, "durationMs");
+    return this.#merge(row, durationMs === undefined ? {} : { durationMs }, position);
+  }
+
+  #callPosition(row: Row, call: { readonly runId?: string; readonly toolCallId?: string }): number {
+    if (call.runId === undefined || call.toolCallId === undefined) return this.#rows.length;
+    const key = callKey(row, call.runId, call.toolCallId);
+    const position = this.#calls.get(key) ?? this.#rows.length;
+    this.#calls.set(key, position);
+    return position;
+  }
+
+  #merge(row: Row, change: SessionToolActivity, position: number): Row {
+    if (position === this.#rows.length) return { ...row, sessionTool: change };
+    const opening = this.#rows.at(position)!;
+    this.#rows.set(position, { ...opening, sessionTool: { ...opening.sessionTool, ...change } });
+    return { ...row, hasSessionOpening: true };
+  }
+
+  #message(row: Row, message: SessionMessageUpdatedPayload): Row {
+    // Long calls settle on their own tool row.
+    if (message.content?.kind === "taskResult") return row;
+    const key = message.sourceSessionId + ":" + message.messageId;
+    if (
+      message.sourceSessionId === row.sessionId &&
+      message.targetSessionId !== row.sessionId &&
+      (message.content?.kind === "answer" || message.content?.kind === "wakeUp")
+    )
+      return row;
+    if (message.sourceSessionId !== row.sessionId) {
+      if (message.state === "queued") {
+        this.#waiting.set(key, message);
+        this.#queue ??= this.#rows.length;
+        return this.#merge(row, { waiting: [...this.#waiting.values()] }, this.#queue);
+      }
+      if (this.#waiting.delete(key) && this.#queue !== undefined) {
+        const queue = this.#rows.at(this.#queue)!;
+        if (this.#waiting.size === 0) {
+          this.#rows.set(this.#queue, { ...queue, hasSessionOpening: true });
+          this.#queue = undefined;
+        } else {
+          this.#merge(row, { waiting: [...this.#waiting.values()] }, this.#queue);
+        }
+      }
+      if (message.state !== "delivered") return row;
+    }
+    const known = this.#messages.get(key);
+    if (known === undefined && message.content === undefined) return row;
+    const position = known ?? this.#callPosition(row, message);
+    const previous = this.#rows.at(position)?.sessionTool?.message;
+    this.#messages.set(key, position);
+    const updated =
+      previous === undefined
+        ? message
+        : {
+            ...previous,
+            ...message,
+            attachments:
+              message.attachments.length === 0 ? previous.attachments : message.attachments,
+          };
+    return this.#merge(row, { message: updated }, position);
+  }
+}
+
+type Row = ProjectedTranscriptRow;
+
+function callKey(row: Row, run: string, tool: string): string {
+  return run + ":" + (row.kind === "run" ? row.epoch : "") + ":" + tool;
+}

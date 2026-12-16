@@ -191,7 +191,7 @@ impl ServerRequests {
 
     /// Sends `request` through rmcp's types within `wait`'s bound. Fails as
     /// [`Self::send_bounded`] does, or with the server's error.
-    async fn send_request(
+    pub(super) async fn send_request(
         &self,
         request: ClientRequest,
         wait: RequestWait,
@@ -327,7 +327,7 @@ impl ServerRequests {
     /// its items and next cursor read by `read`, with whether the list was read to its end. Fails
     /// as a page's request fails, and with [`ServiceError::UnexpectedResponse`] for a page `read`
     /// does not take.
-    async fn list_every_page<Item>(
+    pub(super) async fn list_every_page<Item>(
         &self,
         method: &str,
         request: impl Fn(PaginatedRequestParams) -> ClientRequest,

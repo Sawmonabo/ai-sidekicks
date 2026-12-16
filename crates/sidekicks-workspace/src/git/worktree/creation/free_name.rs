@@ -1,7 +1,7 @@
 //! The first name a new tree can take, and the tree made at it. Git's branch-name rule judges each
 //! candidate first. A name the daemon derived then moves to its next ordinal while a live tree, a
 //! branch or a folder holds it, and a name the caller supplied is refused instead. The creation's
-//! row then names the candidate before git runs there. `worktree add -b` makes the tree; its
+//! row then names the candidate before git runs there. `worktree add` makes the tree; its
 //! taken-branch or taken-folder line moves a derived name on and refuses a supplied one, and a tree
 //! git made before its checkout hook failed is kept, the hook's words beside it.
 
@@ -68,7 +68,7 @@ struct TakenNames {
     common_folder: PathBuf,
 }
 
-// What one `worktree add -b` did.
+// What one `worktree add` did.
 enum AddOutcome {
     Made(MadeTree),
     // Git refused the branch as taken, with its line.
@@ -92,7 +92,13 @@ impl NameWalk<'_> {
         collision: NameCollision,
         base_ref: &GitRefName,
         row: &mut CreatingRow<'_>,
+        existing: bool,
     ) -> Result<MadeTree, WorktreeCreationError> {
+        let collision = if existing {
+            NameCollision::Refuse
+        } else {
+            collision
+        };
         let taken = match collision {
             NameCollision::Suffix => Some(self.read_taken_names().await?),
             NameCollision::Refuse => None,
@@ -133,7 +139,10 @@ impl NameWalk<'_> {
                     }
                 },
             }
-            match self.add_worktree(name, base_ref, &common_folder).await? {
+            match self
+                .add_worktree(name, base_ref, &common_folder, existing)
+                .await?
+            {
                 AddOutcome::Made(tree) => return Ok(tree),
                 AddOutcome::Taken(git_line) => match collision {
                     NameCollision::Refuse => {
@@ -281,6 +290,7 @@ impl NameWalk<'_> {
         name: WorktreeName,
         base_ref: &GitRefName,
         common_folder: &Path,
+        existing: bool,
     ) -> Result<AddOutcome, WorktreeCreationError> {
         if let Some(parent) = name.folder_path.parent() {
             disk::ensure_parent(self.git, self.place(), parent)
@@ -300,10 +310,17 @@ impl NameWalk<'_> {
                 .map_err(|failure| {
                     create_failed(WorktreeCreateFailureReason::GitInvocationFailed, failure)
                 })?;
-        let mut arguments = in_folder(
-            self.repository(),
-            &["worktree", "add", "-b", &name.branch_name],
-        );
+        let mut arguments = if existing {
+            if is_branch_new {
+                return Err(refused(WorktreeCreateFailureReason::BaseRefUnresolved));
+            }
+            in_folder(self.repository(), &["worktree", "add", "--no-guess-remote"])
+        } else {
+            in_folder(
+                self.repository(),
+                &["worktree", "add", "-b", &name.branch_name],
+            )
+        };
         arguments.push(name.folder_path.clone().into_os_string());
         arguments.push(OsString::from(base_ref.as_str()));
         let records_hold = hold_records_in(self.git, self.place(), common_folder)
@@ -319,6 +336,7 @@ impl NameWalk<'_> {
         let Err(failure) = added else {
             return Ok(AddOutcome::Made(MadeTree {
                 name,
+                created_branch: is_branch_new,
                 hook_output: None,
             }));
         };
@@ -361,6 +379,7 @@ impl NameWalk<'_> {
                 };
                 return Ok(AddOutcome::Made(MadeTree {
                     name,
+                    created_branch: is_branch_new,
                     hook_output: Some(hook_output),
                 }));
             }
@@ -492,6 +511,7 @@ mod tests {
                 name,
                 &CreationFixture::base_ref(),
                 &fixture.repository.join(".git"),
+                false,
             )
             .await
             .expect("the taken folder is an outcome, not a failure");

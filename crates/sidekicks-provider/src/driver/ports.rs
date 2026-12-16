@@ -27,10 +27,11 @@ use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::ProviderAccountRegistry;
 use crate::account::usage_turns::unpriced::UnpricedUsageKey;
 use crate::callback_tools::host::CallbackToolHost;
+use crate::callback_tools::tasks::BackgroundCalls;
 use crate::command::running_set::RunningCommandSets;
 use crate::driver::contract::account::WindowTurnSpend;
 use crate::driver::contract::error::DriverError;
-use crate::driver::run_control::DaemonTurnBindingResolver;
+use crate::driver::run_control::{DaemonTurnBindingResolver, RunToolBoundary};
 use crate::driver::session_control::DriverResumeResult;
 use crate::driver::{ProviderAccountReader, SessionSpawnContextResolver};
 use crate::port::agent_tree_lookup::AgentTreeLookup;
@@ -80,6 +81,9 @@ pub type BindingReports = Arc<PortRegistration<Arc<dyn BindingReportListener>>>;
 
 /// The run queue's intake of a message the provider took into a run's turn.
 pub trait MessageTakenListener: Send + Sync {
+    /// The provider reached a step at which the queue may hand over waiting messages.
+    fn on_tool_boundary(&self, boundary: RunToolBoundary);
+
     /// The provider took the message `message_id`, which the queue handed it, into `run_id`'s turn
     /// on `session_id`.
     fn message_taken(&self, session_id: SessionId, message_id: &str, run_id: RunId);
@@ -371,6 +375,8 @@ pub struct DriverPorts {
     pub tool_server_route: Arc<PortRegistration<Arc<dyn ToolServerRoute>>>,
     /// The one callback-tool dispatcher, which each spawn's callback tools are bound through.
     pub callback_tool_host: Arc<PortRegistration<Arc<CallbackToolHost>>>,
+    /// The daemon calls for which the provider receives a task handle.
+    pub background_tasks: Arc<BackgroundCalls>,
     /// The agents stream's wakeup for a live binding report, dropped before registration.
     pub binding_reports: BindingReports,
     /// The daemon's follow of a level or mode a provider reported running.
@@ -487,6 +493,7 @@ impl DriverPorts {
             in_process_tool_servers: Arc::new(PortRegistration::new("in-process tool servers")),
             tool_server_route: Arc::new(PortRegistration::new("tool server route")),
             callback_tool_host: Arc::new(PortRegistration::new("callback tool host")),
+            background_tasks: Arc::default(),
             binding_reports: Arc::new(PortRegistration::new("binding reports")),
             session_level_followers: Arc::new(PortRegistration::new("session level followers")),
             run_pauses: Arc::new(PortRegistration::new("run pauses")),

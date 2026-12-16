@@ -15,6 +15,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 
+use crate::callback_tools::tasks;
 use crate::driver::contract::error::DriverError;
 use crate::driver::error_causes::session_process_unavailable;
 use crate::driver::session_control::{
@@ -192,6 +193,12 @@ impl AgentSettings {
             }
         }
         Ok(())
+    }
+
+    /// A task control belongs to the call that produced its handle and checks the calling
+    /// agent when it runs. The saved list governs only independently selectable tools.
+    pub fn allows_callback(&self, name: &str) -> bool {
+        matches!(name, tasks::OUTPUT | tasks::STOP) || self.allows_tool(name)
     }
 
     /// Whether the agent admits this tool, or uses provider defaults.

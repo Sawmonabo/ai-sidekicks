@@ -1,12 +1,14 @@
-//! Where the run engine's inbound dispatch sends a run's live-only state, a provider's safety hold
-//! on a turn, to the subscribers of the run's session state stream. Nothing here is stored.
+//! Live safety holds and message deliveries for subscribers to a session's run state.
 
+use sidekicks_contracts::run::control::RunSessionSend;
 use sidekicks_contracts::session::controls::events::RunSafetyBufferingUpdatedPayload;
 
 /// The run state stream's live intake, registered through a `PortRegistration`. It never blocks or
-/// fails back into the provider's stream; it keeps a hold that is on in memory only, for a stream
-/// that opens later, and a hold arriving before the publisher is registered is dropped.
+/// fails back into the provider's stream. Active holds and open sends replay on subscribe.
 pub trait RunStatePublisher: Send + Sync {
     /// Publishes a turn's safety hold, on or off.
     fn publish(&self, hold: RunSafetyBufferingUpdatedPayload);
+
+    /// Publishes one message's current state, keeping the latest per open call for replay.
+    fn publish_session_send(&self, send: RunSessionSend, open: bool);
 }

@@ -1,272 +1,280 @@
-//! The paused queue: every message addressed to a paused session, in arrival order, each row naming
-//! the send's own event, never its words. Its rows are delivered one at a time when the session
-//! continues, each deleted in the write that records its delivery.
+//! Durable arrival order for a paused session. A queue row references the first delivery event,
+//! so attachments and message text stay out of it.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
-use rusqlite::types::Value;
-use rusqlite::{Row, named_params};
-use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use futures::future::BoxFuture;
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{
-    returned_integer, returned_parsed, safe_int_column, text_column,
+use sidekicks_contracts::session::messaging::{
+    SessionMessageKind, SessionMessageState, SessionMessageUpdatedPayload,
 };
-use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::port::run_pause::ContinuedMessagesError;
+use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::text_column;
 
-use crate::directory::lookups::write_while_session_exists;
-use crate::messaging::SessionMessagingError;
+/// Reads for admission, a send, the head of a queue, an interruption and recovery.
+pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 7;
 
-/// The statements the store's reads run: a target's held messages.
-pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 1;
-
-/// Deletes every message held for, or sent by, the session the `@sessionId` parameter names: the
-/// purge of it, whose held sends could no longer be read or answered.
+/// Purges both ends of a session's queue after its outstanding sends have been settled.
 pub const DELETE_SESSION_PAUSED_MESSAGES_SQL: &str = "DELETE FROM session_paused_message_queue
   WHERE target_session_id = @sessionId OR source_session_id = @sessionId";
 
-// The `WHERE` lets SQLite read the upsert clause after an `INSERT … SELECT`.
-const ENQUEUE_SQL: &str = "INSERT INTO session_paused_message_queue
-    (target_session_id, arrival_sequence, source_session_id, source_event_id, arrived_at)
-  SELECT @targetSessionId, COALESCE(MAX(arrival_sequence), 0) + 1, @sourceSessionId,
-    @sourceEventId, @arrivedAt
-  FROM session_paused_message_queue WHERE target_session_id = @targetSessionId
-  ON CONFLICT (target_session_id, source_event_id) DO NOTHING
-  RETURNING arrival_sequence";
+/// Remove a purged session's in-flight sends, from or to it.
+pub const DELETE_SESSION_OPEN_SENDS_SQL: &str = "DELETE FROM session_open_sends
+    WHERE target_session_id = @sessionId OR source_session_id = @sessionId";
 
-const SELECT_TARGET_SQL: &str = "SELECT target_session_id, arrival_sequence, source_session_id,
-    source_event_id, arrived_at
-  FROM session_paused_message_queue WHERE target_session_id = @targetSessionId
-  ORDER BY arrival_sequence";
+/// The shared gate around a change of run state and admitting messages to the provider.
+pub trait PausedMessages: Send + Sync {
+    /// Fence sends until the new state can be read.
+    fn hold(&self, session_id: SessionId) -> BoxFuture<'_, KeyHold<'_, SessionId>>;
 
-const DELETE_DELIVERED_SQL: &str = "DELETE FROM session_paused_message_queue
-  WHERE target_session_id = @targetSessionId AND arrival_sequence = @arrivalSequence";
+    /// Admit the messages in arrival order after a continue or a failed pause.
+    fn resume(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), ContinuedMessagesError>>;
+}
 
-// Each drain answers its deleted rows in the columns `held_message_of_returned` reads.
-const DRAIN_TARGET_SQL: &str = "DELETE FROM session_paused_message_queue
-  WHERE target_session_id = @targetSessionId
-  RETURNING target_session_id, arrival_sequence, source_session_id, source_event_id, arrived_at";
-
-const DRAIN_PAIR_SQL: &str = "DELETE FROM session_paused_message_queue
-  WHERE (target_session_id = @sessionId AND source_session_id = @peerSessionId)
-     OR (target_session_id = @peerSessionId AND source_session_id = @sessionId)
-  RETURNING target_session_id, arrival_sequence, source_session_id, source_event_id, arrived_at";
-
-/// One message held for a paused session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The original send, referenced by its first event even after a provider gives it back.
 pub struct HeldMessage {
-    /// The paused session it is addressed to.
-    pub target_session_id: SessionId,
-    /// Its place in the target's arrival order, from 1.
-    pub arrival_sequence: SafeInt<1>,
+    /// Original event containing the words and attachments.
+    pub source_event_id: String,
     /// The sending session.
     pub source_session_id: SessionId,
-    /// The send's own event in the sending session's log, which holds the words.
-    pub source_event_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
-    /// When it reached the daemon.
-    pub arrived_at: WireInstant,
+    /// True for a provider handoff still awaiting delivery or an answer.
+    pub handed_over: bool,
+    /// The delivery record.
+    pub send: SessionMessageUpdatedPayload,
 }
 
-/// What a hold of one send did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PausedQueueHold {
-    /// The send is held at this place in the target's arrival order.
-    Held {
-        /// Its place, from 1.
-        arrival_sequence: SafeInt<1>,
-    },
-    /// The send was already held for the target, so nothing was added.
-    AlreadyHeld,
-}
-
-/// Deletes the delivered message `message`, for the write that records its delivery, which it
-/// refuses and rolls back when the row is already gone, so one message is never delivered twice.
-pub fn delivered_statement(message: &HeldMessage) -> WriteStatement {
+/// Append this hold with the queued event. The target's counter advances in the writer.
+pub fn enqueue_statement(
+    target: SessionId,
+    source: SessionId,
+    source_event_id: &str,
+) -> WriteStatement {
     WriteStatement {
-        sql: Cow::Borrowed(DELETE_DELIVERED_SQL),
+        sql: Cow::Borrowed(
+            "INSERT INTO session_paused_message_queue
+            (target_session_id, arrival_sequence, source_session_id, source_event_id, arrived_at)
+          SELECT @target, COALESCE(MAX(arrival_sequence), 0) + 1, @source, @event, @now
+          FROM session_paused_message_queue WHERE target_session_id = @target
+          ON CONFLICT (target_session_id, source_event_id) DO NOTHING",
+        ),
         bindings: StatementBindings::Named(vec![
-            text_binding(
-                "@targetSessionId",
-                message.target_session_id.text().as_str(),
-            ),
-            (
-                Cow::Borrowed("@arrivalSequence"),
-                Value::Integer(i64::from(message.arrival_sequence)),
-            ),
+            text_binding("@target", target.text().as_str()),
+            text_binding("@source", source.text().as_str()),
+            text_binding("@event", source_event_id),
+            text_binding("@now", WireInstant::now().as_str()),
+        ]),
+        expected_row_count: None,
+    }
+}
+
+/// The release belongs to the event that settles the hold. A stale release rolls back both.
+pub fn delivered_statement(message: &HeldMessage) -> WriteStatement {
+    if message.handed_over {
+        return WriteStatement {
+            sql: Cow::Borrowed("DELETE FROM session_open_sends WHERE message_id = @messageId"),
+            bindings: StatementBindings::Named(vec![text_binding(
+                "@messageId",
+                &message.send.message_id,
+            )]),
+            expected_row_count: Some(1),
+        };
+    }
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "DELETE FROM session_paused_message_queue
+          WHERE target_session_id = @target AND source_event_id = @event",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@target", message.send.target_session_id.text().as_str()),
+            text_binding("@event", &message.source_event_id),
         ]),
         expected_row_count: Some(1),
     }
 }
 
-/// Reads the paused queue through the daemon's read pool and writes it through its writer.
-pub struct PausedQueueStore {
-    pool: Arc<DatabaseReadPool>,
-    writer: Arc<DatabaseWriter>,
+/// Read the original send for replay of a composer's idempotency key.
+pub fn read_sent_message(
+    reader: &Connection,
+    source_session_id: SessionId,
+    message_id: &str,
+) -> rusqlite::Result<Option<SessionMessageUpdatedPayload>> {
+    Ok(read_original(reader, source_session_id, message_id)?.map(|(_, send)| send))
 }
 
-impl PausedQueueStore {
-    /// The store reading through `pool` and writing through `writer`.
-    pub fn new(pool: Arc<DatabaseReadPool>, writer: Arc<DatabaseWriter>) -> Self {
-        Self { pool, writer }
-    }
-
-    /// Holds the send `source_event_id` from `source_session_id` for the paused
-    /// `target_session_id`, at the target's next place, arrived now; a send already held answers
-    /// [`PausedQueueHold::AlreadyHeld`]. Fails with [`SessionMessagingError::Write`]:
-    /// `session.notFound` for a target this daemon holds no row for, or the write not kept.
-    pub async fn hold(
-        &self,
-        target_session_id: &SessionId,
-        source_session_id: &SessionId,
-        source_event_id: &FreeFormText<EVENT_FIELD_MAX_LEN>,
-    ) -> Result<PausedQueueHold, SessionMessagingError> {
-        let arrived_at = WireInstant::now();
-        let result = write_while_session_exists(
-            &self.writer,
-            target_session_id,
-            WriteStatement {
-                sql: Cow::Borrowed(ENQUEUE_SQL),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@targetSessionId", target_session_id.text().as_str()),
-                    text_binding("@sourceSessionId", source_session_id.text().as_str()),
-                    text_binding("@sourceEventId", source_event_id.as_str()),
-                    text_binding("@arrivedAt", arrived_at.as_str()),
-                ]),
-                expected_row_count: None,
+/// Read the event a driver reading refers to. With a terminal caller the local log is the target's.
+pub fn read_original(
+    reader: &Connection,
+    log_session_id: SessionId,
+    message_id: &str,
+) -> rusqlite::Result<Option<(String, SessionMessageUpdatedPayload)>> {
+    reader
+        .prepare_cached(
+            "SELECT id, payload FROM session_events
+        WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
+        ORDER BY sequence LIMIT 1",
+        )?
+        .query_row(
+            params![
+                message_id,
+                log_session_id.text().as_str(),
+                SessionEventType::SessionMessageUpdated.as_str()
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    text_column(row, 1, |text| serde_json::from_str(&text))?,
+                ))
             },
         )
-        .await?;
-        let Some(row) = result.rows.first() else {
-            return Ok(PausedQueueHold::AlreadyHeld);
+        .optional()
+}
+
+/// A late reply must not wake a session after the exchange was interrupted.
+pub fn read_open_send(
+    reader: &Connection,
+    message_id: &str,
+) -> rusqlite::Result<Option<(String, SessionMessageUpdatedPayload)>> {
+    reader
+        .prepare_cached(
+            "SELECT q.source_event_id, e.payload
+        FROM session_open_sends q LEFT JOIN session_events e ON e.id = q.source_event_id
+        WHERE q.message_id = ?1",
+        )?
+        .query_row([message_id], |row| {
+            Ok((
+                row.get(0)?,
+                text_column(row, 1, |text| serde_json::from_str(&text))?,
+            ))
+        })
+        .optional()
+}
+
+/// Only the head is read into memory while resuming a long queue.
+pub fn next_held(reader: &Connection, target: SessionId) -> rusqlite::Result<Option<HeldMessage>> {
+    reader
+        .prepare_cached(
+            "SELECT q.source_event_id, q.source_session_id, e.payload, 0
+        FROM session_paused_message_queue q LEFT JOIN session_events e ON e.id = q.source_event_id
+        WHERE q.target_session_id = ?1 ORDER BY q.arrival_sequence LIMIT 1",
+        )?
+        .query_row([target.text().as_str()], held_message)
+        .optional()
+}
+
+/// Both directions of a pair's outstanding sends, or all of a session's for a purge.
+pub fn held_for(
+    reader: &Connection,
+    session_id: SessionId,
+    peer: Option<SessionId>,
+) -> rusqlite::Result<Vec<HeldMessage>> {
+    let peer = peer.map(|id| id.to_string());
+    reader
+        .prepare_cached(
+            "SELECT q.source_event_id, q.source_session_id,
+          json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()), 0
+        FROM session_paused_message_queue q LEFT JOIN session_events e ON e.id = q.source_event_id
+        WHERE (q.target_session_id = ?1 AND (?2 IS NULL OR q.source_session_id = ?2))
+           OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2))
+        UNION ALL
+        SELECT q.source_event_id, q.source_session_id,
+          json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()), 1
+        FROM session_open_sends q LEFT JOIN session_events e ON e.id = q.latest_event_id
+        WHERE (q.target_session_id = ?1 AND (?2 IS NULL OR q.source_session_id = ?2))
+           OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2))",
+        )?
+        .query_map(params![session_id.text().as_str(), peer], held_message)?
+        .collect()
+}
+
+/// All sessions with a pending delivery at startup.
+pub fn queued_targets(reader: &Connection) -> rusqlite::Result<Vec<SessionId>> {
+    reader
+        .prepare_cached("SELECT DISTINCT target_session_id FROM session_paused_message_queue")?
+        .query_map([], |row| text_column(row, 0, |text| SessionId::new(&text)))?
+        .collect()
+}
+
+fn held_message(row: &Row<'_>) -> rusqlite::Result<HeldMessage> {
+    Ok(HeldMessage {
+        source_event_id: row.get(0)?,
+        handed_over: row.get(3)?,
+        source_session_id: text_column(row, 1, |text| SessionId::new(&text))?,
+        send: text_column(row, 2, |text| serde_json::from_str(&text))?,
+    })
+}
+
+/// Whether a delivery can still advance, including one that waits for a resume.
+pub fn is_open_send(send: &SessionMessageUpdatedPayload) -> bool {
+    match send.state {
+        SessionMessageState::Queued | SessionMessageState::Sent | SessionMessageState::Held => true,
+        SessionMessageState::Delivered => {
+            matches!(send.content, Some(SessionMessageKind::Message { .. }))
+                && (send.turn_record.is_some()
+                    || (send.starts_turn && send.receiver_run_id.is_some()))
+        }
+        SessionMessageState::Refused
+        | SessionMessageState::Replied
+        | SessionMessageState::NotDelivered => false,
+    }
+}
+
+/// Retain only messages the provider can still answer. A send returned by the provider
+/// goes back into the paused queue and no longer belongs to this index.
+pub fn open_send_statement(
+    send: &SessionMessageUpdatedPayload,
+    original: &str,
+    latest: &str,
+) -> WriteStatement {
+    let open = send.state != SessionMessageState::Queued && is_open_send(send);
+    let id = text_binding("@messageId", &send.message_id);
+    if !open {
+        return WriteStatement {
+            sql: Cow::Borrowed("DELETE FROM session_open_sends WHERE message_id = @messageId"),
+            bindings: StatementBindings::Named(vec![id]),
+            expected_row_count: None,
         };
-        let sequence = returned_integer(row, 0)?;
-        let arrival_sequence = u64::try_from(sequence)
-            .ok()
-            .and_then(SafeInt::new)
-            .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, sequence))?;
-        Ok(PausedQueueHold::Held { arrival_sequence })
     }
-
-    /// The messages held for `target_session_id`, in arrival order. Fails with
-    /// [`SessionMessagingError::Database`] or [`SessionMessagingError::Pool`] when the read does.
-    pub async fn held_for(
-        &self,
-        target_session_id: SessionId,
-    ) -> Result<Vec<HeldMessage>, SessionMessagingError> {
-        self.pool
-            .read(ReadLength::Short, move |connection| {
-                connection
-                    .prepare_cached(SELECT_TARGET_SQL)?
-                    .query_map(
-                        named_params! { "@targetSessionId": target_session_id.text().as_str() },
-                        held_message_of_row,
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(SessionMessagingError::from)
-            })
-            .await
-    }
-
-    /// Deletes every message held for `target_session_id`, as its purge does, and answers them in
-    /// arrival order, each one the caller settles as not delivered. Fails with
-    /// [`SessionMessagingError::Write`] when the write is not kept, and with
-    /// [`SessionMessagingError::Database`] when a stored value does not read.
-    pub async fn drain_target(
-        &self,
-        target_session_id: &SessionId,
-    ) -> Result<Vec<HeldMessage>, SessionMessagingError> {
-        self.drain(
-            DRAIN_TARGET_SQL,
-            vec![text_binding(
-                "@targetSessionId",
-                target_session_id.text().as_str(),
-            )],
-        )
-        .await
-    }
-
-    /// Deletes every message either of `session_id` and `peer_session_id` holds from the other, as
-    /// an interrupt of their exchange does, and answers them in arrival order per target, each one
-    /// the caller settles as not delivered. Fails as [`PausedQueueStore::drain_target`] does.
-    pub async fn drain_pair(
-        &self,
-        session_id: &SessionId,
-        peer_session_id: &SessionId,
-    ) -> Result<Vec<HeldMessage>, SessionMessagingError> {
-        self.drain(
-            DRAIN_PAIR_SQL,
-            vec![
-                text_binding("@sessionId", session_id.text().as_str()),
-                text_binding("@peerSessionId", peer_session_id.text().as_str()),
-            ],
-        )
-        .await
-    }
-
-    // Runs the deleting `sql` and answers the deleted rows, ordered by target and arrival, since
-    // SQLite returns a delete's rows in no set order.
-    async fn drain(
-        &self,
-        sql: &'static str,
-        bindings: Vec<(Cow<'static, str>, Value)>,
-    ) -> Result<Vec<HeldMessage>, SessionMessagingError> {
-        let mut results = self
-            .writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(sql),
-                bindings: StatementBindings::Named(bindings),
-                expected_row_count: None,
-            }])
-            .await?;
-        let result = results
-            .pop()
-            .expect("a committed write answers for its one statement");
-        let mut drained = result
-            .rows
-            .iter()
-            .map(|row| held_message_of_returned(row))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drained.sort_by(|left, right| {
-            (
-                left.target_session_id.text().as_str(),
-                left.arrival_sequence,
-            )
-                .cmp(&(
-                    right.target_session_id.text().as_str(),
-                    right.arrival_sequence,
-                ))
-        });
-        Ok(drained)
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "INSERT INTO session_open_sends
+                (message_id, source_session_id, target_session_id, source_event_id, latest_event_id)
+            VALUES (@messageId, @source, @target, @original, @latest)
+            ON CONFLICT(message_id) DO UPDATE SET latest_event_id = excluded.latest_event_id",
+        ),
+        bindings: StatementBindings::Named(vec![
+            id,
+            text_binding("@source", &send.source_session_id),
+            text_binding("@target", send.target_session_id.text().as_str()),
+            text_binding("@original", original),
+            text_binding("@latest", latest),
+        ]),
+        expected_row_count: Some(1),
     }
 }
 
-// A held message from a read's row, in the columns `SELECT_TARGET_SQL` selects.
-fn held_message_of_row(row: &Row<'_>) -> rusqlite::Result<HeldMessage> {
-    Ok(HeldMessage {
-        target_session_id: text_column(row, 0, |text| SessionId::new(&text))?,
-        arrival_sequence: safe_int_column(row, 1)?,
-        source_session_id: text_column(row, 2, |text| SessionId::new(&text))?,
-        source_event_id: text_column(row, 3, FreeFormText::new)?,
-        arrived_at: text_column(row, 4, WireInstant::try_from)?,
-    })
-}
-
-// A held message from a drain's returned row.
-fn held_message_of_returned(row: &[Value]) -> rusqlite::Result<HeldMessage> {
-    let sequence = returned_integer(row, 1)?;
-    Ok(HeldMessage {
-        target_session_id: returned_parsed(row, 0, SessionId::new)?,
-        arrival_sequence: u64::try_from(sequence)
-            .ok()
-            .and_then(SafeInt::new)
-            .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, sequence))?,
-        source_session_id: returned_parsed(row, 2, SessionId::new)?,
-        source_event_id: returned_parsed(row, 3, |text| FreeFormText::new(text.to_owned()))?,
-        arrived_at: returned_parsed(row, 4, |text| WireInstant::try_from(text.to_owned()))?,
-    })
+/// Read only in-flight sends, combining the latest provider state with the original contents.
+pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<SessionMessageUpdatedPayload>> {
+    reader
+        .prepare_cached(
+            "SELECT original.payload, latest.payload
+            FROM session_open_sends pending
+            LEFT JOIN session_events original ON original.id = pending.source_event_id
+            LEFT JOIN session_events latest ON latest.id = pending.latest_event_id
+            ORDER BY pending.rowid",
+        )?
+        .query_map([], |row| {
+            let original: SessionMessageUpdatedPayload =
+                text_column(row, 0, |text| serde_json::from_str(&text))?;
+            let mut latest: SessionMessageUpdatedPayload =
+                text_column(row, 1, |text| serde_json::from_str(&text))?;
+            latest.attachments = original.attachments;
+            latest.content = original.content;
+            Ok(latest)
+        })?
+        .collect()
 }

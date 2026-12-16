@@ -21,9 +21,12 @@ use sidekicks_session::run::pause::RunPauseControl;
 use sidekicks_session::run::provider_choice::{ProviderChoiceAnswerOrigin, ProviderChoiceResolver};
 
 use super::calling_person;
+use crate::orchestration::session_messages::SessionMessageService;
 
 /// What the run control methods act through.
 pub(crate) struct RunControlServices {
+    /// Follows a person's interrupt to the current exchange peer.
+    pub(crate) messages: Arc<SessionMessageService>,
     /// Resolves the question raised by a resumed conversation.
     pub(crate) recovery: Arc<super::recovery::RunRecovery>,
     /// Records, accepts and dispatches interventions.
@@ -55,13 +58,15 @@ pub(crate) fn register_run_control(
         .boxed()
     })?;
     let interventions = Arc::clone(&services.interventions);
+    let messages = Arc::clone(&services.messages);
     registry.register::<AgentRunIntervene, _>(move |request, context: HandlerContext| {
         let interventions = Arc::clone(&interventions);
+        let messages = Arc::clone(&messages);
         async move {
             let actor = calling_person(&context, AgentRunIntervene::DESCRIPTOR.method)?;
-            Ok(interventions
-                .apply_intervention(request, InterventionActor::Device(actor))
-                .await?)
+            messages
+                .intervene(&interventions, request, InterventionActor::Device(actor))
+                .await
         }
         .boxed()
     })?;

@@ -194,6 +194,27 @@ fn join_name(folder: OsString, name: &str) -> PathBuf {
     PathBuf::from(OsString::from_vec(bytes))
 }
 
+impl DaemonRunFolder {
+    /// The terminal HTTP address and any private short folder it needs for the listener's life.
+    pub fn bridge_address(&self) -> io::Result<(PathBuf, Option<tempfile::TempDir>)> {
+        let address = std::path::absolute(&self.folder_path)?.join("bridge.sock");
+        if check_socket_path(&address).is_ok() && address.to_str().is_some() {
+            return Ok((address, None));
+        }
+        let folder = crate::posix::socket::path::short_socket_folder()?;
+        create_private_folder(folder.path())?;
+        Ok((folder.path().join("bridge.sock"), Some(folder)))
+    }
+
+    /// Binds the bridge in the owner's private runtime directory with owner-only socket access.
+    pub fn bind_bridge(address: &Path) -> io::Result<crate::LocalSocketListener> {
+        check_socket_path(address).map_err(io::Error::other)?;
+        let listener = crate::bind_socket_listener(address)?;
+        fs::set_permissions(address, fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};

@@ -11,8 +11,8 @@ use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{SessionReference, ToolDescription, text_limits};
 
-/// How `session_wait` is gated: it acts, so the calling session's level decides it.
-pub const GATE: CallbackToolGate = CallbackToolGate::Level;
+/// Waiting only reads the other session’s outcome.
+pub const GATE: CallbackToolGate = CallbackToolGate::Read;
 
 /// What a model reads about `session_wait`.
 pub const DESCRIPTION: ToolDescription = ToolDescription {

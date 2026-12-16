@@ -181,6 +181,16 @@ impl CodexFrameDelivery {
         if item_type(&item) == Some(FILE_CHANGE_ITEM_TYPE) {
             self.settle_file_changes(record, &item, &item_id);
         }
+        if thread_id == record.thread_id
+            && item_type(&item) == Some(AGENT_MESSAGE_ITEM_TYPE)
+            && read_non_empty_string(&item, "phase") != Some("commentary")
+            && let Some(run_id) = turn_id.as_deref().and_then(|id| record.active_turn_run(id))
+            && let Some(text) = read_non_empty_string(&item, "text")
+        {
+            self.dependencies
+                .peer_messages
+                .note_reply(record.session_id, run_id, text);
+        }
         // A person's message echoes the id it was sent under as its `clientId`.
         if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE)
             && let Some((client_message_id, turn_id)) =
@@ -207,6 +217,12 @@ impl CodexFrameDelivery {
                 (Some(note_id), _) if is_codex_helper_move_note(note_id) => {
                     self.record_helper_move(record, note_id).await;
                 }
+                (Some(id), _)
+                    if thread_id == record.thread_id
+                        && self
+                            .dependencies
+                            .peer_messages
+                            .take_echo(record.session_id, id) => {}
                 (_, Some((message_id, CodexSteerContent::Message))) => {
                     self.land_steer(record, turn_id, message_id).await;
                     dispatch.taken_messages.push(CodexTakenMessage {
@@ -218,8 +234,11 @@ impl CodexFrameDelivery {
                 (_, Some((message_id, CodexSteerContent::DeclineFollowUp))) => {
                     self.land_steer(record, turn_id, message_id).await;
                 }
-                (Some(echoed), None) => dispatch.unsteered_echoes.push(echoed),
-                (_, Some((_, CodexSteerContent::HelperMoveNote))) | (None, None) => {}
+                (
+                    _,
+                    Some((_, CodexSteerContent::HelperMoveNote | CodexSteerContent::DeliveryNote))
+                    | None,
+                ) => {}
             }
         }
         let command = take_running_command(record, &thread_id, &item_id);

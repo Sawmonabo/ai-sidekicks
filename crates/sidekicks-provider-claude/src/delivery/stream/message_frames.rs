@@ -15,7 +15,7 @@ use crate::delivery::messages::{
     ClaudeMessageFrame, ClaudeMessageRow, ClaudeMessageRowKind, read_claude_assistant_rows,
     read_claude_user_rows, record_claude_traces,
 };
-use crate::delivery::peer_arrival::{publish_peer_arrival, read_peer_arrival};
+use crate::delivery::peer_arrival::{publish_peer_arrivals, read_peer_arrival};
 use crate::delivery::run_readings::{ClaudeMessageKey, ClaudeRowDelivery};
 use crate::delivery::streamed_blocks::ClaudeStreamedRun;
 use crate::delivery::turn_readings::is_claude_message_start;
@@ -54,6 +54,7 @@ impl ClaudeDeliveryStream {
         let (pieces, rows, counts_step, tasks, opened_writes) = {
             let mut readings = session.lock();
             readings.has_turn_message = true;
+            readings.peer_turn.assistant(frame);
             // Read before the rows move each call's input off the frame.
             let opened_writes = session
                 .file_tool_writes
@@ -130,15 +131,18 @@ impl ClaudeDeliveryStream {
             return;
         }
         let is_tracing = is_recording_tool_traces(&self.dependencies.tool_traces);
-        let (rows, tasks, stand_ins, arrival, traces) = {
+        let (rows, tasks, stand_ins, arrivals, traces) = {
             let mut guard = session.lock();
             let readings = &mut *guard;
             let is_turn_start = !readings.has_turn_message;
             let arrival =
                 read_peer_arrival(frame, session.session_id, Some(lead.run_id), is_turn_start);
-            if let Some(arrival) = &arrival {
-                readings.turn_senders.observe(arrival);
-            }
+            let arrivals = arrival.map_or_default(|arrival| {
+                readings.turn_senders.observe(&arrival);
+                self.dependencies
+                    .hosted
+                    .arrivals(frame, arrival, &mut readings.peer_turn)
+            });
             // Whatever the frame, a message after it joins the turn it started or joined.
             readings.has_turn_message = true;
             let reading = read_claude_user_rows(
@@ -162,13 +166,20 @@ impl ClaudeDeliveryStream {
                 .into_iter()
                 .map(|row| ClaudeRowDelivery::of_message(&lead.binding_id, row, key.clone()))
                 .collect::<Vec<_>>();
-            (rows, tasks, reading.held_stand_ins, arrival, reading.traces)
+            (
+                rows,
+                tasks,
+                reading.held_stand_ins,
+                arrivals,
+                reading.traces,
+            )
         };
         if let Some(tasks) = tasks {
             self.publish_turn_tasks(session, tasks);
         }
         // Claude Code echoes each message it took off its input with the uuid it was sent under.
-        if frame.is_taken_echo()
+        if arrivals.is_empty()
+            && frame.is_taken_echo()
             && let Some(uuid) = frame.uuid()
         {
             self.report_taken(session, uuid).await;
@@ -185,7 +196,7 @@ impl ClaudeDeliveryStream {
                     .await;
             }
         }
-        publish_peer_arrival(&self.dependencies.session_message_readings, arrival);
+        publish_peer_arrivals(&self.dependencies.session_message_readings, arrivals);
         self.admit_rows(session, rows, "user").await;
         record_claude_traces(&self.dependencies.tool_traces, traces).await;
         self.send_backgrounded(session, stand_ins).await;

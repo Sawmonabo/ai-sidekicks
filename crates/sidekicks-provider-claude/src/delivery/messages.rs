@@ -56,6 +56,8 @@ pub(crate) struct ClaudeMessageFrame {
     message: Option<ClaudeMessage>,
     #[serde(default, deserialize_with = "read_lenient")]
     uuid: Option<String>,
+    #[serde(rename = "mergedSendUuids", default, deserialize_with = "read_lenient")]
+    pub(super) merged_send_uuids: Option<LenientList<String>>,
     /// Claude Code's structured result of a lone tool result, relayed unread until a patch is read.
     #[serde(default)]
     tool_use_result: Option<Box<RawValue>>,

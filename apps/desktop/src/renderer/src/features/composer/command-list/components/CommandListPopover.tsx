@@ -12,6 +12,7 @@ export function CommandListPopover(props: {
   readonly lineChoice: LineChoice;
   readonly entries: readonly CommandListEntry[];
   readonly text: string;
+  readonly label?: string;
   readonly onPick: (entry: CommandListEntry, completeOnly: boolean) => void;
   readonly children: React.ReactNode;
 }): React.JSX.Element | null {
@@ -82,7 +83,7 @@ export function CommandListPopover(props: {
             id={id}
             ref={list}
             role="listbox"
-            aria-label="Commands"
+            aria-label={props.label ?? "Commands"}
             aria-activedescendant={current}
           >
             {entries.map((entry, index) => (

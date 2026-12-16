@@ -20,6 +20,8 @@ pub(crate) fn compose_claude_wait_text(wording: SessionWaitWording) -> Option<St
 /// The text a held wait on `name` answers with once it ends as `end`.
 pub(crate) fn compose_claude_wait_end_text(name: &str, end: &SessionWaitEnd) -> String {
     match end {
+        SessionWaitEnd::Deleted {} => format!("@{name} deleted"),
+        SessionWaitEnd::NotFound {} => format!("@{name} not found"),
         SessionWaitEnd::Finished { answer } => format!("{name} finished: {answer}"),
         SessionWaitEnd::NeedsPerson { what } => format!("{name} needs the person: {what}"),
         SessionWaitEnd::Failed { notice } => format!("{name} failed · {notice}"),

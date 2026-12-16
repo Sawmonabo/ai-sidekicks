@@ -439,7 +439,10 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       }
       case "queue": {
         const request =
-          edit === undefined && answering !== undefined && body.trim().length > 0
+          edit === undefined &&
+          resolution.request.to === undefined &&
+          answering !== undefined &&
+          body.trim().length > 0
             ? answerRequest(answering, resolution.request)
             : resolution.request;
         await sendMessage(request.content, request, draftExtras);

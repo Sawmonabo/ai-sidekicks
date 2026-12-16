@@ -220,7 +220,7 @@ async fn two_switches_mid_turn_share_one_login_between_model_requests() {
     let other = new_session_id();
     let other_thread = "other-thread";
     service.register_thread(other_thread.to_owned(), other);
-    let hooks = Arc::new(CodexHookTools::new(Vec::new()));
+    let hooks = Arc::new(CodexHookTools::new(Vec::new(), Arc::default()));
     let lead = hooks.for_session(
         fixture.session.task.record.session_id,
         &service,

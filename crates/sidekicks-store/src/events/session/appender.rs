@@ -205,7 +205,9 @@ impl SessionEventAppender {
         Ok(self.event_log.append_together(envelopes).await?)
     }
 
-    fn envelope_of(
+    /// Prepares an append whose transactional statements refer to its new event id. Fails when
+    /// the draft's instant cannot be stored.
+    pub fn envelope_of(
         &self,
         mut draft: SessionEventDraft,
         linkage: SessionEventLinkage,

@@ -46,6 +46,11 @@ pub enum SessionStopResult {
         /// The session's name.
         name: String,
     },
+    /// Another session started the current turn.
+    StartedBySession {
+        /// The receiver's name.
+        name: String,
+    },
     /// Nothing stopped: the session is idle.
     Idle {
         /// The session's name.
@@ -60,6 +65,10 @@ impl fmt::Display for SessionStopResult {
             Self::StartedByPerson { name } => write!(
                 formatter,
                 "Nothing stopped: {name}'s current turn was started by the person, not by you."
+            ),
+            Self::StartedBySession { name } => write!(
+                formatter,
+                "Nothing stopped: {name}'s current turn was started by another session."
             ),
             Self::Idle { name } => write!(formatter, "Nothing stopped: {name} is idle."),
         }

@@ -5,7 +5,7 @@
 use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::session::directory::{
-    SessionActivity, SessionListChatEntry, SessionListEntry, SessionListGroup,
+    SessionActivity, SessionExchange, SessionListChatEntry, SessionListEntry, SessionListGroup,
     SessionListProjectEntry,
 };
 use sidekicks_contracts::session::groups::SessionGroupId;
@@ -16,7 +16,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_text_column, place_column, text_column,
+    closed_word, optional_text_column, place_column, safe_int_column, text_column,
 };
 use sidekicks_workspace::project::records::session_project_sql;
 
@@ -50,8 +50,16 @@ impl ListRowSql {
                 (SELECT mount.document_count FROM managed_folder_holds AS hold
                    JOIN repo_mounts AS mount ON mount.id = hold.repo_mount_id
                   WHERE hold.session_id = s.id) AS document_count,
-                s.work_started_at, s.workflow_definition_id, s.place
-           FROM sessions AS s LEFT JOIN session_groups AS g ON g.id = s.group_id",
+                s.work_started_at, s.workflow_definition_id, s.place,
+                peer.id AS exchange_peer_id, COALESCE(peer.name, peer.id),
+                pair.messages_since_user_wrote
+           FROM sessions AS s LEFT JOIN session_groups AS g ON g.id = s.group_id
+           LEFT JOIN session_exchanges AS pair ON pair.rowid = (
+             SELECT e.rowid FROM session_exchanges e
+               WHERE e.session_id = s.id OR e.peer_session_id = s.id
+               ORDER BY e.updated_at DESC, e.rowid DESC LIMIT 1)
+           LEFT JOIN sessions AS peer ON peer.id =
+             CASE WHEN pair.session_id = s.id THEN pair.peer_session_id ELSE pair.session_id END",
             session_project_sql("s.id"),
             session_activity_sql(
                 "s.id",
@@ -130,6 +138,15 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
     let workflow_definition_id =
         optional_text_column(row, 16, |id| WorkflowDefinitionId::new(&id))?;
     let place = place_column(row, 17)?;
+    let peer = row.as_ref().column_index("exchange_peer_id")?;
+    let exchange = match optional_text_column(row, peer, |id| SessionId::new(&id))? {
+        None => None,
+        Some(peer_session_id) => Some(SessionExchange {
+            peer_session_id,
+            peer_name: text_column(row, peer + 1, FreeFormText::new)?,
+            message_count: safe_int_column(row, peer + 2)?,
+        }),
+    };
     let entry = match shape {
         SessionShape::Chat => Some(SessionListEntry::Chat(SessionListChatEntry {
             place,
@@ -142,7 +159,7 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
             activity_renewed_at,
             pinned_at,
             muted,
-            exchange: None,
+            exchange,
             last_activity_at,
             work_started_at,
             document_count: row
@@ -173,7 +190,7 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
                         activity_renewed_at,
                         pinned_at,
                         muted,
-                        exchange: None,
+                        exchange,
                         last_activity_at,
                         work_started_at,
                         project_id,

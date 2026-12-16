@@ -89,6 +89,7 @@ pub(crate) async fn list_sessions(
     providers: &ProviderRegistry,
     caller: &SessionId,
     arguments: SessionListArguments,
+    row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
 ) -> Result<String, AgentToolError> {
     let is_archived = arguments.archived.unwrap_or(false);
     let group = arguments.group.map(|group| fold_name(group.as_str()));
@@ -107,7 +108,16 @@ pub(crate) async fn list_sessions(
     let unread_lines = unread
         .iter()
         .map(|unread| target_unread_reason(&unread.cause));
-    if listed.iter().all(|session| session.line.is_calling_session) && unread.is_empty() {
+    let empty = listed.iter().all(|session| session.line.is_calling_session) && unread.is_empty();
+    if let Some(row) = row {
+        if empty {
+            row.result = Some("0 sessions".into());
+            row.body = Some(EMPTY.to_owned());
+        } else {
+            show_sessions(row, listed.iter().map(|session| (&session.line, None)));
+        }
+    }
+    if empty {
         return Ok(EMPTY.to_owned());
     }
     let lines: Vec<String> = listed
@@ -116,6 +126,32 @@ pub(crate) async fn list_sessions(
         .chain(unread_lines)
         .collect();
     Ok(lines.join("\n"))
+}
+
+/// One line per visible session, including the best match, when searched.
+pub(super) fn show_sessions<'a>(
+    row: &mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload,
+    lines: impl Iterator<Item = (&'a SessionListLine, Option<&'a str>)> + Clone,
+) {
+    let mut counts = HashMap::new();
+    for (line, _) in lines.clone() {
+        *counts.entry(&line.name).or_insert(0usize) += 1;
+    }
+    let entries = lines
+        .map(|(line, detail)| {
+            let mut visible = line.transcript_line(counts[&line.name] > 1);
+            if let Some(words) = detail {
+                visible.push_str(" · ");
+                visible.push_str(words);
+            }
+            visible
+        })
+        .collect::<Vec<_>>();
+    row.result = Some(match entries.len() {
+        1 => "1 session".to_owned(),
+        n => format!("{n} sessions"),
+    });
+    row.body = Some(entries.join("\n"));
 }
 
 impl SessionLineReads {

@@ -223,7 +223,7 @@ impl LiveCodexSession {
                 .entry(TEST_TURN.to_owned())
                 .or_default();
             for steer in steers {
-                unechoed.register(*steer, CodexSteerContent::Message);
+                let _receipt = unechoed.register(*steer, CodexSteerContent::Message);
             }
         }
         if is_retriable {

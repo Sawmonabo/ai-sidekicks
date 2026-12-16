@@ -94,6 +94,7 @@ pub(super) mod account_move;
 mod apart;
 mod controls;
 mod effects;
+mod held_calls;
 mod inspector;
 pub(super) mod intake;
 pub(crate) mod kept_turns;
@@ -116,7 +117,8 @@ pub(crate) struct CodexDriver {
     reserved_names: Arc<ReservedEnvironmentNames>,
     spawn_contexts: Arc<PortRegistration<Arc<dyn SessionSpawnContextResolver>>>,
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
-    execution_postures: Arc<ExecutionPostureService>,
+    /// Supplies the same credential denies to terminal copies as to hosted conversations.
+    pub(super) execution_postures: Arc<ExecutionPostureService>,
     attachments: Arc<dyn AttachmentResolver>,
     runtime_bindings: Arc<dyn RuntimeBindingWriter>,
     shell_lines: Arc<sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound>,
@@ -297,7 +299,7 @@ impl CodexSessions {
             Arc::clone(&ports.provider_accounts),
         );
         let stopped_helpers = Arc::new(CodexStoppedHelpers::new(tasks.clone()));
-        let run_routes = Arc::new(CodexRunRoutes::default());
+        let run_routes = Arc::new(CodexRunRoutes::new(Arc::clone(&ports.background_tasks)));
         let runs = Arc::new(CodexEngineCallRuns::new(
             Arc::clone(registry),
             Arc::clone(&run_routes),
@@ -319,11 +321,10 @@ impl CodexSessions {
             runs,
             tasks: tasks.clone(),
         }));
-        let hook_tools = Arc::new(CodexHookTools::new(compose_hook_answerers(
-            &stopped_helpers,
-            &helper_pauses,
-            &call_checks,
-        )));
+        let hook_tools = Arc::new(CodexHookTools::new(
+            compose_hook_answerers(&stopped_helpers, &helper_pauses, &call_checks),
+            Arc::clone(&run_routes),
+        ));
         Self {
             stopped_helpers,
             helper_pauses,
@@ -569,7 +570,11 @@ impl CodexDriver {
         );
         let effects = Arc::new(CodexDriverEffects::new(Arc::clone(link)));
         let calls = Arc::new(crate::realtime::Calls::default());
+        let peer_messages = Arc::new(CodexPeerMessages::new(Arc::clone(
+            &ports.session_message_readings,
+        )));
         let delivery = Arc::new(CodexFrameDelivery::new(CodexFrameDeliveryDependencies {
+            peer_messages: Arc::clone(&peer_messages),
             calls: Arc::clone(&calls),
             engine: Arc::clone(&engine),
             dispatch: Arc::clone(&dispatch),
@@ -618,6 +623,7 @@ impl CodexDriver {
         ));
         let rate_limits = self.rate_limits.clone();
         let run_start = Arc::new(CodexRunStart::new(CodexRunStartDependencies {
+            readings: (!is_agent).then(|| Arc::clone(&ports.session_message_readings)),
             slots: Arc::clone(&sessions.slots),
             config_forks: Arc::clone(&sessions.config_forks),
             run_routes: Arc::clone(&sessions.run_routes),
@@ -670,7 +676,6 @@ impl CodexDriver {
             tasks: self.tasks.clone(),
         }));
         let adoptions = Arc::new(CodexBindingAdoptions::default());
-        let peer_messages = Arc::new(CodexPeerMessages::default());
         let peer_delivery = Arc::new(CodexPeerDelivery::new(CodexPeerDeliveryDependencies {
             slots: Arc::clone(&sessions.slots),
             engine: Arc::clone(&engine),

@@ -116,8 +116,11 @@ pub(crate) async fn bind_socket(
     Ok(gateway)
 }
 
-// Removes the socket file at `path` when nobody answers on it, `entry` being what stands there.
-async fn clear_left_socket(path: &Path, entry: SocketPathEntry) -> Result<(), RunFolderError> {
+/// Removes the socket file at `path` when nobody answers on it, `entry` being what stands there.
+pub(super) async fn clear_left_socket(
+    path: &Path,
+    entry: SocketPathEntry,
+) -> Result<(), RunFolderError> {
     match entry {
         SocketPathEntry::Absent => return Ok(()),
         SocketPathEntry::Other => {

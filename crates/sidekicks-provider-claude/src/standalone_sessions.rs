@@ -9,6 +9,8 @@
 //! one read at a time, so at most one list process runs, at about 0.08 s and 98 MB at its peak,
 //! each ended past 10 s and none left running.
 
+mod queries;
+
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
@@ -167,6 +169,19 @@ async fn list_claude_agents(
     }
 }
 
+fn registry_environment<'home>(
+    sources: &ClaudeSpawnSources,
+    home: &'home ClaudeRegistryHome,
+) -> Result<(Vec<(String, String)>, Option<&'home std::path::Path>), DriverError> {
+    match home {
+        ClaudeRegistryHome::Person(_) => Ok((sources.environment_without_home(&[], &[])?, None)),
+        ClaudeRegistryHome::Account(folders) => Ok((
+            sources.account_process_environment(folders, &[], &[])?,
+            Some(folders.configuration_folder.as_path()),
+        )),
+    }
+}
+
 // Runs the list on `home`, in the environment a session on that home starts with but for the
 // switch that turns `claude agents` off, which every process the daemon starts carries, unless the
 // person's own environment sets it; its build resolved there and its scratch folder made first.
@@ -174,14 +189,8 @@ async fn run_claude_agents(
     sources: &ClaudeSpawnSources,
     home: &ClaudeRegistryHome,
 ) -> Result<Vec<ClaudeAgentsListRow>, ClaudeAgentsListError> {
-    let (environment, account_home) = match home {
-        ClaudeRegistryHome::Person(_) => (sources.environment_without_home(&[], &[]), None),
-        ClaudeRegistryHome::Account(folders) => (
-            sources.account_process_environment(folders, &[], &[]),
-            Some(folders.configuration_folder.as_path()),
-        ),
-    };
-    let mut environment = environment.map_err(ClaudeAgentsListError::Build)?;
+    let (mut environment, account_home) =
+        registry_environment(sources, home).map_err(ClaudeAgentsListError::Build)?;
     if let Some(background_work) = &DESCRIPTOR.background_work {
         let off_switch = background_work.off_switch.0;
         let is_persons_own = PathRules::NATIVE
@@ -300,6 +309,8 @@ fn read_activity(
 
 #[cfg(test)]
 mod tests {
+    mod queries;
+
     use std::collections::HashSet;
     use std::path::PathBuf;
 

@@ -1,0 +1,227 @@
+//! A send, including a new session's first prompt, and a stop scoped to its caller.
+
+use sidekicks_agent::tools::session::send::{SessionSendArguments, SessionSendResult};
+use sidekicks_agent::tools::session::stop::{SessionStopArguments, not_stopped_self};
+use sidekicks_agent::tools::session::wait::not_waiting_self;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::links::SessionLinkKind;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_platforms::{DistributionPath, PathRules, resolve_path_against};
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_workspace::working_folder::read_working_folder;
+use sidekicks_workspace::wsl::{distribution_place, join};
+
+use super::{
+    CallerReference, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
+    ToolResult,
+};
+use crate::agent_tools::AgentToolError;
+use crate::orchestration::session_messages::send::{
+    SessionMessageSend, SessionSendAnswer, SessionSendError,
+};
+use crate::orchestration::session_messages::states::SendContext;
+
+/// The same delivery and waiting behavior applies to the first and every later message.
+pub(super) struct Prompt {
+    pub(super) body: String,
+    pub(super) files: Vec<FilesystemPath>,
+    pub(super) wait: bool,
+    pub(super) started: Option<String>,
+}
+
+impl SessionToolExecutor {
+    /// A self-send may join its own turn, but must never wait on that turn's end.
+    pub(in crate::agent_tools) async fn send(
+        &self,
+        call: &CallbackToolInvocation,
+        listing: &SessionDirectoryListing,
+        request: SessionSendArguments,
+        links: &mut Vec<CallbackToolSessionLink>,
+    ) -> ToolResult {
+        let wait = request.wait.unwrap_or(false);
+        let policy = if wait {
+            CallerReference::Refused(not_waiting_self)
+        } else {
+            CallerReference::AnySession
+        };
+        let target = listing.resolve(call, &request.to, policy)?;
+        let prompt = Prompt {
+            body: request.message.into_string(),
+            files: self
+                .message_files(call, request.files.unwrap_or_default())
+                .await?,
+            wait,
+            started: None,
+        };
+        self.prompt(call, listing, target, prompt, links).await
+    }
+
+    /// Register the wait before the first possible reading. A rejected send drops its ticket.
+    pub(super) async fn prompt(
+        &self,
+        call: &CallbackToolInvocation,
+        listing: &SessionDirectoryListing,
+        target: &SessionDirectoryEntry,
+        prompt: Prompt,
+        links: &mut Vec<CallbackToolSessionLink>,
+    ) -> ToolResult {
+        let target_session_id = target.session_id()?;
+        let started = prompt.started.is_some();
+        let message_id = QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
+        let context = SendContext {
+            sender_session_id: call.session_id,
+            target_session_id,
+            sender_name: listing
+                .caller(call)
+                .map(SessionDirectoryEntry::label)
+                .unwrap_or_else(|| call.session_id.to_string()),
+            target_name: target.label(),
+            is_terminal_caller: call.terminal.is_some(),
+            is_terminal_target: target.origin.is_typed_in_terminal(),
+            run_id: call.terminal.is_none().then_some(call.run_id),
+            tool_call_id: Some(call.tool_call_id.clone()),
+            waiting: prompt.wait,
+            composer_mentions: None,
+            composer_attachments: Vec::new(),
+        };
+        let send = SessionMessageSend {
+            context,
+            message_id,
+            sender_level: self.level(call).await?,
+            body: prompt.body,
+            files: prompt.files,
+        };
+        let ticket = if prompt.wait {
+            Some(
+                self.begin_wait(
+                    call,
+                    listing,
+                    &[target.wait_target(call, Some(message_id), started)?],
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let result = match self.actions.messages.send(send).await.map_err(send_error)? {
+            SessionSendAnswer::NotSent(words) => return Err(AgentToolError::Refused(words)),
+            SessionSendAnswer::State { result, .. } => result,
+        };
+        if matches!(
+            result,
+            SessionSendResult::Refused { .. } | SessionSendResult::NotDelivered { .. }
+        ) {
+            return Err(AgentToolError::Refused(result.to_string()));
+        }
+        if call.terminal.is_none()
+            && !target.origin.is_typed_in_terminal()
+            && target_session_id != call.session_id
+        {
+            links.push(CallbackToolSessionLink {
+                source_session_id: call.session_id,
+                target_session_id,
+                kind: if started {
+                    SessionLinkKind::Started
+                } else {
+                    SessionLinkKind::Messaged
+                },
+            });
+        }
+        if let Some(ticket) = ticket {
+            self.wait_answer(call, listing, ticket).await
+        } else {
+            Ok(prompt.started.unwrap_or_else(|| result.to_string()))
+        }
+    }
+
+    /// Resolve against the sender's own working folder, including the distribution of a guest path.
+    pub(super) async fn message_files(
+        &self,
+        call: &CallbackToolInvocation,
+        files: Vec<FilesystemPath>,
+    ) -> ToolResult<Vec<FilesystemPath>> {
+        if files.is_empty() {
+            return Ok(files);
+        }
+        let session = call.session_id;
+        let (folder, place) = match &call.terminal {
+            Some(terminal) => (
+                Some(terminal.folder.clone()),
+                terminal.place.clone().map(Place::Wsl),
+            ),
+            None => {
+                self.pool
+                    .read(ReadLength::Short, move |reader| {
+                        let folder = read_working_folder(reader, &session)
+                            .map_err(AgentToolError::failed)?;
+                        Ok::<_, AgentToolError>((folder.working_folder, folder.place))
+                    })
+                    .await?
+            }
+        };
+        files
+            .into_iter()
+            .map(|file| {
+                let path = file.as_str();
+                let folder = || {
+                    folder.as_deref().ok_or_else(|| {
+                        AgentToolError::Refused(format!("Not sent: {path} needs a working folder."))
+                    })
+                };
+                let absolute = if let Some(distribution) = distribution_place(place.as_ref()) {
+                    let linux_path = if PathRules::Posix.is_absolute(path) {
+                        path.to_owned()
+                    } else {
+                        join(place.as_ref(), folder()?, path)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    DistributionPath {
+                        distro: distribution.distro.as_str().to_owned(),
+                        linux_path,
+                    }
+                    .windows_path()
+                    .to_string_lossy()
+                    .into_owned()
+                } else if PathRules::NATIVE.is_absolute(path) {
+                    return Ok(file);
+                } else {
+                    resolve_path_against(&folder()?.to_string_lossy(), path)
+                        .map_err(AgentToolError::failed)?
+                };
+                FilesystemPath::new(absolute).map_err(AgentToolError::failed)
+            })
+            .collect()
+    }
+
+    /// Stop only a turn started by a message from this caller.
+    pub(in crate::agent_tools) async fn stop(
+        &self,
+        call: &CallbackToolInvocation,
+        listing: &SessionDirectoryListing,
+        request: SessionStopArguments,
+    ) -> ToolResult {
+        let other = listing.resolve(
+            call,
+            &request.session,
+            CallerReference::Refused(not_stopped_self),
+        )?;
+        Ok(self
+            .actions
+            .messages
+            .stop(other.session_id()?, call.session_id, other.label())
+            .await
+            .map_err(send_error)?
+            .to_string())
+    }
+}
+
+fn send_error(error: SessionSendError) -> AgentToolError {
+    match error {
+        SessionSendError::Refused(words) => AgentToolError::Refused(words),
+        other => AgentToolError::failed(other),
+    }
+}

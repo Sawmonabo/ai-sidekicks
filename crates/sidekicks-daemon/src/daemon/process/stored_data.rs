@@ -36,6 +36,8 @@ use crate::data_acts::purge::{SessionPurge, SessionPurgeDeps};
 /// What the stored data's methods are built from: the services the start has built, and the two
 /// recovery services the start's recovery pass shares with damaged history.
 pub(crate) struct StoredDataMethodsStart<'start> {
+    /// Settles undelivered messages before a purge removes their source events.
+    pub(crate) messages: Arc<crate::orchestration::session_messages::SessionMessageService>,
     /// The open database file.
     pub(crate) database: &'start DatabaseFile,
     /// The repository services, whose managed workspaces a purge deletes and whose capture
@@ -91,6 +93,7 @@ pub(crate) struct StoredDataMethods {
 /// history's inputs over it and the lifecycle verbs' flush over the database's writer.
 pub(crate) fn build_stored_data_methods(start: StoredDataMethodsStart<'_>) -> StoredDataMethods {
     let StoredDataMethodsStart {
+        messages,
         database,
         repo,
         data_folder,
@@ -112,6 +115,7 @@ pub(crate) fn build_stored_data_methods(start: StoredDataMethodsStart<'_>) -> St
         accept_stop,
     } = start;
     let purge = Arc::new(SessionPurge::new(SessionPurgeDeps {
+        messages: Arc::downgrade(&messages),
         writer: Arc::clone(&database.writer),
         reads: Arc::clone(&database.pool),
         event_log: Arc::clone(&database.event_log),

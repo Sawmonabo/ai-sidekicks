@@ -35,6 +35,7 @@ pub(crate) async fn list_session_options(
     pool: &DatabaseReadPool,
     branches: &BranchListReader,
     providers: &ProviderRegistry,
+    row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
 ) -> Result<String, AgentToolError> {
     let project_rows = read_project_rows(pool).await?;
     let projects = try_join_all(project_rows.into_iter().map(|project| async move {
@@ -97,7 +98,20 @@ pub(crate) async fn list_session_options(
         permission_levels: PermissionLevel::VARIANTS.to_vec(),
         computers: machine.into_iter().map(|machine| machine.name).collect(),
     };
-    Ok(options.to_string())
+    let words = options.to_string();
+    if let Some(row) = row {
+        let count = options.projects.len()
+            + options.providers.len()
+            + options.permission_levels.len()
+            + options.computers.len();
+        row.result = Some(if count == 1 {
+            "1 option".into()
+        } else {
+            format!("{count} options")
+        });
+        row.body = Some(words.clone());
+    }
+    Ok(words)
 }
 
 // The active projects by name, each with its attached folder and its groups, in one read.

@@ -317,6 +317,7 @@ impl QuestionsService {
         }
         let turn = SessionEventDraft::new(
             UserMessageSentPayload {
+                mentions: Vec::new(),
                 session_id,
                 queue_item_id: None,
                 client_idempotency_key: None,
@@ -555,6 +556,9 @@ fn refused_typed_text(kind: QuestionKind, text: &str) -> Option<QuestionAnswerIn
         QuestionKind::Flag => read_typed_flag(text)
             .is_none()
             .then_some(QuestionAnswerInvalidReason::NotAFlag),
+        QuestionKind::Url => {
+            (text != "Done").then_some(QuestionAnswerInvalidReason::FieldValueInvalid)
+        }
         QuestionKind::Choice | QuestionKind::Text => None,
     }
 }

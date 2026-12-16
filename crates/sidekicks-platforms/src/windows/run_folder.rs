@@ -158,6 +158,22 @@ fn account_run_path(local_app_data: &Path) -> PathBuf {
         .join(RUN_SUBFOLDER_NAME)
 }
 
+impl DaemonRunFolder {
+    /// An unpredictable pipe name for this start. The owner reads it from the private run folder.
+    pub fn bridge_address(&self) -> io::Result<(PathBuf, Option<tempfile::TempDir>)> {
+        let pipe = crate::windows::private_pipe::random_pipe_name(&format!(
+            r"\\.\pipe\{RUN_FOLDER_NAME}-bridge-"
+        ))?;
+        Ok((PathBuf::from(pipe), None))
+    }
+
+    /// Creates a local-only pipe protected by this account's access list.
+    pub fn bind_bridge(address: &Path) -> io::Result<crate::LocalSocketListener> {
+        crate::check_socket_path(address).map_err(io::Error::other)?;
+        crate::bind_socket_listener(address)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;

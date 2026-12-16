@@ -351,6 +351,9 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::SessionGoalUpdated
         | SessionEventType::SessionGoalCleared
         | SessionEventType::SessionProviderStatusReported
+        | SessionEventType::SessionMessageUpdated
+        | SessionEventType::SessionToolUpdated
+        | SessionEventType::SessionExchangeEnded
         | SessionEventType::SessionNoticePosted
         | SessionEventType::SessionSideQuestionAnswered
         | SessionEventType::SessionSpendLimitReached

@@ -49,6 +49,13 @@ pub(crate) struct UnreadRunStates;
 
 impl RunStatePublisher for UnreadRunStates {
     fn publish(&self, _hold: RunSafetyBufferingUpdatedPayload) {}
+
+    fn publish_session_send(
+        &self,
+        _send: sidekicks_contracts::run::control::RunSessionSend,
+        _open: bool,
+    ) {
+    }
 }
 
 // Killed by a guard without its open-turn clause, which absorbs the piece sent after a person's

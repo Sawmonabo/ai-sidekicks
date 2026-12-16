@@ -153,6 +153,24 @@ impl SessionGroupService {
         Ok(())
     }
 
+    /// Removes the session only while it still belongs to this group.
+    pub async fn remove_member(
+        &self,
+        session_id: SessionId,
+        group_id: SessionGroupId,
+    ) -> Result<(), SessionGroupError> {
+        self.write(
+            vec![
+                crate::groups::store::remove_member_statement(&session_id, &group_id),
+                remove_empty_groups_of_session_project_statement(&session_id),
+            ],
+            |_| Some(group_refusal("This session changed groups.", &session_id)),
+        )
+        .await?;
+        self.list_feed.refresh([session_id]);
+        Ok(())
+    }
+
     /// Renames a group, and the list then shows the new name on every session in it. Fails with
     /// [`SessionGroupError::Refused`]: `session.group.refused` when the group no longer exists, or
     /// `session.group.nameTaken` when another group of its project holds the name ignoring case.

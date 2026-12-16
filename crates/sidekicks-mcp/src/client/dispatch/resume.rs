@@ -81,7 +81,9 @@ impl McpToolDispatch {
         };
         let (run_id, generation) = (receipt.run_id, task.mcp_task_generation);
         let sink = CallHandleSink {
-            stop_after_cancel: connection.scope.binding.is_some(),
+            claimed: None,
+            stop_after_cancel: connection.scope.binding.is_some()
+                && connection.scope.changed.is_none(),
             recorder: &self.recorder,
             handle: Mutex::new(Some((generation, task.mcp_task_id.clone()))),
         };

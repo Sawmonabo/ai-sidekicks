@@ -45,7 +45,7 @@ use self::tasks::ClaudeExitHolds;
 use crate::DESCRIPTOR;
 use crate::capabilities::without_larger_window_mark;
 use crate::delivery::messages::ClaudeMessageFrame;
-use crate::delivery::peer_arrival::{publish_peer_arrival, read_peer_arrival};
+use crate::delivery::peer_arrival::read_peer_arrival;
 use crate::delivery::system::{
     is_claude_goal_check_cap, read_claude_api_retry, read_claude_model_reroute,
     read_claude_provider_status, read_claude_refusal_without_fallback, read_claude_warning,
@@ -70,6 +70,7 @@ mod goals;
 mod helper_messages;
 mod helper_runs;
 mod message_frames;
+mod notes;
 pub(crate) mod resumed_conversation;
 pub(crate) mod resumes;
 mod rows;
@@ -331,11 +332,14 @@ impl ClaudeDeliveryStream {
             if kind == ClaudeWireFrameKind::User
                 && let Some(message) = &message
             {
-                let arrival = read_peer_arrival(message, session.session_id, None, true);
-                if let Some(arrival) = &arrival {
-                    session.lock().turn_senders.observe(arrival);
+                if let Some(arrival) = read_peer_arrival(message, session.session_id, None, true) {
+                    let mut readings = session.lock();
+                    readings.turn_senders.observe(&arrival);
+                    self.dependencies
+                        .hosted
+                        .arrivals(message, arrival, &mut readings.peer_turn);
+                    return after;
                 }
-                publish_peer_arrival(&self.dependencies.session_message_readings, arrival);
             }
             record_unmapped(
                 session,
@@ -415,7 +419,6 @@ impl ClaudeDeliveryStream {
                 after.context_read = Some(None);
                 {
                     let mut readings = session.lock();
-                    readings.has_turn_message = false;
                     // Claude Code reports every member of the command a turn took before the
                     // turn's `system/init`, so a message it takes after is a command of its own.
                     if let Some(turn) = readings.turn.as_mut() {

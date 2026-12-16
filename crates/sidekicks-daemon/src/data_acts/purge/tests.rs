@@ -241,6 +241,7 @@ pub(crate) async fn test_purge(
         Arc::new(FoldersThere),
     );
     let purge = SessionPurge::new(SessionPurgeDeps {
+        messages: std::sync::Weak::new(),
         writer: Arc::clone(&log.writer),
         reads: Arc::clone(&reads),
         event_log: Arc::clone(&log.service),

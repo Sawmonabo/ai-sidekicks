@@ -3,3 +3,4 @@
 
 pub mod host;
 pub mod spawn_binding;
+pub mod tasks;

@@ -188,6 +188,35 @@ impl StagedAttachmentStore {
         picture_limit: Option<&PictureRefusal>,
     ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, ArtifactError>
     {
+        self.copy(session_id, Some(client_staging_id), source, picture_limit)
+            .await
+    }
+
+    /// Copies a file directly into an incoming message. It never joins the person's draft.
+    pub async fn copy_for_message(
+        &self,
+        session_id: SessionId,
+        path: PathBuf,
+        picture_limit: Option<&PictureRefusal>,
+    ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, ArtifactError>
+    {
+        self.copy(
+            session_id,
+            None,
+            StagingSource::File { path },
+            picture_limit,
+        )
+        .await
+    }
+
+    async fn copy(
+        &self,
+        session_id: SessionId,
+        client_staging_id: Option<&ClientUuid>,
+        source: StagingSource,
+        picture_limit: Option<&PictureRefusal>,
+    ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, ArtifactError>
+    {
         let mut marks = None;
         let mut mark_count = None;
         let mut replaces = None;
@@ -241,8 +270,9 @@ impl StagedAttachmentStore {
             Err(ArtifactError::Refused(refusal)) => return admission_refusal(refusal).map(Err),
             Err(fault) => return Err(fault),
         };
-        self.insert_staged(session_id, client_staging_id, &copy, replaces)
-            .await?;
+        if let Some(id) = client_staging_id {
+            self.insert_staged(session_id, id, &copy, replaces).await?;
+        }
         Ok(Ok(summary_of(copy, mark_count)))
     }
 

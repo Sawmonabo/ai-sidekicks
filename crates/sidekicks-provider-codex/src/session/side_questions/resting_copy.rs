@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_provider::driver::session_control::{AskSideQuestionParams, ResumeSessionParams};
+use sidekicks_provider::driver::session_control::{
+    AskSideQuestionParams, ResumeSessionParams, SideQuestionPurpose,
+};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::usage_sink::UsageSink;
 use sidekicks_provider::pricing::live::LivePricing;
@@ -89,8 +91,21 @@ impl CodexSideQuestions {
         usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
         pricing: Arc<LivePricing>,
     ) -> Result<CodexSideQuestionAnswer, CodexError> {
-        let (answered, answer) = oneshot::channel();
+        let (answered, reply) = oneshot::channel();
         let stop = self.enter_copy(params);
+        let mut answer = CodexSideQuestionAnswer {
+            reply,
+            cancel: None,
+        };
+        if params.purpose == SideQuestionPurpose::SessionAsk {
+            let stop = stop.clone();
+            let stops = Arc::clone(&self.copy_stops);
+            let id = params.side_question_id;
+            answer.cancel = Some(Box::new(move || {
+                lock(&stops).copies.remove(&id);
+                stop.cancel();
+            }));
+        }
         if stop.is_cancelled() {
             return Ok(answer);
         }

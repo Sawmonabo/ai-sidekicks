@@ -25,7 +25,9 @@ use sidekicks_provider::driver::agent_tools::AgentToolChanges;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::hook_tool_server::HookToolServer;
-use sidekicks_provider::port::tool_server_route::BrowserToolSwitch;
+use sidekicks_provider::port::tool_server_route::{
+    BrowserToolSwitch, FrontedConnection, FrontedServer, ToolServerProxy,
+};
 use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolServerSpawn};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
@@ -62,8 +64,8 @@ struct ToolServerAdoption {
 
 /// The closes one earlier conversation asked for on one server.
 struct AdoptedClientCloses {
-    /// The server's place among those the adopting spawn opened.
-    server: usize,
+    /// The tag of the server the adopting spawn opened.
+    server: u64,
     /// The earlier conversation.
     conversation: ToolServerConversation,
     /// The closes it asked for.
@@ -73,7 +75,9 @@ struct AdoptedClientCloses {
 /// A tool server a spawn opened.
 struct OpenedServer {
     /// The server's name on the spawn's route.
-    name: &'static str,
+    name: String,
+    /// For a configured server, the client's connection rather than a callback dispatcher.
+    external: Option<Arc<dyn FrontedConnection>>,
     /// The secret the spawn's process presents there on every request.
     token: BearerToken,
     /// The tag a listing mark names this server by, drawn from its secret.
@@ -91,8 +95,8 @@ struct OpenedServer {
 pub(crate) struct ToolServerClient {
     /// The entry that answers the client.
     entry: Arc<ToolServerEntry>,
-    /// The server's place among those the spawn opened.
-    server: usize,
+    /// The server this client reached.
+    server: Arc<OpenedServer>,
     /// Where the closes the client asked for are kept.
     closes: ClientClosesPlace,
 }
@@ -162,7 +166,7 @@ pub struct ToolServerEntry {
     /// Fixed through every listing and call made in the current turn.
     pub(super) browser: Option<Arc<BrowserToolSwitch>>,
     /// Each server the spawn opened.
-    servers: Box<[OpenedServer]>,
+    servers: Mutex<Vec<Arc<OpenedServer>>>,
     /// Answers the spawn's tool calls, bound to the spawn's own installation.
     dispatcher: CallbackToolDispatcher,
     /// Lists and answers the tools the spawn's hook rows call; `None` for a spawn with no rows.
@@ -183,6 +187,8 @@ const _: () = assert!(size_of::<ToolServerEntry>() <= 256);
 /// there, so a conversation's earlier spawn is admitted no more.
 #[derive(Default)]
 pub struct ToolServerEntries {
+    /// One client serves the configured servers of every conversation.
+    pub(super) proxy: Option<Arc<dyn ToolServerProxy>>,
     browser_settings: Option<tokio::sync::watch::Receiver<MachineSettings>>,
     /// One browser runtime shared with the preview.
     pub(super) browser: Option<Arc<dyn BrowserTools>>,
@@ -230,6 +236,12 @@ impl ToolServerEntries {
         }
     }
 
+    /// Connects the admitted external entries through the daemon's MCP client.
+    pub fn with_proxy(mut self, proxy: Arc<dyn ToolServerProxy>) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
     /// Only providers that re-list live entries see a change on the page itself.
     pub fn page_tools_changed(&self, session: SessionId, providers: &ProviderRegistry) {
         for ((entry_session, _), entry) in &*lock(&self.entries) {
@@ -260,13 +272,7 @@ impl ToolServerEntries {
         let key = (spawn.session_id, spawn.conversation);
         let servers = servers
             .into_iter()
-            .map(|(name, token)| OpenedServer {
-                name,
-                listing_tag: listing_tag(&token),
-                token,
-                tools_changes: AtomicU32::new(0),
-                stream_closes: AtomicU32::new(0),
-            })
+            .map(|(name, token)| OpenedServer::new(name.to_owned(), token, None))
             .collect();
         let mut bridge = spawn.bridge;
         let browser = self.browser.as_ref().and_then(|group| {
@@ -286,7 +292,7 @@ impl ToolServerEntries {
             provider: spawn.provider,
             browser,
             bridge: Box::new(bridge),
-            servers,
+            servers: Mutex::new(servers),
             dispatcher: spawn.dispatcher,
             hook_tools: spawn.hook_tools,
             has_ended: AtomicBool::new(false),
@@ -298,7 +304,10 @@ impl ToolServerEntries {
             key,
             entry: Arc::downgrade(&entry),
         };
-        lock(&self.entries).insert(key, entry);
+        let previous = lock(&self.entries).insert(key, entry);
+        if let Some(previous) = previous {
+            previous.end();
+        }
         guard
     }
 
@@ -351,10 +360,9 @@ impl ToolServerEntries {
         path: &ToolServerPath,
         authorization: Option<&[u8]>,
     ) -> Option<ToolServerClient> {
-        if let Some(entry) = lock(&self.entries).get(&(path.session_id, path.conversation))
-            && let Some(server) = entry.server_index(&path.server_name)
-        {
-            return entry.servers[server]
+        if let Some(entry) = lock(&self.entries).get(&(path.session_id, path.conversation)) {
+            let server = entry.server(&path.server_name)?;
+            return server
                 .token
                 .admits(authorization)
                 .then(|| ToolServerClient {
@@ -365,7 +373,7 @@ impl ToolServerEntries {
         }
         let adoptions = lock(&self.adoptions);
         let adoption = adoptions.get(&path.session_id)?;
-        let server = adoption.entry.server_index(&path.server_name)?;
+        let server = adoption.entry.server(&path.server_name)?;
         adoption
             .key
             .secret_of(path)
@@ -394,6 +402,14 @@ impl ToolServerEntries {
 }
 
 impl ToolServerEntryGuard {
+    /// A handle to this spawn, which cannot keep it alive after its guard drops.
+    pub(super) fn registration(&self) -> ServerRegistration {
+        ServerRegistration {
+            key: self.key,
+            entry: self.entry.clone(),
+        }
+    }
+
     /// The switch of this entry alone, retained by the provider between turns.
     pub(super) fn browser(&self) -> Option<Arc<BrowserToolSwitch>> {
         self.entry.upgrade()?.browser.clone()
@@ -409,12 +425,88 @@ impl ToolServerEntryGuard {
     }
 }
 
+/// Installs only the declarations selected by a driver for one live conversation.
+pub(super) struct ServerRegistration {
+    key: SpawnKey,
+    entry: Weak<ToolServerEntry>,
+}
+
+impl ServerRegistration {
+    /// Names the declaration, including provider, place and scope, in one URL-safe segment.
+    pub(super) fn path(&self, server: &FrontedServer) -> ToolServerPath {
+        let bytes = serde_json::to_vec(&server.binding).expect("a server binding writes");
+        ToolServerPath {
+            session_id: self.key.0,
+            conversation: self.key.1,
+            server_name: blake3::hash(&bytes).to_hex().to_string(),
+        }
+    }
+
+    /// Replaces this spawn's previous external servers together, preserving the daemon entries.
+    pub(super) fn replace(
+        &self,
+        proxy: &dyn ToolServerProxy,
+        servers: Vec<(FrontedServer, ToolServerPath, BearerToken)>,
+        preserved: &[String],
+    ) {
+        let Some(entry) = self.entry.upgrade() else {
+            return;
+        };
+        let mut kept = preserved.to_vec();
+        let additions: Vec<_> = servers
+            .into_iter()
+            .filter_map(|(server, path, token)| {
+                if let Some(existing) = entry.server(&path.server_name)
+                    && existing.token.admits(Some(token.header_value().as_bytes()))
+                    && existing
+                        .external
+                        .as_ref()
+                        .is_some_and(|external| external.matches(&server))
+                {
+                    kept.push(path.server_name);
+                    return None;
+                }
+                let weak = self.entry.clone();
+                let name = path.server_name.clone();
+                let changed = Arc::new(move || {
+                    if let Some(entry) = weak.upgrade() {
+                        entry.raise_tools_changed(&name);
+                    }
+                });
+                let connection = proxy.bind(self.key.0, server, changed);
+                Some(OpenedServer::new(path.server_name, token, Some(connection)))
+            })
+            .collect();
+        let mut live = lock(&entry.servers);
+        live.retain(|server| {
+            if server.external.is_none() || kept.contains(&server.name) {
+                return true;
+            }
+            if let Some(external) = &server.external {
+                external.retire();
+            }
+            false
+        });
+        live.extend(additions);
+        entry.stream_changes.notify_waiters();
+    }
+}
+
 impl ToolServerEntry {
+    fn end(&self) {
+        if !self.has_ended.swap(true, Ordering::AcqRel) {
+            self.end_wakes.notify_waiters();
+            for server in lock(&self.servers).iter() {
+                if let Some(external) = &server.external {
+                    external.retire();
+                }
+            }
+        }
+    }
+
     fn raise_tools_changed(&self, server_name: &str) {
-        if let Some(server) = self.server_index(server_name) {
-            self.servers[server]
-                .tools_changes
-                .fetch_add(1, Ordering::AcqRel);
+        if let Some(server) = self.server(server_name) {
+            server.tools_changes.fetch_add(1, Ordering::AcqRel);
             self.stream_changes.notify_waiters();
         }
     }
@@ -443,20 +535,47 @@ impl ToolServerEntry {
         }
     }
 
-    // The place of the server named `server_name` among those the spawn opened.
-    fn server_index(&self, server_name: &str) -> Option<usize> {
-        self.servers
+    fn server(&self, name: &str) -> Option<Arc<OpenedServer>> {
+        lock(&self.servers)
             .iter()
-            .position(|server| server.name == server_name)
+            .find(|server| server.name == name)
+            .cloned()
+    }
+}
+
+impl OpenedServer {
+    fn new(
+        name: String,
+        token: BearerToken,
+        external: Option<Arc<dyn FrontedConnection>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            external,
+            listing_tag: listing_tag(&token),
+            token,
+            tools_changes: AtomicU32::new(0),
+            stream_closes: AtomicU32::new(0),
+        })
     }
 }
 
 impl ToolServerClient {
+    /// The configured server, absent on a built-in entry.
+    pub(super) fn external(&self) -> Option<&Arc<dyn FrontedConnection>> {
+        self.server.external.as_ref()
+    }
+
+    /// The spawn that admitted this request and the server it opened there, atomically.
+    pub(super) fn into_route(self) -> (Arc<ToolServerEntry>, Option<Arc<dyn FrontedConnection>>) {
+        (self.entry, self.server.external.clone())
+    }
+
     /// The listing mark a handshake's answer hands the client: this server's tag and its count of
     /// tool-list changes now. Taken before the client lists, it names no change the listing
     /// missed.
     pub(crate) fn listing_mark(&self) -> ListingMark {
-        let server = &self.entry.servers[self.server];
+        let server = &self.server;
         ListingMark {
             tag: server.listing_tag,
             tools_changes: server.tools_changes.load(Ordering::Acquire),
@@ -468,7 +587,7 @@ impl ToolServerClient {
     /// entry was made; and with a mark of another spawn's server or text that is no mark, a change
     /// at once, since its client listed elsewhere.
     pub(crate) fn open_standing_stream(&self, sent: SentListingMark) -> StandingStreamMarks {
-        let server = &self.entry.servers[self.server];
+        let server = &self.server;
         let tools_changes = match sent {
             SentListingMark::Absent => Some(0),
             SentListingMark::Sent(mark) => mark
@@ -487,11 +606,15 @@ impl ToolServerClient {
         &self,
         marks: &mut StandingStreamMarks,
     ) -> StandingStreamEvent {
-        let server = &self.entry.servers[self.server];
+        let server = &self.server;
         loop {
             // Made before the marks are read, so a change between the two still wakes it.
             let woken = self.entry.stream_changes.notified();
             if self.entry.has_ended.load(Ordering::Acquire)
+                || self
+                    .entry
+                    .server(&server.name)
+                    .is_none_or(|current| !Arc::ptr_eq(&current, server))
                 || self.stream_closes() != marks.stream_closes
             {
                 return StandingStreamEvent::Closed;
@@ -513,13 +636,13 @@ impl ToolServerClient {
     pub(crate) fn close_standing_streams(&self) {
         match &self.closes {
             ClientClosesPlace::OwnConversation => {
-                self.entry.servers[self.server]
-                    .stream_closes
-                    .fetch_add(1, Ordering::AcqRel);
+                self.server.stream_closes.fetch_add(1, Ordering::AcqRel);
             }
-            ClientClosesPlace::Adopted(adopted) => adopted.with_row(self.server, |row| {
-                row.closes = row.closes.wrapping_add(1);
-            }),
+            ClientClosesPlace::Adopted(adopted) => {
+                adopted.with_row(self.server.listing_tag, |row| {
+                    row.closes = row.closes.wrapping_add(1);
+                })
+            }
         }
         self.entry.stream_changes.notify_waiters();
     }
@@ -527,17 +650,17 @@ impl ToolServerClient {
     // The closes the client asked for.
     fn stream_closes(&self) -> u32 {
         match &self.closes {
-            ClientClosesPlace::OwnConversation => self.entry.servers[self.server]
-                .stream_closes
-                .load(Ordering::Acquire),
-            ClientClosesPlace::Adopted(adopted) => adopted.with_row(self.server, |row| row.closes),
+            ClientClosesPlace::OwnConversation => self.server.stream_closes.load(Ordering::Acquire),
+            ClientClosesPlace::Adopted(adopted) => {
+                adopted.with_row(self.server.listing_tag, |row| row.closes)
+            }
         }
     }
 }
 
 impl AdoptedClient {
     // Runs `read` on the client's row for the server at `server`, made at its first use.
-    fn with_row<T>(&self, server: usize, read: impl FnOnce(&mut AdoptedClientCloses) -> T) -> T {
+    fn with_row<T>(&self, server: u64, read: impl FnOnce(&mut AdoptedClientCloses) -> T) -> T {
         let mut rows = lock(&self.stream_closes);
         let found = rows
             .iter()
@@ -599,8 +722,7 @@ impl Drop for ToolServerAdoptionGuard {
 impl Drop for ToolServerEntryGuard {
     fn drop(&mut self) {
         if let Some(entry) = self.entry.upgrade() {
-            entry.has_ended.store(true, Ordering::Release);
-            entry.end_wakes.notify_waiters();
+            entry.end();
         }
         let Some(entries) = self.entries.upgrade() else {
             return;

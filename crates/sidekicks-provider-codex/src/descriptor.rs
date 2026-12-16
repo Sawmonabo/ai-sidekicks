@@ -223,6 +223,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     ],
     background_work: None,
     callback_tools_asked: false,
+    terminal_tool_level: None,
     // Its tool search defers a whole tool-server entry, never one tool of it.
     agent_tool_changes: sidekicks_provider::driver::agent_tools::AgentToolChanges::Reopen,
     agent_tool_loading: AgentToolLoading::EntryPerLoading,

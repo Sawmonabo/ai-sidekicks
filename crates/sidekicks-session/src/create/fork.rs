@@ -12,6 +12,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::ExecutionMode;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::directory::{
     SessionForkPreviewRequest, SessionForkPreviewResponse, SessionForkRequest, SessionForkResponse,
 };
@@ -28,6 +29,7 @@ use sidekicks_provider::driver::session_control::{
     ForkSessionParams, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
     SessionConversation,
 };
+use sidekicks_provider::run::posture::compose_execution_posture;
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RuntimeBinding, compose_binding_insert, mint_runtime_binding_id,
 };
@@ -64,6 +66,14 @@ pub trait ForkResume: Send + Sync {
         binding: &'a RuntimeBinding,
         lead: StoredLead,
     ) -> BoxFuture<'a, Result<ResumeSessionParams, DomainError>>;
+}
+
+/// A session starting a copy can choose its model and effort, within both sessions' levels.
+pub struct SessionForkSettings {
+    /// The calling session's own permission level.
+    pub caller_level: PermissionLevel,
+    /// Model and effort requested on the copied provider, if any.
+    pub lead: Option<sidekicks_contracts::session::directory::SessionLead>,
 }
 
 /// The creation service and the existing workspace and queue ports a fork needs.
@@ -127,11 +137,12 @@ impl SessionForks {
     pub async fn fork(
         self: &Arc<Self>,
         request: SessionForkRequest,
+        settings: Option<SessionForkSettings>,
     ) -> Result<SessionForkResponse, ForkError> {
         let service = Arc::clone(self);
         let key = request.client_idempotency_key.clone();
         self.creation.key_lock.run_held(key.clone(), async move {
-            service.fork_held(request).await
+            service.fork_held(request, settings).await
         }, move |outcome: &Result<SessionForkResponse, ForkError>| {
             if let Err(error) = outcome {
                 tracing::error!(%error, key = key.as_str(), "fork failed after the caller disconnected");
@@ -142,6 +153,7 @@ impl SessionForks {
     async fn fork_held(
         &self,
         request: SessionForkRequest,
+        settings: Option<SessionForkSettings>,
     ) -> Result<SessionForkResponse, ForkError> {
         let key = request.client_idempotency_key.clone();
         if let Some(recorded) = self.creation.read_recorded(key.clone()).await? {
@@ -149,7 +161,7 @@ impl SessionForks {
             self.creation.answer_recorded(recorded).await?;
             return Ok(result);
         }
-        let source = self
+        let mut source = self
             .source(SessionForkPreviewRequest {
                 session_id: request.session_id,
                 anchor_cursor: request.anchor_cursor.clone(),
@@ -159,10 +171,36 @@ impl SessionForks {
         let history = self
             .history(request.session_id, source.sequence, session_id)
             .await?;
-        let resume = self
+        if let Some(lead) = settings
+            .as_ref()
+            .and_then(|settings| settings.lead.as_ref())
+        {
+            if lead.provider_name != source.binding.provider_name {
+                return Err(refused(
+                    "A conversation copy stays with its original provider.",
+                ));
+            }
+            let binding = &mut source.lead.binding;
+            binding.model_id.clone_from(&lead.model_id);
+            binding.effort.clone_from(&lead.effort);
+            binding.larger_window = lead.larger_window;
+        }
+        let mut resume = self
             .resume
             .compose(request.session_id, &source.binding, source.lead.clone())
             .await?;
+        if let Some(settings) = settings {
+            // The copy must already have the stricter level when its provider first opens it.
+            let level = std::cmp::min_by_key(
+                settings.caller_level,
+                source.session.permission_level,
+                |level| *level as u8,
+            );
+            let posture = compose_execution_posture(level, None);
+            source.session.permission_level = level;
+            source.binding.spawn_config.execution_posture = Some(posture.clone());
+            resume.execution_posture = Some(posture);
+        }
         let _chat = source
             .project
             .is_none()

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
 
 use crate::callback_tools::host::{
@@ -28,6 +29,15 @@ impl CallbackToolSpawnBinding {
     /// Whether the spawn offers its tools, and which.
     pub fn admission(&self) -> &CallbackToolAdmission {
         &self.admission
+    }
+
+    /// Takes the listing once for a terminal that keeps it itself. The dispatcher keeps
+    /// only the admitted names, so abandoned terminals do not retain copies of the schemas.
+    pub fn take_listing(&mut self) -> Option<Vec<SessionCallbackTool>> {
+        match &mut self.admission {
+            CallbackToolAdmission::Admitted { tools } => Some(std::mem::take(tools)),
+            CallbackToolAdmission::Withheld { .. } => None,
+        }
     }
 
     /// The dispatcher that answers the spawn's calls; bound even on a withholding, so a stray call
@@ -184,6 +194,7 @@ mod tests {
     /// Calls `binding`'s dispatcher; the test doubles answer at once, so one poll settles it.
     fn call(binding: &CallbackToolSpawnBinding) -> CallbackToolResult {
         let invocation = CallbackToolInvocation {
+            terminal: None,
             browser: None,
             tool_name: FreeFormText::new(TOOL.to_owned()).expect("the name is in bounds"),
             arguments: Map::from_iter([("query".to_owned(), Value::from("x"))]),

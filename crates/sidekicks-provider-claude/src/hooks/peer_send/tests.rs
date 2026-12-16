@@ -244,6 +244,7 @@ fn planner_arrival(is_turn_start: bool) -> SessionMessageArrival {
         from_session: Some("s-4a10".to_owned()),
         from_name: Some("planner".to_owned()),
         hop_chain: Vec::new(),
+        attachments: Vec::new(),
         sender_process_id: None,
         body: Some("go on".to_owned()),
         is_turn_start,

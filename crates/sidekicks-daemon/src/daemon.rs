@@ -31,4 +31,5 @@ pub(crate) mod start;
 pub(crate) mod start_stopped_error;
 pub(crate) mod status_methods;
 pub(crate) mod stop_drain;
+pub(crate) mod terminal_bridge;
 pub(crate) mod wsl;

@@ -16,6 +16,7 @@ use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::provider::driver::recovery::RecoveryCondition;
 use crate::provider::id::ProviderId;
+use crate::provider::tool_call::ToolCallId;
 use crate::run::children::{
     AgentChildRunInterruptRequest, AgentChildRunInterruptResponse,
     AgentChildRunPausedUpdateRequest, AgentChildRunPausedUpdateResponse, AgentChildRunSteerRequest,
@@ -39,6 +40,7 @@ use crate::run::state::RunState;
 use crate::session::controls::events::RunSafetyBufferingUpdatedPayload;
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
+use crate::session::messaging::SessionMessageState;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
@@ -420,8 +422,32 @@ pub struct AgentRunRolledBackEvent {
     pub target_position: SourcePosition,
 }
 
+/// Where one call's send stands, including the receiving provider's reason when it refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunSessionSend {
+    /// The sending session.
+    pub session_id: SessionId,
+    /// The run that sent the message.
+    pub run_id: RunId,
+    /// The sending call in that run.
+    pub tool_call_id: ToolCallId,
+    /// The receiving session.
+    pub peer_session_id: SessionId,
+    /// The last observed delivery state.
+    pub state: SessionMessageState,
+    /// The provider's words for a refusal or failure.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub reason: Option<String>,
+}
+
 /// The run stream carries changes of state, rollbacks, recovery questions and answers, and live
-/// safety holds. Their closed members keep the deliveries apart.
+/// safety holds and session sends. Their closed members keep the deliveries apart.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 pub enum RunStateStreamEvent {
@@ -435,6 +461,8 @@ pub enum RunStateStreamEvent {
     RecoveryResolved(#[garde(skip)] AgentRunRecoveryResolvedPayload),
     /// The provider's safety hold or its release.
     SafetyBuffering(#[garde(skip)] RunSafetyBufferingUpdatedPayload),
+    /// One message sent from the subscribed session.
+    SessionSend(#[garde(skip)] RunSessionSend),
 }
 
 /// One change on `agent.run.subscribe`: the delivery and the cursor of the event it came from, or,
@@ -836,6 +864,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<StopTrigger>(),
         Definition::read::<RunStateChangeEvent>().checked(),
         Definition::read::<AgentRunRolledBackEvent>().checked(),
+        Definition::read::<RunSessionSend>(),
         Definition::read::<RunStateStreamEvent>(),
         Definition::read::<RunStateStreamChange>(),
         Definition::read::<RunStateStreamFrame>(),

@@ -81,6 +81,8 @@ pub enum QuestionKind {
     Integer,
     /// Yes or no.
     Flag,
+    /// A server asks the person to finish a step at the web address in the description.
+    Url,
 }
 
 impl QuestionKind {
@@ -88,7 +90,7 @@ impl QuestionKind {
     pub fn is_numeric(self) -> bool {
         match self {
             Self::Number | Self::Integer => true,
-            Self::Choice | Self::Text | Self::Flag => false,
+            Self::Choice | Self::Text | Self::Flag | Self::Url => false,
         }
     }
 }

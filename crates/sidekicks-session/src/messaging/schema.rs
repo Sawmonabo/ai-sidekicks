@@ -1,5 +1,5 @@
 //! The messaging part of the daemon's schema: the exchanges between pairs of sessions, the
-//! messages held for a paused session, what each session waits on and the reminders a session set.
+//! paused messages, pending delivery notes, waits and reminders.
 //! Each is daemon state its own writes keep, never a projection of the log, and no table holds a
 //! message's words, which stay in the sending session's own events. No table refers to `sessions`:
 //! the purge deletes a session's rows before its directory row.
@@ -60,6 +60,21 @@ CREATE TABLE session_paused_message_queue (
   UNIQUE (target_session_id, source_event_id)
 ) STRICT;
 
+CREATE INDEX idx_paused_messages_source ON session_paused_message_queue(source_session_id);
+
+-- The provider can finish a send after a restart. Only open sends need a lookup, and both
+-- their contents and the last observed state are already in the originating session log.
+CREATE TABLE session_open_sends (
+  message_id         TEXT PRIMARY KEY,
+  source_session_id  TEXT NOT NULL,
+  target_session_id  TEXT NOT NULL,
+  source_event_id    TEXT NOT NULL,
+  latest_event_id    TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX idx_open_sends_source ON session_open_sends(source_session_id);
+CREATE INDEX idx_open_sends_target ON session_open_sends(target_session_id);
+
 -- What each session waits on: one row per awaited session of one waiting call, so the call is
 -- answered or woken at the first of them to finish or need the person, and still is after a
 -- restart.
@@ -67,6 +82,10 @@ CREATE TABLE session_waits (
   session_id          TEXT NOT NULL,   -- the waiting session
   tool_call_id        TEXT NOT NULL,   -- the provider's id of the call that waits
   awaited_session_id  TEXT NOT NULL,
+  target              TEXT NOT NULL,   -- name, provider, origin and the turn the waiter follows
+  message_id          TEXT UNIQUE,     -- an explicit wait after a send or start
+  received            INTEGER NOT NULL DEFAULT 0 CHECK (received IN (0, 1)),
+  turn_record         TEXT,            -- the exact turn the provider took the message into
   -- How the caller's provider waits: the call held open, or answered at once and the session
   -- woken later.
   form                TEXT NOT NULL CHECK (form IN ({wait_forms})),
@@ -90,6 +109,16 @@ CREATE TABLE session_reminders (
 -- The earliest due of all, which the scheduler's one timer is armed at, and those now due.
 CREATE INDEX idx_session_reminders_due ON session_reminders(due_at);
 CREATE INDEX idx_session_reminders_session ON session_reminders(session_id);
+
+-- Only the provider-facing outcome, never the message itself. Acknowledging a batch through
+-- its last sequence leaves later arrivals for the next boundary.
+CREATE TABLE session_delivery_notes (
+  sequence    INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id  TEXT NOT NULL,
+  note        TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX idx_session_delivery_notes ON session_delivery_notes(session_id, sequence);
 "
     )
 }

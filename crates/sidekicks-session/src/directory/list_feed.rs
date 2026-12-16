@@ -102,6 +102,7 @@ pub struct SessionListFeed {
     row_sql: Arc<ListRowSql>,
     scheduler: Arc<Scheduler>,
     pending: Arc<PendingSessions>,
+    refreshes: tokio::sync::watch::Sender<()>,
     // Set from the opening read's start until the list is dropped, so sessions are collected only
     // while a list is read or held.
     is_listening: Arc<AtomicBool>,
@@ -151,6 +152,7 @@ impl SessionListFeed {
             row_sql: Arc::new(ListRowSql::new(plan_holds)),
             scheduler,
             pending,
+            refreshes: tokio::sync::watch::Sender::new(()),
             is_listening,
             opening: tokio::sync::Mutex::new(()),
             open_list: Mutex::new(None),
@@ -222,10 +224,18 @@ impl SessionListFeed {
         Ok(self.join_open_list().expect("the list just stored is open"))
     }
 
+    /// Wakes a projection reader when a list write committed without a session event.
+    pub fn refreshes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.refreshes.subscribe()
+    }
+
     /// Reads those sessions' rows again and sends each that changed to every subscriber, or its
     /// removal when its row is gone. For a list fact a service writes without an event, called
     /// after the write commits; nothing is read while no subscription is open.
     pub fn refresh(&self, session_ids: impl IntoIterator<Item = SessionId>) {
+        if self.refreshes.receiver_count() != 0 {
+            self.refreshes.send_replace(());
+        }
         if !self.is_listening.load(Ordering::Acquire) {
             return;
         }
@@ -306,6 +316,8 @@ pub(crate) struct SharedList {
 
 struct ListState {
     entries: HashMap<SessionId, Arc<SessionListEntry>>,
+    // A rename, purge or person writing changes every row showing that session's exchange.
+    showing_peer: HashMap<SessionId, HashSet<SessionId>>,
     chat_count: u64,
     renewed: HashSet<SessionId>,
     subscribers: Vec<Weak<SubscriberChanges>>,
@@ -315,6 +327,7 @@ impl SharedList {
     fn new(rows: Vec<SessionListRow>) -> Self {
         let mut state = ListState {
             entries: HashMap::with_capacity(rows.len()),
+            showing_peer: HashMap::new(),
             chat_count: 0,
             renewed: HashSet::new(),
             subscribers: Vec::new(),
@@ -457,11 +470,25 @@ impl SharedList {
     }
 }
 
+fn exchange_peer(entry: &SessionListEntry) -> Option<SessionId> {
+    let exchange = match entry {
+        SessionListEntry::Project(entry) => &entry.exchange,
+        SessionListEntry::Chat(entry) => &entry.exchange,
+    };
+    exchange.as_ref().map(|exchange| exchange.peer_session_id)
+}
+
 impl ListState {
     fn put(&mut self, session_id: SessionId, entry: SessionListEntry) {
         self.chat_count += counts_as_chat(&entry);
         if is_renewed(&entry) {
             self.renewed.insert(session_id);
+        }
+        if let Some(peer) = exchange_peer(&entry) {
+            self.showing_peer
+                .entry(peer)
+                .or_default()
+                .insert(session_id);
         }
         self.entries.insert(session_id, Arc::new(entry));
     }
@@ -470,6 +497,14 @@ impl ListState {
         let session_id = session_id_of(held);
         self.chat_count -= counts_as_chat(held);
         self.renewed.remove(&session_id);
+        if let Some(peer) = exchange_peer(held)
+            && let Some(showing) = self.showing_peer.get_mut(&peer)
+        {
+            showing.remove(&session_id);
+            if showing.is_empty() {
+                self.showing_peer.remove(&peer);
+            }
+        }
         self.entries.remove(&session_id);
     }
 
@@ -529,7 +564,18 @@ async fn read_changed(
     list: Arc<SharedList>,
 ) {
     loop {
-        let session_ids: Vec<SessionId> = pending.take().await.into_iter().collect();
+        let mut changed = pending.take().await;
+        {
+            let state = list.lock();
+            let peers: Vec<_> = changed
+                .iter()
+                .filter_map(|id| state.showing_peer.get(id))
+                .flatten()
+                .copied()
+                .collect();
+            changed.extend(peers);
+        }
+        let session_ids: Vec<SessionId> = changed.into_iter().collect();
         for chunk in session_ids.chunks(CHANGED_READ_SESSIONS) {
             let chunk = chunk.to_vec();
             let read_ids = chunk.clone();

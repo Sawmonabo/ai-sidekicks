@@ -500,6 +500,8 @@ impl ClaudeInboundRequests {
                 RegisteredHook::PauseBeforeTool
                 | RegisteredHook::PauseAfterBatch
                 | RegisteredHook::BackgroundWork
+                | RegisteredHook::DeliveryAtPrompt
+                | RegisteredHook::DeliveryAfterFailure
                 | RegisteredHook::HelperSteerAfterTool
                 | RegisteredHook::CaptureAfterTool
                 | RegisteredHook::CaptureAfterFailedTool

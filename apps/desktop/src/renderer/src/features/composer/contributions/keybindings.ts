@@ -3,7 +3,11 @@
 
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import type { Keybinding } from "#renderer/registries/commands/keybinding.js";
-import { COMPOSER_FOCUS_COMMAND_ID, MOVE_TO_BACKGROUND_COMMAND_ID } from "./commands.js";
+import {
+  COMPOSER_FOCUS_COMMAND_ID,
+  MOVE_TO_BACKGROUND_COMMAND_ID,
+  INTERRUPT_EVERYTHING_COMMAND_ID,
+} from "./commands.js";
 
 /**
  * The chord in `tinykeys` grammar. `KeyL` is the physical key code, the same key on every
@@ -36,6 +40,15 @@ const MOVE_TO_BACKGROUND_KEYBINDING: Keybinding = {
   answersInTerminal: false,
 };
 
+const INTERRUPT_EVERYTHING_KEYBINDING: Keybinding = {
+  chord: "Control+KeyC",
+  commandId: INTERRUPT_EVERYTHING_COMMAND_ID,
+  when: "sessionActive",
+  allowInTextInput: true,
+  answersInTerminal: false,
+  yieldsToCopy: true,
+};
+
 const COMPOSER_KEYBINDING_OWNER = "composer-keybindings";
 
 /** Contribute the composer's keybindings to the supplied registry, so tests own theirs. */
@@ -43,6 +56,10 @@ export function registerComposerKeybindings(registry: CommandContributionRegistr
   registry.contribute({
     owner: COMPOSER_KEYBINDING_OWNER,
     commands: [],
-    keyBindings: [COMPOSER_FOCUS_KEYBINDING, MOVE_TO_BACKGROUND_KEYBINDING],
+    keyBindings: [
+      COMPOSER_FOCUS_KEYBINDING,
+      MOVE_TO_BACKGROUND_KEYBINDING,
+      INTERRUPT_EVERYTHING_KEYBINDING,
+    ],
   });
 }

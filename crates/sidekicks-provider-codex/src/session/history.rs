@@ -369,6 +369,7 @@ pub(crate) async fn read_codex_turn_reply(
         #[serde(rename = "type")]
         item_type: Option<String>,
         text: Option<String>,
+        phase: Option<String>,
     }
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
@@ -387,7 +388,10 @@ pub(crate) async fn read_codex_turn_reply(
         let newest_reply = page.data.iter().find_map(|entry| {
             let item = read_codex_object::<ListedItemEntry>(entry.get())?.item?;
             read_codex_object::<ListedAgentMessage>(item.get())
-                .filter(|item| item.item_type.as_deref() == Some(AGENT_MESSAGE_ITEM_TYPE))?
+                .filter(|item| {
+                    item.item_type.as_deref() == Some(AGENT_MESSAGE_ITEM_TYPE)
+                        && item.phase.as_deref() != Some("commentary")
+                })?
                 .text
         });
         if newest_reply.is_some() {

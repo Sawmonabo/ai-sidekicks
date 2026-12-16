@@ -11,6 +11,8 @@ import type {
   WorkflowResultsPostedPayload,
   WorkflowRunStartedPayload,
 } from "@ai-sidekicks/contracts/workflow/run/events";
+import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/session/messaging";
+import type { SessionToolUpdatedPayload } from "@ai-sidekicks/contracts/session/tool";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
 import type { SessionEvent } from "@ai-sidekicks/contracts/event/session";
 import type {
@@ -148,6 +150,10 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
           readonly questionChoice?: string;
           /** A run's changing progress, replaced in place by its automatic results. */
           readonly workflow?: WorkflowMessage;
+          /** A session call or arrival, updated in place as the message moves. */
+          readonly sessionTool?: SessionToolActivity;
+          /** The provider event is represented on the session tool's own row. */
+          readonly hasSessionOpening?: true;
           /** The command's ending, filed on the tool call that started it. */
           readonly commandEnd?: AgentCommandEndedPayload;
           /** This ending already has its status and timer on its opening row. */
@@ -167,6 +173,14 @@ export type EntityProjector = (event: ProjectedSessionEvent) => readonly EntityM
 
 /** The projector registry: event kind to the projector that claims it. */
 export type EntityProjectorTable = Readonly<Record<string, EntityProjector>>;
+
+/** The facts that share a single session tool row, however they reached this window. */
+export interface SessionToolActivity {
+  readonly call?: SessionToolUpdatedPayload;
+  readonly message?: SessionMessageUpdatedPayload;
+  readonly waiting?: readonly SessionMessageUpdatedPayload[];
+  readonly durationMs?: number;
+}
 
 /** The payload the contracts give an event of `Type`. */
 export type SessionEventPayload<Type extends SessionEvent["type"]> = Extract<

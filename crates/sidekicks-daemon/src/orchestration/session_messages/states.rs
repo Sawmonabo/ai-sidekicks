@@ -1,186 +1,298 @@
-//! Where each open send stands: one small entry per message the daemon sent and has not seen to a
-//! final state, moved by the readings a driver publishes and dropped at its final state.
+//! A send stays open until its provider reports the outcome. Messages merged into one
+//! receiving turn share one answer per sender.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_provider::driver::session_messages::{
+    SessionMessageDelivery, SessionMessageKind, SessionWaitEnd,
+};
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
+use sidekicks_std::mutex_lock::lock;
+use tokio::sync::oneshot;
 
-/// Where one send stands, in the send row's own state words.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SendState {
-    /// Handed to the driver, which says nothing yet of its arrival.
-    Sent,
-    /// The receiver's inbound setting holds it for its person.
-    Held,
-    /// The receiver took it in.
-    Delivered,
-    /// The receiver, or a guard on the way, refused it, in the provider's words.
-    Refused(String),
-    /// It ended without reaching its receiver.
-    NotDelivered,
-}
-
-/// One open send: who sent it and whether its answer goes back.
+/// The parties to a send, and the original tool row where later readings belong.
 #[derive(Clone, Debug)]
+pub(crate) struct SendContext {
+    pub(crate) sender_session_id: SessionId,
+    pub(crate) target_session_id: SessionId,
+    pub(crate) sender_name: String,
+    pub(crate) target_name: String,
+    pub(crate) is_terminal_target: bool,
+    pub(crate) is_terminal_caller: bool,
+    pub(crate) run_id: Option<RunId>,
+    pub(crate) tool_call_id: Option<ToolCallId>,
+    pub(crate) waiting: bool,
+    pub(crate) composer_attachments: Vec<sidekicks_contracts::artifacts::id::ArtifactId>,
+    pub(crate) composer_mentions: Option<Vec<SessionId>>,
+}
+
 struct OpenSend {
-    sender_session_id: SessionId,
-    // Whether the send ends at delivered: a message the caller's own running turn absorbs, or one
-    // to a hosted receiver, whose turn end no reading reports.
-    rests_at_delivered: bool,
+    context: SendContext,
+    message: bool,
+    run_id: Option<RunId>,
+    turn_record: Option<String>,
+    state: Option<SessionMessageState>,
+    previous: Option<oneshot::Receiver<()>>,
 }
 
-/// What a reading did to an open send, for the service to act on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SendMove {
-    /// The send moved to `state`; a final state dropped its entry.
-    Moved {
-        /// The sending session.
-        sender_session_id: SessionId,
-        /// Where the send stands now.
-        state: SendState,
-    },
-    /// The turn the message started ended; its answer goes back to the sender, once per turn.
-    Answered {
-        /// The sending session.
-        sender_session_id: SessionId,
-        /// The record that started the turn, the same for every message one turn answers.
-        turn_record: String,
-        /// The answer's text: the turn's last reply, or the failure's own notice.
-        answer: Option<String>,
-    },
+/// One move and its ordering fence, so a slow record of delivery cannot overwrite a reply.
+pub(super) struct SendMove {
+    pub(super) message_id: String,
+    pub(super) context: SendContext,
+    pub(super) state: SessionMessageState,
+    pub(super) starts_turn: bool,
+    pub(super) reason: Option<String>,
+    pub(super) turn_record: Option<String>,
+    pub(super) end: Option<SessionWaitEnd>,
+    pub(super) previous: Option<oneshot::Receiver<()>>,
+    _finished: oneshot::Sender<()>,
 }
 
-/// Every open send, keyed by the daemon's id for its message.
-#[derive(Debug, Default)]
+/// Open sends indexed by the stable id handed to the provider.
+#[derive(Default)]
 pub(crate) struct SendStates {
     open: Mutex<HashMap<String, OpenSend>>,
+    chains: Mutex<HashMap<(SessionId, RunId), Vec<String>>>,
 }
 
 impl SendStates {
-    /// Opens the entry of a message `sender_session_id` sent under `message_id`, which the driver
-    /// took; `rests_at_delivered` for a send no reported turn end answers.
-    #[expect(
-        dead_code,
-        reason = "a send opens its entry once the session_send tool sends"
-    )]
-    pub(crate) fn open(
-        &self,
-        message_id: String,
-        sender_session_id: SessionId,
-        rests_at_delivered: bool,
-    ) {
-        let entry = OpenSend {
-            sender_session_id,
-            rests_at_delivered,
+    /// Register before handing over to the provider, which can echo synchronously.
+    pub(crate) fn open(&self, delivery: &SessionMessageDelivery, context: SendContext) -> bool {
+        let mut open = self.lock();
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            open.entry(delivery.message_id.to_string())
+        else {
+            return false;
         };
-        self.lock().insert(message_id, entry);
+        entry.insert(OpenSend {
+            context,
+            message: matches!(&delivery.kind, SessionMessageKind::Message { .. }),
+            run_id: None,
+            turn_record: None,
+            state: None,
+            previous: None,
+        });
+        true
     }
 
-    /// Drops the entry of a message the driver failed or refused as it was handed over.
-    #[expect(
-        dead_code,
-        reason = "a send closes its entry once the session_send tool sends"
-    )]
+    /// A peer prompt already in transit should also release a long call.
+    pub(super) fn has_incoming(&self, session: SessionId) -> bool {
+        self.lock().values().any(|entry| {
+            entry.context.target_session_id == session
+                && entry.context.sender_session_id != session
+                && matches!(
+                    entry.state,
+                    None | Some(SessionMessageState::Sent | SessionMessageState::Held)
+                )
+        })
+    }
+
+    /// Read the parties while the message is in flight.
+    pub(crate) fn context(&self, message_id: &str) -> Option<SendContext> {
+        self.lock()
+            .get(message_id)
+            .map(|entry| entry.context.clone())
+    }
+
+    /// Whether a session rather than the person started this exact turn.
+    pub(crate) fn started_by_session(&self, target: SessionId, run_id: RunId) -> bool {
+        self.lock().values().any(|entry| {
+            entry.message
+                && entry.context.composer_mentions.is_none()
+                && entry.run_id == Some(run_id)
+                && entry.context.target_session_id == target
+        })
+    }
+
+    /// Only the originating caller may stop the run its message started.
+    pub(crate) fn started_by(&self, target: SessionId, caller: SessionId) -> Option<RunId> {
+        self.lock().values().find_map(|entry| {
+            (entry.message
+                && entry.context.composer_mentions.is_none()
+                && entry.context.sender_session_id == caller
+                && entry.context.target_session_id == target)
+                .then_some(entry.run_id)
+                .flatten()
+        })
+    }
+
+    /// Hold only the chain delivered into this run. Returns true for a run's first chain.
+    pub(super) fn remember_chain(
+        &self,
+        session: SessionId,
+        run: RunId,
+        chain: Vec<String>,
+    ) -> bool {
+        !chain.is_empty() && lock(&self.chains).insert((session, run), chain).is_none()
+    }
+
+    /// The end of a run releases its incoming chain, including any absorbed message.
+    pub(super) fn release_chain(&self, session: SessionId, run: RunId) {
+        lock(&self.chains).remove(&(session, run));
+    }
+
+    /// Carry the provider's original chain, including across providers that store none.
+    pub(super) fn hop_chain(&self, session: SessionId, run: Option<RunId>) -> Vec<String> {
+        run.and_then(|run| lock(&self.chains).get(&(session, run)).cloned())
+            .unwrap_or_default()
+    }
+
+    /// A recovered send resumes at the state the log last committed.
+    pub(super) fn restore(
+        &self,
+        id: String,
+        context: SendContext,
+        message: bool,
+        state: SessionMessageState,
+        run_id: Option<RunId>,
+        turn_record: Option<String>,
+    ) {
+        self.lock().entry(id).or_insert(OpenSend {
+            context,
+            message,
+            run_id,
+            turn_record,
+            state: Some(state),
+            previous: None,
+        });
+    }
+
+    /// Close a failed handoff.
     pub(crate) fn close(&self, message_id: &str) {
         self.lock().remove(message_id);
     }
 
-    /// Moves the send a reading names; `None` for a reading about no open send, such as one at a
-    /// final state already, which is logged, or a message to the daemon's own address.
-    pub(crate) fn read(&self, reading: SessionMessageReading) -> Option<SendMove> {
-        let (message_id, next) = match reading {
-            SessionMessageReading::Held { message_id } => {
-                (message_id, Next::State(SendState::Held))
-            }
-            SessionMessageReading::Delivered { message_id } => {
-                (message_id, Next::State(SendState::Delivered))
-            }
-            SessionMessageReading::Arrived(arrival) => {
-                (arrival.message_id, Next::State(SendState::Delivered))
-            }
-            SessionMessageReading::Refused {
+    /// Advance once per change, retaining only messages that can still have an outcome.
+    pub(super) fn read(&self, reading: &SessionMessageReading) -> Option<SendMove> {
+        use SessionMessageReading as Reading;
+        use SessionMessageState as State;
+        let mut reason = None;
+        let mut end = None;
+        let mut turn = None;
+        let (message_id, mut state) = match reading {
+            Reading::Held { message_id } => (message_id, State::Held),
+            Reading::GivenBack { message_id } => (message_id, State::Queued),
+            Reading::Delivered {
                 message_id,
-                reason,
+                turn_record,
+            } => {
+                turn = turn_record.clone();
+                (message_id, State::Delivered)
+            }
+            Reading::Arrived(arrival) => {
+                turn = arrival.run_id.map(|run| run.to_string());
+                (&arrival.message_id, State::Delivered)
+            }
+            Reading::Refused {
+                message_id,
+                reason: words,
                 drop_reason,
             } => {
-                let words = reason.or(drop_reason).unwrap_or_default();
-                (message_id, Next::State(SendState::Refused(words)))
+                reason = words.clone().or_else(|| drop_reason.clone());
+                (message_id, State::Refused)
             }
-            SessionMessageReading::NotDelivered { message_id }
-            | SessionMessageReading::NotReachable { message_id, .. } => {
-                (message_id, Next::State(SendState::NotDelivered))
+            Reading::NotDelivered { message_id } => (message_id, State::NotDelivered),
+            Reading::NotReachable { message_id, reopen } => {
+                reason = Some(reopen.clone());
+                (message_id, State::NotDelivered)
             }
-            // The daemon holds a given-back message to deliver again, so it stays sent.
-            SessionMessageReading::GivenBack { message_id } => {
-                (message_id, Next::State(SendState::Sent))
-            }
-            SessionMessageReading::Answered {
+            Reading::Answered {
                 message_id,
-                turn_record,
-                answer,
-            } => (
-                message_id,
-                Next::Answer {
-                    turn_record,
-                    answer,
-                },
-            ),
-            SessionMessageReading::Failed { message_id, notice } => (
-                message_id.clone(),
-                Next::Answer {
-                    turn_record: message_id,
-                    answer: Some(notice),
-                },
-            ),
-            SessionMessageReading::FarReply(_) => return None,
-        };
-        let mut open = self.lock();
-        let Some(entry) = open.get(&message_id) else {
-            tracing::debug!(%message_id, "a reading about no open send is left unread");
-            return None;
-        };
-        let sender_session_id = entry.sender_session_id;
-        match next {
-            Next::State(state) => {
-                // A send no reported turn end answers is dropped at delivered.
-                let is_final = matches!(state, SendState::Refused(_) | SendState::NotDelivered)
-                    || (entry.rests_at_delivered && state == SendState::Delivered);
-                if is_final {
-                    open.remove(&message_id);
-                }
-                Some(SendMove::Moved {
-                    sender_session_id,
-                    state,
-                })
-            }
-            Next::Answer {
                 turn_record,
                 answer,
             } => {
-                open.remove(&message_id);
-                Some(SendMove::Answered {
-                    sender_session_id,
-                    turn_record,
-                    answer,
-                })
+                turn = Some(turn_record.clone());
+                end = Some(SessionWaitEnd::Finished {
+                    answer: answer.clone().unwrap_or_default(),
+                });
+                (message_id, State::Replied)
+            }
+            Reading::Failed {
+                message_id,
+                turn_record,
+                notice,
+            } => {
+                turn = Some(turn_record.clone());
+                reason = Some(notice.clone());
+                end = Some(SessionWaitEnd::Failed {
+                    notice: notice.clone(),
+                });
+                (message_id, State::NotDelivered)
+            }
+            Reading::FarReply(_) => return None,
+        };
+        let mut open = self.lock();
+        let entry = open.get_mut(message_id)?;
+        if let Reading::Arrived(arrival) = reading
+            && arrival.session_id != entry.context.target_session_id
+        {
+            return None;
+        }
+        if entry.state == Some(State::Delivered) && matches!(reading, Reading::Failed { .. }) {
+            state = State::Replied;
+        }
+        if entry.state == Some(state) {
+            return None;
+        }
+        entry.state = Some(state);
+        let mut joins_turn = false;
+        if let Reading::Arrived(arrival) = reading {
+            if arrival.is_turn_start {
+                entry.run_id = arrival.run_id;
+            } else {
+                joins_turn = true;
             }
         }
+        let starts_turn = if entry.context.is_terminal_target {
+            turn.is_some()
+        } else {
+            entry.run_id.is_some()
+        };
+        if state == State::Delivered {
+            entry.turn_record.clone_from(&turn);
+        } else if entry.run_id.is_some() {
+            turn.clone_from(&entry.turn_record);
+        }
+        let (finished, after) = oneshot::channel();
+        let previous = entry.previous.replace(after);
+        let context = entry.context.clone();
+        if !entry.message {
+            end = None;
+        }
+        let closed = matches!(state, State::Replied | State::Refused | State::NotDelivered)
+            || (state == State::Delivered && (!entry.message || joins_turn || turn.is_none()));
+        if closed {
+            open.remove(message_id);
+        }
+        if end.is_some() {
+            for other in open.values_mut().filter(|other| {
+                other.turn_record == turn
+                    && other.context.sender_session_id == context.sender_session_id
+                    && other.context.target_session_id == context.target_session_id
+            }) {
+                // Each send gets its own terminal state, only one gets the shared answer.
+                other.message = false;
+            }
+        }
+        Some(SendMove {
+            message_id: message_id.clone(),
+            context,
+            state,
+            starts_turn,
+            reason,
+            turn_record: turn,
+            end,
+            previous,
+            _finished: finished,
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, OpenSend>> {
-        self.open
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.open)
     }
-}
-
-// What one reading moves a send to: a state, or the end of the turn it started.
-enum Next {
-    State(SendState),
-    Answer {
-        turn_record: String,
-        answer: Option<String>,
-    },
 }

@@ -91,6 +91,7 @@ mod definition;
 pub mod fork;
 pub mod hand_off;
 pub mod import;
+pub use definition::session_lead;
 mod provisioning;
 mod record;
 mod repair;

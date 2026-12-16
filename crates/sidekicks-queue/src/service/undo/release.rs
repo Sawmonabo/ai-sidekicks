@@ -95,6 +95,7 @@ impl RunQueue {
             let request = AgentQueueItemCreateRequest {
                 session_id,
                 to: None,
+                mentions: Vec::new(),
                 workspace_id: None,
                 client_idempotency_key: undo_key.clone(),
                 content: resend.content,

@@ -784,13 +784,11 @@ impl ProviderDriver for ClaudeDriver {
             let folders = read_driver_registry_homes(&self.sources)
                 .map_ok(|homes| config_folders(&homes))
                 .boxed();
-            deliver_claude_session_message(inboxes, &parts.restarts, folders, &delivery).await
+            deliver_claude_session_message(inboxes, &parts.run_start, folders, &delivery).await
         }
         .boxed()
     }
 
-    // Claude Code holds a wait's call open, so it words the call's end and the listing, never a
-    // line ending the caller's turn.
     fn compose_session_wait_text(&self, wording: SessionWaitWording) -> Option<String> {
         compose_claude_wait_text(wording)
     }

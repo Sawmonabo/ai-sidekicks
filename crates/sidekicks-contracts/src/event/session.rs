@@ -93,8 +93,10 @@ use crate::session::events::{
     SessionProviderStatusReportedPayload, SessionReactivatedPayload, SessionRenamedPayload,
 };
 use crate::session::goal::{SessionGoalClearedPayload, SessionGoalUpdatedPayload};
+use crate::session::messaging::{SessionExchangeEndedPayload, SessionMessageUpdatedPayload};
 use crate::session::recovery::SessionDamagedEventsSkippedPayload;
 use crate::session::restore::SessionRestoreCompletedPayload;
+use crate::session::tool::SessionToolUpdatedPayload;
 use crate::terminal::control::TerminalControlChangedPayload;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::workflow::definition::events::{
@@ -400,6 +402,12 @@ session_events! {
     /// provider.
     SessionNoticePosted(#[garde(dive)] SessionNoticePostedPayload) = "session.notice.posted"
         => read(session_notice_run),
+    /// A message between sessions was sent, held or settled.
+    SessionMessageUpdated(Box<SessionMessageUpdatedPayload>) = "session.message.updated" => optional,
+    /// A session tool's result changed after the call returned.
+    SessionToolUpdated(SessionToolUpdatedPayload) = "session.tool.updated" => required,
+    /// A person interrupted one end of a live exchange.
+    SessionExchangeEnded(SessionExchangeEndedPayload) = "session.exchange.ended" => optional,
     /// Emitted when a side question is answered; the aside never enters the conversation.
     SessionSideQuestionAnswered(SessionSideQuestionAnsweredPayload) =
         "session.sideQuestion.answered",

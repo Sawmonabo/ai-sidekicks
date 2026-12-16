@@ -88,6 +88,10 @@ CREATE TABLE command_receipts (
                          OR mcp_server_endpoint GLOB '{address_endpoint_glob}'),
   -- 1 once the call moved to the background, so its result is owed a delivery.
   backgrounded         INTEGER NOT NULL DEFAULT 0 CHECK(backgrounded IN (0, 1)),
+  -- The provider's row and display names, including for a plain call with no remote task.
+  background_server    TEXT,
+  background_tool      TEXT,
+  background_call_id   TEXT,
   -- 1 once a backgrounded call's result has reached the conversation, so a result that arrives
   -- after a restart is delivered once; only a backgrounded call's result is owed a delivery.
   delivered            INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0, 1)),
@@ -96,6 +100,9 @@ CREATE TABLE command_receipts (
   CHECK((mcp_task_id IS NULL) = (mcp_task_generation IS NULL)
     AND (mcp_task_id IS NULL) = (mcp_server_name IS NULL)
     AND (mcp_task_id IS NULL) = (mcp_server_endpoint IS NULL)),
+  CHECK((backgrounded = 0) = (background_server IS NULL)
+    AND (backgrounded = 0) = (background_tool IS NULL)
+    AND (backgrounded = 0) = (background_call_id IS NULL)),
   CHECK(delivered <= backgrounded)
 ) STRICT;
 

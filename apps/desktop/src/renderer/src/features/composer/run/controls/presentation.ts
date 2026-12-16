@@ -19,5 +19,5 @@ export const RUN_CONTROL_PRESENTATION: Readonly<Record<PaletteRunControl, RunCon
   {
     pause: { label: "Pause", title: "Pause the run" },
     resume: { label: "Resume", title: "Resume the run" },
-    interrupt: { label: "Stop", title: "Stop the run" },
+    interrupt: { label: "Interrupt", title: "Interrupt" },
   };

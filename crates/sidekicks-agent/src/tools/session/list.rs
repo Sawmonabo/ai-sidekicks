@@ -135,7 +135,25 @@ pub struct SessionListLine {
 
 impl fmt::Display for SessionListLine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} · {} · {}", self.name, self.id, self.provider)?;
+        write!(formatter, "{} · {} · ", self.name, self.id)?;
+        self.write_details(formatter)
+    }
+}
+
+impl SessionListLine {
+    /// One visible session line. The id disambiguates sessions that share a name.
+    pub fn transcript_line(&self, shared: bool) -> String {
+        let mut line = if shared {
+            format!("@{} · {} · ", self.name, self.id)
+        } else {
+            format!("@{} · ", self.name)
+        };
+        self.write_details(&mut line).expect("writing to a string");
+        line
+    }
+
+    fn write_details(&self, formatter: &mut impl fmt::Write) -> fmt::Result {
+        formatter.write_str(&self.provider)?;
         if let Some(model) = &self.model {
             write!(formatter, " {model}")?;
         }

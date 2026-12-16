@@ -220,6 +220,7 @@ async fn open_fix_session(
                     AgentQueueItemCreateRequest {
                         session_id,
                         to: None,
+                        mentions: Vec::new(),
                         workspace_id: None,
                         client_idempotency_key: key,
                         content: fix.message,

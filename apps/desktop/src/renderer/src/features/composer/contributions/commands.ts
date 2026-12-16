@@ -6,6 +6,8 @@
 // clause: whether a composer is mounted is already answered by a listener existing, and an ask
 // nobody listens for is dropped.
 
+import { PublishedValue } from "#renderer/lib/published-value.js";
+import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { SESSIONS_COMMAND_GROUP } from "#renderer/registries/commands/groups.js";
@@ -20,6 +22,25 @@ export const COMPOSER_FOCUS_COMMAND_ID = "frame.focusComposer";
 
 /** Id of the move-to-background command, shared by the command and its keybinding. */
 export const MOVE_TO_BACKGROUND_COMMAND_ID = "composer.moveToBackground";
+
+/** Interrupt the lead, the sessions exchanging messages with it and all its children. */
+export const INTERRUPT_EVERYTHING_COMMAND_ID = "composer.interruptEverything";
+
+/** The current session publishes one handler shared by the chord, palette and working line. */
+export const interruptEverything = new PublishedValue<() => Promise<void>>();
+
+const INTERRUPT_EVERYTHING_COMMAND: CommandDefinition = {
+  id: INTERRUPT_EVERYTHING_COMMAND_ID,
+  title: "Interrupt everything",
+  group: SESSIONS_COMMAND_GROUP,
+  description: "Interrupts the lead, ends its exchanges and stops every sidekick.",
+  actPhrase: "interrupts everything",
+  when: WHEN_SESSION_ACTIVE,
+  get isUnavailable() {
+    return interruptEverything.current === undefined;
+  },
+  run: () => interruptEverything.current?.(),
+};
 
 /** The palette category the composer's own commands sit under. */
 export const COMPOSE_COMMAND_GROUP = "Compose";
@@ -53,7 +74,7 @@ const MOVE_TO_BACKGROUND_COMMAND: CommandDefinition = {
 export function registerComposerCommands(registry: CommandContributionRegistry): void {
   registry.contribute({
     owner: COMPOSER_COMMAND_OWNER,
-    commands: [FOCUS_COMPOSER_COMMAND, MOVE_TO_BACKGROUND_COMMAND],
+    commands: [FOCUS_COMPOSER_COMMAND, MOVE_TO_BACKGROUND_COMMAND, INTERRUPT_EVERYTHING_COMMAND],
     keyBindings: [],
   });
 }

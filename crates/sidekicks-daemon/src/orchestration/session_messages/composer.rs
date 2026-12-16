@@ -1,0 +1,174 @@
+//! A person's addressed message goes through the receiving provider's inbox. Its idempotency
+//! key doubles as the delivery id, so a retry can find the committed send before copying files.
+
+use rusqlite::{Connection, OptionalExtension as _};
+use sidekicks_agent::tools::session::send::SessionSendResult;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::run::queue::{
+    AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, QueueItemId,
+};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_contracts::session::methods::{
+    SessionShape, SessionState, UNTITLED_CHAT_NAME, UNTITLED_PROJECT_NAME,
+};
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_session::messaging::paused_queue::read_sent_message;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+
+use super::SessionMessageService;
+use super::send::{SessionMessageSend, SessionSendAnswer, SessionSendError};
+use super::states::SendContext;
+
+impl SessionMessageService {
+    /// Send the whole draft or refuse it with the cause so the composer can restore it.
+    pub(crate) async fn send_composed(
+        &self,
+        request: AgentQueueItemCreateRequest,
+        target: SessionId,
+    ) -> Result<AgentQueueItemCreateResponse, HandlerError> {
+        let sender = request.session_id;
+        let queue_item_id = QueueItemId::new(request.client_idempotency_key.as_str())
+            .expect("a client UUID is a queue item id");
+        let created_at = WireInstant::now();
+        let existing = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, SessionSendError>(read_sent_message(
+                    reader,
+                    sender,
+                    &queue_item_id.to_string(),
+                )?)
+            })
+            .await
+            .map_err(send_error)?;
+        let queued = if let Some(message) = existing {
+            if message.state == SessionMessageState::Refused {
+                return Err(refused(
+                    message.reason.unwrap_or_else(|| "Not delivered".to_owned()),
+                ));
+            }
+            message.state == SessionMessageState::Queued
+        } else {
+            let (sender_name, target_name) = self
+                .directory
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, SessionSendError>((
+                        live_name(reader, sender)?,
+                        live_name(reader, target)?,
+                    ))
+                })
+                .await
+                .map_err(send_error)?;
+            let ids = request.attachments.map_or_else(Vec::new, |files| files.0);
+            let context = SendContext {
+                sender_session_id: sender,
+                target_session_id: target,
+                sender_name,
+                target_name,
+                is_terminal_target: false,
+                is_terminal_caller: false,
+                run_id: None,
+                tool_call_id: None,
+                waiting: false,
+                composer_mentions: Some(
+                    request
+                        .mentions
+                        .into_iter()
+                        .map(|mention| mention.session_id)
+                        .collect(),
+                ),
+                composer_attachments: ids.clone(),
+            };
+            let content = request.content.as_str();
+            let name = format!("@{}", context.target_name);
+            let addressed = format!("{name} · {target}");
+            let body = content
+                .strip_prefix(&addressed)
+                .or_else(|| content.strip_prefix(&name))
+                .filter(|remainder| {
+                    remainder.is_empty() || remainder.starts_with(char::is_whitespace)
+                })
+                .map_or(content, str::trim_start);
+            if body.is_empty() && ids.is_empty() {
+                return Err(refused("Write a message or attach a file.".to_owned()));
+            }
+            let send = SessionMessageSend {
+                context,
+                message_id: queue_item_id,
+                sender_level: self.level(sender).await.map_err(send_error)?,
+                body: body.to_owned(),
+                files: if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    self.files(sender, ids).await.map_err(send_error)?
+                },
+            };
+            match self.send(send).await.map_err(send_error)? {
+                SessionSendAnswer::NotSent(reason)
+                | SessionSendAnswer::State {
+                    result: SessionSendResult::Refused { reason, .. },
+                    ..
+                } => return Err(refused(reason)),
+                SessionSendAnswer::State { result, .. } => {
+                    matches!(result, SessionSendResult::Queued { .. })
+                }
+            }
+        };
+        Ok(if queued {
+            AgentQueueItemCreateResponse::Queued {
+                queue_item_id,
+                created_at,
+                handed_back_reason: None,
+                not_delivered_reason: None,
+            }
+        } else {
+            AgentQueueItemCreateResponse::Admitted {
+                queue_item_id,
+                created_at,
+                handed_back_reason: None,
+                not_delivered_reason: None,
+            }
+        })
+    }
+}
+
+// Read only the two hosted sessions. Terminal discovery would probe every running provider
+// on each press and cannot contribute an entry to the composer.
+fn live_name(reader: &Connection, session: SessionId) -> Result<String, SessionSendError> {
+    let query =
+        "SELECT coalesce(name, first_message_preview, CASE WHEN shape = ?2 THEN ?3 ELSE ?4 END)
+                 FROM sessions WHERE id = ?1 AND state = ?5";
+    reader
+        .prepare_cached(query)?
+        .query_row(
+            [
+                session.text().as_str(),
+                <&str>::from(SessionShape::Chat),
+                UNTITLED_CHAT_NAME,
+                UNTITLED_PROJECT_NAME,
+                <&str>::from(SessionState::Active),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| session_not_found(&session).into())
+}
+
+fn refused(reason: String) -> HandlerError {
+    DomainError::new(reason, RefusalCode::SessionChangeRefused).into()
+}
+
+fn send_error(error: SessionSendError) -> HandlerError {
+    match error {
+        SessionSendError::Refused(reason) => refused(reason),
+        SessionSendError::Provider(error) => error.into(),
+        SessionSendError::Staging(error) => error,
+        other => HandlerError::Internal(Box::new(other)),
+    }
+}

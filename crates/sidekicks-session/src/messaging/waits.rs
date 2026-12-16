@@ -5,53 +5,77 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use rusqlite::types::Value;
 use rusqlite::{Row, named_params};
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageUpdatedPayload;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::agent_tools::AgentToolWait;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, json_list_binding, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::database::writer::DatabaseWriter;
 
-use crate::directory::lookups::write_while_session_exists;
+use crate::directory::lookups::session_exists_statement;
 use crate::messaging::SessionMessagingError;
 
 /// The statements the store's reads run: a session's waits, the calls waiting on a session, and
 /// every wait.
 pub const SESSION_WAIT_STORE_STATEMENT_CAPACITY: usize = 3;
 
-/// Deletes every wait of, or on, the session the `@sessionId` parameter names: the purge of it,
-/// after which no call can wait on it or be answered for it.
+/// Deletes waits of the purged caller. Calls waiting on it stay until answered as deleted.
 pub const DELETE_SESSION_WAITS_SQL: &str =
-    "DELETE FROM session_waits WHERE session_id = @sessionId OR awaited_session_id = @sessionId";
+    "DELETE FROM session_waits WHERE session_id = @sessionId";
 
 // One row per distinct awaited session; a call recorded again keeps its first rows. The `WHERE`
 // lets SQLite read the upsert clause after an `INSERT … SELECT`.
 const RECORD_SQL: &str = "INSERT INTO session_waits
-    (session_id, tool_call_id, awaited_session_id, form, created_at)
-  SELECT DISTINCT @sessionId, @toolCallId, value, @form, @createdAt
-  FROM json_each(@awaitedSessionIds) WHERE true
+    (session_id, tool_call_id, awaited_session_id, form, created_at, target, message_id)
+  SELECT @sessionId, @toolCallId, json_extract(value, '$.session_id'), @form, @createdAt,
+    value, json_extract(value, '$.message_id') FROM json_each(@targets) WHERE true
   ON CONFLICT (session_id, tool_call_id, awaited_session_id) DO NOTHING";
 
-const SELECT_OF_SESSION_SQL: &str = "SELECT session_id, tool_call_id, awaited_session_id, form,
-    created_at
+const SELECT_OF_SESSION_SQL: &str = "SELECT session_id, tool_call_id, target, form,
+    created_at, turn_record, received
   FROM session_waits WHERE session_id = @sessionId
   ORDER BY created_at, tool_call_id, awaited_session_id";
 
-const SELECT_ON_SESSION_SQL: &str = "SELECT session_id, tool_call_id, awaited_session_id, form,
-    created_at
+const SELECT_ON_SESSION_SQL: &str = "SELECT session_id, tool_call_id, target, form,
+    created_at, turn_record, received
   FROM session_waits WHERE awaited_session_id = @sessionId
   ORDER BY created_at, session_id, tool_call_id";
 
-const SELECT_EVERY_SQL: &str = "SELECT session_id, tool_call_id, awaited_session_id, form,
-    created_at
+const SELECT_EVERY_SQL: &str = "SELECT session_id, tool_call_id, target, form,
+    created_at, turn_record, received
   FROM session_waits ORDER BY created_at, session_id, tool_call_id, awaited_session_id";
 
 const DELETE_CALL_SQL: &str =
     "DELETE FROM session_waits WHERE session_id = @sessionId AND tool_call_id = @toolCallId";
+
+/// The session a wait follows, kept even if its entry disappears while the service is away.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitTarget {
+    /// The original tool row. A terminal caller has no hosted run.
+    pub caller_run: Option<RunId>,
+    /// Stable notification id, also used after recovery.
+    pub wake_id: QueueItemId,
+    /// The session's directory id.
+    pub session_id: SessionId,
+    /// The name the caller saw.
+    pub name: String,
+    /// A terminal conversation must be read from its provider across a restart.
+    pub terminal_provider: Option<ProviderId>,
+    /// The message whose turn the caller waits for, absent for a standalone wait.
+    pub message_id: Option<QueueItemId>,
+    /// Whether this message started a new session.
+    pub started: bool,
+}
 
 /// One awaited session of one waiting call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,11 +85,32 @@ pub struct SessionWait {
     /// The provider's id of the call that waits.
     pub tool_call_id: ToolCallId,
     /// The session it waits on.
-    pub awaited_session_id: SessionId,
+    pub target: WaitTarget,
+    /// The provider turn or daemon run that took the message.
+    pub turn_record: Option<String>,
+    /// The receiver took this send, even if it joined a turn without a provider record.
+    pub received: bool,
     /// How the waiting session's provider waits.
     pub form: AgentToolWait,
     /// When the wait began.
     pub created_at: WireInstant,
+}
+
+/// Commit the receiving turn alongside the receipt. A restart after delivery must not
+/// attach the wait to a newer turn.
+pub fn receive_statement(send: &SessionMessageUpdatedPayload) -> WriteStatement {
+    let run = send.receiver_run_id.map(|id| id.to_string());
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE session_waits SET turn_record=@turn, received=1
+            WHERE message_id=@message",
+        ),
+        bindings: StatementBindings::Named(vec![
+            nullable_text_binding("@turn", send.turn_record.as_deref().or(run.as_deref())),
+            text_binding("@message", &send.message_id),
+        ]),
+        expected_row_count: None,
+    }
 }
 
 /// Reads the waits through the daemon's read pool and writes them through its writer.
@@ -81,7 +126,7 @@ impl SessionWaitStore {
     }
 
     /// Records that `session_id`'s call `tool_call_id` waits, in `form`, on each of
-    /// `awaited_session_ids`, one row each in one write. Fails with
+    /// `targets`, one row each in one write. Fails with
     /// [`SessionMessagingError::Write`]: `session.notFound` for a waiting session this daemon
     /// holds no row for, or the write not kept.
     pub async fn record(
@@ -89,27 +134,53 @@ impl SessionWaitStore {
         session_id: &SessionId,
         tool_call_id: &ToolCallId,
         form: AgentToolWait,
-        awaited_session_ids: &[SessionId],
+        targets: &[WaitTarget],
+        is_terminal: bool,
     ) -> Result<(), SessionMessagingError> {
-        let awaited = serde_json::to_string(awaited_session_ids)
-            .expect("a list of session ids serializes as JSON");
         let created_at = WireInstant::now();
-        write_while_session_exists(
-            &self.writer,
-            session_id,
-            WriteStatement {
-                sql: Cow::Borrowed(RECORD_SQL),
+        let mut statements = Vec::new();
+        if !is_terminal {
+            statements.push(session_exists_statement(session_id));
+        }
+        statements.push(WriteStatement {
+            sql: Cow::Borrowed(RECORD_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", session_id.text().as_str()),
+                text_binding("@toolCallId", tool_call_id.as_str()),
+                text_binding("@form", <&'static str>::from(form)),
+                text_binding("@createdAt", created_at.as_str()),
+                json_list_binding("@targets", &targets),
+            ]),
+            expected_row_count: None,
+        });
+        self.writer.write(statements).await?;
+        Ok(())
+    }
+
+    /// Pin the first run observed by a standalone wait across daemon restarts.
+    pub async fn bind_run(
+        &self,
+        session: SessionId,
+        call: &ToolCallId,
+        target: SessionId,
+        run: RunId,
+    ) -> Result<(), SessionMessagingError> {
+        self.writer
+            .write(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE session_waits SET turn_record=@run
+                WHERE session_id=@session AND tool_call_id=@call AND awaited_session_id=@target
+                  AND turn_record IS NULL",
+                ),
                 bindings: StatementBindings::Named(vec![
-                    text_binding("@sessionId", session_id.text().as_str()),
-                    text_binding("@toolCallId", tool_call_id.as_str()),
-                    text_binding("@form", <&'static str>::from(form)),
-                    text_binding("@createdAt", created_at.as_str()),
-                    (Cow::Borrowed("@awaitedSessionIds"), Value::Text(awaited)),
+                    text_binding("@run", run.text().as_str()),
+                    text_binding("@session", session.text().as_str()),
+                    text_binding("@call", call.as_str()),
+                    text_binding("@target", target.text().as_str()),
                 ]),
                 expected_row_count: None,
-            },
-        )
-        .await?;
+            }])
+            .await?;
         Ok(())
     }
 
@@ -193,7 +264,9 @@ fn session_wait_of_row(row: &Row<'_>) -> rusqlite::Result<SessionWait> {
     Ok(SessionWait {
         session_id: text_column(row, 0, |text| SessionId::new(&text))?,
         tool_call_id: text_column(row, 1, ToolCallId::new)?,
-        awaited_session_id: text_column(row, 2, |text| SessionId::new(&text))?,
+        target: text_column(row, 2, |text| serde_json::from_str(&text))?,
+        turn_record: row.get(5)?,
+        received: row.get(6)?,
         form: text_column(row, 3, closed_word)?,
         created_at: text_column(row, 4, WireInstant::try_from)?,
     })

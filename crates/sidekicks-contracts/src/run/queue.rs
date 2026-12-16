@@ -216,6 +216,16 @@ pub struct QueuedSkillPick {
     pub place: Option<WslPlace>,
 }
 
+/// A live session mentioned by the person, preserving its spelling through later name changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionMention {
+    /// The session to link to.
+    pub session_id: SessionId,
+    /// The exact @name, including a distinguishing id when names coincide.
+    pub text: MessageContent,
+}
+
 /// Sends one message to the lead, whether a turn is running or not (`agent.queueItem.create`). A
 /// message holds words or at least one file: its `content` is blank only beside a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -236,6 +246,9 @@ pub struct AgentQueueItemCreateRequest {
     )]
     #[schemars(with = "SessionId")]
     pub to: Option<SessionId>,
+    /// Sessions mentioned in the words, apart from the addressee.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<SessionMention>,
     /// Binds the run a send starts to its repository.
     #[serde(
         default,
@@ -404,6 +417,9 @@ pub struct QuestionAnswerPage {
 pub struct UserMessageSentPayload {
     /// The session.
     pub session_id: SessionId,
+    /// The session names that resolved when the person sent these words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<SessionMention>,
     /// The queued message, where the send went through the queue.
     #[serde(
         default,
@@ -754,6 +770,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<QueueItemDeliveryFailureCause>(),
         Definition::read::<QueueItemNotDeliveredReason>(),
         Definition::read::<QueueItemHandBackReason>(),
+        Definition::read::<SessionMention>(),
         Definition::read::<QueuedSkillPick>(),
         Definition::read::<AgentQueueItemCreateRequest>(),
         Definition::read::<PlanMessageKind>(),

@@ -7,7 +7,9 @@ use std::io::Write;
 use std::process::Stdio;
 
 use clap::Subcommand;
-use sidekicks_platforms::{ServiceRegistration, service_registration};
+use sidekicks_contracts::daemon::lifecycle::DaemonDistributionStart;
+use sidekicks_contracts::place::{DistroName, WslPlace};
+use sidekicks_platforms::{ServiceRegistration, service_registration, wsl};
 
 use crate::command_context::CommandContext;
 use crate::commands::daemon::install::{InstallArgs, install};
@@ -19,6 +21,7 @@ use crate::commands::daemon::start::{
 use crate::commands::daemon::status::{StatusArgs, show_status};
 use crate::commands::daemon::stop::{StopArgs, stop};
 use crate::commands::daemon::uninstall::uninstall;
+use crate::connected_command::run_connected;
 use crate::exit_codes::ExitCode;
 
 mod ending;
@@ -35,6 +38,12 @@ pub(crate) mod uninstall;
 /// The `daemon` commands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum DaemonCommand {
+    /// Wake the distribution's terminal endpoint through the Windows CLI.
+    #[command(hide = true)]
+    Bridge {
+        #[arg(long)]
+        distribution: Option<String>,
+    },
     /// Stop the background service and start it again, asking first.
     Restart(RestartArgs),
     /// Start the background service unless it is running, and wait until it answers.
@@ -72,6 +81,25 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
         None
     };
     match command {
+        DaemonCommand::Bridge { distribution } => {
+            if let Some(distribution) = distribution {
+                let distro = DistroName::new(distribution.clone())
+                    .ok_or_else(|| anyhow::anyhow!("The distribution name is invalid."))?;
+                let place = WslPlace { distro };
+                run_connected(&context.instance, async |connection, cancel| {
+                    connection
+                        .client()
+                        .call_until::<DaemonDistributionStart>(&place, cancel)
+                        .await?;
+                    Ok(ExitCode::Success)
+                })
+            } else if context.instance.isolated_home().is_some() {
+                anyhow::bail!("An isolated terminal cannot start the account's service.")
+            } else {
+                wsl::start_terminal_bridge()?;
+                Ok(ExitCode::Success)
+            }
+        }
         DaemonCommand::Restart(args) => match root_registration {
             Some(registration) if has_system_service_to_start(registration)? => {
                 restart_system_service(args, registration, context)

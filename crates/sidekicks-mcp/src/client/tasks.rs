@@ -96,6 +96,8 @@ pub(crate) struct McpTaskHandleObservation {
 /// One tool call, with the run its questions are asked in, in its connection's session.
 #[derive(Clone, Debug)]
 pub(crate) struct McpToolCall {
+    /// A provider call is claimed before the foreground can hand it to the background.
+    pub(crate) claimed: Option<crate::client::dispatch::agent::ClaimedAgentCall>,
     /// The dispatch.
     pub(crate) dispatch: McpTaskDispatchIdentity,
     /// The call's arguments.

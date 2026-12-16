@@ -107,7 +107,7 @@ async fn an_unread_turn_end_past_the_window_is_answered_from_the_stored_turn() {
         *lock(&recorded.readings),
         [SessionMessageReading::Answered {
             message_id: MESSAGE.to_owned(),
-            turn_record: MESSAGE.to_owned(),
+            turn_record: TURN.to_owned(),
             answer: Some(REPLY.to_owned()),
         }]
     );
@@ -126,7 +126,7 @@ async fn an_unread_turn_end_past_the_window_is_answered_from_the_stored_turn() {
 async fn an_unread_turn_end_reads_not_reachable_only_once_the_homes_service_is_down_for_good() {
     let answered = SessionMessageReading::Answered {
         message_id: MESSAGE.to_owned(),
-        turn_record: MESSAGE.to_owned(),
+        turn_record: TURN.to_owned(),
         answer: Some(REPLY.to_owned()),
     };
     let not_reachable = SessionMessageReading::NotReachable {
@@ -135,6 +135,7 @@ async fn an_unread_turn_end_reads_not_reachable_only_once_the_homes_service_is_d
     };
     let stored_failure = SessionMessageReading::Failed {
         message_id: MESSAGE.to_owned(),
+        turn_record: TURN.to_owned(),
         notice: STORED_FAILURE.to_owned(),
     };
     let rows = [
@@ -156,6 +157,7 @@ async fn an_unread_turn_end_reads_not_reachable_only_once_the_homes_service_is_d
     let (past_silence, launches) = read_past_a_silent_joined_service().await;
     let other_failure = SessionMessageReading::Failed {
         message_id: OTHER_MESSAGE.to_owned(),
+        turn_record: TURN.to_owned(),
         notice: STORED_FAILURE.to_owned(),
     };
     assert_eq!(

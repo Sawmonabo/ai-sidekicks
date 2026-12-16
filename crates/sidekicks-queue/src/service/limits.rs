@@ -295,6 +295,7 @@ impl RunQueue {
             let (_, provider_account_id, _) =
                 self.admission.admit_session_account(session_id).await?;
             let message = QueueSendMessage {
+                mentions: Vec::new(),
                 item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
                 provider_account_id,
                 run_config: self.admission.lead_run_config(session_id).await?,

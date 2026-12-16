@@ -28,7 +28,9 @@ use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServerError, InProcessToolServerOutbound, InProcessToolServers,
     SpawnInProcessToolServers, ToolServerSecretError,
 };
-use sidekicks_provider::port::tool_server_route::ToolServerSpawn;
+use sidekicks_provider::port::tool_server_route::{
+    FrontedConnection, FrontedServer, ToolServerSpawn,
+};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::task::AbortOnDropHandle;
@@ -59,6 +61,14 @@ pub struct InProcessAgentToolServers {
 struct SpawnToolServers {
     /// The server a new connection is served by.
     server: AgentToolServer,
+    entries: Arc<ToolServerEntries>,
+    channels: Mutex<HashMap<String, Arc<ServerChannel>>>,
+    /// Keeps the spawn's entry in the table while the spawn holds its servers.
+    entry: ToolServerEntryGuard,
+}
+
+struct ServerChannel {
+    path: ToolServerPath,
     /// The route and secret stamped on each request, as the listener would hand them over.
     route: Parts,
     /// The spawn's own conversation as a client of its server, whose tool-list changes a
@@ -67,8 +77,6 @@ struct SpawnToolServers {
     client: Option<Arc<ToolServerClient>>,
     /// The connection, opened at the spawn's first message.
     connection: Mutex<Option<Connection>>,
-    /// Keeps the spawn's entry in the table while the spawn holds its servers.
-    entry: ToolServerEntryGuard,
 }
 
 /// One running rmcp server and the channels it reads and writes.
@@ -114,31 +122,31 @@ impl InProcessToolServers for InProcessAgentToolServers {
             conversation: spawn.conversation,
             server_name: DAEMON_TOOL_SERVER_NAME.to_owned(),
         };
-        let (route, ()) = http::Request::builder()
-            .uri(path.to_string())
-            .header(AUTHORIZATION, token.header_value().as_str())
-            .body(())
-            .expect("a tool server's path and a hex secret make a request")
-            .into_parts();
+        let route = request_parts(&path, &token);
         let entry = self
             .entries
             .insert(spawn, vec![(DAEMON_TOOL_SERVER_NAME, token)]);
-        // `None` only where another spawn of the conversation replaced this one already.
-        let client = self
-            .entries
-            .admitted_client(
-                &path,
-                route.headers.get(AUTHORIZATION).map(HeaderValue::as_bytes),
-            )
-            .map(Arc::new);
+        let channel = ServerChannel::new(&self.entries, path, route);
         Ok(Arc::new(SpawnToolServers {
             server: self.server.clone(),
-            route,
-            client,
-            connection: Mutex::new(None),
+            entries: self.entries.clone(),
+            channels: Mutex::new(HashMap::from([(
+                DAEMON_TOOL_SERVER_NAME.to_owned(),
+                channel,
+            )])),
             entry,
         }))
     }
+}
+
+fn request_parts(path: &ToolServerPath, token: &BearerToken) -> Parts {
+    http::Request::builder()
+        .uri(path.to_string())
+        .header(AUTHORIZATION, token.header_value().as_str())
+        .body(())
+        .expect("a tool server's path and a hex secret make a request")
+        .into_parts()
+        .0
 }
 
 impl SpawnInProcessToolServers for SpawnToolServers {
@@ -146,8 +154,63 @@ impl SpawnInProcessToolServers for SpawnToolServers {
         self.entry.refresh_browser_tools();
     }
 
+    fn front(
+        &self,
+        servers: Vec<FrontedServer>,
+    ) -> BoxFuture<'_, Result<(), ToolServerSecretError>> {
+        async move {
+            let Some(proxy) = self.entries.proxy.as_ref() else {
+                return Ok(());
+            };
+            let registration = self.entry.registration();
+            let mut admitted = Vec::new();
+            let mut added = Vec::new();
+            let mut preserved = Vec::new();
+            for server in servers {
+                if server.provider_name.as_str() == DAEMON_TOOL_SERVER_NAME
+                    || !proxy.signed_in(&server).await
+                {
+                    continue;
+                }
+                if let Some(existing) = lock(&self.channels).get(server.provider_name.as_str())
+                    && existing
+                        .external()
+                        .is_some_and(|external| external.matches(&server))
+                {
+                    preserved.push(existing.path.server_name.clone());
+                    continue;
+                }
+                let path = registration.path(&server);
+                let token = BearerToken::mint().map_err(ToolServerSecretError)?;
+                let route = request_parts(&path, &token);
+                added.push((
+                    server.provider_name.as_str().to_owned(),
+                    path.clone(),
+                    route,
+                ));
+                admitted.push((server, path, token));
+            }
+            let mut channels = lock(&self.channels);
+            registration.replace(proxy.as_ref(), admitted, &preserved);
+            channels.retain(|name, channel| {
+                name == DAEMON_TOOL_SERVER_NAME || preserved.contains(&channel.path.server_name)
+            });
+            for (name, path, route) in added {
+                channels.insert(name, ServerChannel::new(&self.entries, path, route));
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn connection(&self, name: &str) -> Option<Arc<dyn FrontedConnection>> {
+        lock(&self.channels).get(name)?.external().cloned()
+    }
+
     fn server_names(&self) -> Vec<String> {
-        vec![DAEMON_TOOL_SERVER_NAME.to_owned()]
+        let mut names = lock(&self.channels).keys().cloned().collect::<Vec<_>>();
+        names.sort_unstable();
+        names
     }
 
     fn handle(
@@ -156,22 +219,25 @@ impl SpawnInProcessToolServers for SpawnToolServers {
         message: Box<RawValue>,
         outbound: Arc<dyn InProcessToolServerOutbound>,
     ) -> BoxFuture<'static, Result<Option<Box<RawValue>>, InProcessToolServerError>> {
-        if server_name != DAEMON_TOOL_SERVER_NAME {
+        let Some(channel) = lock(&self.channels).get(&server_name).cloned() else {
             return ready(Err(InProcessToolServerError::ServerNotFound {
                 server_name,
             }))
             .boxed();
-        }
+        };
         let read = match serde_json::from_str::<ClientJsonRpcMessage>(message.get()) {
             Ok(read) => read,
             Err(error) => {
                 return ready(Err(InProcessToolServerError::Failed(Box::new(error)))).boxed();
             }
         };
-        let (mut incoming, pending) = self.connection(outbound);
+        let (mut incoming, pending) = channel.connection(&self.server, server_name, outbound);
         match read {
             JsonRpcMessage::Request(mut request) => {
-                request.request.extensions_mut().insert(self.route.clone());
+                request
+                    .request
+                    .extensions_mut()
+                    .insert(channel.route.clone());
                 let (answer, answered) = oneshot::channel();
                 lock(&pending).insert(request.id.clone(), answer);
                 let call = OpenCall {
@@ -214,11 +280,32 @@ impl SpawnInProcessToolServers for SpawnToolServers {
     }
 }
 
-impl SpawnToolServers {
+impl ServerChannel {
+    fn new(entries: &ToolServerEntries, path: ToolServerPath, route: Parts) -> Arc<Self> {
+        let client = entries
+            .admitted_client(
+                &path,
+                route.headers.get(AUTHORIZATION).map(HeaderValue::as_bytes),
+            )
+            .map(Arc::new);
+        Arc::new(Self {
+            path,
+            route,
+            client,
+            connection: Mutex::new(None),
+        })
+    }
+
+    fn external(&self) -> Option<&Arc<dyn FrontedConnection>> {
+        self.client.as_ref()?.external()
+    }
+
     // The live connection, opened anew when there is none or its server has ended, its server's
     // own messages sent through `outbound`.
     fn connection(
         &self,
+        server: &AgentToolServer,
+        server_name: String,
         outbound: Arc<dyn InProcessToolServerOutbound>,
     ) -> (mpsc::Sender<ClientJsonRpcMessage>, Arc<PendingCalls>) {
         let mut connection = lock(&self.connection);
@@ -228,7 +315,7 @@ impl SpawnToolServers {
         {
             return (live.incoming.clone(), Arc::clone(&live.pending));
         }
-        let opened = open_connection(self.server.clone(), self.client.clone(), outbound);
+        let opened = open_connection(server.clone(), self.client.clone(), server_name, outbound);
         let handles = (opened.incoming.clone(), Arc::clone(&opened.pending));
         *connection = Some(opened);
         handles
@@ -273,6 +360,7 @@ impl Drop for OpenCall {
 fn open_connection(
     server: AgentToolServer,
     client: Option<Arc<ToolServerClient>>,
+    server_name: String,
     outbound: Arc<dyn InProcessToolServerOutbound>,
 ) -> Connection {
     let (incoming, from_provider) = mpsc::channel::<ClientJsonRpcMessage>(CONNECTION_BUFFER);
@@ -313,7 +401,12 @@ fn open_connection(
             ),
         }
     });
-    let routing = tokio::spawn(route_outgoing(outgoing, Arc::clone(&pending), outbound));
+    let routing = tokio::spawn(route_outgoing(
+        outgoing,
+        Arc::clone(&pending),
+        server_name,
+        outbound,
+    ));
     Connection {
         incoming,
         pending,
@@ -346,6 +439,7 @@ async fn announce_tool_changes(
 async fn route_outgoing(
     mut outgoing: mpsc::Receiver<ServerJsonRpcMessage>,
     pending: Arc<PendingCalls>,
+    server_name: String,
     outbound: Arc<dyn InProcessToolServerOutbound>,
 ) {
     while let Some(message) = outgoing.next().await {
@@ -379,10 +473,7 @@ async fn route_outgoing(
                 }
             }
             (None, Ok(sent)) => {
-                if let Err(error) = outbound
-                    .send(DAEMON_TOOL_SERVER_NAME.to_owned(), sent)
-                    .await
-                {
+                if let Err(error) = outbound.send(server_name.clone(), sent).await {
                     tracing::warn!(
                         error = &error as &(dyn Error + 'static),
                         "an in-process tool server's message did not reach the provider"

@@ -52,6 +52,16 @@ const LISTENER_TASK: &str = "tool servers' listener";
 
 /// What the tool server's start takes from the steps before it.
 pub(crate) struct ToolServerStart<'start> {
+    /// Session actions under the calling session’s approval gate.
+    pub(crate) actions: crate::agent_tools::session::SessionActions,
+    /// The client's standing connections, also used for a session's prompts.
+    pub(crate) mcp_client: Arc<sidekicks_mcp::client::McpClient>,
+    /// The same dispatch that resumes tasks after a restart.
+    pub(crate) mcp_dispatch: Arc<sidekicks_mcp::client::dispatch::McpToolDispatch>,
+    /// Authorizes connections without handing the provider the daemon's credentials.
+    pub(crate) sign_ins: Arc<sidekicks_mcp::sign_in::service::SignInService>,
+    /// Starts the commands selected by providers.
+    pub(crate) spawner: sidekicks_platforms::Spawner,
     /// The browser shared with the preview.
     pub(crate) browser: Arc<crate::agent_tools::browser::SessionBrowser>,
     /// Each conversation reads the latest browser switch only at a turn boundary.
@@ -142,7 +152,13 @@ pub(crate) async fn read_tool_server_key(
 pub(crate) fn register_tool_server(
     start: ToolServerStart<'_>,
 ) -> Result<Option<ToolServerServing>, PortRegistrationError> {
+    let calls = Arc::new(start.actions.tasks.clone());
     let ToolServerStart {
+        actions,
+        mcp_client,
+        mcp_dispatch,
+        sign_ins,
+        spawner,
         browser,
         settings,
         bridge,
@@ -167,7 +183,17 @@ pub(crate) fn register_tool_server(
         offered.set(session_tools).is_ok(),
         "the tool server is registered once"
     );
-    let entries = Arc::new(ToolServerEntries::with_browser(settings, browser.clone()));
+    let proxy = sidekicks_mcp::client::proxy::McpProxy::new(
+        mcp_client,
+        mcp_dispatch,
+        sign_ins,
+        spawner,
+        Arc::clone(&ports.tool_call_statuses),
+        calls,
+    )?;
+    let entries = Arc::new(
+        ToolServerEntries::with_browser(settings, browser.clone()).with_proxy(Arc::new(proxy)),
+    );
     let live = Arc::downgrade(&entries);
     let drivers = Arc::downgrade(&providers);
     browser.0.follow_tool_changes(Arc::new(move |session| {
@@ -175,7 +201,12 @@ pub(crate) fn register_tool_server(
             entries.page_tools_changed(session, &providers);
         }
     }));
+    let activity = CallbackToolActivityLog {
+        writer: Arc::clone(&bridge.writer),
+        ranking: Arc::clone(&related),
+    };
     let executor = SessionToolExecutor {
+        actions,
         browser,
         bridge,
         directory: Arc::clone(&directory),
@@ -191,7 +222,7 @@ pub(crate) fn register_tool_server(
     };
     let host = Arc::new(CallbackToolHost::new(
         Arc::new(executor),
-        Arc::new(CallbackToolActivityLog),
+        Arc::new(activity),
         Some(approvals),
     ));
     let server = {

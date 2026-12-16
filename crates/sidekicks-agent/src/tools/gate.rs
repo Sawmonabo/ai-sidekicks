@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::tools::{bridge, session};
+use crate::tools::{bridge, session, tasks};
 
 /// How one of the daemon's own agent tools is gated.
 #[derive(Clone, Copy, Debug)]
@@ -20,6 +20,7 @@ pub fn gates_by_tool() -> HashMap<String, CallbackToolGate> {
     session::TOOLS
         .iter()
         .chain(&bridge::TOOLS)
+        .chain(&tasks::TOOLS)
         .chain([&bridge::ATTACHED_TOOL])
         .map(|tool| (tool.description.name.to_owned(), tool.gate))
         .collect()

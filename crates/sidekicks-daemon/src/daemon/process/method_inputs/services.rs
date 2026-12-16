@@ -143,6 +143,14 @@ pub(crate) struct MethodInputsStart<'start> {
 
 /// What the start runs next and the stop ends, of what it built for the method tables.
 pub(crate) struct MethodInputs {
+    /// Binds new sessions to a requested working tree.
+    pub(crate) folders: Arc<sidekicks_session::working_folder::SessionWorkingFolders>,
+    /// Shared with run controls and recovery.
+    pub(crate) session_messages: Arc<crate::orchestration::session_messages::SessionMessageService>,
+    /// The project groups shared with the tool host.
+    pub(crate) groups: Arc<sidekicks_session::groups::service::SessionGroupService>,
+    /// The session creator and copy service shared with the tool host.
+    pub(crate) forks: Arc<sidekicks_session::create::fork::SessionForks>,
     /// Serves the preview and its session's approved browser tools.
     pub(crate) browser: Arc<crate::agent_tools::browser::SessionBrowser>,
     /// The tasks still awaiting a report after recovery.
@@ -193,6 +201,8 @@ pub(crate) struct MethodInputs {
     pub(crate) provider_accounts: ProviderAccountObservation,
     /// The daemon's one client of the sessions' tool servers, which the stop stops.
     pub(crate) mcp_client: Arc<McpClient>,
+    /// The dispatch used by workflow steps, agent calls and restart recovery.
+    pub(crate) mcp_dispatch: Arc<sidekicks_mcp::client::dispatch::McpToolDispatch>,
     /// The session tools every spawn offers, which the tool server's registration fixes.
     pub(crate) offered_session_tools: OfferedSessionTools,
 }

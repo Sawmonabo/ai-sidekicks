@@ -475,6 +475,7 @@ mod tests {
         permission_identifiers: &[],
         background_work: None,
         callback_tools_asked: false,
+        terminal_tool_level: None,
         agent_tool_changes: crate::driver::agent_tools::AgentToolChanges::Reopen,
         agent_tool_loading: AgentToolLoading::EntryPerLoading,
         agent_tool_instructions: AgentToolInstructions::OnConversation,

@@ -22,7 +22,7 @@ use sidekicks_contracts::run::queue::{
     AgentQueueItemCanceledState, AgentQueueItemCreatedPayload, AgentQueueItemNotDeliveredPayload,
     AgentQueueItemNotDeliveredState, AgentQueueItemSupersededPayload,
     AgentQueueItemSupersededState, MessageContent, MessageText, PlanMessage, QueueItemId,
-    QueueItemQueuedState, UserMessageSentPayload,
+    QueueItemQueuedState, SessionMention, UserMessageSentPayload,
 };
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance, RunQueuedSessionAgentPayload,
@@ -33,6 +33,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_session::auto_title::{AttachmentKind, message_first_words};
+use sidekicks_session::messaging::exchanges::composer_statements;
 use sidekicks_session::queue_store::send_now::clear_sent_now_statement;
 use sidekicks_session::queue_store::staged_set::take_sent_attachments_statement;
 use sidekicks_session::queue_store::{
@@ -104,6 +105,8 @@ pub(crate) enum SendRoute {
 /// are. A message's row names the device that sent it, and a plan message's the device whose
 /// verdict it carries out, the message's actor.
 pub(crate) struct RecordedSend {
+    /// The sessions the person named in the message.
+    pub(crate) mentions: Vec<SessionMention>,
     /// The row to insert.
     pub(crate) item: NewQueueItem,
     /// Where it goes.
@@ -247,6 +250,7 @@ impl QueueRecorder {
         send: RecordedSend,
     ) -> Result<QueueItemRecord, RecordSendError> {
         let RecordedSend {
+            mentions,
             spend_limit,
             item,
             route,
@@ -334,6 +338,11 @@ impl QueueRecorder {
         }
         let (draft, correlation_id) = match &item.body {
             QueueItemBody::Message(body) if item.device_id.is_some() => {
+                statements.extend(composer_statements(
+                    item.session_id,
+                    mentions.iter().map(|mention| mention.session_id).collect(),
+                    item.now.as_str(),
+                ));
                 preceding_events.extend(item_events);
                 let first_words = message_first_words(body.content.as_str(), &attachment_kinds);
                 sent_message_draft(
@@ -342,6 +351,7 @@ impl QueueRecorder {
                     first_words,
                     body.answers_question_id,
                     None,
+                    mentions,
                 )?
             }
             // A plan message is recorded as the message it opens its run with, carrying its plan.
@@ -355,6 +365,7 @@ impl QueueRecorder {
                     message_first_words(text.as_str(), &[]),
                     None,
                     Some(plan_message.clone()),
+                    Vec::new(),
                 )?
             }
             // The daemon's own opening has no user message.
@@ -748,12 +759,14 @@ fn sent_message_draft(
     first_words: MessageContent,
     answers_question_id: Option<QuestionId>,
     plan_message: Option<PlanMessage>,
+    mentions: Vec<SessionMention>,
 ) -> Result<(SessionEventDraft, Option<FreeFormText<EVENT_FIELD_MAX_LEN>>), QueueRecordError> {
     let device_id = item
         .device_id
         .clone()
         .expect("a message and a plan message name the device they are sent for");
     let sent = UserMessageSentPayload {
+        mentions,
         session_id: item.session_id,
         queue_item_id: Some(item.id),
         client_idempotency_key: item

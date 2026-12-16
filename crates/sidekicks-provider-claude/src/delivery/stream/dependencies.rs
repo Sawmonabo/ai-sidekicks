@@ -65,6 +65,8 @@ pub(crate) struct ClaudeStreamDependencies {
     pub(crate) tool_call_statuses: Arc<PortRegistration<Arc<dyn ToolCallStatusPublisher>>>,
     /// Each session's goal, which the goal lines, records and turn ends classify against.
     pub(crate) goal_endings: Arc<ClaudeGoalEndings>,
+    /// A message written into a hosted session awaits its own peer replay.
+    pub(crate) hosted: Arc<crate::delivery::peer_arrival::ClaudeHostedMessages>,
     /// Where the messages other sessions sent, and a refused one, are published once registered.
     pub(crate) session_message_readings:
         Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>,

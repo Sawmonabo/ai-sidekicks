@@ -66,6 +66,7 @@ use crate::session::state::CodexSessionRecord;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 use crate::turn_evidence::CodexTurnStatus;
 
+mod background;
 mod goals;
 mod items;
 mod notices;
@@ -103,6 +104,8 @@ pub(crate) trait CodexFrameEffects: Send + Sync {
 
 /// What the frame delivery reads and acts through.
 pub(crate) struct CodexFrameDeliveryDependencies {
+    /// Pairs the daemon's message echoes with their replies.
+    pub(crate) peer_messages: Arc<crate::session::peer_delivery::CodexPeerMessages>,
     /// The spoken conversation, if one is active on this thread.
     pub(crate) calls: Arc<crate::realtime::Calls>,
     /// The run engine, which opens each turn and counts its steps.
@@ -191,9 +194,6 @@ pub(crate) struct CodexFrameDispatch {
     pub(crate) window_cut: Option<Box<crate::delivery::failure_cause::CodexWindowCut>>,
     /// The steers Codex took into a turn.
     pub(crate) taken_messages: Vec<CodexTakenMessage>,
-    /// The messages Codex echoed into a turn that no steer registered, a start's opening among
-    /// them, by the id each was sent under.
-    pub(crate) unsteered_echoes: Vec<QueueItemId>,
     /// The `userPromptSubmit` hook runs the frame reported.
     pub(crate) prompt_hook_runs: Vec<CodexPromptHookRun>,
     /// The runs the frame moved.
@@ -399,8 +399,9 @@ impl CodexFrameDelivery {
     async fn send_row(
         &self,
         record: &mut CodexSessionRecord,
-        row: CodexRowDelivery,
+        mut row: CodexRowDelivery,
     ) -> Option<FreeFormText<EVENT_FIELD_MAX_LEN>> {
+        let held = self.background_row(&mut row);
         let tool_call_id = row.invoked_tool_call_id().map(str::to_owned);
         let CodexRowDelivery {
             binding_id,
@@ -417,6 +418,9 @@ impl CodexFrameDelivery {
             )
             .await
             .and_then(|outcome| outcome.event_id().cloned());
+        if let Some((task, call)) = held {
+            self.follow_task(record, task, call);
+        }
         if let Some(tool_call_id) = tool_call_id
             && let Some(event_id) = &event_id
         {

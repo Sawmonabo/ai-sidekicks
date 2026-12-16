@@ -2,9 +2,11 @@
 //! bytes complete read for the members a reply wait uses, and folded into what became of each
 //! message, which started a turn, joined one under way, or has no record yet.
 
+use sidekicks_provider::driver::session_messages::SessionWaitEnd;
 use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
+use std::path::Path;
 
 use serde::Deserialize;
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
@@ -12,7 +14,9 @@ use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
 use uuid::Uuid;
 
-use crate::session::conversation_file::lines::{ConversationLine, ConversationLines};
+use crate::session::conversation_file::lines::{
+    ConversationLine, ConversationLines, read_conversation_lines,
+};
 use crate::session::conversation_file::{ContentBlock, ConversationEntry};
 
 /// One transcript line as a reply wait reads it.
@@ -34,6 +38,12 @@ struct PeerEntry {
     parent_uuid: Option<String>,
     #[serde(rename = "isSidechain", default, deserialize_with = "read_lenient")]
     is_sidechain: Option<bool>,
+    #[serde(
+        rename = "isApiErrorMessage",
+        default,
+        deserialize_with = "read_lenient"
+    )]
+    is_error: Option<bool>,
     #[serde(rename = "turnOrigin", default, deserialize_with = "read_lenient")]
     turn_origin: Option<String>,
     #[serde(rename = "mergedSendUuids", default, deserialize_with = "read_lenient")]
@@ -88,6 +98,7 @@ enum TurnReading {
 
 // One assistant message's text blocks, joined in order.
 struct Reply {
+    is_error: bool,
     message_id: Option<String>,
     text: String,
 }
@@ -203,6 +214,8 @@ impl AwaitedMessage {
             return (!std::mem::replace(&mut self.is_delivered, true)).then(|| {
                 SessionMessageReading::Delivered {
                     message_id: message_id.to_owned(),
+                    turn_record: is_own_start
+                        .then(|| entry.uuid.clone().unwrap_or_else(|| message_id.to_owned())),
                 }
             });
         }
@@ -240,6 +253,7 @@ impl AwaitedMessage {
                 Some(last) if last.message_id == message.id => last.text.extend(texts),
                 Some(_) | None => {
                     *reply = Some(Reply {
+                        is_error: entry.is_error == Some(true),
                         message_id: message.id.clone(),
                         text: texts.collect(),
                     });
@@ -254,6 +268,15 @@ impl AwaitedMessage {
     /// one with no record `NotDelivered`.
     pub(super) fn settle(self, message_id: String) -> Option<SessionMessageReading> {
         match self.turn {
+            TurnReading::Started {
+                root_record,
+                reply: Some(reply),
+                ..
+            } if reply.is_error => Some(SessionMessageReading::Failed {
+                message_id,
+                turn_record: root_record,
+                notice: reply.text,
+            }),
             TurnReading::Started {
                 root_record, reply, ..
             } => Some(SessionMessageReading::Answered {
@@ -271,4 +294,48 @@ impl AwaitedMessage {
 
 fn read_uuid(text: &str) -> Option<Uuid> {
     Uuid::parse_str(text).ok()
+}
+
+/// Reads the named turn or the latest one, following only its own reply chain. The second value
+/// tells a wait whether the session has already gone on to a later turn.
+pub(crate) async fn read_terminal_turn(
+    file: &Path,
+    turn_record: Option<&str>,
+) -> std::io::Result<(SessionWaitEnd, bool)> {
+    let mut current = turn_record.map(str::to_owned);
+    let mut awaited = AwaitedMessage::new(0);
+    let mut advanced = false;
+    read_conversation_lines::<PeerEntry>(tokio::fs::File::open(file).await?, file, 0, |line| {
+        let line = transcript_line(line);
+        if line.entry.is_sidechain == Some(true) {
+            return ControlFlow::Continue(());
+        }
+        if line.starts_turn() {
+            if turn_record.is_none() {
+                current.clone_from(&line.entry.uuid);
+                awaited.reread();
+            } else if !matches!(awaited.turn, TurnReading::Unseen) {
+                advanced = true;
+                return ControlFlow::Break(());
+            }
+        }
+        if let Some(id) = &current {
+            let _read = awaited.fold(id, &line);
+        }
+        ControlFlow::Continue(())
+    })
+    .await?;
+    let end = match current.and_then(|id| awaited.settle(id)) {
+        Some(SessionMessageReading::Answered { answer, .. }) => SessionWaitEnd::Finished {
+            answer: answer.unwrap_or_default(),
+        },
+        Some(SessionMessageReading::Failed { notice, .. }) => SessionWaitEnd::Failed { notice },
+        _ if turn_record.is_none() => SessionWaitEnd::Finished {
+            answer: String::new(),
+        },
+        _ => SessionWaitEnd::Failed {
+            notice: "Claude Code has no record of that turn.".to_owned(),
+        },
+    };
+    Ok((end, advanced))
 }

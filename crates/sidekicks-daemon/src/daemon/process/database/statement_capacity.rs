@@ -41,12 +41,15 @@ use sidekicks_session::conversations::SESSION_CONVERSATIONS_STATEMENT_CAPACITY;
 use sidekicks_session::convert::SESSION_CONVERSION_STATEMENT_CAPACITY;
 use sidekicks_session::create::SESSION_CREATION_STATEMENT_CAPACITY;
 use sidekicks_session::directory::list_feed::rows::SESSION_LIST_ROWS_STATEMENT_CAPACITY;
+use sidekicks_session::directory::overview::SESSION_OVERVIEW_STATEMENT_CAPACITY;
 use sidekicks_session::directory::provider_port::SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY;
 use sidekicks_session::directory::run_activity::PROJECT_SESSION_ACTIVITY_STATEMENT_CAPACITY;
 use sidekicks_session::draft_store::SESSION_DRAFT_STORE_STATEMENT_CAPACITY;
 use sidekicks_session::idle_sleep::IDLE_SLEEP_STATEMENT_CAPACITY;
 use sidekicks_session::interventions::service::INTERVENTION_SERVICE_STATEMENT_CAPACITY;
 use sidekicks_session::links::service::SESSION_LINK_SERVICE_STATEMENT_CAPACITY;
+use sidekicks_session::messaging::exchanges::SESSION_EXCHANGE_STORE_STATEMENT_CAPACITY;
+use sidekicks_session::messaging::paused_queue::PAUSED_QUEUE_STORE_STATEMENT_CAPACITY;
 use sidekicks_session::questions::service::QUESTION_STATEMENT_CAPACITY;
 use sidekicks_session::readings::READINGS_STATEMENT_CAPACITY;
 use sidekicks_session::related::ranking::RELATED_RANKING_STATEMENT_CAPACITY;
@@ -194,7 +197,10 @@ pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_DEFINITION_STORE_ST
     + SESSION_DRAFT_STORE_STATEMENT_CAPACITY
     + SESSION_IMPORT_STATEMENT_CAPACITY
     + SESSION_LINK_SERVICE_STATEMENT_CAPACITY
+    + SESSION_EXCHANGE_STORE_STATEMENT_CAPACITY
+    + PAUSED_QUEUE_STORE_STATEMENT_CAPACITY
     + SESSION_LIST_ROWS_STATEMENT_CAPACITY
+    + SESSION_OVERVIEW_STATEMENT_CAPACITY
     + SESSION_LIVE_RUN_FOLDERS_STATEMENT_CAPACITY
     + SESSION_PURGE_STATEMENT_CAPACITY
     + SESSION_SERVICE_STATEMENT_CAPACITY

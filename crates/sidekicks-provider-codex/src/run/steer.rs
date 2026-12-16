@@ -55,6 +55,8 @@ pub(crate) struct CodexSteerSend {
     previous: Option<Shared<BoxFuture<'static, ()>>>,
     /// Dropped once this steer is answered, which lets the next one go.
     answered: oneshot::Sender<()>,
+    /// A delivery note waits for the prompt hook to let it through.
+    note_echo: Option<oneshot::Receiver<()>>,
 }
 
 /// What an ended turn's unechoed steers come to: those the person's own hook refused and the
@@ -137,7 +139,7 @@ pub(crate) fn register_codex_steer_on_turn(
         return Err(SteerTurnEndedError { run_id }.into());
     }
     let connection = record.service.connection()?;
-    record
+    let note_echo = record
         .unechoed_steers_by_turn_id
         .entry(turn_id.clone())
         .or_default()
@@ -163,6 +165,7 @@ pub(crate) fn register_codex_steer_on_turn(
         message_id,
         previous,
         answered,
+        note_echo,
     })
 }
 
@@ -199,8 +202,18 @@ pub(crate) async fn steer_codex_run(
         None
     };
     // A session whose task ended has no turn left to steer.
-    let send = registered.unwrap_or_else(|| Err(SteerTurnEndedError { run_id }.into()))?;
-    send_registered_codex_steer(inbound, send, input).await
+    let mut send = registered.unwrap_or_else(|| Err(SteerTurnEndedError { run_id }.into()))?;
+    let echo = send.note_echo.take();
+    let sent = send_registered_codex_steer(inbound, send, input).await;
+    // A hook can still block an acknowledged steer. Dropping the turn or refusing the
+    // prompt closes the receipt, leaving the results queued for the next turn.
+    if let Some(echo) = echo
+        && matches!(sent, Ok(_) | Err(DriverError::Unanswered(_)))
+        && echo.await.is_err()
+    {
+        return Err(SteerTurnEndedError { run_id }.into());
+    }
+    sent
 }
 
 /// Writes the steer `send` registered, off the session's task: waits for its `input`, writes it
@@ -276,7 +289,7 @@ pub(crate) fn take_echoed_codex_steer(
         CodexSteerContent::Message | CodexSteerContent::DeclineFollowUp => {
             record.held_continuation_turn_ids.remove(turn_id);
         }
-        CodexSteerContent::HelperMoveNote => {}
+        CodexSteerContent::HelperMoveNote | CodexSteerContent::DeliveryNote => {}
     }
     Some((echoed, content))
 }
@@ -335,7 +348,9 @@ pub(crate) fn take_blocked_codex_steers(
             CodexSteerContent::Message => {
                 refused.push((steer.message_id, read_provider_words(words)));
             }
-            CodexSteerContent::DeclineFollowUp | CodexSteerContent::HelperMoveNote => {
+            CodexSteerContent::DeclineFollowUp
+            | CodexSteerContent::HelperMoveNote
+            | CodexSteerContent::DeliveryNote => {
                 blocked_steered_words.push(read_provider_words(words));
             }
         }

@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 
+use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 
 use super::{NewQueueItem, QueueItemBody};
@@ -18,16 +20,23 @@ pub fn take_sent_attachments_statement(item: &NewQueueItem) -> Option<WriteState
     let QueueItemBody::Message(message) = &item.body else {
         return None;
     };
-    let artifact_ids = message.attachment_ids();
+    unstage_statement(item.session_id, &message.attachments.as_ref()?.0)
+}
+
+/// Remove only the files accepted in this send, in the same transaction as the message.
+pub fn unstage_statement(
+    session_id: SessionId,
+    artifact_ids: &[ArtifactId],
+) -> Option<WriteStatement> {
     if artifact_ids.is_empty() {
         return None;
     }
     let artifact_ids =
-        serde_json::to_string(&artifact_ids).expect("artifact ids serialize to a JSON array");
+        serde_json::to_string(artifact_ids).expect("artifact ids serialize to a JSON array");
     Some(WriteStatement {
         sql: Cow::Borrowed(TAKE_SENT_ATTACHMENTS_SQL),
         bindings: StatementBindings::Named(vec![
-            text_binding("@sessionId", item.session_id.text().as_str()),
+            text_binding("@sessionId", session_id.text().as_str()),
             text_binding("@artifactIds", &artifact_ids),
         ]),
         expected_row_count: None,

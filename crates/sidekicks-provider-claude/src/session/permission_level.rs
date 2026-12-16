@@ -151,6 +151,11 @@ pub(crate) fn claude_level_of_mode(
     }
 }
 
+/// The level Claude Code reports for a call it approved in a terminal.
+pub(crate) fn terminal_tool_level(mode: &str) -> Option<PermissionLevel> {
+    claude_level_of_mode(mode.parse().ok()?).0
+}
+
 /// The levels a Claude Code session is offered, each named by the mode it runs in: those `offers`
 /// holds for.
 pub(crate) fn list_claude_modes(offers: impl Fn(PermissionLevel) -> bool) -> Vec<ProviderMode> {

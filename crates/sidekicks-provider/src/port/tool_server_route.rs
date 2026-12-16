@@ -7,7 +7,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::future::BoxFuture;
+use rmcp::ErrorData;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ClientRequest, InitializeResult, ServerResult,
+};
 use sidekicks_contracts::machine::settings::MachineSettings;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
 use tokio::sync::watch;
 
 use sidekicks_contracts::provider::id::ProviderId;
@@ -16,7 +24,75 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use uuid::Uuid;
 
 use crate::driver::callback_tool::CallbackToolDispatcher;
+use crate::driver::mcp_server::resources::McpServerReach;
+use crate::driver::mcp_server::status::McpServerStatusProducer;
 use crate::port::hook_tool_server::HookToolServer;
+
+/// One server the provider is allowed to reach on this conversation, after the driver's
+/// policy and sandbox have been applied. Only the daemon's client sees the actual transport.
+pub struct FrontedServer {
+    /// The provider's name for this server, including a plugin namespace where present.
+    pub provider_name: McpServerName,
+    /// The declaration selected for this session.
+    pub binding: McpServerBindingRef,
+    /// The provider's effective transport, including any sandbox around a local command.
+    pub reach: McpServerReach,
+    /// The status leg of this conversation.
+    pub status: Option<McpServerStatusProducer>,
+    /// The tools granted to the conversation. An empty grant allows none.
+    pub enabled_tools: Option<Vec<String>>,
+    /// Tools excluded even from an explicit grant.
+    pub disabled_tools: Vec<String>,
+}
+
+/// The connection opened for one admitted server on a spawn's route.
+pub trait FrontedConnection: Send + Sync {
+    /// Whether the driver's latest reading still names this exact transport and tool grant.
+    fn matches(&self, server: &FrontedServer) -> bool;
+
+    /// Withdraws the registration without stopping a task already in the background.
+    fn retire(&self);
+
+    /// The most recent observation of the real connection.
+    fn status(&self) -> crate::driver::mcp_server::status::McpServerStatusEmission;
+
+    /// Reopens this transport without repeating a tool call.
+    fn reconnect(&self) -> BoxFuture<'_, Result<(), String>>;
+
+    /// Opens the server on demand and reads its capabilities and instructions.
+    fn initialize(&self) -> BoxFuture<'_, Result<InitializeResult, ErrorData>>;
+
+    /// Relays discovery and reads on that same connection.
+    fn read(&self, request: ClientRequest) -> BoxFuture<'_, Result<ServerResult, ErrorData>>;
+
+    /// Sends one tool call attributed to its actual calling run.
+    fn call(
+        self: Arc<Self>,
+        run_id: RunId,
+        tool_call_id: ToolCallId,
+        request: CallToolRequestParams,
+        progress: watch::Sender<Option<rmcp::model::ProgressNotificationParam>>,
+    ) -> BoxFuture<'static, Result<CallToolResult, ErrorData>>;
+}
+
+/// The owner of the client's real connections. An in-process server uses the provider's
+/// background handling. An address entry uses the daemon's.
+pub trait ToolServerProxy: Send + Sync {
+    /// Whether this server needs the daemon to use its own sign-in for the provider.
+    fn signed_in<'a>(&'a self, server: &'a FrontedServer) -> BoxFuture<'a, bool>;
+
+    /// Binds a server to one spawn, with its tool-list change notifier.
+    fn bind(
+        &self,
+        session_id: SessionId,
+        server: FrontedServer,
+        changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Arc<dyn FrontedConnection>;
+}
+
+/// Registers the conversation's external servers on the same authenticated listener.
+pub type RegisterServers =
+    dyn Fn(Vec<FrontedServer>, u16) -> Vec<ToolServerRouteEntry> + Send + Sync;
 
 /// Which live conversation of a session a spawn runs, so that two at once each keep an entry of
 /// their own: the session's own conversation is keyed by the session's id whichever spawn runs it,
@@ -64,6 +140,8 @@ pub struct OpenedToolServerRoute {
     pub browser: Option<Arc<BrowserToolSwitch>>,
     /// Each server's entry.
     entries: Vec<ToolServerRouteEntry>,
+    /// The listener's port and the admission table this conversation writes.
+    pub registration: Option<(u16, Box<RegisterServers>)>,
     /// Keeps the entries admitted.
     _hold: Box<dyn Send + Sync>,
     /// Holds the loopback listener in a distribution for exactly the spawn's admission.
@@ -97,6 +175,7 @@ impl OpenedToolServerRoute {
     pub fn new(entries: Vec<ToolServerRouteEntry>, hold: Box<dyn Send + Sync>) -> Self {
         Self {
             browser: None,
+            registration: None,
             entries,
             _hold: hold,
             listener: None,
@@ -131,6 +210,20 @@ impl OpenedToolServerRoute {
         }
         self.listener = Some(listener);
         Ok(())
+    }
+
+    /// Replaces the external servers admitted on this conversation. Returned in declaration
+    /// order, with the original names and the listener address usable from this conversation.
+    pub fn front(&self, servers: Vec<FrontedServer>) -> Vec<ToolServerRouteEntry> {
+        let Some((port, register)) = &self.registration else {
+            return Vec::new();
+        };
+        register(
+            servers,
+            self.listener
+                .as_ref()
+                .map_or(*port, crate::wsl::ProviderLoopback::port),
+        )
     }
 
     /// The entry of `server_name`, when the spawn opened one.

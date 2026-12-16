@@ -41,6 +41,8 @@ use crate::daemon::process::stored_data::{
 /// What the recovery services are built from: the handles the start keeps using afterward, lent,
 /// and the ones the recovery pass takes, owned.
 pub(super) struct RecoveryServiceStart<'start> {
+    /// Settles undelivered messages before a purge removes their source events.
+    pub(super) messages: Arc<crate::orchestration::session_messages::SessionMessageService>,
     /// The open database file.
     pub(super) database: &'start DatabaseFile,
     /// The database's read pool.
@@ -105,6 +107,7 @@ pub(super) fn build_recovery_services(
     start: RecoveryServiceStart<'_>,
 ) -> Result<RecoveryServices, MethodInputsError> {
     let RecoveryServiceStart {
+        messages,
         database,
         reads,
         writer,
@@ -160,6 +163,7 @@ pub(super) fn build_recovery_services(
             interventions: Arc::clone(&session.interventions),
         })) as Arc<dyn ResumedRunsIngress>)?;
     let stored = build_stored_data_methods(StoredDataMethodsStart {
+        messages,
         database,
         repo,
         data_folder,

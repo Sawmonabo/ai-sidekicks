@@ -1,3 +1,4 @@
+import { sessionToolReading, sessionToolOpen } from "../rows/session-tool.js";
 // A whole row's text, read from the source the row is drawn from rather than from its drawing, so
 // a selection copies the rows the window let go between its ends. Each kind gives what its card
 // draws: a message row its body alone; a tool row and a system message their author, time and
@@ -200,6 +201,15 @@ function readToolRowText(
   row: ProjectedTranscriptRow,
   sources: RowTextSources,
 ): SelectedPart | Promise<SelectedPart> {
+  if (row.sessionTool !== undefined) {
+    const { word, subject, result, body, files } = sessionToolReading(row);
+    const open = sessionToolOpen(row, sources.densityOf(row.id) === "collapsed");
+    return plainPart([
+      [word, subject].join(" ").trim(),
+      ...(result === "" ? [] : [result]),
+      ...(open ? [body, ...files] : []),
+    ]);
+  }
   const heading = [
     row.actor ?? describeRowKind("tool-call").label,
     clockTimeOf(row.timestamp, sources),
@@ -245,6 +255,7 @@ function rowBodyOf(row: ProjectedTranscriptRow, sources: RowBodySources): RowBod
         : { from: "drawing", text: drawn.text, flavor: drawn.flavor };
     }
     case "tool-call": {
+      if (row.sessionTool !== undefined) return undefined;
       const liveText = sources.reveal.publishedTextFor(row.id);
       const isOpen =
         isFoldableCall(row, liveText !== undefined) && sources.densityOf(row.id) === "expanded";

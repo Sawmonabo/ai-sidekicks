@@ -51,6 +51,6 @@ pub(crate) fn register_fork(
     })?;
     builder.register::<SessionFork, _>(move |request, _: HandlerContext| {
         let service = Arc::clone(&service);
-        async move { service.fork(request).await.map_err(Into::into) }.boxed()
+        async move { service.fork(request, None).await.map_err(Into::into) }.boxed()
     })
 }

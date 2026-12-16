@@ -141,6 +141,7 @@ impl WorkflowTurn {
         Ok(deps
             .recorder
             .record_send(RecordedSend {
+                mentions: Vec::new(),
                 spend_limit: None,
                 item,
                 route: SendRoute::InterruptedChild,

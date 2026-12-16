@@ -11,12 +11,13 @@ import type { StoredEntity } from "#renderer/store/session/entities/vocabulary.j
 const NEWER_THAN_NOTHING = -1;
 
 /**
- * The newest live run (by `touchedAt`) bound to `agentId`, or `undefined`.
+ * The newest live run, or the interrupted one for a stopped lead's working line (by `touchedAt`) bound to `agentId`, or `undefined`.
  * Ties keep the first seen; a run without `touchedAt` sorts below one that has it.
  */
 export function resolveAddressedRun(
   runs: Readonly<Record<string, StoredEntity>>,
   agentId: string,
+  interrupted = false,
 ): StoredEntity | undefined {
   let addressed: StoredEntity | undefined;
   for (const run of Object.values(runs)) {
@@ -24,7 +25,11 @@ export function resolveAddressedRun(
     const boundAgentId: unknown = run.body?.["agentId"];
     // A state the console cannot read, or an absent one, is no live run.
     const state = run.state === undefined ? undefined : readRunState(run.state);
-    if (boundAgentId !== agentId || state === undefined || !isLiveRunState(state)) {
+    if (
+      boundAgentId !== agentId ||
+      state === undefined ||
+      (interrupted ? state !== "interrupted" : !isLiveRunState(state))
+    ) {
       continue;
     }
     const rankAgainstAddressed =

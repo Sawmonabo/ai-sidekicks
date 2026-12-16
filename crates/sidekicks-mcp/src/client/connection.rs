@@ -34,7 +34,9 @@ use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::mcp::elicitation_form::{compose_elicitation_result, is_form_elicitation};
+use sidekicks_provider::mcp::elicitation_form::{
+    compose_elicitation_result, is_supported_elicitation,
+};
 use sidekicks_provider::port::question::QuestionReply;
 use sidekicks_provider::spawn_environment::SpawnEnvironmentError;
 use sidekicks_std::mutex_lock::lock;
@@ -120,6 +122,10 @@ pub(crate) struct McpConnectionScope {
         sidekicks_contracts::place::WslPlace,
         sidekicks_platforms::Spawner,
     )>,
+    /// Notifies this conversation's provider when a configured tool list changes.
+    pub(crate) changed: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// A withdrawn route can finish its calls but no longer lists prompts for the session.
+    pub(crate) retired: Option<Arc<AtomicBool>>,
     /// The client's one HTTP client, which a server at an address is reached through.
     pub(crate) http: reqwest::Client,
     /// The listeners of each session's prompts.
@@ -425,11 +431,14 @@ impl Drop for StaleToolsMark<'_> {
 
 impl ClientHandler for McpClientHandler {
     fn get_info(&self) -> InitializeRequestParams {
+        let mut capabilities = ClientCapabilities::builder().enable_tasks().build();
+        capabilities.elicitation = Some(
+            rmcp::model::ElicitationCapability::new()
+                .with_form(rmcp::model::FormElicitationCapability::default())
+                .with_url(rmcp::model::UrlElicitationCapability::new()),
+        );
         InitializeRequestParams::new(
-            ClientCapabilities::builder()
-                .enable_elicitation()
-                .enable_tasks()
-                .build(),
+            capabilities,
             Implementation::new("sidekicks-daemon", self.scope.release_version.as_str()),
         )
     }
@@ -444,9 +453,7 @@ impl ClientHandler for McpClientHandler {
         let _open_question = self.activity.open_question();
         let params = serde_json::to_value(&request)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        // A request that is no form, one handing over a web address among them, raises no card
-        // and is declined.
-        if !is_form_elicitation(&params) {
+        if !is_supported_elicitation(&params) {
             return compose_elicit_result(&params, &QuestionReply::Close(QuestionClose::Declined));
         }
         // rmcp moves the request's `_meta` out of its params into the context.
@@ -499,12 +506,21 @@ impl ClientHandler for McpClientHandler {
         params: ProgressNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
-        self.activity.progressed(&params.progress_token);
+        self.activity.progressed(params);
         std::future::ready(())
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         self.are_tools_stale.store(true, Ordering::Release);
+        if !self
+            .scope
+            .retired
+            .as_ref()
+            .is_some_and(|retired| retired.load(Ordering::Acquire))
+            && let Some(changed) = &self.scope.changed
+        {
+            changed();
+        }
     }
 
     async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {

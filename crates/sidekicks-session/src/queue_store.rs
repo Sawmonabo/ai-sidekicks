@@ -638,6 +638,16 @@ pub fn interrupted_child_statement(run_id: &RunId) -> WriteStatement {
     }
 }
 
+/// Whether a receiver may still be handed a message after the caller resolved its address.
+pub fn session_takes_messages(
+    reader: &Connection,
+    session_id: &SessionId,
+) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(&SESSION_TAKES_MESSAGES_SQL)?
+        .exists(named_params! { "@session_id": session_id.text().as_str() })
+}
+
 /// Holds only while the session takes messages: it is neither closed nor being purged.
 pub fn session_takes_messages_statement(session_id: &SessionId) -> WriteStatement {
     session_statement(&SESSION_TAKES_MESSAGES_SQL, session_id, 1)

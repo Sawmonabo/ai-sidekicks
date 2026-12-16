@@ -274,17 +274,19 @@ impl ChangeRecord for RunStateRecord {
                 .store(questions_through, Ordering::Relaxed);
             if let Some(holds_cursor) = holds_cursor {
                 let room = max - changes.len();
-                changes.extend(self.holds.take(room).into_iter().map(|hold| {
+                changes.extend(self.holds.take(room).into_iter().map(|event| {
                     RunStateStreamChange {
                         cursor: holds_cursor.clone(),
-                        event: RunStateStreamEvent::SafetyBuffering(hold),
+                        event,
                     }
                 }));
             }
             // A run's state changes are small, so a read is cut by its count alone. Holds past a
             // full frame stay held, and the batcher reads again after a full frame.
             Ok(RecordPage {
-                is_cut_short: !has_reached_head || questions_through != i64::MAX,
+                is_cut_short: !has_reached_head
+                    || questions_through != i64::MAX
+                    || self.holds.is_behind(),
                 changes,
                 read_through,
             })
@@ -308,7 +310,11 @@ impl ChangeRecord for RunStateRecord {
                     Some(RUN_STATE_STREAM_EVENT_TYPES.as_slice()),
                 )
                 .await?;
-            Ok(Some(distance.into()))
+            let mut distance: sidekicks_ipc::stream::feed::RecordDistance<_> = distance.into();
+            if self.holds.take_behind() {
+                distance.events = max_events;
+            }
+            Ok(Some(distance))
         }
         .boxed()
     }

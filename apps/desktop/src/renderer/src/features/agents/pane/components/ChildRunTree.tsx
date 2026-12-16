@@ -5,7 +5,7 @@
 // its figures. The tree is one read of the daemon's child-run links, held by the session's models
 // for as long as this list is mounted and asked again on every run, helper or refused-create event.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { AgentChildRunStopAllResponse } from "@ai-sidekicks/contracts/run/children";
@@ -32,6 +32,7 @@ import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js"
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { stopsFor } from "#renderer/store/session/stops.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
 import {
   childRunTreeRows,
@@ -81,7 +82,12 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
   }, [read]);
   const [isFinishedHidden, setFinishedHidden] = useState(false);
   // Each child the last stop could not stop, by its member key, with the daemon's reason.
-  const [stopFailures, setStopFailures] = useState<ReadonlyMap<string, string>>(NO_STOP_FAILURES);
+  const stops = stopsFor(props.models.subject.sessionStore);
+  const { response } = useSyncExternalStore(stops.subscribe, stops.snapshot);
+  const stopFailures = useMemo(
+    () => (response === undefined ? NO_STOP_FAILURES : stopFailuresOf(response)),
+    [response],
+  );
   const rows = useMemo(
     () => (state.kind === "loaded" ? childRunTreeRows(state.value.children) : NO_ROWS),
     [state],
@@ -172,13 +178,14 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
         isAnyLive={isAnyLive}
         isFinishedHidden={isFinishedHidden}
         onFinishedHiddenChange={setFinishedHidden}
-        stopAll={async () => {
-          setStopFailures(NO_STOP_FAILURES);
-          const response = await props.stopAllChildRuns(props.bridge, {
-            sessionId: heldIdAsWireId<SessionId>(props.models.sessionId),
-          });
-          setStopFailures(stopFailuresOf(response));
-        }}
+        stopAll={() =>
+          stops.stop(() =>
+            props.stopAllChildRuns(props.bridge, {
+              sessionId: heldIdAsWireId<SessionId>(props.models.sessionId),
+              interruptEverything: false,
+            }),
+          )
+        }
       />
       <ul className="meridian-child-runs">
         {shownRows.map((row) => (

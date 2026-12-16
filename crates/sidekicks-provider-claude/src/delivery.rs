@@ -16,7 +16,7 @@ pub(super) mod file_tool_writes;
 pub(super) mod mcp_tasks;
 pub(super) mod messages;
 pub(super) mod patches;
-mod peer_arrival;
+pub(crate) mod peer_arrival;
 pub(super) mod requests;
 pub(super) mod reviewer;
 pub(super) mod run_readings;

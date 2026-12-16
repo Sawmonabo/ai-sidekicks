@@ -452,10 +452,9 @@ impl ProviderDriver for CodexDriver {
 
     fn settle_held_tool_calls(
         &self,
-        _params: SettleHeldToolCallsParams,
+        params: SettleHeldToolCallsParams,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        // Codex holds no call in the background; its long calls ride the daemon's route.
-        async { Ok(()) }.boxed()
+        self.settle_held_tool_calls(params).boxed()
     }
 
     fn name_session(
@@ -768,7 +767,7 @@ impl ProviderDriver for CodexDriver {
     // the line ending the caller's turn and the listing, never a held call's end.
     fn compose_session_wait_text(&self, wording: SessionWaitWording) -> Option<String> {
         match wording {
-            SessionWaitWording::Called { name } => Some(compose_codex_end_your_turn_text(&name)),
+            SessionWaitWording::Called { names } => Some(compose_codex_end_your_turn_text(&names)),
             SessionWaitWording::Ended { .. } => None,
             SessionWaitWording::Pending { awaited, now } => {
                 Some(compose_waiting_on_text(&awaited, now))

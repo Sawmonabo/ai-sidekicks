@@ -20,4 +20,6 @@ export interface Keybinding {
    * derives for it.
    */
   readonly answersInTerminal?: false;
+  /** Leave Ctrl+C to the focused field or the page when it would copy selected text. */
+  readonly yieldsToCopy?: true;
 }

@@ -24,7 +24,6 @@
 //! of a session's messages runs on one chain per session, so they reach the driver in the order
 //! the queue decided them.
 
-use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -52,7 +51,6 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use tokio::sync::{oneshot, watch};
 use tokio_util::task::TaskTracker;
-use tracing::Instrument as _;
 
 use crate::delivery::chain::{ChainJob, SessionChain};
 use crate::delivery::state::{DeliveryState, HandRoute, is_kept_by_process};
@@ -319,16 +317,8 @@ impl QueueDelivery {
         Ok(())
     }
 
-    /// Hands the driver every lead message waiting for the run at a tool boundary of its turn, in
-    /// the queue's order, when its provider takes messages there and no interrupt holds the run.
-    /// Answers once the run's driver is read: the hand runs on a task of its own under the session
-    /// lock, so the caller, the provider's event reader, never waits on a hand or the lock. Fails
-    /// when the read of the run's driver fails or the driver is refused.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the provider's event delivery"))]
-    pub(crate) async fn on_tool_boundary(
-        &self,
-        boundary: RunToolBoundary,
-    ) -> Result<(), DeliveryError> {
+    // Resolve the driver and take the session lock away from the provider's event reader.
+    async fn hand_waiting_messages(&self, boundary: RunToolBoundary) -> Result<(), DeliveryError> {
         let RunToolBoundary { session_id, run_id } = boundary;
         let driver = read_run_driver::<DeliveryError>(
             &self.shared.deps.pool,
@@ -337,33 +327,11 @@ impl QueueDelivery {
         )
         .await?;
         let handing = driver.message_handing();
-        match handing.hands_at {
-            HandMoment::AtToolBoundary => {}
-            HandMoment::AtOnce => return Ok(()),
+        if handing.hands_at == HandMoment::AtToolBoundary {
+            let hold = self.shared.deps.session_lock.hold_session(session_id).await;
+            self.hand_at_boundary(&hold, run_id, driver, handing)
+                .await?;
         }
-        let delivery = self.clone();
-        self.shared.tasks.spawn(
-            async move {
-                let hold = delivery
-                    .shared
-                    .deps
-                    .session_lock
-                    .hold_session(session_id)
-                    .await;
-                let handed = delivery
-                    .hand_at_boundary(&hold, run_id, driver, handing)
-                    .await;
-                if let Err(error) = handed {
-                    tracing::error!(
-                        session_id = %session_id,
-                        run_id = %run_id,
-                        error = &error as &(dyn Error + 'static),
-                        "the messages waiting for a tool boundary could not be handed"
-                    );
-                }
-            }
-            .instrument(tracing::Span::current()),
-        );
         Ok(())
     }
 

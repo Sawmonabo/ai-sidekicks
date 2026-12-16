@@ -43,8 +43,12 @@ use sidekicks_store::events::log_service::{EventLogService, FollowStart};
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionLogReadError};
 use tokio::sync::watch;
 
+use crate::orchestration::session_messages::SessionMessageService;
+
 /// What the queue methods act through.
 pub(crate) struct RunQueueMethods {
+    /// Messages explicitly addressed to another session.
+    pub(crate) messages: Arc<SessionMessageService>,
     /// The run queue.
     pub(crate) queue: Arc<RunQueue>,
     /// The session log, which checks where a stream starts.
@@ -104,10 +108,16 @@ pub(crate) fn register_run_queue(
         .boxed()
     })?;
     let queue = Arc::clone(&methods.queue);
+    let messages = Arc::clone(&methods.messages);
     registry.register::<AgentQueueItemCreate, _>(move |request, context: HandlerContext| {
         let queue = Arc::clone(&queue);
+        let messages = Arc::clone(&messages);
         async move {
             let device_id = context.calling_device(AgentQueueItemCreate::DESCRIPTOR.method)?;
+            if let Some(target) = request.to {
+                queue.check_mentions(&request.mentions).await?;
+                return messages.send_composed(request, target).await;
+            }
             Ok(queue.create(request, device_id).await?)
         }
         .boxed()

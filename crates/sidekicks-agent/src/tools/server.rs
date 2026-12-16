@@ -11,7 +11,6 @@
 
 use std::error::Error;
 use std::fmt;
-use std::future::ready;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +22,14 @@ use rmcp::model::{
     ListToolsResult, MetaObject, PaginatedRequestParams, ProgressNotificationParam,
     ServerCapabilities, SubscriptionFilter, Tool,
 };
-use rmcp::service::{MaybeSendFuture, RequestContext, SubscriptionContext};
+use rmcp::model::{
+    ClientRequest, CompleteRequest, CompleteRequestParams, CompleteResult, GetPromptRequest,
+    GetPromptRequestParams, GetPromptResponse, ListPromptsRequest, ListPromptsResult,
+    ListResourceTemplatesRequest, ListResourceTemplatesResult, ListResourcesRequest,
+    ListResourcesResult, ListToolsRequest, ReadResourceRequest, ReadResourceRequestParams,
+    ReadResourceResponse, ServerResult,
+};
+use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
@@ -39,7 +45,7 @@ use sidekicks_provider::driver::callback_tool::{
 use sidekicks_provider::driver::native_helpers::{AGENT_RUN, WORKFLOW_TOOL};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::hook_tool_server::{HookToolAnswer, HookToolCall};
-use sidekicks_provider::port::tool_server_route::ToolServerConversation;
+use sidekicks_provider::port::tool_server_route::{FrontedConnection, ToolServerConversation};
 use sidekicks_provider::tool_server_name::{
     DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
 };
@@ -95,6 +101,7 @@ pub struct AgentToolServer {
 
 // A request's route: where it came and the spawn entry its secret admits there.
 struct AdmittedRoute {
+    external: Option<Arc<dyn FrontedConnection>>,
     path: ToolServerPath,
     entry: Arc<ToolServerEntry>,
     descriptor: &'static ProviderDescriptor,
@@ -161,15 +168,17 @@ impl AgentToolServer {
     // answers.
     fn admitted(&self, extensions: &Extensions) -> Result<AdmittedRoute, McpError> {
         let (path, authorization) = request_route(extensions)?;
-        let entry = self
+        let (entry, external) = self
             .entries
-            .admitted(&path, authorization)
-            .ok_or_else(not_admitted)?;
+            .admitted_client(&path, authorization)
+            .ok_or_else(not_admitted)?
+            .into_route();
         let descriptor = self
             .providers
             .descriptor(entry.provider())
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
         Ok(AdmittedRoute {
+            external,
             path,
             entry,
             descriptor,
@@ -180,8 +189,7 @@ impl AgentToolServer {
     // provider that marks what it loads up front, and only the up-front groups on the daemon's
     // own entry, the deferred ones on any other, for a provider that defers whole entries.
     fn listed_groups(&self, route: &AdmittedRoute) -> Vec<AgentToolGroup> {
-        let mut group =
-            AgentToolGroup::session(self.session_tools, route.descriptor.own_wake_up_tool);
+        let mut group = AgentToolGroup::session(self.session_tools, Some(route.descriptor));
         let listing = &route.entry.bridge;
         group.tools.retain(|tool| {
             listing
@@ -220,42 +228,37 @@ impl AgentToolServer {
 
     // What the server answers on connection for `route`, the shared rules among it for a provider
     // that takes them there; the hooks entry takes none, since only hook rows call its tools.
-    fn info_for(&self, route: &AdmittedRoute) -> InitializeResult {
+    async fn info_for(&self, route: &AdmittedRoute) -> Result<InitializeResult, McpError> {
+        if let Some(server) = &route.external {
+            return server.initialize().await;
+        }
         let info = self.get_info();
         if route.path.server_name == DAEMON_HOOKS_TOOL_SERVER_NAME {
-            return info;
+            return Ok(info);
         }
-        match route.descriptor.agent_tool_instructions {
+        Ok(match route.descriptor.agent_tool_instructions {
             AgentToolInstructions::OnConnection => info.with_instructions(SHARED_RULES),
             AgentToolInstructions::OnConversation => info,
+        })
+    }
+
+    async fn read_external(
+        &self,
+        context: RequestContext<RoleServer>,
+        request: ClientRequest,
+    ) -> Result<ServerResult, McpError> {
+        let route = self.admitted(&context.extensions)?;
+        let Some(server) = route.external else {
+            return Err(McpError::invalid_request(
+                "Not a configured tool server",
+                None,
+            ));
+        };
+        tokio::select! {
+            answer = server.read(request) => answer,
+            () = context.ct.cancelled() => Err(McpError::internal_error("The read was canceled", None)),
+            () = route.entry.ended() => Err(not_admitted()),
         }
-    }
-
-    // The handshake's answer: the negotiated version and what the route's provider takes on
-    // connection.
-    fn answer_initialize(
-        &self,
-        request: &InitializeRequestParams,
-        context: &RequestContext<RoleServer>,
-    ) -> Result<InitializeResult, McpError> {
-        let route = self.admitted(&context.extensions)?;
-        context.peer.set_peer_info(request.clone());
-        let negotiated = self.negotiate_initialize(request)?;
-        Ok(self
-            .info_for(&route)
-            .with_protocol_version(negotiated.protocol_version))
-    }
-
-    // What a client that opens without a handshake reads of the server.
-    fn answer_discover(
-        &self,
-        context: &RequestContext<RoleServer>,
-    ) -> Result<DiscoverResult, McpError> {
-        let route = self.admitted(&context.extensions)?;
-        Ok(DiscoverResult::from_server_info(
-            self.supported_protocol_versions().into_owned(),
-            self.info_for(&route),
-        ))
     }
 
     // The route's tools as its provider loads them, each up-front tool marked where the provider
@@ -335,6 +338,7 @@ impl AgentToolServer {
             || self
                 .session_tools
                 .iter()
+                .chain(&super::tasks::TOOLS)
                 .any(|held| held.description.name == name)
         {
             return None;
@@ -403,10 +407,6 @@ impl AgentToolServer {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let session_id = route.path.session_id;
-        let browser = match tool {
-            Some(_) => None,
-            None => Some(self.resolve_browser_call(route, &request.name).await?),
-        };
         let driver = self
             .providers
             .lookup(route.entry.provider())
@@ -427,6 +427,36 @@ impl AgentToolServer {
                     None,
                 )
             })?,
+        };
+        if let Some(server) = &route.external {
+            let (progress, mut latest) = tokio::sync::watch::channel(None);
+            let mut answer =
+                Arc::clone(server).call(caller.run_id, tool_call_id, request, progress);
+            let Some(token) = context.meta.get_progress_token() else {
+                return answer.await;
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut answer => return result,
+                    changed = latest.changed() => {
+                        if changed.is_err() {
+                            return answer.await;
+                        }
+                        let notice = latest.borrow_and_update().clone();
+                        if let Some(mut notice) = notice {
+                            notice.progress_token = token.clone();
+                            if let Err(error) = context.peer.notify_progress(notice).await {
+                                tracing::debug!(%error, "the caller did not receive tool progress");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let browser = match tool {
+            Some(_) => None,
+            None => Some(self.resolve_browser_call(route, &request.name).await?),
         };
         let tool_name = FreeFormText::new(request.name.to_string())
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
@@ -452,6 +482,7 @@ impl AgentToolServer {
             }
             None => {
                 (route.entry.dispatcher())(CallbackToolInvocation {
+                    terminal: None,
                     browser,
                     tool_name,
                     arguments,
@@ -550,27 +581,139 @@ impl ServerHandler for AgentToolServer {
         ))
     }
 
-    fn initialize(
+    async fn initialize(
         &self,
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<InitializeResult, McpError>> + MaybeSendFuture + '_ {
-        ready(self.answer_initialize(&request, &context))
+    ) -> Result<InitializeResult, McpError> {
+        let route = self.admitted(&context.extensions)?;
+        let negotiated = self.negotiate_initialize(&request)?;
+        context.peer.set_peer_info(request);
+        Ok(self
+            .info_for(&route)
+            .await?
+            .with_protocol_version(negotiated.protocol_version))
     }
 
-    fn discover(
+    async fn discover(
         &self,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<DiscoverResult, McpError>> + MaybeSendFuture + '_ {
-        ready(self.answer_discover(&context))
+    ) -> Result<DiscoverResult, McpError> {
+        let route = self.admitted(&context.extensions)?;
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.info_for(&route).await?,
+        ))
     }
 
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        let route = self.admitted(&context.extensions)?;
+        if let Some(server) = route.external {
+            let request = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(
+                request.unwrap_or_default(),
+            ));
+            let ServerResult::ListToolsResult(tools) = server.read(request).await? else {
+                return Err(unexpected_result());
+            };
+            return Ok(tools);
+        }
         self.answer_list_tools(&context).await
+    }
+
+    async fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        let request = ClientRequest::ListPromptsRequest(ListPromptsRequest::with_param(
+            request.unwrap_or_default(),
+        ));
+        let ServerResult::ListPromptsResult(prompts) = self.read_external(context, request).await?
+        else {
+            return Err(unexpected_result());
+        };
+        Ok(prompts)
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let request = ClientRequest::ListResourcesRequest(ListResourcesRequest::with_param(
+            request.unwrap_or_default(),
+        ));
+        let ServerResult::ListResourcesResult(resources) =
+            self.read_external(context, request).await?
+        else {
+            return Err(unexpected_result());
+        };
+        Ok(resources)
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        let request = ClientRequest::ListResourceTemplatesRequest(
+            ListResourceTemplatesRequest::with_param(request.unwrap_or_default()),
+        );
+        let ServerResult::ListResourceTemplatesResult(templates) =
+            self.read_external(context, request).await?
+        else {
+            return Err(unexpected_result());
+        };
+        Ok(templates)
+    }
+
+    async fn complete(
+        &self,
+        request: CompleteRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, McpError> {
+        let request = ClientRequest::CompleteRequest(CompleteRequest::new(request));
+        let ServerResult::CompleteResult(result) = self.read_external(context, request).await?
+        else {
+            return Err(unexpected_result());
+        };
+        Ok(result)
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let request = ClientRequest::GetPromptRequest(GetPromptRequest::new(request));
+        let result = self.read_external(context, request).await?;
+        if let ServerResult::GetPromptResult(result) = result {
+            return Ok(result.into());
+        }
+        if let ServerResult::InputRequiredResult(input) = result {
+            return Ok(input.into());
+        }
+        Err(unexpected_result())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(request));
+        let result = self.read_external(context, request).await?;
+        if let ServerResult::ReadResourceResult(result) = result {
+            return Ok(result.into());
+        }
+        if let ServerResult::InputRequiredResult(input) = result {
+            return Ok(input.into());
+        }
+        Err(unexpected_result())
     }
 
     async fn call_tool(
@@ -582,6 +725,10 @@ impl ServerHandler for AgentToolServer {
         if route.path.server_name == DAEMON_HOOKS_TOOL_SERVER_NAME {
             // A held hook call, such as a pause's, ends only by its answer or its caller's end.
             let answer = Self::answer_hook_call(&route, request, &context);
+            return Self::hold_call(&route, &context, true, answer).await;
+        }
+        if route.external.is_some() {
+            let answer = self.answer_call(&route, None, request, &context);
             return Self::hold_call(&route, &context, true, answer).await;
         }
         let groups = self.listed_groups(&route);
@@ -646,6 +793,10 @@ fn request_route(extensions: &Extensions) -> Result<(ToolServerPath, Option<&[u8
 // The refusal of a request whose secret no live spawn admits.
 fn not_admitted() -> McpError {
     McpError::invalid_request("the request's secret admits no live spawn", None)
+}
+
+fn unexpected_result() -> McpError {
+    McpError::internal_error("The server answered a different request", None)
 }
 
 // The refusal of a call naming a tool the entry does not offer.

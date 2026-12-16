@@ -112,6 +112,7 @@ fn delivery(session: &LiveCodexSession, message_id: QueueItemId) -> SessionMessa
         message_id,
         sender_session_id: new_session_id(),
         sender_name: "planner".to_owned(),
+        attachments: Vec::new(),
         kind: SessionMessageKind::Message {
             body: "Use the new Money type.".to_owned(),
             sender_level: PermissionLevel::Ask,

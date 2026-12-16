@@ -236,13 +236,17 @@ pub(crate) fn compose_codex_profile_name(
     level: PermissionLevel,
     folders: &CodexProfileFolders,
 ) -> String {
+    profile_name(level, &folders.profile_id)
+}
+
+fn profile_name(level: PermissionLevel, id: &CodexProfileId) -> String {
     match level {
         PermissionLevel::Yolo => CODEX_FULL_ACCESS_PROFILE.to_owned(),
         PermissionLevel::Readonly
         | PermissionLevel::Ask
         | PermissionLevel::Reviewed
         | PermissionLevel::Sandboxed => {
-            let suffix = &folders.profile_id.0;
+            let suffix = &id.0;
             format!("sidekicks-{}-{suffix}", <&'static str>::from(level))
         }
     }
@@ -405,21 +409,53 @@ fn compose_codex_daemon_profile(
             CodexPathAccess::Read,
         ),
     ];
-    let denies = folders
-        .deny_paths
-        .iter()
-        .map(|denied| (compose_path_key(denied), CodexPathAccess::Deny));
     let mut filesystem = BTreeMap::new();
-    for (path, access) in entries.into_iter().chain(channel).chain(denies) {
+    for (path, access) in entries.into_iter().chain(channel) {
         filesystem.insert(path, CodexFilesystemPermission::Access(access));
     }
-    for deny in &folders.personal_denies {
-        insert_personal_deny(&mut filesystem, deny);
-    }
+    apply_denies(
+        &mut filesystem,
+        &folders.deny_paths,
+        &folders.personal_denies,
+    );
     Some(CodexDaemonProfile {
         extends,
         filesystem,
     })
+}
+
+/// A terminal copy has no command channel or writable folders, and carries both sets of denies.
+pub(crate) fn terminal_copy_permissions(
+    deny_paths: &[PathBuf],
+    personal_denies: &[CodexPersonalDeny],
+) -> Result<CodexDaemonPermissionConfig, CodexError> {
+    let id = profile_name(PermissionLevel::Readonly, &CodexProfileId::new()?);
+    let mut filesystem = BTreeMap::new();
+    apply_denies(&mut filesystem, deny_paths, personal_denies);
+    let profile = CodexDaemonProfile {
+        extends: CodexProfileBase::ReadOnly,
+        filesystem,
+    };
+    Ok(CodexDaemonPermissionConfig {
+        permissions: BTreeMap::from([(id.clone(), profile)]),
+        default_permissions: id,
+    })
+}
+
+fn apply_denies(
+    filesystem: &mut BTreeMap<String, CodexFilesystemPermission>,
+    deny_paths: &[PathBuf],
+    personal_denies: &[CodexPersonalDeny],
+) {
+    for path in deny_paths {
+        filesystem.insert(
+            compose_path_key(path),
+            CodexFilesystemPermission::Access(CodexPathAccess::Deny),
+        );
+    }
+    for deny in personal_denies {
+        insert_personal_deny(filesystem, deny);
+    }
 }
 
 // Writes `deny` over its path's entry: a plain deny replaces the entry, and a scoped one joins its

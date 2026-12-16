@@ -69,6 +69,13 @@ pub(crate) enum ClaudeRequestRoute {
         /// The answer.
         answer: ClaudeHookAnswer,
     },
+    /// The lead can read outstanding delivery notes as additional context.
+    DeliveryNotes {
+        /// The waiting hook's request.
+        request_id: String,
+        /// The hook name Claude Code expects in the answer.
+        hook_event_name: &'static str,
+    },
     /// Answer a helper with the waiting words, keeping their ids until the write succeeds.
     HelperMessages {
         /// The waiting hook's request.
@@ -435,6 +442,29 @@ pub(crate) fn route_claude_request(
             request_id: request.request_id,
             agent_id,
         },
+        RegisteredHook::DeliveryAtPrompt | RegisteredHook::DeliveryAfterFailure => {
+            if agent_id.is_none() && input.is_some() {
+                ClaudeRequestRoute::DeliveryNotes {
+                    request_id: request.request_id,
+                    hook_event_name: if hook == RegisteredHook::DeliveryAtPrompt {
+                        "UserPromptSubmit"
+                    } else {
+                        "PostToolUseFailure"
+                    },
+                }
+            } else {
+                ClaudeRequestRoute::Answer {
+                    request_id: request.request_id,
+                    answer: ClaudeHookAnswer::Pass,
+                }
+            }
+        }
+        RegisteredHook::HelperSteerAfterTool if agent_id.is_none() && input.is_some() => {
+            ClaudeRequestRoute::DeliveryNotes {
+                request_id: request.request_id,
+                hook_event_name: "PostToolUse",
+            }
+        }
         RegisteredHook::HelperSteerAfterTool | RegisteredHook::HelperSteerAtStop => {
             let waiting = agent_id
                 .as_deref()

@@ -158,8 +158,9 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
         ),
         (
             "INSERT INTO session_waits (session_id, tool_call_id, awaited_session_id, form,
-               created_at) VALUES (?1, 'call-1', ?2, 'held', ?3)",
-            [other, session, at],
+               created_at, target) VALUES (?1, 'call-1', ?2, 'held', ?3,
+               json_object('session_id', ?2, 'name', 'peer', 'wake_id', ?1, 'started', json('false')))",
+            [session, other, at],
         ),
         (
             "INSERT INTO session_reminders (id, session_id, note, set_at, due_at)
@@ -316,7 +317,7 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
             "session_paused_message_queue WHERE source_session_id = ?1",
             session,
         ),
-        ("session_waits WHERE awaited_session_id = ?1", session),
+        ("session_waits WHERE session_id = ?1", session),
         ("session_reminders WHERE session_id = ?1", session),
         ("approval_orphaned_answers WHERE session_id = ?1", session),
         ("question_orphaned_answers WHERE session_id = ?1", session),

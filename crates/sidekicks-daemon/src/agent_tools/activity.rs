@@ -1,19 +1,26 @@
-//! The callback-tool host's record of each settled call to one of the daemon's own tools: one
-//! line in the service log. The row the screen shows for the call is the provider's own tool row,
-//! which its driver's stream writes, and a call a card decided leaves its approval rows, so no
-//! row is written here.
+//! A completed tool call commits its links together. The provider already records the tool row.
+
+use std::sync::Arc;
 
 use futures::FutureExt as _;
-use futures::future::{BoxFuture, ready};
+use futures::future::BoxFuture;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolActivityDisposition, CallbackToolActivityRecord, CallbackToolActivitySink,
     CallbackToolPortError,
 };
 
-/// Logs each settled call once, as one line with its session, run, tool, call id, how it settled
-/// and how it was adjudicated: a completed call at info, any other at warn. The session links a
-/// completed call names are written by the tools that make them.
-pub(crate) struct CallbackToolActivityLog;
+use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
+use sidekicks_session::related::ranking::SessionRelatedRanking;
+use sidekicks_store::database::writer::DatabaseWriter;
+
+/// Records completed calls' links and logs the outcome of each call.
+pub(crate) struct CallbackToolActivityLog {
+    /// Commits all links from one call in the same transaction.
+    pub(crate) writer: Arc<DatabaseWriter>,
+    /// Refreshes the affected related-session lists once committed.
+    pub(crate) ranking: Arc<SessionRelatedRanking>,
+}
 
 impl CallbackToolActivitySink for CallbackToolActivityLog {
     fn record<'a>(
@@ -47,6 +54,31 @@ impl CallbackToolActivitySink for CallbackToolActivityLog {
                 "a call to one of the daemon's own tools settled"
             ),
         }
-        ready(Ok(())).boxed()
+        async move {
+            if !record.session_links.is_empty() {
+                let at = WireInstant::now();
+                let statements = record
+                    .session_links
+                    .iter()
+                    .map(|link| {
+                        recorded_session_link_statement(&RecordedSessionLink {
+                            source_session_id: link.source_session_id,
+                            target_session_id: link.target_session_id,
+                            kind: link.kind,
+                            occurred_at: at.as_str().to_owned(),
+                        })
+                    })
+                    .collect();
+                self.writer.write(statements).await?;
+                self.ranking.rescore_around(
+                    record
+                        .session_links
+                        .iter()
+                        .flat_map(|link| [link.source_session_id, link.target_session_id]),
+                );
+            }
+            Ok(())
+        }
+        .boxed()
     }
 }

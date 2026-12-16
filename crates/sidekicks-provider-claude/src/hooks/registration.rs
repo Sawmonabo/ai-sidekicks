@@ -54,7 +54,11 @@ pub(crate) enum ClaudeHookCallback {
     PermissionDenied,
     /// Refuses a shell command that starts background work.
     BackgroundWork,
-    /// Hands a helper the person's waiting words after its tool call.
+    /// Adds delivery notes at the head of the next turn.
+    DeliveryAtPrompt,
+    /// Adds delivery notes when a failed tool ends a step.
+    DeliveryAfterFailure,
+    /// Hands the lead its delivery notes or a helper its waiting words after its tool call.
     HelperSteerAfterTool,
     /// Hands a helper the person's waiting words as it finishes, so it goes on.
     HelperSteerAtStop,
@@ -126,6 +130,7 @@ pub(crate) fn compose_claude_initialize_request(
     }
     ClaudeControlRequest::Initialize {
         hooks: Some(ClaudeHooks {
+            user_prompt_submit: vec![unheld(None, ClaudeHookCallback::DeliveryAtPrompt)],
             pre_tool_use,
             post_tool_use: vec![
                 unheld(None, ClaudeHookCallback::HelperSteerAfterTool),
@@ -135,6 +140,7 @@ pub(crate) fn compose_claude_initialize_request(
                 ),
             ],
             post_tool_use_failure: vec![
+                unheld(None, ClaudeHookCallback::DeliveryAfterFailure),
                 unheld(
                     Some(compose_command_capture_matcher(wrapped)),
                     ClaudeHookCallback::CaptureAfterFailedTool,
@@ -178,12 +184,14 @@ pub(crate) fn compose_claude_initialize_request(
 
 impl ClaudeHookCallback {
     /// Every hook, so a callback id is read back against each.
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 15] = [
         Self::PauseBeforeTool,
         Self::PauseAfterBatch,
         Self::QuestionBridge,
         Self::PermissionDenied,
         Self::BackgroundWork,
+        Self::DeliveryAtPrompt,
+        Self::DeliveryAfterFailure,
         Self::HelperSteerAfterTool,
         Self::HelperSteerAtStop,
         Self::CaptureAfterTool,
@@ -202,6 +210,8 @@ impl ClaudeHookCallback {
             Self::QuestionBridge => "sidekicks-question-bridge",
             Self::PermissionDenied => "sidekicks-permission-denied",
             Self::BackgroundWork => "sidekicks-background-claude",
+            Self::DeliveryAtPrompt => "sidekicks-delivery-at-prompt",
+            Self::DeliveryAfterFailure => "sidekicks-delivery-after-failure",
             Self::HelperSteerAfterTool => "sidekicks-helper-steer-after-tool",
             Self::HelperSteerAtStop => "sidekicks-helper-steer-at-stop",
             Self::CaptureAfterTool => "sidekicks-capture-after-tool",

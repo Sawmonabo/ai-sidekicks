@@ -101,6 +101,8 @@ export function classifyTranscriptRow(row: ProjectedTranscriptRow): RowKindDescr
   // Keep a failed command's summary on its own body row. Its status belongs to the opening.
   if (row.type === "question.asked" && projectedPayload(row)["isAgentWaiting"] === false)
     return DESCRIPTORS_BY_ROW_KIND.question;
+  if (row.hasSessionOpening) return undefined;
+  if (row.sessionTool !== undefined) return DESCRIPTORS_BY_ROW_KIND["tool-call"];
   if (row.workflow !== undefined) return DESCRIPTORS_BY_ROW_KIND.workflow;
   if (row.hasCommandOpening && !hasToolBody(row)) return undefined;
   const kind = ROW_KIND_BY_EVENT_TYPE.get(row.type);
@@ -121,7 +123,7 @@ export function isFoldableCall(row: ProjectedTranscriptRow, hasLiveText: boolean
   if (classifyTranscriptRow(row)?.kind !== "tool-call") {
     return false;
   }
-  return hasLiveText || hasToolBody(row);
+  return row.sessionTool !== undefined || hasLiveText || hasToolBody(row);
 }
 
 function hasToolBody(row: ProjectedTranscriptRow): boolean {

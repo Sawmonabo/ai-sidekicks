@@ -22,7 +22,7 @@ use sidekicks_contracts::run::queue::summary::{
 };
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, MessageContent, PlanMessage,
-    QueueItemId, QueueItemState,
+    QueueItemId, QueueItemState, SessionMention,
 };
 use sidekicks_contracts::session::controls::methods::SessionCodeReviewStartRequest;
 use sidekicks_contracts::session::id::SessionId;
@@ -378,7 +378,28 @@ impl RunQueue {
         })
     }
 
-    /// Sends one message from `device_id` to the lead of `to`, else of `session_id`, and answers it
+    /// Checks all mentioned sessions in one read before admission or any delivery.
+    pub async fn check_mentions(&self, mentions: &[SessionMention]) -> Result<(), QueueError> {
+        if mentions.is_empty() {
+            return Ok(());
+        }
+        let ids = mentions
+            .iter()
+            .map(|mention| mention.session_id)
+            .collect::<Vec<_>>();
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                for id in ids {
+                    if !sidekicks_session::directory::lookups::session_exists(reader, &id)? {
+                        return Err(QueueError::from(session_not_found(&id)));
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Sends one message from `device_id` to the lead of `session_id`, and answers it
     /// as saved; a send again under the same key answers what the first send saved.
     /// `replaces_queue_item_id` edits a waiting message, or sends an item not delivered again, a
     /// review as the same review. A session whose provider process its driver stopped restarting
@@ -400,12 +421,13 @@ impl RunQueue {
         mut request: AgentQueueItemCreateRequest,
         device_id: DeviceId,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
-        let session_id = request.to.unwrap_or(request.session_id);
+        let session_id = request.session_id;
         let key = request.client_idempotency_key.clone();
         // A repeated send answers what the first one saved, whatever its account or limit is now.
         if let Some(saved) = self.read_saved(session_id, &key).await? {
             return Ok(created_response_of(saved));
         }
+        self.check_mentions(&request.mentions).await?;
         self.refuse_unchangeable(session_id).await?;
         self.lost_folders
             .refuse_lost_folder(session_id, request.workspace_id)
@@ -434,6 +456,7 @@ impl RunQueue {
                 return Ok(created_response_of(saved));
             }
             let message = QueueSendMessage {
+                mentions: request.mentions,
                 item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
                 provider_account_id,
                 run_config,

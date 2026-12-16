@@ -24,6 +24,7 @@ ed25519-dalek.workspace = true
 garde.workspace = true
 icu_casemap.workspace = true
 jiff.workspace = true
+jiff.features = ["serde"]
 jsonschema.workspace = true
 p256.workspace = true
 petgraph.workspace = true

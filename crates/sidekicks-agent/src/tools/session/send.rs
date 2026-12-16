@@ -117,12 +117,14 @@ pub enum SessionSendResult {
         /// The refusal, in the provider's or the hook's own words.
         reason: String,
     },
-    /// The receiving session went idle without reading the message.
+    /// Delivery ended without the receiver taking the message.
     NotDelivered {
         /// The receiving session's name.
         name: String,
         /// The receiving session's id.
         id: String,
+        /// The cause when delivery ended for a reason other than the receiver going idle.
+        reason: Option<String>,
     },
 }
 
@@ -148,11 +150,19 @@ impl fmt::Display for SessionSendResult {
                 "Refused: {reason}. Not delivered. Do not resend; tell the person, or choose \
                  another approach."
             ),
-            Self::NotDelivered { name, .. } => write!(
-                formatter,
-                "Not delivered: {name} went idle without reading it. Do not resend in a loop; \
-                 fold anything still needed into one later message."
-            ),
+            Self::NotDelivered { name, reason, .. } => {
+                if let Some(reason) = reason {
+                    write!(formatter, "Not delivered: {name} · {reason}")?;
+                } else {
+                    write!(
+                        formatter,
+                        "Not delivered: {name} went idle without reading it."
+                    )?;
+                }
+                formatter.write_str(
+                    " Do not resend in a loop; fold anything still needed into one later message.",
+                )
+            }
         }
     }
 }

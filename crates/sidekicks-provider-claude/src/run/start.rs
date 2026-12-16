@@ -84,6 +84,13 @@ pub(crate) enum ClaudeDaemonTurnOpening {
     },
     /// The turn Claude Code started by itself.
     Provider,
+    /// A peer's frame for a session whose binding must first open its process.
+    Peer {
+        /// The receiver's socket.
+        inbox: std::path::PathBuf,
+        /// The complete user frame under the sender's own id.
+        frame: serde_json::Value,
+    },
     /// Words the daemon tells the session's live, awake process only: with none live or the
     /// session asleep, the turn is refused `NoLiveSession` before anything wakes, opens or is
     /// written, and so is one whose process is let go before its binding, which opens none.
@@ -131,7 +138,7 @@ pub(crate) struct ClaudeRunStart {
 impl ClaudeRunStart {
     /// Wakes the session where the idle sleep stopped it, answering once its process is up; a
     /// session awake goes on at once. Fails as the wake fails, the session left asleep.
-    async fn wake_if_asleep(&self, session_id: SessionId) -> Result<(), DriverError> {
+    pub(crate) async fn wake_if_asleep(&self, session_id: SessionId) -> Result<(), DriverError> {
         if !self.idle_sleep.is_asleep(session_id) {
             return Ok(());
         }
@@ -457,7 +464,10 @@ impl ClaudeRunStart {
             binding_id: binding.binding_id,
         };
         let (text, message_id, attachment_blocks, command_name) = match opening {
-            Some(ClaudeDaemonTurnOpening::Provider) => {
+            Some(
+                opening
+                @ (ClaudeDaemonTurnOpening::Provider | ClaudeDaemonTurnOpening::Peer { .. }),
+            ) => {
                 self.routes
                     .hold_turn(
                         run_id,
@@ -474,6 +484,11 @@ impl ClaudeRunStart {
                     })?;
                 if let Some(live) = self.slots.live_session(session_id) {
                     live.record_served_binding(run.binding_id);
+                }
+                if let ClaudeDaemonTurnOpening::Peer { inbox, frame } = opening {
+                    crate::inbox::deliver::write_frame(&inbox, &frame)
+                        .await
+                        .inspect_err(|_| self.routes.unbind_run(run_id))?;
                 }
                 return Ok(());
             }

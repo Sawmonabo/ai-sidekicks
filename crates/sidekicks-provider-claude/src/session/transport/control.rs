@@ -287,6 +287,9 @@ pub(crate) enum ClaudeThinkingDisplay {
 /// The hooks `initialize` registers, by the event each runs on; an event with none is left out.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct ClaudeHooks {
+    /// When the session submits its next prompt.
+    #[serde(rename = "UserPromptSubmit", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) user_prompt_submit: Vec<ClaudeHookMatcher>,
     /// Before each tool call.
     #[serde(rename = "PreToolUse", skip_serializing_if = "Vec::is_empty")]
     pub(crate) pre_tool_use: Vec<ClaudeHookMatcher>,

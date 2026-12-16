@@ -8,7 +8,8 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rmcp::model::ProgressToken;
+use crate::client::dispatch::agent::CallStatus;
+use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -17,7 +18,7 @@ use tokio::time::Instant;
 /// flight, by its token, and how many of the server's questions are open. It holds one entry per
 /// tool call in flight on the connection.
 pub(super) struct ToolCallActivity {
-    progress: Mutex<HashMap<ProgressToken, Arc<Notify>>>,
+    progress: Mutex<HashMap<ProgressToken, (Arc<Notify>, Option<CallStatus>)>>,
     open_questions: watch::Sender<usize>,
 }
 
@@ -45,7 +46,10 @@ impl ToolCallActivity {
     /// Watches the progress the server reports for `token`, a call's, until the watch drops.
     pub(super) fn watch_progress(&self, token: ProgressToken) -> ProgressWatch<'_> {
         let progressed = Arc::new(Notify::new());
-        lock(&self.progress).insert(token.clone(), Arc::clone(&progressed));
+        lock(&self.progress).insert(
+            token.clone(),
+            (Arc::clone(&progressed), CallStatus::current()),
+        );
         ProgressWatch {
             activity: self,
             token,
@@ -54,9 +58,13 @@ impl ToolCallActivity {
     }
 
     /// Starts again the idle window of the call whose token is `token`, as its progress does.
-    pub(super) fn progressed(&self, token: &ProgressToken) {
-        if let Some(progressed) = lock(&self.progress).get(token) {
+    pub(super) fn progressed(&self, params: ProgressNotificationParam) {
+        let route = lock(&self.progress).get(&params.progress_token).cloned();
+        if let Some((progressed, status)) = route {
             progressed.notify_one();
+            if let Some(status) = status {
+                status.progress(params);
+            }
         }
     }
 

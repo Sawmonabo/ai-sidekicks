@@ -403,9 +403,8 @@ fn set_intended_close(entry: &mut RunStateEntry, intended: Option<True>) {
     }
 }
 
-// Claude Code's own words for a failed turn: the `result` text, else its `errors`, else the
-// terminal reason, else the subtype.
-fn describe_turn_failure(frame: Option<&Map<String, Value>>) -> String {
+/// Claude Code's own words for a failed turn, falling back to its reason or subtype.
+pub(super) fn describe_turn_failure(frame: Option<&Map<String, Value>>) -> String {
     let Some(frame) = frame else {
         return String::new();
     };

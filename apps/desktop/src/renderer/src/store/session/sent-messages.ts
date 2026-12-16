@@ -296,6 +296,15 @@ export function reportedMessages(
 ): ReadonlyMap<string, string> {
   const byKey = new Map<string, string>();
   for (const event of events) {
+    if (
+      event.kind === "session.message.updated" &&
+      event.payload?.["sourceSessionId"] === event.sessionId &&
+      event.payload["byPerson"] === true &&
+      event.payload["state"] !== "refused"
+    ) {
+      const id = readWireString(event.payload["messageId"]);
+      if (id !== undefined) byKey.set(id, id);
+    }
     if (event.kind !== USER_MESSAGE_EVENT_TYPE) {
       continue;
     }

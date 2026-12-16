@@ -62,7 +62,9 @@ describe("the Sidekicks pane's list view", () => {
       await crossMacrotaskBoundary();
     });
 
-    expect(recorded.stops).toStrictEqual([{ sessionId: "session-sidekicks-pane" }]);
+    expect(recorded.stops).toStrictEqual([
+      { sessionId: "session-sidekicks-pane", interruptEverything: false },
+    ]);
   });
 });
 
@@ -111,7 +113,7 @@ function recordingCalls(): {
       readChildRunLinks: () => Promise.resolve(SCRIPTED_TREE),
       stopAllChildRuns: (_bridge, request) => {
         stops.push(request);
-        return Promise.resolve({ children: [] });
+        return Promise.resolve({ children: [], sessions: [] });
       },
     },
   };

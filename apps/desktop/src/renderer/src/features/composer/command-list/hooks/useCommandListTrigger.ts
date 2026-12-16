@@ -17,6 +17,9 @@ export function useCommandListTrigger(
 ): {
   readonly text: string;
   readonly prefix: string | undefined;
+  readonly mention:
+    | { readonly query: string; readonly start: number; readonly end: number }
+    | undefined;
   readonly dismiss: () => void;
 } {
   const { text, read } = useComposerDraftText(draftStore, draftKey);
@@ -24,12 +27,23 @@ export function useCommandListTrigger(
   useEffect(() => {
     if (text !== dismissed) setDismissed(undefined);
   }, [text, dismissed]);
+  const [selection, setSelection] = useState<{ text: string; end: number }>();
+  useEffect(() => {
+    const line = region.current === null ? null : draftLineIn(region.current);
+    if (line === null) return;
+    const changed = () => setSelection({ text: line.value, end: line.selectionStart });
+    line.addEventListener("selectionchange", changed);
+    return () => line.removeEventListener("selectionchange", changed);
+  }, [region]);
+  const end = selection?.text === text ? selection.end : text.length;
+  const token = dismissed === text ? undefined : /(?<!\S)@([^\s@]*)$/u.exec(text.slice(0, end));
+  const mention = token == null ? undefined : { query: token[1]!, start: token.index, end };
   const prefix = dismissed === text ? undefined : readCommandListPrefix(text);
   const dismiss = useCallback(() => {
     setDismissed(read());
     dismissAnswer?.();
   }, [read, dismissAnswer]);
-  const isOpen = prefix !== undefined || dismissAnswer !== undefined;
+  const isOpen = mention !== undefined || prefix !== undefined || dismissAnswer !== undefined;
   useEffect(() => {
     const host = region.current;
     if (!isOpen || host === null) return;
@@ -77,5 +91,5 @@ export function useCommandListTrigger(
       line.removeEventListener("blur", blur);
     };
   }, [isOpen, region, lineChoice, dismiss]);
-  return { prefix, text, dismiss };
+  return { prefix, text, dismiss, mention };
 }

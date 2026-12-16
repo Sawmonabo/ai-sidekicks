@@ -109,6 +109,7 @@ impl SeamFixture {
 
     fn invocation(&self, tool: &str) -> CallbackToolInvocation {
         CallbackToolInvocation {
+            terminal: None,
             browser: None,
             tool_name: FreeFormText::new(tool.to_owned()).expect("a short tool name"),
             arguments: Map::new(),

@@ -153,7 +153,7 @@ fn resolution_error(error: AgentResolutionError) -> SessionCreateError {
 }
 
 /// Copies the provider choices of a resolved binding, keeping account selection separate.
-pub(super) fn session_lead(binding: &AgentProviderBinding) -> SessionLead {
+pub fn session_lead(binding: &AgentProviderBinding) -> SessionLead {
     SessionLead {
         provider_name: binding.provider_name.clone(),
         model_id: binding.model_id.clone(),

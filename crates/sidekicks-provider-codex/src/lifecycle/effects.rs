@@ -5,18 +5,24 @@
 use std::sync::{Arc, OnceLock, Weak};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::run_control::RunToolBoundary;
 use sidekicks_provider::port::plan::{ProviderPlan, mint_plan_id};
 use sidekicks_provider::port::question::ProviderQuestion;
 
+use crate::attachments::compose_codex_text_input;
 use crate::delivery::frames::CodexFrameEffects;
 use crate::delivery::rows::CodexRowRun;
 use crate::lifecycle::CodexDriverParts;
 use crate::run::start::record::CodexSessionDisposal;
+use crate::run::steer::steer_codex_run;
 use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::server_requests::CodexAskKind;
 use crate::session::lifecycle_call::let_go_codex_session_record;
+use crate::session::state::CodexSteerContent;
 
 /// The link to the session pieces, set once they are composed.
 #[derive(Default)]
@@ -73,12 +79,14 @@ impl CodexFrameEffects for CodexDriverEffects {
         }
     }
 
-    // The messages the daemon holds for the session go in at the boundary; the queue's own
-    // tool-boundary intake reaches no driver through a port, so a queued message waits for its
-    // run's turn to end.
+    // The frame reader never waits on a steer: its reply arrives through this same reader.
     fn on_tool_boundary(&self, boundary: RunToolBoundary) {
         if let Some(parts) = self.link.parts() {
+            parts.steer_delivery_notes(&boundary);
             parts.peer_delivery.steer_held_at(&boundary);
+            if let Some(queue) = parts.ports.message_taken.port() {
+                queue.on_tool_boundary(boundary);
+            }
         }
     }
 
@@ -160,6 +168,54 @@ impl CodexSessionDisposal for CodexDriverEffects {
             // conversation instead of asking a record that is gone.
             if let Some(listener) = parts.ports.process_gone.port() {
                 listener.process_gone(session_id);
+            }
+        });
+    }
+}
+
+impl CodexDriverParts {
+    // An idle session has no boundary. Its next opening prompt takes any outstanding notes.
+    fn steer_delivery_notes(&self, boundary: &RunToolBoundary) {
+        let RunToolBoundary { session_id, run_id } = *boundary;
+        let Some(port) = self.ports.session_message_readings.port() else {
+            return;
+        };
+        if self.is_agent || !port.has_notes(session_id) {
+            return;
+        }
+        let port = Arc::clone(port);
+        let slots = Arc::clone(&self.slots);
+        self.tasks.spawn(async move {
+            let send = async {
+                let Some(notes) = port.take_notes(session_id).await? else {
+                    return Ok(());
+                };
+                let inbound = slots.require_live(session_id)?;
+                let id = QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
+                let sent = steer_codex_run(
+                    &inbound,
+                    run_id,
+                    None,
+                    id,
+                    CodexSteerContent::DeliveryNote,
+                    async { Ok(vec![compose_codex_text_input(notes.text)]) },
+                )
+                .await;
+                // A note whose request went unanswered can still have reached the model.
+                // The steer waits for the echo in either case.
+                if matches!(sent, Ok(_) | Err(DriverError::Unanswered(_))) {
+                    notes.acknowledge.await?;
+                }
+                sent.map(drop)
+            };
+            if let Err(error) = send.await
+                && !matches!(error, DriverError::SteerTurnEnded(_))
+            {
+                tracing::error!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    %session_id,
+                    "could not steer delivery notes into the running turn"
+                );
             }
         });
     }

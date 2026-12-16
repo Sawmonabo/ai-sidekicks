@@ -1,0 +1,294 @@
+//! Questions run on an ephemeral fork. Waits can resume against the recorded turn even
+//! when the terminal has since moved to another one.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::session_messages::{SessionWaitEnd, TerminalSessionQueries};
+use sidekicks_provider::run::posture::CURATED_CREDENTIAL_POLICY_REF;
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::exchanges::terminal_turn_params;
+use super::{
+    CodexTerminalExchangeError, CodexTerminalTurnEnd, TurnEndReread, await_turn_end_again,
+    require_terminal_session,
+};
+use crate::app_server_protocol::{
+    AskForApproval, THREAD_FORK_METHOD, TURN_START_METHOD, ThreadForkParams,
+};
+use crate::attachments::compose_codex_text_input;
+use crate::lifecycle::CodexDriver;
+use crate::lifecycle::naming::lockdown::compose_lockdown_overrides;
+use crate::permission_level::terminal_copy_permissions;
+use crate::service::command_line::compose_own_thread_unload;
+use crate::service::supervisor::CodexService;
+use crate::service::supervisor::routing::read_codex_frame_thread_id;
+use crate::session::detached_conversation::{
+    CodexDetachedFrame, CodexDetachedFrames, stop_detached_turn,
+};
+use crate::session::errors::CodexError;
+use crate::session::establishment::mcp_read::{CodexServerRead, send_with_stale_name_resend};
+use crate::session::establishment::settings::read_terminal_denies;
+use crate::session::history::read_codex_newest_turn;
+use crate::session::side_questions::copy_turn::{
+    CopyFrameReading, CopyTurn, CopyTurnFailure, CopyTurnMeter,
+};
+use crate::thread::settings::{MCP_SERVERS_KEY, set_codex_project_config};
+use crate::thread::view::{
+    assert_active_permission_profile, read_thread, read_turn_id, request_thread_reading,
+};
+use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
+
+impl TerminalSessionQueries for CodexDriver {
+    fn ask_terminal_session(
+        &self,
+        session_id: String,
+        question: String,
+    ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>> {
+        async move {
+            let service = terminal_service(self, &session_id)?;
+            require_terminal_session(&service, &session_id)
+                .await
+                .map_err(|error| match error {
+                    CodexTerminalExchangeError::Codex(error) => DriverError::from(error),
+                    other => DriverError::Internal(Box::new(other)),
+                })?;
+            let (events, frames) = CodexDetachedFrames::new();
+            let connection = service.open_detached_connection(events).await?;
+            let claim = service.begin_thread_claim();
+            let thread_id = fork_terminal(self, &service, &connection, &session_id).await?;
+            claim.mark_own(thread_id.clone());
+            let stop = CancellationToken::new();
+            let _cancel = stop.clone().drop_guard();
+            let lease = service
+                .dependencies()
+                .switching
+                .lease_copy_turn(&service)
+                .await;
+            self.parts()?
+                .tasks
+                .spawn(async move {
+                    let _lease = lease;
+                    ask_copy(connection, frames, thread_id, question, stop).await
+                })
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?
+                .map_err(DriverError::from)
+        }
+        .boxed()
+    }
+
+    fn wait_for_terminal_turn(
+        &self,
+        session_id: String,
+        turn_record: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<SessionWaitEnd>, DriverError>> {
+        async move {
+            let service = terminal_service(self, &session_id)?;
+            let turn_id = if let Some(id) = turn_record {
+                id
+            } else if let Some(latest) =
+                read_codex_newest_turn(service.connection()?.as_ref(), &session_id).await?
+            {
+                latest.id
+            } else {
+                return Ok(Some(SessionWaitEnd::Finished {
+                    answer: String::new(),
+                }));
+            };
+            Ok(
+                match await_turn_end_again(&self.registry, service, &session_id, &turn_id).await {
+                    TurnEndReread::Ended(CodexTerminalTurnEnd::Answered { reply }) => {
+                        Some(SessionWaitEnd::Finished {
+                            answer: reply.unwrap_or_default(),
+                        })
+                    }
+                    TurnEndReread::Ended(CodexTerminalTurnEnd::Failed { notice }) => {
+                        Some(SessionWaitEnd::Failed { notice })
+                    }
+                    TurnEndReread::DownForGood => Some(SessionWaitEnd::Failed {
+                        notice: CodexTerminalExchangeError::GivenUp {
+                            thread_id: session_id,
+                        }
+                        .to_string(),
+                    }),
+                    TurnEndReread::ShutDown => None,
+                },
+            )
+        }
+        .boxed()
+    }
+}
+
+// Keep the connection until an in-flight start yields the id needed to interrupt the copy.
+async fn ask_copy(
+    connection: CodexAppServerConnection,
+    mut frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    thread_id: String,
+    question: String,
+    stop: CancellationToken,
+) -> Result<Option<FreeFormText<{ usize::MAX }>>, CodexError> {
+    let start = terminal_turn_params(&thread_id, compose_codex_text_input(question), None);
+    let started = async {
+        let reply = connection.request(TURN_START_METHOD, &start).await?;
+        read_turn_id(&reply, TURN_START_METHOD)
+    };
+    tokio::pin!(started);
+    let turn_id = tokio::select! {
+        id = &mut started => id?,
+        () = stop.cancelled() => {
+            stop_detached_turn(&connection, &thread_id, started).await;
+            return Ok(None);
+        }
+    };
+    let mut meter = CopyTurnMeter::new(thread_id.clone(), None, None);
+    let mut reply = None;
+    while let Some((method, params)) = tokio::select! {
+        frame = frames.recv() => frame,
+        () = stop.cancelled() => {
+            stop_detached_turn(&connection, &thread_id, async { Ok(turn_id) }).await;
+            return Ok(None);
+        }
+    } {
+        if read_codex_frame_thread_id(&method, &params).as_deref() != Some(thread_id.as_str()) {
+            continue;
+        }
+        match meter.read_frame(&method, &params) {
+            CopyFrameReading::Reply(text) => reply = FreeFormText::new(text).ok(),
+            CopyFrameReading::Ended(turn) => {
+                if CopyTurn::is_completed(turn.as_ref()) {
+                    return Ok(reply);
+                }
+                let failure =
+                    CopyTurnFailure::of(turn.as_ref().and_then(|turn| turn.error.as_ref()));
+                return Err(CodexError::Transport {
+                    detail: failure.to_string(),
+                    cause: Some(Box::new(failure)),
+                });
+            }
+            CopyFrameReading::Usage(_) | CopyFrameReading::Other => {}
+        }
+    }
+    Err(CodexError::Transport {
+        detail: "Codex disconnected before answering the question.".to_owned(),
+        cause: None,
+    })
+}
+
+fn terminal_service(
+    driver: &CodexDriver,
+    thread_id: &str,
+) -> Result<Arc<CodexService>, DriverError> {
+    driver.registry.terminal_home_service().ok_or_else(|| {
+        DriverError::Internal(Box::new(CodexTerminalExchangeError::GivenUp {
+            thread_id: thread_id.to_owned(),
+        }))
+    })
+}
+
+async fn fork_terminal(
+    driver: &CodexDriver,
+    service: &Arc<CodexService>,
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+) -> Result<String, CodexError> {
+    let thread = request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT)
+        .await?
+        .filter(|thread| thread.is_typed_in_terminal && thread.folder.is_some())
+        .ok_or_else(|| CodexError::Transport {
+            detail: "Codex did not name the terminal session’s folder.".to_owned(),
+            cause: None,
+        })?;
+    let worktree = Path::new(thread.folder.as_deref().expect("the folder was read"));
+    let policy = driver
+        .execution_postures
+        .resolve_credential_policy(CURATED_CREDENTIAL_POLICY_REF)
+        .await
+        .map_err(|error| CodexError::Transport {
+            detail: "Could not resolve the credential denies.".to_owned(),
+            cause: Some(Box::new(error)),
+        })?;
+    let denies = policy
+        .deny_paths
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect::<Vec<_>>();
+    let personal_denies = read_terminal_denies(Arc::clone(service), worktree).await?;
+    let permissions = terminal_copy_permissions(&denies, &personal_denies)?;
+    let profile_id = &permissions.default_permissions;
+    let profiles = &permissions.permissions;
+    let model = &thread.model;
+    let excluded = policy.deny_env_vars;
+    let reply = send_with_stale_name_resend(
+        connection,
+        worktree,
+        CodexServerRead::UntrustedCopy,
+        move |loaded| async move {
+            let mut overrides = compose_lockdown_overrides(&[]);
+            overrides.retain(|(key, _)| {
+                key != crate::thread::settings::SHELL_TOOL_FEATURE_KEY
+                    && key != "features.unified_exec"
+            });
+            overrides.push(compose_own_thread_unload());
+            overrides.push(("permissions".to_owned(), json!(profiles)));
+            overrides.push((
+                crate::config_read::permission_profiles::DEFAULT_PERMISSIONS_KEY.to_owned(),
+                json!(profile_id),
+            ));
+            overrides.push((
+                "shell_environment_policy.exclude".to_owned(),
+                json!(excluded),
+            ));
+            let mut config = Some(overrides.into_iter().collect());
+            set_codex_project_config(
+                &mut config,
+                worktree,
+                false,
+                &loaded,
+                PermissionLevel::Readonly,
+            )
+            .await;
+            config.get_or_insert_default().insert(
+                MCP_SERVERS_KEY.to_owned(),
+                Value::Object(loaded.disabled_servers()),
+            );
+            let fork = ThreadForkParams {
+                thread_id: thread_id.to_owned(),
+                cwd: Some(worktree.to_string_lossy().into_owned()),
+                approval_policy: Some(AskForApproval::Never),
+                permissions: Some(profile_id.clone()),
+                config,
+                ephemeral: Some(true),
+                exclude_turns: Some(true),
+                attach_to_source: None,
+                before_turn_id: None,
+                defer_goal_continuation: None,
+                experimental_disable_prediction_mcp: None,
+                experimental_prediction_mode: None,
+                last_turn_id: None,
+                model_provider: None,
+                path: None,
+                runtime_workspace_roots: None,
+                sandbox: None,
+                service_tier: None,
+                thread_source: None,
+                base_instructions: None,
+                developer_instructions: None,
+                approvals_reviewer: None,
+                model: model.clone(),
+            };
+            connection.request(THREAD_FORK_METHOD, &fork).await
+        },
+    )
+    .await?;
+    assert_active_permission_profile(&reply, profile_id, THREAD_FORK_METHOD)?;
+    Ok(read_thread(&reply, THREAD_FORK_METHOD)?.id)
+}

@@ -54,6 +54,8 @@ const REFUSED_RECHECK_WAIT: Duration = Duration::from_millis(50);
 
 /// Every session's inbox and the daemon's own, each listened on until released.
 pub(crate) struct ClaudeSessionInboxes {
+    /// The sent messages the hosted streams have yet to acknowledge.
+    pub(super) hosted: Arc<crate::delivery::peer_arrival::ClaudeHostedMessages>,
     addresser: Arc<dyn SessionInboxAddresser>,
     session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
     slots: ClaudeSessionSlots,
@@ -92,8 +94,10 @@ impl ClaudeSessionInboxes {
         slots: ClaudeSessionSlots,
         idle_sleep: Arc<ClaudeIdleSleep>,
         session_message_readings: Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>,
+        hosted: Arc<crate::delivery::peer_arrival::ClaudeHostedMessages>,
     ) -> Self {
         Self {
+            hosted,
             addresser,
             session_wakes,
             slots,
@@ -184,6 +188,8 @@ impl ClaudeSessionInboxes {
     /// Stops listening on the session's inbox, which removes its socket, for the session's close
     /// or delete.
     pub(crate) fn release(&self, session_id: SessionId) {
+        self.hosted
+            .settle(session_id, None, self.session_message_readings.port());
         if let Some(serving) = lock(&self.session_inboxes).remove(&session_id) {
             serving.abort();
         }
@@ -191,6 +197,7 @@ impl ClaudeSessionInboxes {
 
     /// Stops listening on every inbox, the daemon's own included, for the driver's shutdown.
     pub(crate) fn release_all(&self) {
+        self.peer_replies.release_all();
         for (_, serving) in lock(&self.session_inboxes).drain() {
             serving.abort();
         }
@@ -199,9 +206,9 @@ impl ClaudeSessionInboxes {
         }
     }
 
-    // Listens on the daemon's inbox once; a bind running when another session's starts is waited
-    // for, and a failed one is left for the next session's to try again.
-    async fn bind_daemon_inbox(&self) -> io::Result<()> {
+    /// Listens on the daemon's inbox once; a bind running when another session's starts is waited
+    /// for, and a failed one is left for the next session's to try again.
+    pub(crate) async fn bind_daemon_inbox(&self) -> io::Result<()> {
         self.daemon_inbox
             .get_or_try_init(|| async {
                 let address = self.daemon_inbox_address();
@@ -219,6 +226,7 @@ impl ClaudeSessionInboxes {
                     forwarding,
                     Arc::clone(&self.session_message_readings),
                     Arc::clone(&self.peer_replies),
+                    Arc::clone(&self.hosted),
                     listener,
                 )))
             })
@@ -330,6 +338,7 @@ impl ClaudeSessionInboxes {
         if let (Some(message_id), Some(publisher)) =
             (message_id, self.session_message_readings.port())
         {
+            self.hosted.forget(&message_id);
             publisher.publish(SessionMessageReading::NotDelivered { message_id });
         }
     }
@@ -481,6 +490,7 @@ async fn serve_daemon_inbox(
     forwarding: Arc<ClaudeInboxForwarding>,
     readings: Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>,
     peer_replies: Arc<ClaudePeerReplies>,
+    hosted: Arc<crate::delivery::peer_arrival::ClaudeHostedMessages>,
     listener: LocalSocketListener,
 ) {
     let mut connections = JoinSet::new();
@@ -499,8 +509,9 @@ async fn serve_daemon_inbox(
                 let forwarding = Arc::clone(&forwarding);
                 let readings = Arc::clone(&readings);
                 let peer_replies = Arc::clone(&peer_replies);
+                let hosted = Arc::clone(&hosted);
                 connections.spawn(async move {
-                    let passed = pass_answers(&forwarding, &readings, &peer_replies, connection);
+                    let passed = pass_answers(&forwarding, &readings, &peer_replies, &hosted, connection);
                     if let Err(error) = passed.await {
                         record_inbox_failure(None, "reading the daemon's inbox", &error);
                     }
@@ -525,6 +536,7 @@ async fn pass_answers(
     forwarding: &ClaudeInboxForwarding,
     readings: &PortRegistration<Arc<dyn SessionMessageReadingPublisher>>,
     peer_replies: &ClaudePeerReplies,
+    hosted: &crate::delivery::peer_arrival::ClaudeHostedMessages,
     connection: LocalSocketStream,
 ) -> io::Result<()> {
     let mut lines = BufReader::new(connection);
@@ -543,12 +555,24 @@ async fn pass_answers(
                 ClaudeInboxReceipt::IdleNotice { orig_msg_id, .. } => {
                     peer_replies.take_idle_notice(orig_msg_id).await
                 }
-                ClaudeInboxReceipt::MessageStatus { .. } | ClaudeInboxReceipt::FarReply { .. } => {
+                ClaudeInboxReceipt::MessageStatus {
+                    orig_msg_id,
+                    status,
+                    ..
+                } => {
+                    hosted.hold(orig_msg_id, status == "held");
                     false
                 }
+                ClaudeInboxReceipt::FarReply { .. } => false,
             };
             if !is_awaited_notice && let Some(publisher) = readings.port() {
                 for reading in session_message_readings(receipt) {
+                    if let SessionMessageReading::Refused { message_id, .. }
+                    | SessionMessageReading::NotDelivered { message_id } = &reading
+                    {
+                        hosted.forget(message_id);
+                        peer_replies.refused(message_id);
+                    }
                     publisher.publish(reading);
                 }
             }

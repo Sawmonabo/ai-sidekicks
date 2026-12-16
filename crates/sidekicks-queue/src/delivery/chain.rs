@@ -21,6 +21,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::{
     MessageGivenBackListener, MessageRefusedListener, MessageTakenListener,
 };
+use sidekicks_provider::driver::run_control::RunToolBoundary;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemOutcome, QueueItemRecord, RecordedQueueItemState,
 };
@@ -582,6 +583,24 @@ impl SessionChain {
 /// Settles a message the provider recorded as taken by `run_id`, on the session's chain:
 /// `message_id` is the provider's own, and one that is no queue item id is dropped.
 impl MessageTakenListener for QueueDelivery {
+    fn on_tool_boundary(&self, boundary: RunToolBoundary) {
+        let delivery = self.clone();
+        self.shared.tasks.spawn(
+            async move {
+                let RunToolBoundary { session_id, run_id } = boundary;
+                if let Err(error) = delivery.hand_waiting_messages(boundary).await {
+                    tracing::error!(
+                        %session_id,
+                        %run_id,
+                        error = &error as &(dyn Error + 'static),
+                        "the messages waiting for a tool boundary could not be handed"
+                    );
+                }
+            }
+            .instrument(tracing::Span::current()),
+        );
+    }
+
     fn message_taken(&self, session_id: SessionId, message_id: &str, run_id: RunId) {
         let Ok(item_id) = QueueItemId::new(message_id) else {
             return;

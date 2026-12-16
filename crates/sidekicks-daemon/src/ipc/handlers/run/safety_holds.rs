@@ -1,19 +1,19 @@
-//! The live intake of a provider's safety holds on a turn, which the session's history never
-//! records: it keeps each session's holds that are on, so a stream that opens during a held turn
-//! starts with them, and each hold waits with every run state stream open on its session until that
-//! stream's next read.
+//! Live run-state deliveries. A new stream starts with the active holds and open sends.
+//! Each stream keeps only the latest update of each run's hold and each call's message.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use sidekicks_contracts::jsonrpc::streaming::STREAM_BEHIND_MAX_EVENTS;
+use sidekicks_contracts::run::control::{RunSessionSend, RunStateStreamEvent};
 use sidekicks_contracts::session::controls::events::RunSafetyBufferingUpdatedPayload;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::run_state_publisher::RunStatePublisher;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
-/// Each session's holds that are on, and the run state streams open on it, each with the holds
-/// waiting for it; implements the run state stream's live intake.
+/// The live holds and outstanding sends each run stream follows.
 pub(crate) struct RunSafetyHolds {
     sessions: Mutex<Sessions>,
 }
@@ -28,19 +28,34 @@ struct Sessions {
 /// One session's holds that are on, one per run, and its open streams by follow id.
 #[derive(Default)]
 struct SessionHolds {
-    active: RunHolds,
+    active: LiveUpdates,
     streams: HashMap<u64, Arc<WaitingHolds>>,
 }
 
-/// Holds kept one per run, the newest only, in the order their runs first came: a run's next turn
-/// starts only once its last ended, so a run never holds two turns at once.
-#[derive(Clone, Default)]
-struct RunHolds(Vec<RunSafetyBufferingUpdatedPayload>);
+#[derive(Clone)]
+enum LiveUpdate {
+    Hold(RunSafetyBufferingUpdatedPayload),
+    Send(RunSessionSend),
+}
 
-/// The holds waiting for one stream, the newest of each run's only, so a stream that reads nothing
-/// for a while holds one per live run at most; and the count raised on each hold.
+impl LiveUpdate {
+    fn same_subject(&self, next: &Self) -> bool {
+        match (self, next) {
+            (Self::Hold(previous), Self::Hold(next)) => previous.run_id == next.run_id,
+            (Self::Send(previous), Self::Send(next)) => {
+                previous.run_id == next.run_id && previous.tool_call_id == next.tool_call_id
+            }
+            (Self::Hold(_), Self::Send(_)) | (Self::Send(_), Self::Hold(_)) => false,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LiveUpdates(Vec<LiveUpdate>);
+
 struct WaitingHolds {
-    holds: Mutex<RunHolds>,
+    behind: AtomicBool,
+    holds: Mutex<LiveUpdates>,
     change_count: watch::Sender<u64>,
 }
 
@@ -70,6 +85,7 @@ impl RunSafetyHolds {
         sessions.next_follow_id += 1;
         let session = sessions.by_session.entry(session_id).or_default();
         let waiting = Arc::new(WaitingHolds {
+            behind: AtomicBool::new(false),
             holds: Mutex::new(session.active.clone()),
             change_count: watch::Sender::new(0),
         });
@@ -99,31 +115,65 @@ impl RunSafetyHolds {
 
 impl RunStatePublisher for RunSafetyHolds {
     fn publish(&self, hold: RunSafetyBufferingUpdatedPayload) {
+        self.update(hold.session_id, hold.active, LiveUpdate::Hold(hold));
+    }
+
+    fn publish_session_send(&self, send: RunSessionSend, open: bool) {
+        self.update(send.session_id, open, LiveUpdate::Send(send));
+    }
+}
+
+impl RunSafetyHolds {
+    fn update(&self, session_id: SessionId, open: bool, update: LiveUpdate) {
         let mut sessions = self.lock();
-        let session = sessions.by_session.entry(hold.session_id).or_default();
-        if hold.active {
-            session.active.keep(hold.clone());
+        let session = sessions.by_session.entry(session_id).or_default();
+        if open {
+            session.active.keep(update.clone());
         } else {
-            session.active.drop_run(&hold);
+            session.active.0.retain(|kept| !kept.same_subject(&update));
         }
         for stream in session.streams.values() {
-            stream.add(hold.clone());
+            stream.add(update.clone(), &session.active);
         }
         if session.is_empty() {
-            sessions.by_session.remove(&hold.session_id);
+            sessions.by_session.remove(&session_id);
         }
     }
 }
 
 impl SafetyHoldsFollow {
-    /// Takes at most `max` of the waiting holds, oldest run first.
-    pub(crate) fn take(&self, max: usize) -> Vec<RunSafetyBufferingUpdatedPayload> {
+    /// Takes the next updates in order of first publication.
+    pub(crate) fn take(&self, max: usize) -> Vec<RunStateStreamEvent> {
         let mut holds = self.waiting.lock();
+        if self.is_behind() {
+            return Vec::new();
+        }
         let taken = holds.0.len().min(max);
-        holds.0.drain(..taken).collect()
+        holds
+            .0
+            .drain(..taken)
+            .map(|update| match update {
+                LiveUpdate::Hold(hold) => RunStateStreamEvent::SafetyBuffering(hold),
+                LiveUpdate::Send(send) => RunStateStreamEvent::SessionSend(send),
+            })
+            .collect()
     }
 
-    /// The count raised on each hold that comes to this follow.
+    /// A stalled subscriber needs a behind frame before it resumes at the current snapshot.
+    pub(crate) fn is_behind(&self) -> bool {
+        self.waiting.behind.load(Ordering::Acquire)
+    }
+
+    /// Re-arm the feed after the behind frame, even when no further update arrives.
+    pub(crate) fn take_behind(&self) -> bool {
+        if !self.waiting.behind.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        self.waiting.change_count.send_modify(|count| *count += 1);
+        true
+    }
+
+    /// The count raised on each live update that comes to this follow.
     pub(crate) fn change_count(&self) -> watch::Receiver<u64> {
         self.waiting.change_count.subscribe()
     }
@@ -150,29 +200,30 @@ impl SessionHolds {
     }
 }
 
-impl RunHolds {
-    /// Keeps `hold` in place of its run's.
-    fn keep(&mut self, hold: RunSafetyBufferingUpdatedPayload) {
-        match self.0.iter_mut().find(|kept| kept.run_id == hold.run_id) {
-            Some(kept) => *kept = hold,
-            None => self.0.push(hold),
+impl LiveUpdates {
+    fn keep(&mut self, update: LiveUpdate) {
+        match self.0.iter_mut().find(|kept| kept.same_subject(&update)) {
+            Some(kept) => *kept = update,
+            None => self.0.push(update),
         }
-    }
-
-    /// Drops the hold of `hold`'s run.
-    fn drop_run(&mut self, hold: &RunSafetyBufferingUpdatedPayload) {
-        self.0.retain(|kept| kept.run_id != hold.run_id);
     }
 }
 
 impl WaitingHolds {
-    fn lock(&self) -> MutexGuard<'_, RunHolds> {
+    fn lock(&self) -> MutexGuard<'_, LiveUpdates> {
         // The list holds no invariant a panicking holder could break.
         lock(&self.holds)
     }
 
-    fn add(&self, hold: RunSafetyBufferingUpdatedPayload) {
-        self.lock().keep(hold);
+    fn add(&self, update: LiveUpdate, active: &LiveUpdates) {
+        let mut waiting = self.lock();
+        waiting.keep(update);
+        // A reader without credit cannot accumulate an unbounded history of closed sends.
+        if waiting.0.len() > active.0.len() + STREAM_BEHIND_MAX_EVENTS {
+            waiting.clone_from(active);
+            self.behind.store(true, Ordering::Release);
+        }
+        drop(waiting);
         self.change_count.send_modify(|count| *count += 1);
     }
 }

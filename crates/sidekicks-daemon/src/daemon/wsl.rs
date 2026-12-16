@@ -21,6 +21,7 @@ use super::login_shell_environment::{
     capture_provider_base_environment, refresh_provider_base_environment,
 };
 use super::process_tree_usage::{ProcessTreeUsageReader, ReadGuestUsage};
+use super::terminal_bridge::{GuestBridge, GuestRequest};
 use crate::provider_table::table_descriptor_lookup;
 
 pub(crate) mod store;
@@ -85,6 +86,7 @@ fn start() -> io::Result<()> {
             git,
             usage: ProcessTreeUsageReader::new(),
             login: instance.isolated_home().is_none().then_some((sender, home)),
+            bridge: GuestBridge::new(instance),
         });
         wsl::serve(move |service, arguments, stream| {
             let guest = Arc::clone(&guest);
@@ -101,6 +103,7 @@ struct Guest {
     git: GitRunner,
     usage: ProcessTreeUsageReader,
     login: Option<(LoginEnvironmentSender, std::path::PathBuf)>,
+    bridge: GuestBridge,
 }
 
 impl Guest {
@@ -135,6 +138,7 @@ impl Guest {
                 .await
             }
             wsl::loopback::Request::SERVICE => wsl::loopback::serve(arguments, stream).await,
+            GuestRequest::SERVICE => self.bridge.serve(arguments, stream).await,
             sidekicks_provider::wsl::Request::SERVICE => {
                 let refresh = async {
                     if let Some((sender, home)) = &self.login {

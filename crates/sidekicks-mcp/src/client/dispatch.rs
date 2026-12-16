@@ -42,6 +42,7 @@ use crate::command_receipts::{
     CommandOutcome, CommandReceiptError, CommandReceiptId, CommandReceiptStore,
 };
 
+pub mod agent;
 pub mod restart_sweep;
 mod resume;
 pub mod workflow_step;
@@ -136,6 +137,7 @@ enum CallerCancel {
 /// session's close can cancel the task, and stores it through the recorder.
 struct CallHandleSink<'recorder> {
     recorder: &'recorder McpTaskHandleRecorder,
+    claimed: Option<&'recorder agent::ClaimedAgentCall>,
     // Workflows have a finite step deadline even if a server refuses its cancellation.
     stop_after_cancel: bool,
     handle: Mutex<Option<(McpTaskGeneration, String)>>,
@@ -188,13 +190,17 @@ impl McpToolDispatch {
         };
         // The tools read can take a whole request's wait, so the marks are read again.
         read_marks(standing, cancellation)?;
-        let receipt_id = self
-            .receipts
-            .accept_and_claim(&call.dispatch.command_id, call.run_id, cancellation)
-            .await
-            .map_err(McpToolDispatchError::Receipt)?;
+        let receipt_id = match &call.claimed {
+            Some(claimed) => claimed.receipt_id,
+            None => self
+                .receipts
+                .accept_and_claim(&call.dispatch.command_id, call.run_id, cancellation)
+                .await
+                .map_err(McpToolDispatchError::Receipt)?,
+        };
         let sink = CallHandleSink {
-            stop_after_cancel: connection.scope.binding.is_some(),
+            claimed: call.claimed.as_ref(),
+            stop_after_cancel: connection.scope.binding.is_some() && call.claimed.is_none(),
             recorder: &self.recorder,
             handle: Mutex::new(None),
         };
@@ -397,7 +403,12 @@ impl McpTaskHandleSink for CallHandleSink<'_> {
             observation.mcp_task_generation,
             observation.mcp_task_id.clone(),
         ));
-        self.recorder.record(observation)
+        Box::pin(async move {
+            let outcome = self.recorder.store(&observation).await;
+            if let Some(claimed) = self.claimed {
+                claimed.record_handle(observation.endpoint.is_address(), outcome);
+            }
+        })
     }
 }
 

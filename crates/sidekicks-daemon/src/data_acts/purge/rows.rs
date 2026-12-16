@@ -25,7 +25,9 @@ use sidekicks_session::checkpoints::store::shadows::{
 use sidekicks_session::directory::lookups::never_activated_sql;
 use sidekicks_session::groups::store::remove_empty_groups_of_session_project_statement;
 use sidekicks_session::messaging::exchanges::DELETE_SESSION_EXCHANGES_SQL;
-use sidekicks_session::messaging::paused_queue::DELETE_SESSION_PAUSED_MESSAGES_SQL;
+use sidekicks_session::messaging::paused_queue::{
+    DELETE_SESSION_OPEN_SENDS_SQL, DELETE_SESSION_PAUSED_MESSAGES_SQL,
+};
 use sidekicks_session::messaging::reminders::DELETE_SESSION_REMINDERS_SQL;
 use sidekicks_session::messaging::waits::DELETE_SESSION_WAITS_SQL;
 use sidekicks_session::questions::projection::QuestionsProjection;
@@ -285,9 +287,11 @@ const DELETES_THROUGH_SESSION_ROW: &[&str] = &[
     "DELETE FROM attention_seen WHERE session_id = @sessionId",
     "DELETE FROM attention_versions WHERE scope_key = @sessionId",
     DELETE_SESSION_EXCHANGES_SQL,
+    DELETE_SESSION_OPEN_SENDS_SQL,
     DELETE_SESSION_PAUSED_MESSAGES_SQL,
     DELETE_SESSION_WAITS_SQL,
     DELETE_SESSION_REMINDERS_SQL,
+    "DELETE FROM session_delivery_notes WHERE session_id = @sessionId",
     "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = @sessionId",
     "DELETE FROM sessions WHERE id = @sessionId",
 ];

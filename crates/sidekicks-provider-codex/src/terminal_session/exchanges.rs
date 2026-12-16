@@ -9,19 +9,19 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::session_messages::SessionMessageDelivery;
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 
 use super::seat::{TerminalSeat, hold_while_commands_run, let_go};
 use super::{CodexTerminalExchangeError, require_terminal_session};
 use crate::app_server_protocol::{
-    TURN_COMPLETED_METHOD, TURN_START_METHOD, TURN_STEER_METHOD, TurnItemsView, TurnSteerParams,
-    UserInput,
+    ITEM_COMPLETED_METHOD, TURN_COMPLETED_METHOD, TURN_START_METHOD, TURN_STEER_METHOD,
+    TurnItemsView, TurnSteerParams, USER_MESSAGE_ITEM_TYPE, UserInput,
 };
 use crate::attachments::compose_codex_text_input;
-use crate::messages::{CodexArrivalMoment, compose_codex_arrival_text};
+use crate::delivery::rows::{is_codex_tool_item, item_type};
+use crate::messages::{CODEX_TURN_FAILED_UNNAMED_NOTICE, CodexArrivalMoment};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::session::establishment::adoption::request_bare_thread_resume;
@@ -29,6 +29,7 @@ use crate::session::history::{
     read_codex_resumed_newest_turn, read_codex_turn, read_codex_turn_reply,
 };
 use crate::session::owed_turn_ends::{is_codex_turn_in_progress, read_codex_listed_turn};
+use crate::session::peer_delivery::compose_codex_message;
 use crate::session::side_questions::copy_turn::{CopyFrameReading, CopyTurnMeter};
 use crate::thread::settings::CodexTurnStartParams;
 use crate::thread::view::{read_steered_turn_id, read_turn_id};
@@ -39,33 +40,11 @@ use crate::turn_evidence::CodexTurnStatus;
 // no end time once the service is back; a wait reads `<name> failed · <cause>`.
 const CODEX_TURN_CUT_OFF_NOTICE: &str = "Codex's service stopped before it answered";
 
-// The cause of a turn Codex lists as failed with no message of its own.
-const CODEX_TURN_FAILED_UNNAMED_NOTICE: &str = "Codex gave no reason";
-
-/// An agent's message to a Codex session typed in a terminal.
-pub(crate) struct CodexTerminalMessage {
-    /// The id the text goes to Codex under, which its echo carries back.
-    pub(crate) message_id: QueueItemId,
-    /// The sending session's name.
-    pub(crate) sender_name: String,
-    /// The sending session.
-    pub(crate) sender_session_id: SessionId,
-    /// What the sender wrote.
-    pub(crate) body: String,
-}
-
-/// How a message went into a Codex session typed in a terminal.
-pub(crate) enum CodexTerminalDelivery {
-    /// The conversation was idle, so the message opened the turn `turn_id`, whose end arrives on
-    /// `ended`; the sender dropped means the seat's connection ended before the turn did.
-    Started {
-        /// The turn the message opened.
-        turn_id: String,
-        /// Where the turn's end arrives.
-        ended: oneshot::Receiver<CodexTerminalTurnEnd>,
-    },
-    /// A turn was running, so the message was steered into it; that turn answers no one.
-    Steered,
+/// The user item proves delivery. Only a turn the message opened has an answer.
+pub(super) struct CodexTerminalDelivery {
+    pub(super) turn_id: String,
+    pub(super) echoed: oneshot::Receiver<bool>,
+    pub(super) ended: Option<oneshot::Receiver<CodexTerminalTurnEnd>>,
 }
 
 /// How the turn a message started ended.
@@ -91,7 +70,7 @@ pub(crate) enum CodexTerminalTurnEnd {
 pub(super) async fn deliver_to_terminal_session(
     service: &CodexService,
     thread_id: &str,
-    message: &CodexTerminalMessage,
+    message: &SessionMessageDelivery,
 ) -> Result<CodexTerminalDelivery, CodexTerminalExchangeError> {
     require_terminal_session(service, thread_id).await?;
     let conversations = service.terminal_conversations();
@@ -127,7 +106,7 @@ pub(super) async fn reread_turn_end(
         request_bare_thread_resume(&seat.connection, thread_id, TurnItemsView::NotLoaded).await?;
     match read_codex_resumed_newest_turn(&resumed).filter(|newest| newest.id == turn_id) {
         Some(newest) if is_codex_turn_in_progress(&newest.turn) => {
-            Ok(read_turn_end(&mut seat, turn_id).await)
+            Ok(read_turn_end(&mut seat, turn_id, None).await)
         }
         // The turn ended between the list and the seat's subscription, so no end reaches the seat.
         Some(newest) => {
@@ -208,48 +187,35 @@ impl CodexTerminalTurnEnd {
 // lets it go. Fails as the resume or the message's request fails, the seat then dropped.
 async fn deliver_on_seat(
     mut seat: TerminalSeat,
-    message: &CodexTerminalMessage,
+    message: &SessionMessageDelivery,
     tasks: &TaskTracker,
 ) -> Result<CodexTerminalDelivery, CodexError> {
     let resumed =
         request_bare_thread_resume(&seat.connection, &seat.thread_id, TurnItemsView::NotLoaded)
             .await?;
-    let running_turn = read_codex_resumed_newest_turn(&resumed)
+    let mut running_turn = read_codex_resumed_newest_turn(&resumed)
         .filter(|newest| is_codex_turn_in_progress(&newest.turn));
-    let (turn_id, delivery, ended) = match running_turn {
+    if let Some(running) = &running_turn
+        && !await_tool_boundary(&mut seat, &running.id).await?
+    {
+        running_turn = None;
+    }
+    let (turn_id, ended) = match running_turn {
         None => {
             let reply = seat
                 .connection
                 .request(
                     TURN_START_METHOD,
-                    &CodexTurnStartParams {
-                        cyber_access_program: None,
-                        skill_pack: Arc::default(),
-                        thread_id: seat.thread_id.clone(),
-                        input: vec![compose_message_input(message, CodexArrivalMoment::Idle)],
-                        approvals_reviewer: None,
-                        collaboration_mode: None,
-                        model: None,
-                        client_user_message_id: Some(message.message_id.to_string()),
-                        turn_trigger: None,
-                        root_turn_id: None,
-                        output_schema: None,
-                        effort: None,
-                        service_tier: None,
-                        service_tier_for_turn: None,
-                        // The terminal's own environments stay as they are.
-                        environments: None,
-                    },
+                    &terminal_turn_params(
+                        &seat.thread_id,
+                        compose_message_input(message, CodexArrivalMoment::Idle),
+                        Some(message.message_id.to_string()),
+                    ),
                 )
                 .await?;
-            let (ended, delivered) = oneshot::channel();
             (
                 read_turn_id(&reply, TURN_START_METHOD)?,
-                CodexTerminalDelivery::Started {
-                    turn_id: read_turn_id(&reply, TURN_START_METHOD)?,
-                    ended: delivered,
-                },
-                Some(ended),
+                Some(oneshot::channel()),
             )
         }
         Some(running) => {
@@ -268,15 +234,20 @@ async fn deliver_on_seat(
                     },
                 )
                 .await?;
-            (
-                read_steered_turn_id(&reply).unwrap_or(running.id),
-                CodexTerminalDelivery::Steered,
-                None,
-            )
+            (read_steered_turn_id(&reply).unwrap_or(running.id), None)
         }
     };
+    let (echo, echoed) = oneshot::channel();
+    let (ended, answer) = ended.unzip();
+    let delivery = CodexTerminalDelivery {
+        turn_id: turn_id.clone(),
+        echoed,
+        ended: answer,
+    };
+    let message_id = message.message_id.to_string();
     tasks.spawn(async move {
-        let Some(turn_end) = read_turn_end(&mut seat, &turn_id).await else {
+        let Some(turn_end) = read_turn_end(&mut seat, &turn_id, Some((message_id, echo))).await
+        else {
             // The connection ended, which let the conversation go with it.
             return;
         };
@@ -292,13 +263,62 @@ async fn deliver_on_seat(
 }
 
 // The text of `message` landing at `moment`, as one input item.
-fn compose_message_input(message: &CodexTerminalMessage, moment: CodexArrivalMoment) -> UserInput {
-    compose_codex_text_input(compose_codex_arrival_text(
-        &message.sender_name,
-        message.sender_session_id,
-        &message.body,
-        moment,
-    ))
+fn compose_message_input(
+    message: &SessionMessageDelivery,
+    moment: CodexArrivalMoment,
+) -> UserInput {
+    compose_codex_text_input(compose_codex_message(message, moment).into_string())
+}
+
+/// A terminal turn inherits the conversation's settings and environments.
+pub(super) fn terminal_turn_params(
+    thread_id: &str,
+    input: UserInput,
+    client_user_message_id: Option<String>,
+) -> CodexTurnStartParams {
+    CodexTurnStartParams {
+        cyber_access_program: None,
+        skill_pack: Arc::default(),
+        thread_id: thread_id.to_owned(),
+        input: vec![input],
+        approvals_reviewer: None,
+        collaboration_mode: None,
+        model: None,
+        client_user_message_id,
+        turn_trigger: None,
+        root_turn_id: None,
+        output_schema: None,
+        effort: None,
+        service_tier: None,
+        service_tier_for_turn: None,
+        environments: None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompletedItem {
+    turn_id: Option<String>,
+    item: serde_json::Map<String, Value>,
+}
+
+async fn await_tool_boundary(seat: &mut TerminalSeat, turn_id: &str) -> Result<bool, CodexError> {
+    while let Some((method, params)) = seat.next_frame().await {
+        if method == TURN_COMPLETED_METHOD && read_turn_id(&params, &method)? == turn_id {
+            return Ok(false);
+        }
+        if method == ITEM_COMPLETED_METHOD
+            && let Some(frame) = read_codex_object::<CompletedItem>(params.get())
+            && frame.turn_id.as_deref() == Some(turn_id)
+            && is_codex_tool_item(&frame.item)
+        {
+            return Ok(true);
+        }
+    }
+    Err(CodexError::Transport {
+        detail: "Codex disconnected before taking the message.".to_owned(),
+        cause: None,
+    })
 }
 
 // The end of the turn `turn_id` of `thread_id` as the conversation's stored turn list holds it:
@@ -339,7 +359,11 @@ async fn read_ended_turn(
 
 // Reads the seat's frames until the turn `turn_id` ended, its last reply kept; `None` once the
 // seat's connection dropped first.
-async fn read_turn_end(seat: &mut TerminalSeat, turn_id: &str) -> Option<CodexTerminalTurnEnd> {
+async fn read_turn_end(
+    seat: &mut TerminalSeat,
+    turn_id: &str,
+    mut pending: Option<(String, oneshot::Sender<bool>)>,
+) -> Option<CodexTerminalTurnEnd> {
     #[derive(Deserialize)]
     struct EndedFrame {
         turn: Option<Box<RawValue>>,
@@ -353,9 +377,26 @@ async fn read_turn_end(seat: &mut TerminalSeat, turn_id: &str) -> Option<CodexTe
         {
             continue;
         }
+        if method == ITEM_COMPLETED_METHOD
+            && let Some(frame) = read_codex_object::<CompletedItem>(params.get())
+        {
+            if frame.turn_id.as_deref().is_some_and(|id| id != turn_id) {
+                continue;
+            }
+            if item_type(&frame.item) == Some(USER_MESSAGE_ITEM_TYPE)
+                && let Some((message_id, _)) = &pending
+                && frame.item.get("clientId").and_then(Value::as_str) == Some(message_id.as_str())
+                && let Some((_, echo)) = pending.take()
+            {
+                let _unheard = echo.send(true);
+            }
+        }
         match meter.read_frame(&method, &params) {
             CopyFrameReading::Reply(text) => reply = Some(text),
             CopyFrameReading::Ended(_) => {
+                if let Some((_, echo)) = pending.take() {
+                    let _unheard = echo.send(false);
+                }
                 let turn =
                     read_codex_object::<EndedFrame>(params.get()).and_then(|ended| ended.turn);
                 return Some(CodexTerminalTurnEnd::of(turn.as_deref(), reply));
@@ -470,6 +511,7 @@ mod tests {
             message_id: new_message_id(),
             sender_session_id: new_session_id(),
             sender_name: "planner".to_owned(),
+            attachments: Vec::new(),
             kind: SessionMessageKind::Message {
                 body: "Run the release checks.".to_owned(),
                 sender_level: PermissionLevel::Ask,

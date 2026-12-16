@@ -230,6 +230,7 @@ impl AgentStepRunner for RunQueue {
             let message = deps
                 .recorder
                 .record_send(RecordedSend {
+                    mentions: Vec::new(),
                     spend_limit: None,
                     item,
                     route: SendRoute::NewRun { queued },

@@ -343,6 +343,7 @@ impl McpTaskHandleSink for CountingSink {
 /// A call of the `track` tool on the `tracker` server, made by a new run.
 pub(super) fn track_call() -> McpToolCall {
     McpToolCall {
+        claimed: None,
         dispatch: track_dispatch(),
         arguments: None,
         run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),

@@ -29,7 +29,10 @@ literal! {
 
 /// A WSL distribution, named exactly as `wsl -l` prints it. Work runs only in a WSL 2
 /// distribution; a WSL 1 one appears only as a provider's `Command` row that says it needs WSL 2.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[garde(allow_unvalidated)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WslPlace {
     /// The distribution's name.

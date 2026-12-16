@@ -16,7 +16,6 @@ pub fn schema_parts() -> SchemaParts {
         .with_parts(sidekicks_session::tool_server_switch_offs::schema_parts())
         .with_parts(sidekicks_session::agents::schema::schema_parts())
         .with_parts(sidekicks_session::agent_tree::schema::schema_parts())
-        .with_parts(sidekicks_session::messaging::schema::schema_parts())
         .with_parts(sidekicks_agent::definition::schema::schema_parts())
         .with_part(sidekicks_provider::cloud::projection::schema_part())
         .with_parts(sidekicks_agent::skill::schema::schema_parts())

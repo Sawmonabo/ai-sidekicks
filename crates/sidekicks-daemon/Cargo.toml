@@ -16,8 +16,7 @@ ignored = [
   # Sealing a push notice to a linked device's push key.
   "web-push-native",
   "x-wing",
-  # A machine's certificate and the HTTP forward to its shared ports.
-  "hyper-util",
+  # A machine's certificate.
   "instant-acme",
   "tokio-rustls",
   # The DPoP proofs on the program's control-plane calls.
@@ -45,6 +44,7 @@ ignored = [
 doctest = false
 
 [dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
 # Decodes the pinned digests of the programs the daemon fetches for itself.
 base16ct.workspace = true
 blake3.workspace = true
@@ -57,9 +57,11 @@ ferroni.workspace = true
 flate2.workspace = true
 flexi_logger.workspace = true
 futures.workspace = true
+garde.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
-hyper-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
 interprocess.workspace = true
 jiff.workspace = true
 jwt-simple.workspace = true
@@ -79,6 +81,7 @@ rmcp.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
+schemars.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -121,8 +124,6 @@ walkdir.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-# The server bun's install tests serve its archive from.
-axum = { workspace = true, features = ["http1", "tokio"] }
 rstest.workspace = true
 # The listener's port file the tool-server tests read the kept port from.
 sidekicks-agent = { workspace = true, features = ["test-support"] }

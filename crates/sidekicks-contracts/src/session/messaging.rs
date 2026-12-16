@@ -1,0 +1,210 @@
+//! Messages between sessions. A delivery has one id from its first send through its reply, even
+//! when the receiver continues after a restart.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::free_form_string::FilesystemPath;
+use crate::provider::tool_call::ToolCallId;
+use crate::run::id::RunId;
+use crate::session::controls::methods::PermissionLevel;
+use crate::session::id::SessionId;
+use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::integer::SafeInt;
+
+/// What a delivery carries into the receiving session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SessionMessageKind {
+    /// Another session's message.
+    Message {
+        /// The sender's words.
+        body: String,
+        /// The sender's permission level when sent.
+        sender_level: PermissionLevel,
+        /// The reply chain the message carries on, oldest first.
+        hop_chain: Vec<String>,
+    },
+    /// A turn's answer, which starts no further exchange.
+    Answer {
+        /// The turn's final reply or failure.
+        body: String,
+    },
+    /// The end of a wait whose call returned before the answer.
+    WakeUp(SessionWaitEnd),
+    /// A reminder in the receiving session's own time zone.
+    Reminder {
+        /// The local time and zone at which the session set it.
+        #[schemars(with = "String")]
+        set_at: jiff::Zoned,
+        /// The local time and zone it was due.
+        #[schemars(with = "String")]
+        due_at: jiff::Zoned,
+        /// The words the session wrote itself.
+        note: String,
+    },
+}
+
+/// How an awaited session ended the wait on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "outcome", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SessionWaitEnd {
+    /// The session was deleted before it could answer.
+    Deleted {},
+    /// No session matches the address.
+    NotFound {},
+    /// It finished the turn the wait was on.
+    Finished {
+        /// Its answer.
+        answer: String,
+    },
+    /// It needs the person.
+    NeedsPerson {
+        /// What it is asking the person.
+        what: String,
+    },
+    /// The turn failed, or the read of how it ended was refused.
+    Failed {
+        /// The provider's own words where it gave them.
+        notice: String,
+    },
+}
+
+/// What the daemon knows of one delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionMessageState {
+    /// Waiting for the receiver to continue.
+    Queued,
+    /// The receiver's driver accepted it.
+    Sent,
+    /// The receiver took it into a turn.
+    Delivered,
+    /// Waiting for the receiver's permission.
+    Held,
+    /// The receiver or its provider refused it.
+    Refused,
+    /// The delivery ended without the receiver taking it.
+    NotDelivered,
+    /// The turn it started answered.
+    Replied,
+}
+
+/// One side of a message's progress. The sender's first event holds the delivery a paused
+/// receiver reads back. A receiver sees the words when queued or when taken into a turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionMessageUpdatedPayload {
+    /// The message id, supplied by its provider for an incoming terminal message.
+    pub message_id: String,
+    /// The sending session or terminal address.
+    pub source_session_id: String,
+    /// Whether the caller is waiting for an answer.
+    pub waiting: bool,
+    /// A terminal has no local sending log, so the receiver holds the first event.
+    pub is_terminal_caller: bool,
+    /// A terminal receives the message through the provider's own address.
+    pub is_terminal_target: bool,
+    /// The receiver took this message as the opening of a turn.
+    pub starts_turn: bool,
+    /// The receiving run, retained on the sender for recovery of an unfinished turn.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RunId")]
+    pub receiver_run_id: Option<RunId>,
+    /// A terminal provider's own turn identifier, for looking up its answer after restart.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub turn_record: Option<String>,
+    /// The receiving session.
+    pub target_session_id: SessionId,
+    /// The sending session's name at send time.
+    pub source_name: String,
+    /// The receiving session's name at send time.
+    pub target_name: String,
+    /// The delivery's current state.
+    pub state: SessionMessageState,
+    /// Files staged in the receiver, in order.
+    pub attachments: Vec<FilesystemPath>,
+    /// The words on their first appearance.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionMessageKind")]
+    pub content: Option<SessionMessageKind>,
+    /// The refusal or failure, where the provider gave one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub reason: Option<String>,
+    /// The run on this side of the exchange, when known.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RunId")]
+    pub run_id: Option<RunId>,
+    /// The sending tool call, on the originating side.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ToolCallId")]
+    pub tool_call_id: Option<ToolCallId>,
+    /// A composer's send resets the pair even if delivery has to wait for a resume.
+    pub by_person: bool,
+}
+
+/// A person ended an exchange, written once on each session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionExchangeEndedPayload {
+    /// The other session.
+    pub peer_session_id: SessionId,
+    /// Its name when interrupted.
+    pub peer_name: String,
+    /// The messages between the two sessions that were still waiting.
+    pub undelivered_message_count: SafeInt<0>,
+    /// The run interrupted here, absent on an idle session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RunId")]
+    pub run_id: Option<RunId>,
+}
+
+/// The session message events and the contents each side reads.
+pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
+    path: "session/messaging",
+    doc: "Delivery of messages between sessions and the end of an exchange.",
+    definitions: &[
+        Definition::read::<SessionMessageKind>(),
+        Definition::read::<SessionWaitEnd>(),
+        Definition::read::<SessionMessageState>(),
+        Definition::read::<SessionMessageUpdatedPayload>(),
+        Definition::read::<SessionExchangeEndedPayload>(),
+    ],
+    constants: &[],
+    method_tables: &[],
+};

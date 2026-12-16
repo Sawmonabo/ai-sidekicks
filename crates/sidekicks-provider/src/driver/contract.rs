@@ -112,6 +112,7 @@ pub trait ProviderDriver:
     + super::command_sandbox::StepCommands
     + super::native_helpers::NativeHelpers
     + super::agent_run::AgentRunDriver
+    + super::session_messages::TerminalSessionQueries
     + super::plugin::ProviderPluginAccess
     + super::import::ProviderConversationAccess
     + rules::ProviderRules

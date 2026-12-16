@@ -65,7 +65,8 @@ static CLEAR_UNKEPT_ENDPOINTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-const BACKGROUND_SQL: &str = "UPDATE command_receipts SET backgrounded = 1
+const BACKGROUND_SQL: &str = "UPDATE command_receipts SET backgrounded = 1,
+  background_server = ?, background_tool = ?, background_call_id = ?
   WHERE command_id = ? AND completed_at IS NULL AND backgrounded = 0";
 
 static HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -78,7 +79,7 @@ static HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
 
 // The WHERE is the in-flight index's own, so the read is served by it.
 const IN_FLIGHT_SQL: &str = "SELECT id, command_id, run_id, mcp_task_id, mcp_task_generation,
-  mcp_server_name, mcp_server_endpoint, backgrounded
+  mcp_server_name, mcp_server_endpoint, backgrounded, background_server, background_tool, background_call_id
   FROM command_receipts
   WHERE started_at IS NOT NULL AND completed_at IS NULL
   ORDER BY run_id";
@@ -139,8 +140,19 @@ pub(crate) struct InFlightReceipt {
     pub(crate) run_id: RunId,
     /// The task the call was accepted as, `None` while no handle is stored.
     pub(crate) task: Option<InFlightTask>,
-    /// Whether the call moved to the background, so its result is owed a delivery.
-    pub(crate) is_backgrounded: bool,
+    /// The server, tool and provider row owed a delivery after a restart.
+    pub(crate) background: Option<BackgroundCall>,
+}
+
+/// The provider's names for a call the conversation is owed an answer to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BackgroundCall {
+    /// The server's name, including a plugin namespace.
+    pub(crate) server: String,
+    /// The tool's name.
+    pub(crate) tool: String,
+    /// The row the provider opened for the call.
+    pub(crate) tool_call_id: sidekicks_contracts::provider::tool_call::ToolCallId,
 }
 
 /// The task an in-flight receipt's call was accepted as, and where to resume it.
@@ -228,6 +240,28 @@ impl CommandReceiptStore {
             .await
     }
 
+    /// Records the call's handoff and the names its notification needs, in one write.
+    pub(crate) async fn background(
+        &self,
+        command_id: &str,
+        call: &BackgroundCall,
+    ) -> Result<(), WriteError> {
+        self.writer
+            .write(vec![background_statement(command_id, call)])
+            .await?;
+        Ok(())
+    }
+
+    /// Ends a backgrounded call once its notification has been queued under its stable id.
+    pub(crate) async fn delivered(
+        &self,
+        receipt_id: CommandReceiptId,
+        outcome: CommandOutcome,
+    ) -> Result<(), WriteError> {
+        self.write_end(&HAND_OFF_SQL, receipt_id, outcome, None)
+            .await
+    }
+
     async fn write_end(
         &self,
         sql: &'static str,
@@ -244,33 +278,17 @@ impl CommandReceiptStore {
 
 /// The statement that moves the call of `command_id` to the background, so its result is owed a
 /// delivery. Refused (`WriteError::Refused`) on an ended or already backgrounded call.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tool route, which moves a long call to the background"
-    )
-)]
-pub(crate) fn background_statement(command_id: &str) -> WriteStatement {
+pub(crate) fn background_statement(command_id: &str, call: &BackgroundCall) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(BACKGROUND_SQL),
-        bindings: StatementBindings::Positional(vec![Value::Text(command_id.to_owned())]),
+        bindings: StatementBindings::Positional(vec![
+            Value::Text(call.server.clone()),
+            Value::Text(call.tool.clone()),
+            Value::Text(call.tool_call_id.as_str().to_owned()),
+            Value::Text(command_id.to_owned()),
+        ]),
         expected_row_count: Some(1),
     }
-}
-
-/// The statement that writes a backgrounded call's `outcome` and marks its result delivered. It
-/// joins the delivery's own write, so the end and the delivery commit together or not at all.
-/// Refused (`WriteError::Refused`) on a receipt never claimed, already ended or never backgrounded.
-#[expect(
-    dead_code,
-    reason = "the result's delivery, which hands a backgrounded call's end over"
-)]
-pub(crate) fn hand_off_statement(
-    receipt_id: CommandReceiptId,
-    outcome: CommandOutcome,
-) -> WriteStatement {
-    end_statement(&HAND_OFF_SQL, receipt_id, outcome)
 }
 
 /// The statement that has every task accepted on the server at `old` name it at `new`, the same
@@ -322,11 +340,11 @@ pub(crate) fn read_step_receipt(
     connection
         .prepare_cached(
             "SELECT id, command_id, run_id, mcp_task_id, mcp_task_generation,
-        mcp_server_name, mcp_server_endpoint, backgrounded, completed_at IS NOT NULL
+        mcp_server_name, mcp_server_endpoint, backgrounded, background_server, background_tool, background_call_id, completed_at IS NOT NULL
         FROM command_receipts WHERE command_id=?",
         )?
         .query_row([command_id], |row| {
-            Ok((in_flight_receipt_from_row(row)?, row.get(8)?))
+            Ok((in_flight_receipt_from_row(row)?, row.get(11)?))
         })
         .optional()
 }
@@ -346,7 +364,19 @@ fn in_flight_receipt_from_row(row: &Row<'_>) -> rusqlite::Result<InFlightReceipt
         command_id: row.get(1)?,
         run_id: text_column(row, 2, |text| RunId::new(&text))?,
         task,
-        is_backgrounded: row.get(7)?,
+        background: if row.get(7)? {
+            Some(BackgroundCall {
+                server: row.get(8)?,
+                tool: row.get(9)?,
+                tool_call_id: text_column(
+                    row,
+                    10,
+                    sidekicks_contracts::provider::tool_call::ToolCallId::new,
+                )?,
+            })
+        } else {
+            None
+        },
     })
 }
 
@@ -465,7 +495,7 @@ mod tests {
             command_id: "tool-call-1".to_owned(),
             run_id: first_run,
             task: None,
-            is_backgrounded: false,
+            background: None,
         };
         let second_in_flight = InFlightReceipt {
             id: second,
@@ -477,7 +507,7 @@ mod tests {
                 server_name: McpServerName::new("tracker".to_owned()).expect("a server name"),
                 endpoint: McpServerEndpoint::stdio(),
             }),
-            is_backgrounded: false,
+            background: None,
         };
         assert_eq!(
             read_before_end,

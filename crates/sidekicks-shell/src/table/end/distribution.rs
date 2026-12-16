@@ -45,6 +45,14 @@ pub(crate) async fn retire(id: &TerminalId, nonce: String) -> io::Result<()> {
     Ok(())
 }
 
+/// The guest's live terminal roots, whose descendants run on the person's behalf.
+pub fn terminal_process_ids() -> HashSet<u32> {
+    lock(&SHELLS)
+        .values()
+        .filter_map(|shell| shell.terminals.upgrade()?.process_id(shell.handle))
+        .collect()
+}
+
 /// Ends the distribution's descendants working in the folder and identifies live shells inside it.
 pub(crate) async fn close_folder(folder: &Path) -> io::Result<HashSet<TerminalId>> {
     let mut live = HashMap::new();

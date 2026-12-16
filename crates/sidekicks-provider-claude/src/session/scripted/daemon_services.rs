@@ -40,6 +40,7 @@ use sidekicks_provider::driver::attachments::{
     AttachmentReadError, AttachmentResolver, ProviderAttachment,
 };
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::{
     DriverPorts, MessageTakenListener, ProcessGoneListener, SessionTitleListener,
 };
@@ -55,7 +56,7 @@ use sidekicks_provider::port::permission_ask::{
 use sidekicks_provider::port::repository_reader::{RepositoryReader, RepositoryReading};
 use sidekicks_provider::port::reviewer_denial::{ProviderReviewerDenial, ReviewerDenialPort};
 use sidekicks_provider::port::session_message_reading_publisher::{
-    SessionMessageReading, SessionMessageReadingPublisher,
+    DeliveryNotes, SessionMessageReading, SessionMessageReadingPublisher,
 };
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_provider::port::tool_traces::ToolTraces;
@@ -255,12 +256,29 @@ impl ToolCallStatusPublisher for RecordingPorts {
 }
 
 impl MessageTakenListener for RecordingPorts {
+    fn on_tool_boundary(
+        &self,
+        _boundary: sidekicks_provider::driver::run_control::RunToolBoundary,
+    ) {
+    }
+
     fn message_taken(&self, _session_id: SessionId, message_id: &str, run_id: RunId) {
         lock(&self.taken).push((message_id.to_owned(), run_id));
     }
 }
 
 impl SessionMessageReadingPublisher for RecordingPorts {
+    fn has_notes(&self, _session_id: SessionId) -> bool {
+        false
+    }
+
+    fn take_notes(
+        &self,
+        _session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Option<DeliveryNotes<'_>>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn publish(&self, reading: SessionMessageReading) {
         lock(&self.message_readings).push(reading);
     }

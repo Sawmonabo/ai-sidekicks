@@ -243,7 +243,7 @@ impl CallbackToolHost {
 
     /// Shares the daemon's executors and approval checks with a separate conversation. A new
     /// registry here keeps either conversation's installation and rollback local to its process.
-    pub(crate) fn for_agent(&self) -> Self {
+    pub fn for_agent(&self) -> Self {
         Self::new(
             Arc::clone(&self.executor),
             Arc::clone(&self.activity_sink),

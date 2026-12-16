@@ -255,6 +255,7 @@ async fn a_send_repeated_after_its_account_was_removed_answers_the_saved_one() {
             AgentQueueItemCreateRequest {
                 session_id: fixture.session_id,
                 to: None,
+                mentions: Vec::new(),
                 workspace_id: None,
                 client_idempotency_key: key,
                 content: MessageText::new("Look again".to_owned()).expect("a test message"),
@@ -677,6 +678,7 @@ impl Fixture {
         let mut request = AgentQueueItemCreateRequest {
             session_id: self.session_id,
             to: None,
+            mentions: Vec::new(),
             workspace_id: None,
             client_idempotency_key: client_key(),
             content: MessageText::new("Look again".to_owned()).expect("a test message"),

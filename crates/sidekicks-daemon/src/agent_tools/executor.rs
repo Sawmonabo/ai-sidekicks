@@ -1,7 +1,4 @@
-//! The executor the callback-tool host runs each allowed call to a session tool through: one
-//! handler per tool the daemon answers, keyed by the tool's name, over the reads they share. The
-//! tools every session is offered are the ones this table answers, in the tools' own order, but
-//! `session_read` where the daemon's life has no tool-server key to draw its line cursors under.
+//! The callback host dispatches approved calls to the daemon's tools.
 
 use std::error::Error;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -13,8 +10,8 @@ use serde_json::{Map, Value};
 use sidekicks_agent::tools::bridge;
 use sidekicks_agent::tools::group::AgentTool;
 use sidekicks_agent::tools::session::{self, list, options, read, search};
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::{CallbackToolExecutor, CallbackToolPortError};
+use sidekicks_provider::driver::callback_tool::CallbackToolSessionLink;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::related::ranking::SessionRelatedRanking;
@@ -24,6 +21,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_workspace::git::worktree::branch_list::BranchListReader;
 
 use crate::agent_tools::AgentToolError;
+use crate::agent_tools::session::SessionActions;
 use crate::agent_tools::session::list::{SessionLineReads, list_sessions};
 use crate::agent_tools::session::options::list_session_options;
 use crate::agent_tools::session::read::output::LineCursorKey;
@@ -31,27 +29,10 @@ use crate::agent_tools::session::read::read_session;
 use crate::agent_tools::session::search::{SessionSearchSources, search_sessions};
 use crate::orchestration::session_directory::SessionDirectory;
 
-/// One session tool's handler: answers a call `caller` made with `arguments`, which the tool's
-/// received check took, in the text the calling model reads.
-type SessionToolHandler = for<'call> fn(
-    &'call SessionToolExecutor,
-    SessionId,
-    Map<String, Value>,
-) -> BoxFuture<'call, Result<String, AgentToolError>>;
-
-/// Each session tool the daemon answers, by its name, in the tools' own order.
-const SESSION_TOOL_HANDLERS: [(&str, SessionToolHandler); 4] = [
-    (list::DESCRIPTION.name, answer_list),
-    (search::DESCRIPTION.name, answer_search),
-    (options::DESCRIPTION.name, answer_options),
-    (read::DESCRIPTION.name, answer_read),
-];
-
 /// Each session tool a handler answers, in the tools' order.
 static ANSWERED_SESSION_TOOLS: LazyLock<Vec<AgentTool>> = LazyLock::new(|| {
     session::TOOLS
         .into_iter()
-        .filter(|tool| handler_of(tool.description.name).is_some())
         .chain(bridge::TOOLS)
         .chain(super::workflow::tools())
         .collect()
@@ -83,6 +64,8 @@ pub(crate) fn offered_session_tools(has_key: bool) -> &'static [AgentTool] {
 
 /// The reads the session tools' handlers answer from, and the host's executor over them.
 pub(crate) struct SessionToolExecutor {
+    /// The same operations available through the session controls.
+    pub(crate) actions: SessionActions,
     /// The browser behind the session's preview and its tool calls.
     pub(crate) browser: Arc<super::browser::SessionBrowser>,
     /// The six agent tools share this session's callback host and approval gate.
@@ -113,9 +96,6 @@ pub(crate) struct SessionToolExecutor {
 /// Why a call reached no handler or could not run.
 #[derive(Debug, thiserror::Error)]
 enum SessionToolExecutorError {
-    /// The call names a tool no handler answers.
-    #[error("the daemon answers no session tool named {0}")]
-    NoHandler(String),
     /// The tool-server key could not be read at the start, so no line cursor can be drawn.
     #[error(
         "session_read is unavailable: the daemon could not read its tool-server key from the \
@@ -154,12 +134,20 @@ impl CallbackToolExecutor for SessionToolExecutor {
             if let Some(answer) = super::workflow::handler_of(tool_name) {
                 return self.workflows.execute(&self.pool, invocation, answer).await;
             }
-            let handler = handler_of(tool_name)
-                .ok_or_else(|| SessionToolExecutorError::NoHandler(tool_name.to_owned()))?;
-            match handler(self, invocation.session_id, invocation.arguments).await {
+            let mut row = self.start_row(&invocation).await?;
+            let mut invocation = invocation;
+            let arguments = std::mem::take(&mut invocation.arguments);
+            let mut links = Vec::new();
+            let result = self
+                .session_call(&invocation, arguments, &mut links, row.as_mut())
+                .await;
+            if let Some(row) = row {
+                self.end_row(&invocation, row, &result).await?;
+            }
+            match result {
                 Ok(text) => Ok(CallbackToolResult::Completed {
                     output: Some(Value::String(text)),
-                    session_links: Vec::new(),
+                    session_links: links,
                 }),
                 Err(AgentToolError::Refused(words)) => {
                     Ok(CallbackToolResult::Failed { error: Some(words) })
@@ -167,7 +155,7 @@ impl CallbackToolExecutor for SessionToolExecutor {
                 Err(AgentToolError::Failed(error)) => {
                     tracing::error!(
                         session_id = %invocation.session_id,
-                        tool = tool_name,
+                        tool = invocation.tool_name.as_str(),
                         error = error.as_ref() as &(dyn Error + 'static),
                         "a session tool's call failed in the daemon"
                     );
@@ -179,13 +167,6 @@ impl CallbackToolExecutor for SessionToolExecutor {
     }
 }
 
-// The handler of the session tool `tool_name`; `None` for one the daemon does not answer.
-fn handler_of(tool_name: &str) -> Option<SessionToolHandler> {
-    SESSION_TOOL_HANDLERS
-        .into_iter()
-        .find_map(|(name, handler)| (name == tool_name).then_some(handler))
-}
-
 // The call's arguments as its tool's contract types them; the received check took them already,
 // so a failure here is a fault in the daemon.
 fn arguments_of<Arguments: DeserializeOwned>(
@@ -194,69 +175,102 @@ fn arguments_of<Arguments: DeserializeOwned>(
     serde_json::from_value(Value::Object(arguments)).map_err(AgentToolError::failed)
 }
 
-fn answer_list(
-    executor: &SessionToolExecutor,
-    caller: SessionId,
-    arguments: Map<String, Value>,
-) -> BoxFuture<'_, Result<String, AgentToolError>> {
-    async move {
-        list_sessions(
-            &executor.directory,
-            &executor.line_reads,
-            &executor.providers,
-            &caller,
-            arguments_of(arguments)?,
-        )
-        .await
+impl SessionToolExecutor {
+    async fn session_call(
+        &self,
+        call: &CallbackToolInvocation,
+        arguments: Map<String, Value>,
+        links: &mut Vec<CallbackToolSessionLink>,
+        row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
+    ) -> Result<String, AgentToolError> {
+        let caller = &call.session_id;
+        let name = call.tool_name.as_str();
+        if name == options::DESCRIPTION.name {
+            return list_session_options(&self.pool, &self.branches, &self.providers, row).await;
+        }
+        if name == list::DESCRIPTION.name {
+            return list_sessions(
+                &self.directory,
+                &self.line_reads,
+                &self.providers,
+                caller,
+                arguments_of(arguments)?,
+                row,
+            )
+            .await;
+        }
+        if name == search::DESCRIPTION.name {
+            let sources = SessionSearchSources {
+                directory: &self.directory,
+                line_reads: &self.line_reads,
+                providers: &self.providers,
+                index: &self.index,
+                related: &self.related,
+            };
+            return search_sessions(&sources, caller, arguments_of(arguments)?, row).await;
+        }
+        if name == read::DESCRIPTION.name {
+            let key = self
+                .cursor_key
+                .as_ref()
+                .ok_or_else(|| AgentToolError::failed(SessionToolExecutorError::NoCursorKey))?;
+            return read_session(
+                &self.directory,
+                &self.sessions,
+                key,
+                caller,
+                arguments_of(arguments)?,
+            )
+            .await;
+        }
+        if name == sidekicks_agent::tools::tasks::OUTPUT {
+            return self
+                .actions
+                .tasks
+                .output(call, arguments_of(arguments)?)
+                .await;
+        }
+        if name == sidekicks_agent::tools::tasks::STOP {
+            return self
+                .actions
+                .tasks
+                .stop(call, arguments_of(arguments)?)
+                .await;
+        }
+        if name == session::remind::DESCRIPTION.name {
+            return self.remind(call, arguments_of(arguments)?, row).await;
+        }
+        let listing = self
+            .directory
+            .read_entries()
+            .await
+            .map_err(AgentToolError::failed)?;
+        match name {
+            name if name == session::update::DESCRIPTION.name => {
+                self.update(call, &listing, arguments_of(arguments)?).await
+            }
+            name if name == session::group::DESCRIPTION.name => {
+                self.group(call, &listing, arguments_of(arguments)?).await
+            }
+            name if name == session::ask::DESCRIPTION.name => {
+                self.ask(call, &listing, arguments_of(arguments)?, links)
+                    .await
+            }
+            name if name == session::start::DESCRIPTION.name => {
+                self.start(call, &listing, arguments_of(arguments)?, links)
+                    .await
+            }
+            name if name == session::send::DESCRIPTION.name => {
+                self.send(call, &listing, arguments_of(arguments)?, links)
+                    .await
+            }
+            name if name == session::wait::DESCRIPTION.name => {
+                self.wait(call, &listing, arguments_of(arguments)?).await
+            }
+            name if name == session::stop::DESCRIPTION.name => {
+                self.stop(call, &listing, arguments_of(arguments)?).await
+            }
+            _ => Err(AgentToolError::Refused(format!("Unknown tool: {name}"))),
+        }
     }
-    .boxed()
-}
-
-fn answer_search(
-    executor: &SessionToolExecutor,
-    caller: SessionId,
-    arguments: Map<String, Value>,
-) -> BoxFuture<'_, Result<String, AgentToolError>> {
-    async move {
-        let sources = SessionSearchSources {
-            directory: &executor.directory,
-            line_reads: &executor.line_reads,
-            providers: &executor.providers,
-            index: &executor.index,
-            related: &executor.related,
-        };
-        search_sessions(&sources, &caller, arguments_of(arguments)?).await
-    }
-    .boxed()
-}
-
-// `session_options` takes no arguments.
-fn answer_options(
-    executor: &SessionToolExecutor,
-    _caller: SessionId,
-    _arguments: Map<String, Value>,
-) -> BoxFuture<'_, Result<String, AgentToolError>> {
-    list_session_options(&executor.pool, &executor.branches, &executor.providers).boxed()
-}
-
-fn answer_read(
-    executor: &SessionToolExecutor,
-    caller: SessionId,
-    arguments: Map<String, Value>,
-) -> BoxFuture<'_, Result<String, AgentToolError>> {
-    async move {
-        let cursor_key = executor
-            .cursor_key
-            .as_ref()
-            .ok_or_else(|| AgentToolError::failed(SessionToolExecutorError::NoCursorKey))?;
-        read_session(
-            &executor.directory,
-            &executor.sessions,
-            cursor_key,
-            &caller,
-            arguments_of(arguments)?,
-        )
-        .await
-    }
-    .boxed()
 }

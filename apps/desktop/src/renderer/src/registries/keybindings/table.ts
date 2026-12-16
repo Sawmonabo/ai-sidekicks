@@ -212,6 +212,14 @@ export class KeybindingTable {
       if (!this.#isLive(prepared, context)) {
         continue;
       }
+      if (
+        prepared.binding.yieldsToCopy &&
+        event.ctrlKey &&
+        event.code === "KeyC" &&
+        hasCopySelection(event)
+      ) {
+        return false;
+      }
       return this.#dispatch(prepared, event, context);
     }
     return false;
@@ -236,4 +244,12 @@ export class KeybindingTable {
     event.stopPropagation();
     return true;
   }
+}
+
+function hasCopySelection(event: KeyboardEvent): boolean {
+  const target = event.target;
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+    return target.selectionStart !== target.selectionEnd;
+  }
+  return target instanceof Node && target.ownerDocument?.getSelection()?.isCollapsed === false;
 }

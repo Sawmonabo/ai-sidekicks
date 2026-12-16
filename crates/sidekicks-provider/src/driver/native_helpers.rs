@@ -82,7 +82,7 @@ impl BridgeListing {
         agents: Option<Arc<str>>,
     ) -> Self {
         let allowed = |tool: &&SessionCallbackTool| {
-            caller.is_none_or(|caller| caller.allows_tool(&tool.name))
+            caller.is_none_or(|caller| caller.allows_callback(&tool.name))
         };
         let callbacks: Vec<_> = tools
             .iter()

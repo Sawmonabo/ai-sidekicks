@@ -39,7 +39,7 @@ pub(crate) enum ClaudeHookAnswer {
         /// Why the turn stopped.
         reason: String,
     },
-    /// Adds `context` for the model to read after the tool call it answers.
+    /// Adds context for the model at a prompt or a tool boundary.
     AddContext {
         /// The hook's event, which Claude Code checks the answer against.
         hook_event_name: &'static str,

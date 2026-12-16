@@ -155,6 +155,20 @@ struct RenewingManager {
 }
 
 impl crate::sign_in::service::SignInService {
+    /// Whether this address has a sign-in the daemon can use for this conversation.
+    pub(crate) async fn holds_sign_in(
+        &self,
+        address: &McpServerAddress,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let digest = self.custody.digest(address).await?;
+        Ok(self
+            .custody
+            .credential_store(&digest, address)
+            .held()
+            .await?
+            .is_some())
+    }
+
     /// The address identity and request headers for a session connection. An explicit
     /// authorization header from the provider takes precedence over an app sign-in.
     pub(crate) async fn connection_authorizer(

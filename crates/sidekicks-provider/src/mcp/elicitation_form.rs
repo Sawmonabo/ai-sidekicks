@@ -1,10 +1,6 @@
-//! A tool server's elicitation form as the questions card asks it, a request naming no `mode` being
-//! a form as MCP's schema has it, and any other mode, a web address among them, no form the card
-//! asks, declined instead: each field the form names is one question, in the order the form's
-//! schema lists its fields, carrying the kind of answer its type takes, whether the form requires
-//! it, the answer it starts from and a number field's bounds; the answers go back keyed by field,
-//! each as the type the field declares, and a form the person closed goes back as `decline` or
-//! `cancel` with no content.
+//! Tool-server forms and browser requests on the questions card. Each field of a form has
+//! one question, in schema order. A browser request has a single confirmation, whose answer
+//! never sends the address or any other content back to the server.
 
 use std::iter;
 use std::slice;
@@ -16,6 +12,7 @@ use sidekicks_contracts::question::{
 };
 use sidekicks_contracts::wire::number::Number;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use url::Url;
 
 use crate::driver::question_answers::read_question_answer_texts;
 use crate::mcp::elicitation_form::option_sets::{
@@ -51,18 +48,25 @@ pub fn read_elicitation_questions(
     let message = read_non_empty_text(payload, "message");
     let fields = read_elicitation_fields(payload);
     if fields.is_empty() {
+        let (kind, description, required) = if is_form_mode(payload.get("mode")) {
+            (QuestionKind::Text, None, None)
+        } else if let Some(address) = browser_address(params) {
+            (QuestionKind::Url, Some(address), Some(true))
+        } else {
+            return Vec::new();
+        };
         return message
             .map(|message| QuestionPrompt {
                 header,
                 text: message,
-                kind: QuestionKind::Text,
+                kind,
                 heading: None,
-                description: None,
+                description,
                 options: Vec::new(),
                 several_answers: false,
                 secret: false,
                 path: false,
-                required: None,
+                required,
                 default: None,
                 minimum: None,
                 maximum: None,
@@ -174,6 +178,9 @@ pub fn compose_elicitation_content(
 /// form the person closed.
 pub fn compose_elicitation_result(params: &Value, reply: &QuestionReply) -> Value {
     match reply {
+        QuestionReply::Answers(_) if !is_form_mode(params.get("mode")) => {
+            json!({"action":"accept"})
+        }
         QuestionReply::Answers(answers) => json!({
             "action": "accept",
             "content": compose_elicitation_content(params, answers),
@@ -183,11 +190,21 @@ pub fn compose_elicitation_result(params: &Value, reply: &QuestionReply) -> Valu
     }
 }
 
-/// Whether the untrusted elicitation `params` ask a form the questions card can draw: `mode`
-/// absent or `form`. Any other mode, a web address to finish elsewhere among them, raises no card
-/// and is declined.
-pub fn is_form_elicitation(params: &Value) -> bool {
-    is_form_mode(params.get("mode"))
+/// Whether the card can ask this form or show the server's address for explicit consent.
+pub fn is_supported_elicitation(params: &Value) -> bool {
+    is_form_mode(params.get("mode")) || browser_address(params).is_some()
+}
+
+fn browser_address(params: &Value) -> Option<NonEmptyText> {
+    if params.get("mode")?.as_str()? != "url" {
+        return None;
+    }
+    let address = Url::parse(params.get("url")?.as_str()?).ok()?;
+    if address.scheme() != "https" || !address.username().is_empty() || address.password().is_some()
+    {
+        return None;
+    }
+    NonEmptyText::new(address.into())
 }
 
 /// The names of the fields [`read_elicitation_questions`] asks of `params`, one per question in
@@ -378,6 +395,7 @@ mod tests {
     use sidekicks_contracts::question::QuestionAnswer;
     use sidekicks_contracts::wire::list::BoundedVec;
     use sidekicks_contracts::wire::text::NonEmptyText;
+    use url::Url;
 
     use super::{compose_elicitation_content, read_elicitation_questions};
 

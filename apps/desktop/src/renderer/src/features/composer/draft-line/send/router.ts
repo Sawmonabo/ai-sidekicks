@@ -1,3 +1,4 @@
+import { addressMessage, sessionMentions } from "../../mentions.js";
 // The send router: every send resolves through it to `agent.queueItem.create`, whether a turn is
 // running or not. A message sent mid-turn waits on the session's queue until the agent takes it
 // at its next step, so a run-addressed composer sends the same call as a session-addressed one.
@@ -23,7 +24,7 @@ import type {
   ComposerMessageResolution,
   ComposerSendResolution,
 } from "./resolutions.js";
-import { unparsableIdentifier } from "./refusals.js";
+import { composerRefusal, unparsableIdentifier } from "./refusals.js";
 import { dispatchQueuedMessage, type ComposerSendCalls } from "./dispatch.js";
 
 /**
@@ -117,7 +118,37 @@ export class ComposerSendRouter {
     if (sessionId === undefined) {
       return { outcome: "refused", refusal: unparsableIdentifier() };
     }
+    const directory = body.includes("@") ? this.#calls.directory?.() : undefined;
+    if (body.startsWith("@") && directory !== undefined && directory.status !== "served") {
+      return {
+        outcome: "refused",
+        refusal: composerRefusal(
+          "reading-sessions",
+          directory.status === "failed"
+            ? "Couldn’t read sessions."
+            : "Reading sessions. Try sending again in a moment.",
+        ),
+      };
+    }
+    const addresses =
+      directory === undefined
+        ? {}
+        : addressMessage(
+            body,
+            sessionMentions(directory, sessionId),
+            extras.replacesQueueItemId === undefined,
+          );
+    if (addresses === undefined) {
+      return {
+        outcome: "refused",
+        refusal: composerRefusal(
+          "ambiguous-session",
+          "Several sessions share that name. Pick one from the list.",
+        ),
+      };
+    }
     const request: AgentQueueItemCreateRequest = {
+      ...addresses,
       sessionId,
       clientIdempotencyKey: this.#mintIdempotencyKey(),
       content: body,

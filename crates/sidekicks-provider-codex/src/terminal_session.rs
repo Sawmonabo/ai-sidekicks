@@ -16,10 +16,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 
-use self::exchanges::{
-    CodexTerminalDelivery, CodexTerminalMessage, CodexTerminalTurnEnd, deliver_to_terminal_session,
-    reread_turn_end,
-};
+use self::exchanges::{CodexTerminalTurnEnd, deliver_to_terminal_session, reread_turn_end};
 use crate::service::home::CodexServiceKind;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::stored_turns::{
@@ -31,6 +28,7 @@ use crate::session::errors::CodexError;
 
 pub(crate) mod conversations;
 pub(super) mod exchanges;
+mod queries;
 pub(super) mod seat;
 
 /// How long a terminal joined to the service tries to reconnect once the service is away, Codex's
@@ -56,10 +54,6 @@ pub(crate) enum CodexTerminalExchangeError {
     /// A request of the exchange failed.
     #[error(transparent)]
     Codex(#[from] CodexError),
-    /// The delivery is a wake-up or a reminder, which a session typed in a terminal never sets
-    /// off: it calls none of the daemon's tools.
-    #[error("a Codex session typed in a terminal is sent no wake-up or reminder")]
-    NotAMessage,
 }
 
 /// Where the readings of one message to a terminal session go.
@@ -108,7 +102,7 @@ impl CodexServiceRegistry {
     /// terminal service is away within the terminal's reconnect window the message reads held
     /// and goes in on `tasks` once the service is back. Answers `Refused` with the reopen line
     /// once the terminal gave the service up or where no terminal holds the conversation. Fails
-    /// for a wake-up or a reminder and as the exchange's requests fail.
+    /// as the service's listing fails. A busy terminal waits off the sender's task.
     pub(crate) async fn deliver_session_message_to_terminal(
         self: &Arc<Self>,
         thread_id: &str,
@@ -116,17 +110,7 @@ impl CodexServiceRegistry {
         readings: &TerminalReadings,
         tasks: &TaskTracker,
     ) -> Result<SessionMessageSent, DriverError> {
-        let SessionMessageKind::Message { body, .. } = delivery.kind else {
-            return Err(DriverError::Internal(Box::new(
-                CodexTerminalExchangeError::NotAMessage,
-            )));
-        };
-        let message = CodexTerminalMessage {
-            message_id: delivery.message_id,
-            sender_name: delivery.sender_name,
-            sender_session_id: delivery.sender_session_id,
-            body,
-        };
+        let message = delivery;
         let mut candidates = self.terminal_services();
         if candidates.len() > 1 {
             let mut matched = Vec::new();
@@ -160,28 +144,34 @@ impl CodexServiceRegistry {
         let Some(service) = candidates.pop() else {
             return Ok(given_up(thread_id));
         };
-        let Some(away) = service.away_for() else {
-            return deliver_and_publish(self, &service, thread_id, &message, readings, tasks).await;
-        };
-        let window_left = TERMINAL_RECONNECT_WINDOW.saturating_sub(away);
+        let away = service.away_for();
+        let window_left = TERMINAL_RECONNECT_WINDOW.saturating_sub(away.unwrap_or_default());
         if window_left.is_zero() {
             return Ok(given_up(thread_id));
         }
         let message_id = message.message_id.to_string();
-        publish_terminal_reading(
-            readings,
-            SessionMessageReading::Held {
-                message_id: message_id.clone(),
-            },
-        );
+        if away.is_some() {
+            publish_terminal_reading(
+                readings,
+                SessionMessageReading::Held {
+                    message_id: message_id.clone(),
+                },
+            );
+        } else if let Err(error) = require_terminal_session(&service, thread_id).await {
+            return match error {
+                CodexTerminalExchangeError::GivenUp { .. } => Ok(given_up(thread_id)),
+                CodexTerminalExchangeError::Codex(error) => Err(error.into()),
+            };
+        }
         let readings = Arc::clone(readings);
         let thread_id = thread_id.to_owned();
         let later_tasks = tasks.clone();
         let registry = Arc::clone(self);
         tasks.spawn(async move {
-            let is_back = tokio::time::timeout(window_left, service.when_up())
-                .await
-                .is_ok();
+            let is_back = away.is_none()
+                || tokio::time::timeout(window_left, service.when_up())
+                    .await
+                    .is_ok();
             let sent = if is_back {
                 deliver_and_publish(
                     &registry,
@@ -196,7 +186,7 @@ impl CodexServiceRegistry {
                 Ok(given_up(&thread_id))
             };
             let reading = match sent {
-                Ok(SessionMessageSent::Sent) => return,
+                Ok(SessionMessageSent::Sent | SessionMessageSent::Queued) => return,
                 Ok(SessionMessageSent::Refused { words }) => SessionMessageReading::Refused {
                     message_id,
                     reason: Some(words),
@@ -235,7 +225,7 @@ async fn deliver_and_publish(
     registry: &Arc<CodexServiceRegistry>,
     service: &Arc<CodexService>,
     thread_id: &str,
-    message: &CodexTerminalMessage,
+    message: &SessionMessageDelivery,
     readings: &TerminalReadings,
     tasks: &TaskTracker,
 ) -> Result<SessionMessageSent, DriverError> {
@@ -247,18 +237,39 @@ async fn deliver_and_publish(
             });
         }
         Err(CodexTerminalExchangeError::Codex(error)) => return Err(error.into()),
-        Err(error @ CodexTerminalExchangeError::NotAMessage) => {
-            return Err(DriverError::Internal(Box::new(error)));
-        }
     };
     let message_id = message.message_id.to_string();
+    let echoed = match delivered.echoed.await {
+        Ok(echoed) => echoed,
+        Err(_) => {
+            // The seat may have gone away after Codex took the message. Only its item proves it.
+            use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
+            let sought = CodexSoughtMessage {
+                message_id: &message_id,
+                opener_id: None,
+                turn_id: None,
+            };
+            let connection = service.connection()?;
+            let listing = find_codex_turn(&connection, thread_id, sought).await?;
+            matches!(listing, CodexTurnListing::Listed { turn_id } if turn_id == delivered.turn_id)
+        }
+    };
+    if !echoed {
+        publish_terminal_reading(readings, SessionMessageReading::NotDelivered { message_id });
+        return Ok(SessionMessageSent::Sent);
+    }
+    let reply = delivered
+        .ended
+        .filter(|_| matches!(message.kind, SessionMessageKind::Message { .. }));
     publish_terminal_reading(
         readings,
         SessionMessageReading::Delivered {
             message_id: message_id.clone(),
+            turn_record: reply.as_ref().map(|_| delivered.turn_id.clone()),
         },
     );
-    if let CodexTerminalDelivery::Started { turn_id, ended } = delivered {
+    if let Some(ended) = reply {
+        let turn_id = delivered.turn_id;
         tasks.spawn(publish_turn_end(
             Arc::clone(registry),
             Arc::clone(service),
@@ -304,14 +315,15 @@ async fn publish_turn_end(
     };
     let reading = match end {
         CodexTerminalTurnEnd::Answered { reply } => SessionMessageReading::Answered {
-            // The message opened the turn, so its id names the turn's record.
-            turn_record: message_id.clone(),
+            turn_record: turn_id,
             message_id,
             answer: reply,
         },
-        CodexTerminalTurnEnd::Failed { notice } => {
-            SessionMessageReading::Failed { message_id, notice }
-        }
+        CodexTerminalTurnEnd::Failed { notice } => SessionMessageReading::Failed {
+            message_id,
+            turn_record: turn_id,
+            notice,
+        },
     };
     publish_terminal_reading(&readings, reading);
 }

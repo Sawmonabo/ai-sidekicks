@@ -10,6 +10,7 @@
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
 import { questionText } from "#renderer/store/session/events/question-reading.js";
+import { sessionToolReading } from "../rows/session-tool.js";
 import { userMessageTextOf } from "../rows/user-message.js";
 import { systemMessageLinesOf, type SystemMessageReading } from "../system-messages/classifier.js";
 import { rowGrowthOf } from "../window/row-positions.js";
@@ -295,6 +296,10 @@ function drawnTextOf(
     case "user-message":
       return userMessageTextOf(row);
     case "tool-call":
+      if (row.sessionTool !== undefined) {
+        const { word, subject, result, body, files } = sessionToolReading(row);
+        return [word, subject, result, body, ...files].join("\n");
+      }
       return toolRowHeadingText(toolRowHeadingOf(row, row.content));
     case "agent-message":
     case "thinking":

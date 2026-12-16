@@ -81,10 +81,10 @@ pub(crate) mod continuation;
 mod fork;
 pub(crate) mod helpers;
 mod kept_writers;
-pub(super) mod mcp_read;
+pub(crate) mod mcp_read;
 mod resume;
 pub(super) mod resumed_thread;
-mod settings;
+pub(crate) mod settings;
 
 // A loaded adoption needs the live turn's items and checks hooks after the tool route is known.
 #[derive(Clone, Copy, PartialEq, Eq)]

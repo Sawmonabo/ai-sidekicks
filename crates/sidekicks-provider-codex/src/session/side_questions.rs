@@ -94,7 +94,20 @@ const CODEX_POLICY_REFUSALS: [&str; 2] = ["cyberPolicy", "misalignmentPolicyViol
 
 /// What came of a side question whose copy was forked: its answer, once delivered, or why none
 /// came. It closes unanswered when a close or the driver's shutdown stopped the copy.
-pub(crate) type CodexSideQuestionAnswer = oneshot::Receiver<CodexSideQuestionOutcome>;
+pub(crate) struct CodexSideQuestionAnswer {
+    reply: oneshot::Receiver<CodexSideQuestionOutcome>,
+    // An abandoned session tool cancels its own copy only. A person's question keeps its turn.
+    cancel: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl Drop for CodexSideQuestionAnswer {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
 /// A side question's answer as delivered, or why none came.
 pub(crate) type CodexSideQuestionOutcome = Result<FreeFormText<{ usize::MAX }>, CodexError>;
 /// A frame of a side question's copy, taken before the session's routing.
@@ -145,7 +158,7 @@ pub(crate) struct CodexSideQuestions {
     /// The driver's tasks, which its shutdown waits for; each answer is delivered on one.
     tasks: TaskTracker,
     /// The live copies answering, by the copy's conversation. Never held across an await.
-    questions: Mutex<HashMap<String, CodexSideQuestion>>,
+    questions: Arc<Mutex<HashMap<String, CodexSideQuestion>>>,
     /// Every copy from before its fork. Taken before `questions` where both are held. Never held
     /// across an await.
     copy_stops: Arc<Mutex<CodexCopyStops>>,
@@ -172,7 +185,7 @@ impl CodexSideQuestions {
         Self {
             dispatch,
             tasks,
-            questions: Mutex::new(HashMap::new()),
+            questions: Arc::default(),
             copy_stops: Arc::new(Mutex::new(CodexCopyStops {
                 copies: HashMap::new(),
                 is_closed: false,
@@ -194,7 +207,11 @@ impl CodexSideQuestions {
         services: &CodexServiceRegistry,
         params: &AskSideQuestionParams,
     ) -> Result<CodexSideQuestionAnswer, CodexError> {
-        let (answered, answer) = oneshot::channel();
+        let (answered, reply) = oneshot::channel();
+        let mut answer = CodexSideQuestionAnswer {
+            reply,
+            cancel: None,
+        };
         let stop = self.enter_copy(params);
         if stop.is_cancelled() {
             return Ok(answer);
@@ -286,6 +303,16 @@ impl CodexSideQuestions {
             }
         };
         self.keep_live_turn(&copy_thread_id, turn_id, lease).await;
+        if params.purpose == SideQuestionPurpose::SessionAsk {
+            let questions = Arc::clone(&self.questions);
+            let tasks = self.tasks.clone();
+            answer.cancel = Some(Box::new(move || {
+                if let Some(question) = lock(&questions).remove(&copy_thread_id) {
+                    question.stop.cancel();
+                    tasks.spawn(let_go_live_copy(copy_thread_id, question));
+                }
+            }));
+        }
         Ok(answer)
     }
 
@@ -481,10 +508,12 @@ pub(crate) async fn start_turn(
 /// the driver's shutdown stopped its copy, with nothing delivered. Fails as the copy's turn gave no
 /// answer: refused `session.sideQuestion.refused` where Codex's policy refused it.
 pub(crate) async fn wait_for_side_question_answer(
-    answer: CodexSideQuestionAnswer,
+    mut answer: CodexSideQuestionAnswer,
 ) -> Result<Option<FreeFormText<{ usize::MAX }>>, CodexError> {
     // A stopped copy drops its question unanswered.
-    answer.await.ok().transpose()
+    let result = (&mut answer.reply).await;
+    answer.cancel = None;
+    result.ok().transpose()
 }
 
 impl CodexSideQuestion {

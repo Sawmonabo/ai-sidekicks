@@ -3,6 +3,7 @@
 // message whole.
 
 import type { UserMessageSentPayload } from "@ai-sidekicks/contracts/run/queue";
+import { mentionedSessions } from "#renderer/store/session/mentions.js";
 import { quotedQuestion } from "#renderer/store/session/events/question-reading.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
@@ -23,4 +24,25 @@ export function userMessageTextOf(row: ProjectedTranscriptRow): string | undefin
       return quotedQuestion(prompt) + lines.slice(start, end).join("\n");
     })
     .join("\n\n");
+}
+
+/** Draw only names resolved at send time in the inline code face. Copy retains the original words. */
+export function userMessageMarkdownOf(row: ProjectedTranscriptRow): string | undefined {
+  const text = userMessageTextOf(row);
+  const mentions = projectedPayload(row)["mentions"] as UserMessageSentPayload["mentions"];
+  if (text === undefined || !mentions?.length) return text;
+  let rest = 0;
+  const parts: string[] = [];
+  for (const {
+    start,
+    entry: { text: token },
+  } of mentionedSessions(text, mentions)) {
+    let width = 1;
+    for (const ticks of token.matchAll(/`+/gu)) width = Math.max(width, ticks[0].length + 1);
+    const fence = "`".repeat(width);
+    parts.push(text.slice(rest, start), fence, " ", token, " ", fence);
+    rest = start + token.length;
+  }
+  parts.push(text.slice(rest));
+  return parts.join("");
 }

@@ -118,7 +118,7 @@ mod tests {
             .first()
             .expect("the driver has built-in tools");
         let name = |text: &str| ToolName::new(text.to_owned()).expect("the name fits");
-        let callback_tools = AgentToolGroup::session(&session::TOOLS, descriptor.own_wake_up_tool)
+        let callback_tools = AgentToolGroup::session(&session::TOOLS, Some(descriptor))
             .tools
             .iter()
             .map(AgentTool::callback_tool)
@@ -157,7 +157,18 @@ mod tests {
             .iter()
             .map(|tool| tool.description.name)
             .filter(|&tool| is_reminder_offered || tool != reminder);
-        let expected: Vec<&str> = built_ins.chain(offered_callbacks).chain(["docs"]).collect();
+        let tasks = sidekicks_agent::tools::tasks::TOOLS
+            .into_iter()
+            .filter(|_| {
+                descriptor.agent_tool_long_call
+                    == sidekicks_provider::driver::agent_tools::AgentToolLongCall::DaemonHandle
+            })
+            .map(|tool| tool.description.name);
+        let expected: Vec<&str> = built_ins
+            .chain(offered_callbacks)
+            .chain(tasks)
+            .chain(["docs"])
+            .collect();
         assert_eq!(supported, expected, "{}", descriptor.id);
     }
 

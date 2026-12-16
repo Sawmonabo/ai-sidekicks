@@ -22,6 +22,7 @@ use crate::hooks::server::{
     CodexHookDispatch, CodexHookEvent, CodexHookInput, HOOK_INPUT_UNREADABLE_REASON,
     failure_answer, read_hook_thread_id,
 };
+use crate::run::routes::CodexRunRoutes;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexRequestAttempt;
 use crate::session::errors::CodexError;
@@ -34,6 +35,7 @@ static HOOK_TOOL_CALL_PREFIX: LazyLock<String> =
 /// The dispatch point every hooks entry one driver's spawns open answers its calls through.
 pub(crate) struct CodexHookTools {
     dispatch: CodexHookDispatch,
+    routes: Arc<CodexRunRoutes>,
 }
 
 /// One spawn's hooks entry, answering for the conversations of its session alone.
@@ -52,8 +54,12 @@ pub(crate) struct CodexHookOnlyTools;
 
 impl CodexHookTools {
     /// Answers through a dispatch point asking `answerers` in order.
-    pub(crate) fn new(answerers: Vec<Arc<dyn CodexHookAnswerer>>) -> Self {
+    pub(crate) fn new(
+        answerers: Vec<Arc<dyn CodexHookAnswerer>>,
+        routes: Arc<CodexRunRoutes>,
+    ) -> Self {
         Self {
+            routes,
             dispatch: CodexHookDispatch::new(answerers),
         }
     }
@@ -205,6 +211,30 @@ impl HookToolServer for CodexSessionHookTools {
                 if event_name != Some(hook.config_name()) {
                     return HookToolAnswer::NoSuchTool;
                 }
+                if hook == CodexHook::SubagentStop {
+                    let helper = call.arguments.get("agent_id").and_then(Value::as_str);
+                    let Some(run) = helper.and_then(|thread| {
+                        self.tools.routes.helper_run_on(self.session_id, thread)
+                    }) else {
+                        return HookToolAnswer::Answered(String::new());
+                    };
+                    let Some(answers) = token
+                        .run_until_cancelled(
+                            self.tools
+                                .routes
+                                .background_tasks
+                                .take_helper_answers(run, true),
+                        )
+                        .await
+                    else {
+                        return HookToolAnswer::Canceled;
+                    };
+                    return HookToolAnswer::Answered(if answers.is_empty() {
+                        String::new()
+                    } else {
+                        serde_json::json!({"decision":"block", "reason":answers}).to_string()
+                    });
+                }
                 let Ok(attempt) =
                     serde_json::from_value::<CodexRequestAttempt>(Value::Object(call.arguments))
                 else {
@@ -226,10 +256,31 @@ impl HookToolServer for CodexSessionHookTools {
                 arguments: call.arguments,
                 meta: call.meta,
             };
-            match self.tools.dispatch.answer(event, call, token).await {
-                Some(answer) => HookToolAnswer::Answered(answer.to_hook_output(event)),
-                None => HookToolAnswer::Canceled,
+            let Some(mut answer) = self.tools.dispatch.answer(event, call, token).await else {
+                return HookToolAnswer::Canceled;
+            };
+            if event == CodexHookEvent::PostToolUse
+                && let Ok(thread) = conversation
+                && let Some(run) = self.tools.routes.helper_run_on(self.session_id, &thread)
+            {
+                let answers = self
+                    .tools
+                    .routes
+                    .background_tasks
+                    .take_helper_answers(run, false)
+                    .await;
+                if !answers.is_empty() {
+                    if let CodexHookAnswer::Context { additional_context } = &mut answer {
+                        additional_context.push_str("\n\n");
+                        additional_context.push_str(&answers);
+                    } else {
+                        answer = CodexHookAnswer::Context {
+                            additional_context: answers,
+                        };
+                    }
+                }
             }
+            HookToolAnswer::Answered(answer.to_hook_output(event))
         }
         .boxed()
     }
@@ -349,7 +400,11 @@ mod tests {
 
     // The hooks entry of `session`'s spawn, its dispatch point asking the hook-only refusal alone.
     fn entry_of(session: &TestCodexSession) -> Arc<dyn HookToolServer> {
-        Arc::new(CodexHookTools::new(vec![Arc::new(CodexHookOnlyTools)])).for_session(
+        Arc::new(CodexHookTools::new(
+            vec![Arc::new(CodexHookOnlyTools)],
+            Arc::default(),
+        ))
+        .for_session(
             session.task.record.session_id,
             &session.task.record.service,
             Arc::default(),
@@ -453,7 +508,7 @@ mod tests {
             session.task.record.session_id,
         );
         service.release_thread("thread-of-a-stopped-helper");
-        let tools = CodexHookTools::new(vec![Arc::new(CodexHookOnlyTools)]);
+        let tools = CodexHookTools::new(vec![Arc::new(CodexHookOnlyTools)], Arc::default());
         let services = [Arc::clone(service)];
         let token = CancellationToken::new();
 

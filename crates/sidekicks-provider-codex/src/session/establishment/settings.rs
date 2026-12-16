@@ -315,6 +315,7 @@ pub(crate) struct CodexPersonalPermissions {
 }
 
 enum PermissionsHome<'model> {
+    TerminalCopy,
     Account(Option<CodexCompactionRequest<'model>>),
     Personal,
 }
@@ -366,14 +367,30 @@ pub(crate) async fn read_codex_personal_permissions(
     Ok(personal)
 }
 
+/// Reads the terminal's own enforced denies without trusting the project on its copy.
+pub(crate) async fn read_terminal_denies(
+    service: Arc<CodexService>,
+    folder: &Path,
+) -> Result<Vec<CodexPersonalDeny>, CodexError> {
+    Ok(
+        read_selected_permissions_on(service, folder, PermissionsHome::TerminalCopy)
+            .await?
+            .denies,
+    )
+}
+
 async fn read_selected_permissions_on(
     service: Arc<CodexService>,
     working_directory: &Path,
     home: PermissionsHome<'_>,
 ) -> Result<CodexPersonalPermissions, CodexError> {
     let connection = service.connection()?;
-    let folder =
-        read_codex_config::<CodexSessionConfig>(&connection, Some(working_directory), true).await?;
+    let folder = read_codex_config::<CodexSessionConfig>(
+        &connection,
+        Some(working_directory),
+        !matches!(home, PermissionsHome::TerminalCopy),
+    )
+    .await?;
     let requirements = read_codex_requirements(&connection)
         .await?
         .unwrap_or_default();
@@ -397,7 +414,7 @@ async fn read_selected_permissions_on(
         PermissionsHome::Account(Some(request)) => {
             settings.compaction = request.resolve(&service, folder.config.window).await;
         }
-        PermissionsHome::Account(None) => {}
+        PermissionsHome::Account(None) | PermissionsHome::TerminalCopy => {}
         PermissionsHome::Personal => settings.writable_roots = folder.personal_writable_roots()?,
     }
     Ok(settings)

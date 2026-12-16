@@ -28,6 +28,7 @@ use crate::path::rules::PathRules;
 
 mod client;
 mod guest;
+mod interop;
 pub mod loopback;
 mod stream;
 #[cfg(windows)]
@@ -40,8 +41,10 @@ pub use client::{
     running_distributions, statuses, stop,
 };
 pub use guest::{
-    guest_environment, guest_folders, prepare_guest, runtime_folders, serve, stop_recorded_server,
+    GuestRequestHold, guest_environment, guest_folders, hold_guest_request, prepare_guest,
+    runtime_folders, serve, stop_recorded_server,
 };
+pub use interop::start_terminal_bridge;
 pub use stream::{MAX_FRAME_BYTES, WslReceiver, WslSender, WslStream};
 
 /// Whether this spawner can launch distributions on behalf of a configured Windows daemon.

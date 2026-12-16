@@ -14,12 +14,8 @@ use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_ipc::protocol_negotiation::ProtocolNegotiator;
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_ipc::stream::subscriptions::Subscriptions;
-use sidekicks_platforms::{
-    KeepAwakeHold, PowerSourceWatch, WakeWatch, WallClock, WallClockTimer, check_socket_path,
-    check_unix_domain_socket_path, read_command_argument_limit,
-};
+use sidekicks_platforms::{KeepAwakeHold, PowerSourceWatch, WakeWatch, WallClock, WallClockTimer};
 use sidekicks_policy::authorizer::Authorizer;
-use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::command::channel::remove_channel_folders;
 use sidekicks_provider::tool_call_arguments::remove_left_tool_call_arguments;
 use sidekicks_recovery::database_file::copy::DatabaseFileCopier;
@@ -31,7 +27,7 @@ use sidekicks_shell::orphan::guard::open_orphan_guard;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
 use sidekicks_store::credential_store::os::KEYCHAIN_CALL_TIMEOUT;
-use sidekicks_store::data_folder::{data_folder, program_link_folder, tools_folder};
+use sidekicks_store::data_folder::program_link_folder;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME,
 };
@@ -48,21 +44,14 @@ use crate::bootstrap::{SecureDefaults, SecureDefaultsConfig};
 use crate::daemon::artifact_methods::{ArtifactMethodsDeps, register_artifact_methods};
 use crate::daemon::backup::git_folders::BackupGitFolders;
 use crate::daemon::backup::roots::mirror_roots_reader;
-use crate::daemon::backup::run::{
-    BackupDeps, Backups, backup_folder, backup_manifest_facts, default_backup_folder,
-};
-use crate::daemon::bun::BunInstall;
+use crate::daemon::backup::run::{BackupDeps, Backups, backup_manifest_facts};
 use crate::daemon::configuration::ConfigurationStore;
-use crate::daemon::crash::monitor::{crash_monitor_socket_path, remove_dead_monitor_sockets};
 use crate::daemon::keep_awake::{KeepAwakeDeps, keep_machine_awake};
-use crate::daemon::machine_settings::file::{MachineSettingsFile, machine_settings_file_path};
 use crate::daemon::process::DaemonProcess;
-use crate::daemon::process::crash_monitor::CrashMonitor;
 use crate::daemon::process::damage_gate::DispatchDamageWatch;
 use crate::daemon::process::database::{DatabaseFileStart, open_database_file};
 use crate::daemon::process::jobs::{IdleMemoryCollect, JobDeps, schedule_jobs};
 use crate::daemon::process::mcp_attribution::McpAttributionFills;
-use crate::daemon::process::method_inputs::error::MethodInputsError;
 use crate::daemon::process::method_inputs::wire_forms::device_id_of;
 use crate::daemon::process::method_inputs::{MethodInputsStart, register_method_inputs};
 use crate::daemon::process::method_tables::gate_chain;
@@ -78,6 +67,7 @@ use crate::daemon::process::repo_services::{
     RepoServiceStart, build_repo_services, make_worktrees_folder, start_repo_attachments,
 };
 use crate::daemon::process::session_services::{follow_binding_cursors, start_session_attachments};
+use crate::daemon::process::start::environment::{PreparedEnvironment, read_backup_settings};
 use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::start::options::DaemonStartOptions;
 use crate::daemon::process::supervision::ServingSocketHooks;
@@ -85,23 +75,22 @@ use crate::daemon::process::tool_server::{
     ToolServerStart, bind_tool_server_listener, read_tool_server_key, register_tool_server,
 };
 use crate::daemon::process::workspace_services::settle_interrupted_creations;
-use crate::daemon::run_folder::{bind_socket, mint_session_token, prepare_run_folder};
+use crate::daemon::run_folder::bind_socket;
 use crate::daemon::service_status::remove_service_status;
 use crate::daemon::start_stopped_error::DaemonStartStoppedError;
-use crate::data_acts::export::set_aside_cut_short_export;
-use crate::data_acts::isolation::{check_isolated_process_state, check_isolated_store_state};
+use crate::daemon::terminal_bridge::{self, Bridge, ToolSources};
+use crate::data_acts::isolation::check_isolated_store_state;
 use crate::ipc::handlers::agent::callback_tool::register_callback_tool_list;
 use crate::ipc::local_gateway::{GatewayServices, LocalGateway};
 use crate::observability::diagnostic_buckets::expiry::{
     DiagnosticExpiryDeps, live_diagnostic_files,
 };
 use crate::orchestration::session_directory::SessionDirectory;
-use crate::orchestration::session_messages::SessionMessageService;
-use crate::orchestration::session_messages::states::SendStates;
 use sidekicks_workspace::managed::watermark::{
     managed_writes_watermark_path, read_managed_writes_watermark,
 };
 
+mod environment;
 pub(crate) mod error;
 pub(crate) mod options;
 
@@ -136,53 +125,15 @@ impl DaemonProcess {
         }
         let (home_folder, run_folder, daemon_program) =
             (home_folder.as_path(), &run_folder, daemon_program.as_path());
-        let monitor_socket_path =
-            crash_monitor_socket_path(&run_folder.folder_path, std::process::id());
-        check_socket_path(&run_folder.socket_path).map_err(|source| {
-            DaemonStartError::SocketPathRefused {
-                path: run_folder.socket_path.clone(),
-                source,
-            }
-        })?;
-        let askpass_socket_path = run_folder.askpass_socket_path();
-        for path in std::iter::once(&monitor_socket_path).chain(askpass_socket_path.as_ref()) {
-            check_unix_domain_socket_path(path).map_err(|source| {
-                DaemonStartError::SocketPathRefused {
-                    path: path.clone(),
-                    source,
-                }
-            })?;
-        }
-        let data_folder = data_folder(home_folder);
-        if is_isolated {
-            check_isolated_process_state(&data_folder)
-                .await
-                .map_err(DaemonStartError::IsolatedData)?;
-        }
-        let bun = Arc::new(
-            BunInstall::for_release(&tools_folder(&data_folder))
-                .map_err(DaemonStartError::BunClient)?,
-        );
-        if is_isolated {
-            bun.skip_download()
-                .await
-                .map_err(DaemonStartError::BunProgram)?;
-        }
-        prepare_run_folder(run_folder).await?;
-        remove_dead_monitor_sockets(&run_folder.folder_path).await;
-        // Under the data folder's lock and before the socket binds, so no export runs meanwhile;
-        // the folder is renamed aside here and removed once the socket serves.
-        let cut_short_export = set_aside_cut_short_export(&data_folder).await;
-        let session_token = mint_session_token().map_err(DaemonStartError::SessionToken)?;
-        self.crash_monitor = Some(CrashMonitor::start(
-            &self.spawner,
-            daemon_program,
-            monitor_socket_path,
-            home_folder,
-        ));
-        let shell_lines = Arc::new(ShellLineReadingBound::new(
-            read_command_argument_limit().map_err(DaemonStartError::CommandArgumentLimit)?,
-        ));
+        let PreparedEnvironment {
+            data_folder,
+            bun,
+            cut_short_export,
+            session_token,
+            shell_lines,
+        } = self
+            .prepare_environment(home_folder, run_folder, daemon_program, is_isolated)
+            .await?;
         let capture = base_environment.start(&self.spawner, home_folder, &self.work_stop);
         let (login_environment, orphan_guard) =
             tokio::join!(capture, open_orphan_guard(&data_folder));
@@ -190,22 +141,7 @@ impl DaemonProcess {
         self.orphan_guard = Some(Arc::clone(&orphan_guard));
         let login_environment = login_environment.map_err(DaemonStartError::BaseEnvironment)?;
         let base_environment = sidekicks_platforms::LoginEnvironment::new(&login_environment);
-        let settings = Arc::new(MachineSettingsFile::new(machine_settings_file_path(
-            home_folder,
-        )));
-        // The repair reads the newest backup, which a failed settings read still finds in the
-        // default folder.
-        let backup_folder = match backup_folder(&settings, home_folder).await {
-            Ok(folder) => folder,
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the backup settings could not be read, so the repair reads the default \
-                     backups folder"
-                );
-                default_backup_folder(home_folder)
-            }
-        };
+        let (settings, backup_folder) = read_backup_settings(home_folder).await;
         let shell = SqliteShell::new(daemon_program.to_path_buf(), self.spawner.clone());
         let copier = Arc::new(DatabaseFileCopier::new(
             daemon_program.to_path_buf(),
@@ -485,17 +421,6 @@ impl DaemonProcess {
             providers: Arc::clone(&providers.registry),
             read_damaged_from_sequence,
         });
-        // Every driver's readings of a message between sessions reach the one sender of them.
-        let session_messages = Arc::new(SessionMessageService {
-            directory: Arc::clone(&session_directory),
-            staging: Arc::clone(&artifacts.staged_attachments),
-            states: SendStates::default(),
-        });
-        providers
-            .ports
-            .session_message_readings
-            .register(session_messages as _)
-            .map_err(MethodInputsError::from)?;
         let in_flight: Arc<OnceLock<Arc<InFlightMutations>>> = Arc::default();
         let page_host = Arc::default();
         let inputs = register_method_inputs(
@@ -529,7 +454,7 @@ impl DaemonProcess {
                 configuration: Arc::clone(&configuration),
                 backups: Arc::clone(&backups),
                 bun: Arc::clone(&bun),
-                list_feed,
+                list_feed: Arc::clone(&list_feed),
                 plan_holds: Arc::new(StoredPlanHolds),
                 orphan_guard,
                 copier,
@@ -587,8 +512,8 @@ impl DaemonProcess {
         let mcp_inventory = inputs.mcp_inventory;
         let mcp_owed_sign_outs = inputs.mcp_owed_sign_outs;
         let mcp_mutations = Arc::clone(self.mcp_mutations.insert(inputs.mcp_mutations));
-        self.mcp_sign_ins = Some(inputs.mcp_sign_ins);
-        self.mcp_client = Some(inputs.mcp_client);
+        self.mcp_sign_ins = Some(Arc::clone(&inputs.mcp_sign_ins));
+        self.mcp_client = Some(Arc::clone(&inputs.mcp_client));
         let mut provider_accounts = inputs.provider_accounts;
         self.restart_settle = Some(inputs.restart_settle);
         // The recovery pass's resumes are the first spawns and need the route, so the start waits
@@ -614,7 +539,32 @@ impl DaemonProcess {
         let session = self.session.insert(inputs.session);
         let offered_session_tools = Arc::clone(&inputs.offered_session_tools);
         // Before the socket and the recovery pass, whose resumes are the first spawns.
+        let session_messages = inputs.session_messages;
+        providers
+            .ports
+            .session_message_readings
+            .register(session_messages.clone() as _)
+            .map_err(DaemonStartError::ToolServer)?;
         self.tool_server = register_tool_server(ToolServerStart {
+            actions: crate::agent_tools::session::SessionActions {
+                tasks: crate::agent_tools::tasks::BackgroundTasks::new(
+                    &providers.ports,
+                    Arc::clone(&session_messages),
+                ),
+                folders: inputs.folders,
+                forks: inputs.forks,
+                groups: inputs.groups,
+                changes: Arc::clone(&session.changes),
+                tags: Arc::clone(&session.tags),
+                links: Arc::clone(&session.links),
+                providers: Arc::clone(&session.provider_sessions),
+                cursors: Arc::clone(&session.binding_cursors),
+                messages: Arc::clone(&session_messages),
+            },
+            mcp_client: inputs.mcp_client,
+            mcp_dispatch: inputs.mcp_dispatch,
+            sign_ins: inputs.mcp_sign_ins,
+            spawner: self.spawner.clone(),
             browser: inputs.browser,
             settings: settings
                 .watch()
@@ -669,9 +619,28 @@ impl DaemonProcess {
             .expect("the tool server's registration fixes the offered session tools");
         register_callback_tool_list(&mut builder, offered_session_tools)?;
         let queue = Arc::clone(&session.queue);
+        let bridge = Bridge::register(
+            &mut builder,
+            &self.spawner,
+            Arc::clone(&reads),
+            list_feed,
+            Arc::clone(&followers),
+            ToolSources {
+                providers: Arc::clone(&providers.registry),
+                host: Arc::clone(
+                    providers
+                        .ports
+                        .callback_tool_host
+                        .port()
+                        .expect("the tool server registers the callback host"),
+                ),
+                offered: offered_session_tools,
+            },
+        )?;
+        let terminals = Arc::clone(&session.terminals);
         let caller_check = CallerCheck::new(
             Arc::clone(&caller_process_reader),
-            Arc::new(Default::default),
+            Arc::new(move || terminals.process_ids().into_iter().collect()),
             Arc::clone(&providers.provider_services),
         );
         let negotiator =
@@ -701,9 +670,15 @@ impl DaemonProcess {
         };
         self.gateway = Some(
             bind_socket(
-                || LocalGateway::start(services, caller_process_reader, &secure_defaults),
+                || {
+                    LocalGateway::start(
+                        services,
+                        Arc::clone(&caller_process_reader),
+                        &secure_defaults,
+                    )
+                },
                 run_folder,
-                session_token,
+                session_token.clone(),
             )
             .await?,
         );
@@ -866,6 +841,10 @@ impl DaemonProcess {
                 "a session's waiting runs could not be recovered, so they wait for its next send"
             );
         }
+        session_messages
+            .recover()
+            .await
+            .map_err(DaemonStartError::SessionMessages)?;
         if has_recovery_run {
             let status = &self.database.as_ref().expect("the database is open").status;
             self.workflows
@@ -881,6 +860,18 @@ impl DaemonProcess {
             .expect("workflows start before recovery")
             .triggers
             .start();
+        self.terminal_bridge = Some(
+            terminal_bridge::serve(
+                bridge,
+                run_folder,
+                caller_process_reader,
+                &caller_check,
+                &session_token,
+                self.spawner.clone(),
+                self.work_stop.clone(),
+            )
+            .await,
+        );
         self.process_state.mark_ready();
         tracing::info!(
             process_id = std::process::id(),

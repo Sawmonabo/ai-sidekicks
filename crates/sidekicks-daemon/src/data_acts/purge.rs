@@ -118,6 +118,9 @@ pub(crate) mod rows;
 /// every row, though files already deleted stay gone, and purging it again finishes it.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SessionPurgeError {
+    /// The other session could not be told a message was not delivered.
+    #[error(transparent)]
+    Messages(#[from] crate::orchestration::session_messages::send::SessionSendError),
     /// The session is in no state its caller purges from; `None` when it has no row.
     #[error("the session cannot be purged from its state")]
     NotMarkable {
@@ -203,6 +206,9 @@ pub(crate) struct SessionPurgeReport {
 
 /// What the purge deletes through.
 pub(crate) struct SessionPurgeDeps {
+    /// Closes deliveries that need either end of this session's log.
+    pub(crate) messages:
+        std::sync::Weak<crate::orchestration::session_messages::SessionMessageService>,
     /// The writer every delete and the mark go through; its connection has `secure_delete` on.
     pub(crate) writer: Arc<DatabaseWriter>,
     /// The read pool every read goes through.
@@ -319,8 +325,17 @@ impl SessionPurge {
         operation_id: &FreeFormText<EVENT_FIELD_MAX_LEN>,
     ) -> Result<Vec<SessionId>, SessionPurgeError> {
         let deps = &self.deps;
+        let messages = deps.messages.upgrade();
+        let deliveries = match &messages {
+            Some(service) => Some(service.deliveries.acquire(session_id).await),
+            None => None,
+        };
         let _transition = deps.transition_lock.acquire(session_id).await;
         let row = self.mark(session_id, caller).await?;
+        if let Some(service) = &messages {
+            service.discard_for_purge(session_id).await?;
+        }
+        drop(deliveries);
         deps.list_feed.refresh([session_id]);
         deps.project_list_feed.refresh_sessions(&[session_id]);
         let targets = deps
@@ -398,6 +413,9 @@ impl SessionPurge {
                 operation_id,
             )
             .await?;
+        if let Some(service) = messages {
+            service.forget_sender_notes(session_id);
+        }
         deps.recovery.mark_session_deleted(&session_id);
         // A name left behind only makes a later start read it and settle nothing.
         if let Err(error) = deps.stop_intent.drop_named(&session_id).await {

@@ -258,6 +258,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         "auto-accept",
     ],
     callback_tools_asked: true,
+    terminal_tool_level: Some(crate::session::permission_level::terminal_tool_level),
     // A tool whose listing carries this `_meta` key set to `true` is sent in full, never deferred
     // behind its tool search.
     agent_tool_changes: sidekicks_provider::driver::agent_tools::AgentToolChanges::Relist,

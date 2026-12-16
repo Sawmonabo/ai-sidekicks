@@ -258,6 +258,9 @@ impl CodexFrameDelivery {
                     self.deliver_terminal(record, gate, &frame, &turn_id, &turn_run, dispatch)
                         .await;
                 } else if turn_run.ending == CodexTurnEnding::Interrupted {
+                    self.dependencies
+                        .peer_messages
+                        .interrupt(record.session_id, turn_run.run_id);
                     self.dependencies.run_routes.forget_run(turn_run.run_id);
                 }
                 // Read before the turn's memory is forgotten below.
@@ -687,6 +690,9 @@ impl CodexFrameDelivery {
         terminal: CodexTurnTerminal,
         dispatch: &mut CodexFrameDispatch,
     ) {
+        self.dependencies
+            .peer_messages
+            .end_turn(record.session_id, &terminal.change);
         let run_id = terminal.change.run_id;
         let to = terminal.change.entry.state();
         let lifecycle = InboundDelivery::RunLifecycle {

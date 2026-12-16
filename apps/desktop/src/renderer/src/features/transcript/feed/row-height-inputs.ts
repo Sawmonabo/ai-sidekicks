@@ -10,6 +10,7 @@ import { type RowHeightKind } from "../rows/height-kind.js";
 import { classifyTranscriptRow, isFoldableCall } from "../rows/kind.js";
 import { type TranscriptViewportBinding } from "../viewport/hooks/useTranscriptViewport.js";
 import { type TranscriptWindowModel } from "../window/transcript-window.js";
+import { sessionToolOpen } from "../rows/session-tool.js";
 import { densityFor } from "./fold-state.js";
 
 /** How the feed draws a row of its list, beyond the row itself. */
@@ -126,9 +127,11 @@ export function rowHeightKindOf(
   if (kind !== "tool-call") {
     return kind;
   }
+  const folded = densityFor(row.id, drawing.foldedCallRowIds) === "collapsed";
   if (
-    !isFoldableCall(row, drawing.isRevealing(row.id)) ||
-    densityFor(row.id, drawing.foldedCallRowIds) === "collapsed"
+    row.sessionTool === undefined
+      ? !isFoldableCall(row, drawing.isRevealing(row.id)) || folded
+      : !sessionToolOpen(row, folded)
   ) {
     return "tool-call-collapsed";
   }

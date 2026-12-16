@@ -55,6 +55,7 @@ impl AgentToolServerRoute {
     ) -> Self {
         let largest_schema_bytes = session_tools
             .iter()
+            .chain(&super::tasks::TOOLS)
             .map(|tool| {
                 (tool.listed_schema)()
                     .expect("each listed schema writes, as the daemon's listing test shows")
@@ -78,6 +79,41 @@ impl AgentToolServerRoute {
             key,
             schema_bound_bytes: largest_schema_bytes + SCHEMA_BOUND_MARGIN_BYTES,
         }
+    }
+
+    fn registration(
+        &self,
+        guard: &ToolServerEntryGuard,
+    ) -> Option<(
+        u16,
+        Box<sidekicks_provider::port::tool_server_route::RegisterServers>,
+    )> {
+        let proxy = self.entries.proxy.clone()?;
+        let key = Arc::clone(&self.key);
+        let registration = guard.registration();
+        Some((
+            self.port,
+            Box::new(move |servers, port| {
+                let mut entries = Vec::with_capacity(servers.len());
+                let mut admitted = Vec::with_capacity(servers.len());
+                for server in servers {
+                    let path = registration.path(&server);
+                    let token = key.secret_of(&path);
+                    entries.push(ToolServerRouteEntry {
+                        server_name: server.provider_name.as_str().to_owned(),
+                        url: format!("http://127.0.0.1:{port}{path}"),
+                        http_headers: vec![(
+                            AUTHORIZATION_HEADER.to_owned(),
+                            (*token.header_value()).clone(),
+                        )],
+                        tool_input_schema_max_bytes: 0,
+                    });
+                    admitted.push((server, path, token));
+                }
+                registration.replace(proxy.as_ref(), admitted, &[]);
+                entries
+            }),
+        ))
     }
 
     // Adds `spawn`'s entry on each of `server_names`. Answers each server's entry as the spawn's
@@ -136,8 +172,10 @@ impl ToolServerRoute for AgentToolServerRoute {
     fn open(&self, spawn: ToolServerSpawn, server_names: &[&'static str]) -> OpenedToolServerRoute {
         let (entries, guard) = self.open_entry(spawn, server_names);
         let browser = guard.browser();
+        let registration = self.registration(&guard);
         let mut opened = OpenedToolServerRoute::new(entries, Box::new(guard));
         opened.browser = browser;
+        opened.registration = registration;
         opened
     }
 
@@ -153,8 +191,10 @@ impl ToolServerRoute for AgentToolServerRoute {
             .adopt(session_id, conversation, Arc::clone(&self.key));
         // The adoption goes first, so it never answers through an entry already let go.
         let browser = guard.browser();
+        let registration = self.registration(&guard);
         let mut opened = OpenedToolServerRoute::new(entries, Box::new((adoption, guard)));
         opened.browser = browser;
+        opened.registration = registration;
         opened
     }
 

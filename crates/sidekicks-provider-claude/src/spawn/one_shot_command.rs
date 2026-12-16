@@ -36,6 +36,13 @@ pub(crate) enum ClaudeCommandInput<'a> {
     KeepErrors,
     /// Write a single JSON object to stdin without retaining errors.
     Secrets(&'a [u8]),
+    /// A question on a terminal copy, written on stdin, with only deny rules in its settings.
+    Question {
+        /// The question, kept off the command line.
+        text: &'a str,
+        /// The provider and person's denies, with no allows.
+        permissions: crate::session::transport::control::ClaudePermissionsDocument,
+    },
 }
 
 /// How a one-shot command ended.
@@ -111,12 +118,21 @@ pub(crate) async fn run_claude_one_shot(
         .guest
         .as_ref()
         .and_then(|guest| account_home.map(|path| guest.host_path(path)));
-    let settings = compose_claude_subcommand_settings(
+    let mut settings = compose_claude_subcommand_settings(
         &executable.environment,
         host_home.as_deref().or(account_home),
     )
     .await
     .map_err(ClaudeOneShotError::SettingsCopy)?;
+    let keeps_errors = matches!(input, ClaudeCommandInput::KeepErrors);
+    let bytes = match input {
+        ClaudeCommandInput::Closed | ClaudeCommandInput::KeepErrors => None,
+        ClaudeCommandInput::Secrets(bytes) => Some(bytes),
+        ClaudeCommandInput::Question { text, permissions } => {
+            settings.permissions = Some(permissions);
+            Some(text.as_bytes())
+        }
+    };
     let arguments = compose_claude_subcommand_arguments(&settings, arguments);
     if let Some(guest) = &executable.guest {
         let command = sidekicks_provider::wsl::GuestCommand {
@@ -129,14 +145,13 @@ pub(crate) async fn run_claude_one_shot(
         let child = sidekicks_provider::wsl::launch(spawner, &guest.place, command, None)
             .await
             .map_err(ClaudeOneShotError::Start)?;
-        let keep_errors = matches!(input, ClaudeCommandInput::KeepErrors);
         let _ends = child.ends;
         return finish_command(
             Some(child.input),
             Some(child.output),
-            keep_errors.then_some(child.error),
+            keeps_errors.then_some(child.error),
             take_output,
-            input,
+            bytes,
             async move { child.exit.await.map_err(io::Error::other)? },
         )
         .await;
@@ -148,7 +163,7 @@ pub(crate) async fn run_claude_one_shot(
         working_folder,
     );
     command
-        .stdin(if matches!(input, ClaudeCommandInput::Secrets(_)) {
+        .stdin(if bytes.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -158,7 +173,7 @@ pub(crate) async fn run_claude_one_shot(
         } else {
             Stdio::null()
         })
-        .stderr(if matches!(input, ClaudeCommandInput::KeepErrors) {
+        .stderr(if keeps_errors {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -174,7 +189,7 @@ pub(crate) async fn run_claude_one_shot(
         child.stdout().take(),
         child.stderr().take(),
         take_output,
-        input,
+        bytes,
         async move {
             child
                 .wait()
@@ -190,11 +205,11 @@ async fn finish_command(
     output: Option<impl tokio::io::AsyncRead + Unpin>,
     error_output: Option<impl tokio::io::AsyncRead + Unpin>,
     take_output: Option<&mut ClaudeOneShotOutputTaker<'_>>,
-    input: ClaudeCommandInput<'_>,
+    bytes: Option<&[u8]>,
     wait: impl Future<Output = io::Result<ChildExit>>,
 ) -> Result<ClaudeOneShotExit, ClaudeOneShotError> {
     let send_input = async move {
-        if let (Some(mut stdin), ClaudeCommandInput::Secrets(bytes)) = (stdin, input) {
+        if let (Some(mut stdin), Some(bytes)) = (stdin, bytes) {
             stdin.write_all(bytes).await?;
         }
         Ok::<(), io::Error>(())

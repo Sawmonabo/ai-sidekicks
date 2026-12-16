@@ -730,6 +730,7 @@ impl Fixture {
                 AgentQueueItemCreateRequest {
                     session_id: self.session_id,
                     to: None,
+                    mentions: Vec::new(),
                     workspace_id: None,
                     client_idempotency_key: key.clone(),
                     content: MessageText::new("Look again".to_owned()).expect("a test message"),

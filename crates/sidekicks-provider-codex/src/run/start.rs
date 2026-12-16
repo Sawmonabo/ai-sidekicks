@@ -22,11 +22,13 @@ use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
+use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReadingPublisher;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::port_registration::PortRegistration;
 
 use crate::app_server_protocol::TURN_START_METHOD;
-use crate::attachments::resolve_codex_turn_message;
+use crate::attachments::{compose_codex_text_input, resolve_codex_turn_message};
 use crate::input_limit::message_too_large_refusal;
 use crate::output_speed::CodexSettledOutputSpeed;
 use crate::run::control::interrupt_codex_run;
@@ -55,6 +57,8 @@ pub(crate) const CODEX_TURN_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) struct CodexRunStartDependencies {
     /// The sessions' slots, through which a start reaches a session's queue.
     pub(crate) slots: Arc<CodexSessionSlots>,
+    /// Only the session lead takes delivery notes.
+    pub(crate) readings: Option<Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>>,
     /// The config forks a turn waits for and runs first.
     pub(crate) config_forks: Arc<CodexConfigForks>,
     /// The driver's run routes.
@@ -211,24 +215,51 @@ impl CodexRunStart {
                 binding_id,
                 withdrawn: Some(withdrawn),
             };
-            let send = self.begin_turn(&hold, inbound, begin, deadline).await?;
+            let session_id = inbound.session_id();
+            let readings = self
+                .dependencies
+                .readings
+                .as_ref()
+                .and_then(|port| port.port());
+            let notes = match readings.filter(|port| port.has_notes(session_id)) {
+                Some(port) => port
+                    .take_notes(session_id)
+                    .await
+                    .map_err(CodexError::Driver)?,
+                None => None,
+            };
+            let mut send = self.begin_turn(&hold, inbound, begin, deadline).await?;
             let params = send
                 .params
-                .as_ref()
+                .as_mut()
                 .expect("a run's own turn carries its params");
+            // The turn's saved opening is the original message, so a retry cannot repeat a note.
+            let receipt = notes.map(|notes| {
+                params.input.insert(0, compose_codex_text_input(notes.text));
+                notes.acknowledge
+            });
             let replied = send
                 .connection
                 .request_within(TURN_START_METHOD, params, deadline.remaining())
                 .await
                 .and_then(|reply| read_turn_id(&reply, TURN_START_METHOD));
-            self.settle_turn(
-                inbound,
-                run_id,
-                send.accepted,
-                CodexTurnStartOutcome::of_request(replied),
-            )
-            .await
-            .map_err(|error| {
+            let outcome = CodexTurnStartOutcome::of_request(replied);
+            let sent = !matches!(outcome, CodexTurnStartOutcome::NotStarted(_));
+            let settled = self
+                .settle_turn(inbound, run_id, send.accepted, outcome)
+                .await;
+            // A lost answer can hide an accepted turn. Only a proven refusal permits a resend.
+            if sent
+                && let Some(receipt) = receipt
+                && let Err(error) = receipt.await
+            {
+                tracing::error!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    %session_id,
+                    "could not record the delivery notes sent to Codex"
+                );
+            }
+            settled.map_err(|error| {
                 message_too_large_refusal(&error)
                     .map_or(error, |refusal| CodexError::Driver(refusal.into()))
             })

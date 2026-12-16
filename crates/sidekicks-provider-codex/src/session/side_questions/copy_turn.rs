@@ -53,6 +53,7 @@ struct CopyItem {
     #[serde(rename = "type")]
     item_type: Option<String>,
     text: Option<String>,
+    phase: Option<String>,
 }
 
 /// How a copy's turn ended, as its frame read.
@@ -153,7 +154,10 @@ impl CopyTurnMeter {
         match method {
             ITEM_COMPLETED_METHOD => read_codex_object::<CopyFrame>(params.get())
                 .and_then(|frame| frame.item)
-                .filter(|item| item.item_type.as_deref() == Some(AGENT_MESSAGE_ITEM_TYPE))
+                .filter(|item| {
+                    item.item_type.as_deref() == Some(AGENT_MESSAGE_ITEM_TYPE)
+                        && item.phase.as_deref() != Some("commentary")
+                })
                 .and_then(|item| item.text)
                 .filter(|text| !text.is_empty())
                 .map_or(CopyFrameReading::Other, CopyFrameReading::Reply),

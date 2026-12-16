@@ -19,7 +19,7 @@ use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
-use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, QueueItemId};
+use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, QueueItemId, SessionMention};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
@@ -65,6 +65,8 @@ const SEND_ATTEMPTS: usize = 3;
 /// One message as a person's send writes it: its new id, what it carries, the key it was sent
 /// under and the account a run it opens is admitted against.
 pub(crate) struct QueueSendMessage {
+    /// The sessions this message mentions.
+    pub(crate) mentions: Vec<SessionMention>,
     /// The new item.
     pub(crate) item_id: QueueItemId,
     /// The account the run this message opens is admitted against, resolved before the send.
@@ -232,6 +234,11 @@ impl QueueSends {
             let continues = matches!(route, SendRoute::InterruptedRun);
             let reached = self.deps.admission.reached_limit(session_id).await?;
             let send = RecordedSend {
+                mentions: if let QueueSendItem::Message { message, .. } = &item {
+                    message.mentions.clone()
+                } else {
+                    Vec::new()
+                },
                 spend_limit: if matches!(item, QueueSendItem::Message { .. }) {
                     reached
                 } else {
@@ -463,10 +470,13 @@ impl QueueSends {
                 let run_id = replaces
                     .target_run_id
                     .ok_or_else(|| queue_item_not_found(replaces_queue_item_id))?;
+                let mentions = message.mentions.clone();
                 let item = QueueSendItem::Message { message, device_id };
                 let attachment_kinds = self.read_attachment_kinds(session_id, &item).await?;
                 let item = new_item(session_id, &item, run_id, Some(replaces.id), false);
-                let edited = self.edit(hold, &replaces, item, attachment_kinds).await;
+                let edited = self
+                    .edit(hold, &replaces, item, attachment_kinds, mentions)
+                    .await;
                 // What was taken back goes again, edited or not.
                 self.deps.lifecycle.hand_or_continue(hold, run_id).await?;
                 Ok(WrittenSend {
@@ -512,7 +522,7 @@ impl QueueSends {
                         edited.bridge_task.clone_from(&original.bridge_task);
                     }
                     item.replaces_queue_item_id = Some(id);
-                    let edited = self.edit(hold, &old, item, Vec::new()).await;
+                    let edited = self.edit(hold, &old, item, Vec::new(), Vec::new()).await;
                     self.deps.lifecycle.hand_or_continue(hold, run_id).await?;
                     return edited;
                 }
@@ -536,6 +546,7 @@ impl QueueSends {
             None
         };
         let send = RecordedSend {
+            mentions: Vec::new(),
             spend_limit: if item.device_id.is_some() {
                 self.deps.admission.reached_limit(session_id).await?
             } else {
@@ -564,6 +575,7 @@ impl QueueSends {
         replaces: &QueueItemRecord,
         item: NewQueueItem,
         attachment_kinds: Vec<AttachmentKind>,
+        mentions: Vec<SessionMention>,
     ) -> Result<QueueItemRecord, QueueError> {
         let run_id = item.target_run_id;
         let mut taken_back = vec![replaces.clone()];
@@ -585,6 +597,7 @@ impl QueueSends {
             return Err(unreturned_refusal(replaces.id, reason).into());
         }
         let send = RecordedSend {
+            mentions,
             spend_limit: self.deps.admission.reached_limit(*hold.key()).await?,
             item,
             route: SendRoute::Edit {

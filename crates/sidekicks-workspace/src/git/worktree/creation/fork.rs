@@ -134,12 +134,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
     /// Releases the name and branch when a fork fails before its first write.
     pub async fn discard_fork(&self, pending: ForkWorktree) -> Vec<Box<dyn Error + Send + Sync>> {
         self.deps.setup.forget(&pending.id());
-        self.record_create_failure(
-            &pending.mount,
-            pending.folder(),
-            &pending.tree.name.branch_name,
-            &pending.id(),
-        )
-        .await
+        self.record_create_failure(&pending.mount, &pending.tree, &pending.id())
+            .await
     }
 }

@@ -91,23 +91,24 @@ pub(crate) struct CodexUnsettledOutputSpeedRun {
     pub(crate) awaits_settings_notice: bool,
 }
 
-/// What a steer carries: a message, whose echo, refusal or drop the queue or the daemon's own
-/// messages settle; the words a declined approval is followed by; or the app's note that the
-/// person moved the helpers a turn waits on to the background. Only a message is settled as one,
-/// since the other two were never sent as messages.
+/// Only an ordinary message can settle a queued item. Follow-ups and notes have their own
+/// effects when the provider echoes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexSteerContent {
     /// A message.
     Message,
     /// The reason or correction a declined approval is followed by.
     DeclineFollowUp,
-    /// The app's note.
+    /// The person's move of the helpers to the background.
     HelperMoveNote,
+    /// Results of the session's earlier sends, consumed only on echo.
+    DeliveryNote,
 }
 
 /// One steer sent into a live turn that Codex has yet to echo.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct CodexUnechoedSteer {
+    receipt: Option<oneshot::Sender<()>>,
     /// Its place among the steers the turn took, which is its prompt's place among the turn's
     /// prompts after the opening.
     pub(crate) place: usize,
@@ -118,7 +119,7 @@ pub(crate) struct CodexUnechoedSteer {
 }
 
 /// The steers sent into one live turn that Codex has yet to echo.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct CodexUnechoedSteers {
     /// Each unechoed steer, in send order.
     pub(crate) steers: Vec<CodexUnechoedSteer>,
@@ -521,14 +522,27 @@ impl CodexSessionRecord {
 }
 
 impl CodexUnechoedSteers {
-    /// Registers `message_id`, carrying `content`, at the turn's next place.
-    pub(crate) fn register(&mut self, message_id: QueueItemId, content: CodexSteerContent) {
+    /// Register the steer at the turn's next place. A delivery note gets a receipt that
+    /// resolves on echo and closes if the steer leaves the turn unread.
+    pub(crate) fn register(
+        &mut self,
+        message_id: QueueItemId,
+        content: CodexSteerContent,
+    ) -> Option<oneshot::Receiver<()>> {
+        let (receipt, echoed) = if content == CodexSteerContent::DeliveryNote {
+            let (send, receive) = oneshot::channel();
+            (Some(send), Some(receive))
+        } else {
+            (None, None)
+        };
         self.steers.push(CodexUnechoedSteer {
+            receipt,
             place: self.next_place,
             message_id,
             content,
         });
         self.next_place += 1;
+        echoed
     }
 
     /// Takes back `message_id`, which Codex did not take: it holds no prompt, so every later
@@ -550,7 +564,11 @@ impl CodexUnechoedSteers {
     /// it carried; `None` when it is not held.
     pub(crate) fn take_echoed(&mut self, message_id: QueueItemId) -> Option<CodexSteerContent> {
         let at = self.position(message_id)?;
-        Some(self.steers.remove(at).content)
+        let steer = self.steers.remove(at);
+        if let Some(receipt) = steer.receipt {
+            let _unheard = receipt.send(());
+        }
+        Some(steer.content)
     }
 
     /// Whether `message_id` is among the unechoed steers.

@@ -7,7 +7,7 @@
 //! paused run.
 
 use std::error::Error;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -40,6 +40,7 @@ use sidekicks_store::database::connection::read_pool::{
 
 use crate::driver_resolution::{LiveRunDriverError, resolve_live_run_driver};
 use crate::interventions::store::run_at_version_statement;
+use crate::messaging::paused_queue::PausedMessages;
 use crate::run::engine::RunEngine;
 use crate::run::engine::errors::{RunEngineError, RunResumeError};
 use crate::run::engine::turns::guards::TURN_END_TYPES_SQL;
@@ -245,6 +246,7 @@ pub struct RunPauseControl {
     engine: Arc<RunEngine>,
     providers: Arc<ProviderRegistry>,
     run_lock: KeyedLock<RunId>,
+    messages: OnceLock<Weak<dyn PausedMessages>>,
 }
 
 impl RunPauseControl {
@@ -260,7 +262,25 @@ impl RunPauseControl {
             engine,
             providers,
             run_lock: KeyedLock::new(),
+            messages: OnceLock::new(),
         }
+    }
+
+    /// Register the session delivery queue once the daemon has installed the provider ports.
+    pub fn set_messages(&self, messages: Weak<dyn PausedMessages>) {
+        self.messages
+            .set(messages)
+            .expect("one session delivery queue");
+    }
+
+    async fn resume_messages(&self, session_id: SessionId) -> Result<(), RunPauseError> {
+        if let Some(messages) = self.messages.get().and_then(Weak::upgrade) {
+            messages
+                .resume(session_id)
+                .await
+                .map_err(RunPauseError::MessagesNotAdmitted)?;
+        }
+        Ok(())
     }
 
     /// Moves a running run to `pausing`, then asks its driver to hold it at its next tool boundary;
@@ -288,9 +308,15 @@ impl RunPauseControl {
             .into());
         }
         let driver = resolve_live_run_driver(&self.providers, run_id, bound)?;
+        let messages = self.messages.get().and_then(Weak::upgrade);
+        let hold = match &messages {
+            Some(messages) => Some(messages.hold(run.session_id).await),
+            None => None,
+        };
         let pausing = self
             .move_at_expected_version(run_id, request.expected_run_version, RunStateEntry::Pausing)
             .await?;
+        drop(hold);
         match driver
             .pause_run(PauseRunParams {
                 session_id: run.session_id,
@@ -478,7 +504,9 @@ impl RunPauseControl {
         if is_held_lead_continue.get().is_some() {
             continued.continue_held_lead(running.session_id, run_id);
         }
+        let resumed_messages = self.resume_messages(running.session_id).await;
         admitted.map_err(RunPauseError::MessagesNotAdmitted)?;
+        resumed_messages?;
         Ok(RunResumed {
             response: run_control_response(run_id, &running),
             is_hold_lost: *is_hold_lost
@@ -695,7 +723,10 @@ impl RunPauseControl {
             .transition(back_to_running, RunWriteCompanions::default())
             .await
         {
-            Ok(_running) => RunPauseError::Driver(driver_error),
+            Ok(running) => match self.resume_messages(running.session_id).await {
+                Ok(()) => RunPauseError::Driver(driver_error),
+                Err(error) => error,
+            },
             Err(RunEngineError::Refused(RunRefusal::InvalidTransition { from_state, .. }))
                 if from_state != RunState::Pausing =>
             {

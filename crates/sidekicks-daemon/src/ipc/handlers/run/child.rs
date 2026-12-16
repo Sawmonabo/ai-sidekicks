@@ -87,13 +87,27 @@ pub(crate) fn register_child_run_controls(
             async move { Ok(controls.paused_update(request).await?) }.boxed()
         },
     )?;
+    let messages = Arc::clone(&methods.messages);
     registry.register::<AgentChildRunStopAll, _>(move |request, context: HandlerContext| {
         let controls = Arc::clone(&controls);
+        let messages = Arc::clone(&messages);
         async move {
             let actor = calling_person(&context, AgentChildRunStopAll::DESCRIPTOR.method)?;
-            Ok(controls
-                .stop_all(request, InterventionActor::Device(actor))
-                .await?)
+            let actor = InterventionActor::Device(actor);
+            let session = request.session_id;
+            let everything = request.interrupt_everything;
+            let sessions = async {
+                if everything {
+                    messages.interrupt_everything(session, actor.clone()).await
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            let (stopped, sessions) =
+                tokio::join!(controls.stop_all(request, actor.clone()), sessions);
+            let mut result = stopped?;
+            result.sessions = sessions.map_err(|error| HandlerError::Internal(Box::new(error)))?;
+            Ok(result)
         }
         .boxed()
     })

@@ -612,13 +612,17 @@ impl ClaudeSessionControls {
         text: String,
         binding_id: &RuntimeBindingId,
     ) -> Result<ClaudeOneTurnReply, DriverError> {
+        // The process runs on a separate task so it can still record usage after a stop.
+        let stop = CancellationToken::new();
+        let _stop_copy = matches!(copy.reach, ClaudeOneTurnReach::LockedDown { .. })
+            .then(|| stop.clone().drop_guard());
         let turn = self.run_one_turn(
             copy.legs.clone(),
             copy.provider_account_id.clone(),
             Some(copy.parent_provider_session_id.clone()),
             copy.reach.clone(),
             text,
-            CancellationToken::new(),
+            stop,
         );
         let charge = ClaudeOneTurnCharge {
             session_id: copy.legs.session_id,

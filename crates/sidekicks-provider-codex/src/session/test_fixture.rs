@@ -215,7 +215,11 @@ impl TestCodexSession {
         let pending_compactions = PendingCompactionRegistry::default();
         let ports = Arc::new(DriverPorts::new());
         let pricing = compose_codex_live_pricing(&ports);
+        let peer_messages = Arc::new(CodexPeerMessages::new(Arc::clone(
+            &ports.session_message_readings,
+        )));
         let delivery = Arc::new(CodexFrameDelivery::new(CodexFrameDeliveryDependencies {
+            peer_messages: Arc::clone(&peer_messages),
             calls: Arc::default(),
             engine: Arc::clone(&engine) as _,
             dispatch: Arc::clone(&engine) as _,
@@ -254,7 +258,7 @@ impl TestCodexSession {
                 services: CodexServiceRegistry::holding(&scripted),
                 tool_server_route: Arc::new(PortRegistration::new("tool server route")),
                 callback_tool_host: Arc::new(PortRegistration::new("callback tool host")),
-                hook_tools: Arc::new(CodexHookTools::new(Vec::new())),
+                hook_tools: Arc::new(CodexHookTools::new(Vec::new(), Arc::clone(&run_routes))),
                 reviewer_denials: Arc::new(PortRegistration::new("reviewer denial")),
                 pending_compactions,
                 session_relaunched: Arc::new(PortRegistration::new("session relaunched")),
@@ -269,6 +273,7 @@ impl TestCodexSession {
         };
         let daemon_turn_bindings = Arc::new(TestDaemonTurnBindings::new(lead_agent_id));
         let run_start = Arc::new(CodexRunStart::new(CodexRunStartDependencies {
+            readings: Some(Arc::clone(&ports.session_message_readings)),
             slots: Arc::clone(&slots),
             config_forks,
             run_routes: Arc::clone(&run_routes),
@@ -334,7 +339,7 @@ impl TestCodexSession {
                 run_control,
                 let_go_exits: Vec::new(),
                 pricing,
-                peer_messages: Arc::default(),
+                peer_messages,
                 items,
                 context_readings,
             },
@@ -420,7 +425,10 @@ impl TestCodexSession {
             helper_roles_folder: folder.join("roles"),
             tool_server_route: Arc::new(PortRegistration::new("tool server route")),
             callback_tool_host: Arc::new(PortRegistration::new("callback tool host")),
-            hook_tools: Arc::new(CodexHookTools::new(Vec::new())),
+            hook_tools: Arc::new(CodexHookTools::new(
+                Vec::new(),
+                Arc::clone(&self.task.run_routes),
+            )),
             delivery: Arc::clone(&self.task.calls.forks.delivery),
             run_routes: Arc::clone(&self.task.run_routes),
             provider_commands,

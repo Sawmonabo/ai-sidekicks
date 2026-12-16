@@ -220,6 +220,11 @@ pub(crate) async fn stop_work(
     if let Some(workflows) = process.workflows.take() {
         failures.extend(end_start_tasks(workflows.tasks(), remaining()).await);
     }
+    if let Some(bridge) = process.terminal_bridge.take()
+        && let Err(error) = bridge.await
+    {
+        tracing::warn!(%error, "the terminal bridge stopped early");
+    }
     // Its listener closed at the cancel, so no call comes past a cut wait.
     if let Some(gateway) = process.gateway.take() {
         process

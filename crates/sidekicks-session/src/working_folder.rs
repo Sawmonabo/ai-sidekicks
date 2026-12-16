@@ -42,7 +42,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::PathRules;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
@@ -64,7 +63,9 @@ use sidekicks_workspace::git::worktree::moved_tree::PendingFolderMoves;
 use sidekicks_workspace::git::worktree::occupancy::REPOSITORY_STANDING_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::rows::UNRELEASED_RUNS_STATEMENT_CAPACITY;
 use sidekicks_workspace::repo::errors::RepoRefusal;
-use sidekicks_workspace::row_guards::CHECKOUT_ROOT_METADATA_PATH;
+use sidekicks_workspace::row_guards::{
+    CHECKOUT_ROOT_METADATA_PATH, assert_absolute_execution_root,
+};
 use sidekicks_workspace::run_setup_gates::execution_root::SessionFolderMoves;
 use sidekicks_workspace::schema::MountOrigin;
 
@@ -264,15 +265,15 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             return Err(session_not_found(&session_id).into());
         }
         // A relative path would be completed from the daemon's own state into a wrong folder.
-        if !PathRules::NATIVE.names_complete_location(request.path.as_str()) {
+        let workspace = self.require_project_workspace(session_id).await?;
+        let folder = Path::new(request.path.as_str());
+        if assert_absolute_execution_root(folder, workspace.id, workspace.place.as_ref()).is_err() {
             return Err(DomainError::from(RepoRefusal::RootResolutionFailed {
                 reason: RepoMountRootResolutionReason::NotAbsolute,
                 detail: None,
             })
             .into());
         }
-        let folder = Path::new(request.path.as_str());
-        let workspace = self.require_project_workspace(session_id).await?;
         let response = |disposition| SessionWorkingFolderUpdateResponse {
             session_id,
             disposition,

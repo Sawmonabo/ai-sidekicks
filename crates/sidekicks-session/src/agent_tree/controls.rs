@@ -369,7 +369,10 @@ impl ChildRunControls {
             .append(draft, SessionEventLinkage::default())
             .await
             .map_err(SessionEventEmitError::from)?;
-        Ok(AgentChildRunStopAllResponse { children })
+        Ok(AgentChildRunStopAllResponse {
+            children,
+            sessions: Vec::new(),
+        })
     }
 
     // Where the child `child_handle` of `target_run_id` stands, refused as a control refuses an

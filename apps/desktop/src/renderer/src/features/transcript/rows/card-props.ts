@@ -5,6 +5,7 @@
 // `content`. Extending that contract means a member added to it reaches every card.
 
 import { type PublishedText } from "#renderer/lib/text/published.js";
+import type { OutputOpening } from "./bodies/OutputHeightCut.js";
 import type { TranscriptRowProps } from "./renderer.js";
 import type { FootnoteRegistry } from "./markdown/footnotes/registry.js";
 
@@ -27,4 +28,18 @@ export interface TranscriptCardProps extends Omit<
    * the change; absent where the card is drawn outside a transcript's list.
    */
   readonly holdRowInPlace?: (() => void) | undefined;
+}
+
+/** What a mount hands a tool card, beyond the row itself. */
+export interface ToolRowProps extends TranscriptCardProps {
+  /**
+   * Fold or open this call. Optional because density belongs to the list: without it the card
+   * renders a state rather than a control.
+   */
+  readonly onDensityToggle?: (() => void) | undefined;
+  /**
+   * The call's output's opening, held by the list so an opened output stays whole when the row
+   * scrolls out and back; without it the output is drawn whole.
+   */
+  readonly outputOpening?: OutputOpening | undefined;
 }

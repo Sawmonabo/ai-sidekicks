@@ -34,6 +34,8 @@ use crate::session::conversation_file::lines::ConversationLines;
 
 mod fold;
 
+pub(crate) use fold::read_terminal_turn;
+
 /// The size of each chunk a read of the transcript at a notice takes, so a long transcript is read
 /// in bounded pieces.
 const NOTICE_READ_LIMIT: usize = 64 * 1024;
@@ -44,6 +46,8 @@ pub(crate) struct ClaudePeerReplies {
     awaited: Mutex<AwaitedReplies>,
     // The waits a send handed back to be kept until their idle notice, by notice id.
     kept: Mutex<HashMap<String, ClaudePeerReplyWait>>,
+    // Wait calls rearmed after a restart await an idle notice without sending a message.
+    idle: Mutex<HashMap<String, oneshot::Sender<()>>>,
 }
 
 #[derive(Default)]
@@ -102,12 +106,53 @@ impl ClaudePeerReplies {
             readings,
             awaited: Mutex::default(),
             kept: Mutex::default(),
+            idle: Mutex::default(),
         }
+    }
+
+    /// Subscribes before a terminal is asked for its idle notice. Dropping the guard cancels it.
+    pub(crate) fn listen_for_idle(
+        self: &Arc<Self>,
+        notice_id: String,
+    ) -> (ClaudePeerReplyWait, oneshot::Receiver<()>) {
+        let (sender, receiver) = oneshot::channel();
+        lock(&self.idle).insert(notice_id.clone(), sender);
+        (
+            ClaudePeerReplyWait {
+                replies: Arc::downgrade(self),
+                notice_id,
+            },
+            receiver,
+        )
+    }
+
+    /// Stops watching a terminal transcript once the message was refused.
+    pub(crate) fn refused(&self, message_id: &str) {
+        let notice_id = lock(&self.awaited)
+            .notices
+            .iter()
+            .find_map(|(notice, (_, id))| (id == message_id).then(|| notice.clone()));
+        if let Some(notice_id) = notice_id {
+            self.forget(&notice_id);
+            let kept = lock(&self.kept).remove(&notice_id);
+            drop(kept);
+        }
+    }
+
+    /// Ends outstanding idle subscriptions and transcript watches on driver shutdown.
+    pub(crate) fn release_all(&self) {
+        lock(&self.idle).clear();
+        let kept = std::mem::take(&mut *lock(&self.kept));
+        drop(kept);
     }
 
     /// Keeps `wait` until its idle notice settles it, for a send whose reply nothing else awaits.
     pub(crate) fn keep_until_idle(&self, wait: ClaudePeerReplyWait) {
-        lock(&self.kept).insert(wait.notice_id.clone(), wait);
+        // A fast terminal can answer before the socket write returns.
+        let awaited = lock(&self.awaited);
+        if awaited.notices.contains_key(&wait.notice_id) {
+            lock(&self.kept).insert(wait.notice_id.clone(), wait);
+        }
     }
 
     /// Awaits the reply to message `message_id`, which the daemon is about to send `receiver` and
@@ -195,6 +240,10 @@ impl ClaudePeerReplies {
     /// gives: the transcript is read to its end, the turn's answer or `NotDelivered` published,
     /// and the message no longer awaited. `false` where no wait awaits the notice.
     pub(crate) async fn take_idle_notice(&self, orig_msg_id: &str) -> bool {
+        if let Some(sender) = lock(&self.idle).remove(orig_msg_id) {
+            let _no_longer_waiting = sender.send(());
+            return true;
+        }
         let found = {
             let awaited = lock(&self.awaited);
             awaited.notices.get(orig_msg_id).map(|(key, message_id)| {
@@ -318,6 +367,7 @@ impl ClaudePeerReplies {
 
     // Stops awaiting the notice's message.
     fn forget(&self, notice_id: &str) {
+        lock(&self.idle).remove(notice_id);
         let mut awaited = lock(&self.awaited);
         if let Some((key, message_id)) = awaited.notices.remove(notice_id) {
             remove_message(&mut awaited, &key, &message_id);

@@ -4,8 +4,21 @@
 //! provider's ids are untrusted, so each is kept as the provider wrote it. A reading made before
 //! the publisher is registered is dropped.
 
+use futures::future::BoxFuture;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+
+use crate::driver::contract::error::DriverError;
+
+/// The sender's outstanding delivery results, claimed by one turn boundary. Dropping an
+/// unaccepted batch leaves it available to a later boundary.
+pub struct DeliveryNotes<'a> {
+    /// The tool's own result words, in delivery order.
+    pub text: String,
+    /// Run only after the provider takes the notes. A failed receipt is a storage error.
+    pub acknowledge: BoxFuture<'a, Result<(), DriverError>>,
+}
 
 /// One thing the provider told of a message between sessions, each message named by the id the
 /// provider gave it.
@@ -22,6 +35,8 @@ pub enum SessionMessageReading {
     Delivered {
         /// The message's id.
         message_id: String,
+        /// The terminal turn it opened, absent for an absorbed message or a receipt alone.
+        turn_record: Option<String>,
     },
     /// The receiver, or a guard on the way, refused the message.
     Refused {
@@ -43,22 +58,24 @@ pub enum SessionMessageReading {
         /// The message's id.
         message_id: String,
     },
-    /// The turn the message started in a terminal session ended, with the receiver's answer;
+    /// The turn the message started ended, with the receiver's answer;
     /// several messages merged into one turn each read as this, naming the same turn.
     Answered {
         /// The message's id.
         message_id: String,
-        /// The uuid of the record that started the turn, as the provider wrote it, the same for
-        /// every message the turn answers, so its answer is delivered once.
+        /// The hosted run id or the provider's terminal turn id, shared by all the messages
+        /// the turn answers so its answer is delivered once.
         turn_record: String,
         /// The text of the turn's last reply; `None` where it held no text.
         answer: Option<String>,
     },
-    /// The turn the message started in a terminal session failed; a failed turn's partial reply
+    /// The turn the message started failed; a failed turn's partial reply
     /// is never its answer.
     Failed {
         /// The message's id.
         message_id: String,
+        /// The turn that failed, shared by every message it took as one prompt.
+        turn_record: String,
         /// The provider's own notice of the failure, which a wait reads as `<name> failed ·
         /// <notice>`.
         notice: String,
@@ -100,6 +117,8 @@ pub struct SessionMessageArrival {
     pub hop_chain: Vec<String>,
     /// The sending process's id, as the operating system verified it.
     pub sender_process_id: Option<u32>,
+    /// The receiver's readable files, in the order they accompanied the message.
+    pub attachments: Vec<FilesystemPath>,
     /// The message's text, where the provider sent it.
     pub body: Option<String>,
     /// Whether the message starts its turn rather than joining one already under way.
@@ -121,9 +140,17 @@ pub struct SessionFarReply {
     pub from_name: Option<String>,
 }
 
-/// The session message readings' intake, registered through a `PortRegistration`. It never blocks
-/// or fails back into the provider's stream.
+/// The driver's port for reporting a delivery and collecting the sender's pending notes.
 pub trait SessionMessageReadingPublisher: Send + Sync {
-    /// Takes one reading.
+    /// Whether this session has delivery results to collect at its next boundary.
+    fn has_notes(&self, session_id: SessionId) -> bool;
+
+    /// Claim this session's pending results, failing if they cannot be read.
+    fn take_notes(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Option<DeliveryNotes<'_>>, DriverError>>;
+
+    /// Take one reading without blocking the provider's stream.
     fn publish(&self, reading: SessionMessageReading);
 }

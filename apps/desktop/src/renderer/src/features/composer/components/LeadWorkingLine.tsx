@@ -26,7 +26,9 @@ import { selectStandingEvents, selectTranscript } from "#renderer/store/session/
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import type { FollowedSessionContext } from "../followed-session-context.js";
 import { useComposerAddress } from "../hooks/useComposerAddress.js";
-import { leadRunOf } from "../run/controls/lead-run.js";
+import { resolveAddressedRun } from "../addressed-run.js";
+import { useInterruptEverything } from "../run/controls/hooks/useInterruptEverything.js";
+import { leadRunOf, runForControls } from "../run/controls/lead-run.js";
 import {
   dispatchRunControlCommand,
   runControlCommandRows,
@@ -52,7 +54,6 @@ export function LeadWorkingLine(
   const target = useComposerAddress(sessionStore);
   const runs = useSessionPartition(sessionStore, "run");
   const run = leadRunOf(target, runs);
-  const body = run === undefined ? undefined : runs[run.runId]?.body;
   const compacting = useSyncExternalStore(
     sessionContext.subscribe,
     sessionContext.readNewest,
@@ -62,6 +63,21 @@ export function LeadWorkingLine(
     createChildRunLinks(bridge, sessionStore, clock, readChildRunLinks),
   );
   const children = usePushDrivenRead(links);
+  const liveChildren =
+    children.kind === "loaded"
+      ? children.value.children.filter((link) => !isRunSettled(link.state)).length
+      : 0;
+  const stopped =
+    run === undefined && liveChildren > 0 && target.agentId !== undefined
+      ? runForControls(resolveAddressedRun(runs, target.agentId, true))
+      : undefined;
+  const shown = run ?? stopped;
+  const body = shown === undefined ? undefined : runs[shown.runId]?.body;
+  const everything = useInterruptEverything(
+    bridge,
+    sessionStore,
+    run !== undefined || liveChildren > 0,
+  );
   const background =
     children.kind === "loaded"
       ? children.value.children.filter(
@@ -75,11 +91,11 @@ export function LeadWorkingLine(
   );
   const [failure, setFailure] = useState<Refusal>();
   const step = useSessionStore(sessionStore, (state) =>
-    run === undefined
+    shown === undefined
       ? undefined
       : selectTranscript(state).findLast(
           (event) =>
-            event.kind === "agent.toolCall.invoked" && event.payload?.["runId"] === run.runId,
+            event.kind === "agent.toolCall.invoked" && event.payload?.["runId"] === shown.runId,
         ),
   );
   const action = step === undefined ? undefined : payloadOf(step, "agent.toolCall.invoked")?.action;
@@ -87,7 +103,7 @@ export function LeadWorkingLine(
   const activity = compacting
     ? "Compacting…"
     : run === undefined
-      ? undefined
+      ? words
       : run.state === "starting" || run.state === "queued"
         ? "Sending…"
         : run.state === "waitingForApproval"
@@ -105,7 +121,9 @@ export function LeadWorkingLine(
     warnings.length === 0 &&
     run === undefined &&
     activity === undefined &&
-    background === 0 &&
+    liveChildren === 0 &&
+    failure === undefined &&
+    everything.failures.length === 0 &&
     !rows?.length
   ) {
     return null;
@@ -122,16 +140,36 @@ export function LeadWorkingLine(
       <WorkingLine
         questionCount={question === undefined ? undefined : <QuestionCount />}
         warnings={warnings}
-        key={run?.runId ?? sessionStore.sessionId}
+        key={shown?.runId ?? sessionStore.sessionId}
         bridge={bridge}
         sessionId={sessionStore.sessionId}
-        runId={run?.runId}
-        state={run?.state}
+        runId={shown?.runId}
+        state={shown?.state}
         activity={activity}
         turnId={readWireString(body?.["providerTurnId"])}
         startedAt={readWireString(body?.["turnStartedAt"])}
       >
-        {background === 0 ? null : (
+        {run === undefined && liveChildren > 0 ? (
+          <>
+            <span>
+              {liveChildren} {liveChildren === 1 ? "sidekick" : "sidekicks"} still running
+            </span>
+            <button
+              className="meridian-running-list__action"
+              type="button"
+              title={everything.title}
+              disabled={everything.busy}
+              onClick={() => {
+                setFailure(undefined);
+                void everything
+                  .stop()
+                  .catch((reason: unknown) => setFailure(coerceToRefusal(reason, "lead-control")));
+              }}
+            >
+              Interrupt everything
+            </button>
+          </>
+        ) : background === 0 ? null : (
           <button
             className="meridian-running-list__action"
             type="button"
@@ -169,6 +207,12 @@ export function LeadWorkingLine(
         })}
       </WorkingLine>
       {failure === undefined ? null : <InlineRefusal {...failure} />}
+      {everything.failures.map((outcome) => (
+        <div role="alert" key={outcome.sessionId}>
+          {outcome.sessionId === sessionStore.sessionId ? "Interrupt" : outcome.sessionId} ·{" "}
+          {outcome.failure}
+        </div>
+      ))}
     </>
   );
 }

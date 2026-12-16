@@ -3,8 +3,7 @@
 //! it goes on. Input asked of the call itself is answered round by round on the questions card,
 //! as rmcp's own helper drives the rounds; a task is polled with `tasks/get` until its result
 //! arrives inline, and each of its `inputRequests` that is an elicitation is asked on the card and
-//! answered with `tasks/update`. An elicitation that is no form, one handing over a web address
-//! among them, raises no card and is declined.
+//! answered with `tasks/update`.
 //!
 //! - Input the client does not take is answered as rmcp's own client answers it: a roots request
 //!   with an empty list, and sampling with method-not-found, which fails a call; a task has no
@@ -28,7 +27,9 @@ use rmcp::service::ServiceError;
 use serde_json::{Value, json};
 use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_provider::mcp::elicitation_form::{compose_elicitation_result, is_form_elicitation};
+use sidekicks_provider::mcp::elicitation_form::{
+    compose_elicitation_result, is_supported_elicitation,
+};
 use sidekicks_provider::port::question::{
     QuestionReply, ToolServerAnswerDelivery, ToolServerQuestionAnswer,
 };
@@ -228,7 +229,7 @@ pub(super) async fn read_task_end(
     Ok(read_terminal_payload(reply.task.payload).ok())
 }
 
-/// The answers to one round of input asked of the call itself, each elicitation that is a form
+/// The answers to one round of input asked of the call itself, each supported elicitation
 /// asked on the card under the call's run in turn, any other declined, and a roots request
 /// answered with an empty list. Fails on sampling, as rmcp's own client fails a call its default
 /// method-not-found answers.
@@ -253,7 +254,7 @@ async fn answer_call_input(
         };
         let params = serde_json::to_value(&elicitation.params)
             .map_err(|_unwritable| McpToolCallError::UnexpectedResult)?;
-        if !is_form_elicitation(&params) {
+        if !is_supported_elicitation(&params) {
             let declined = QuestionReply::Close(QuestionClose::Declined);
             responses.insert(key, compose_elicitation_result(&params, &declined));
             continue;
@@ -301,8 +302,8 @@ async fn cancel_for_unsupported_input(connection: &McpServerConnection, mcp_task
     }
 }
 
-/// Answers one input request of the task: an elicitation's form asked on the questions card and
-/// answered over `standing`'s live connection, an elicitation that is no form declined and a
+/// Answers one input request of the task: an elicitation asked on the questions card and
+/// answered over `standing`'s live connection, an unsupported elicitation declined and a
 /// roots request answered with an empty list over the polling connection; true once it needs no
 /// answer again.
 async fn answer_input_request(
@@ -338,7 +339,7 @@ async fn answer_input_request(
             return false;
         }
     };
-    if !is_form_elicitation(&params) {
+    if !is_supported_elicitation(&params) {
         let declined = QuestionReply::Close(QuestionClose::Declined);
         let response = input_response(
             mcp_task_id,
@@ -350,7 +351,7 @@ async fn answer_input_request(
             Err(error) => {
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
-                    "a tool server task's request that is no form was not declined"
+                    "an unsupported tool server request was not declined"
                 );
                 false
             }

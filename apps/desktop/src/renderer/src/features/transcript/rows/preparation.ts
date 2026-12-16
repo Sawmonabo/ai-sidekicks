@@ -22,7 +22,7 @@ import { outputKindOf } from "./bodies/output-kinds.js";
 import { DrawnBlockWaits } from "./drawn-block-waits.js";
 import { type RowParse } from "./prepared-bodies.js";
 import { classifyTranscriptRow, isFoldableCall } from "./kind.js";
-import { userMessageTextOf } from "./user-message.js";
+import { userMessageMarkdownOf } from "./user-message.js";
 import { MarkdownBodyBlocks } from "./markdown/body-blocks/reader.js";
 import { type MarkdownBodyBlocksSnapshot } from "./markdown/body-blocks/snapshot.js";
 import {
@@ -37,6 +37,7 @@ import {
  * `undefined` for a row that draws neither markdown nor a tool's result.
  */
 export const prepareTranscriptRow: TranscriptRowPreparer = (row, sources, onReady) => {
+  if (row.sessionTool !== undefined) return undefined;
   const rowKind = classifyTranscriptRow(row)?.kind;
   let preparation: MessageRowPreparation | ToolRowPreparation;
   if (rowKind === "tool-call") {
@@ -263,7 +264,7 @@ class MessageRowPreparation implements TranscriptRowPreparation {
   /** The markdown the row's body draws now, or `undefined` while it draws none. */
   #readMarkdownBody(): MarkdownBody | undefined {
     if (classifyTranscriptRow(this.#row)?.kind === "user-message") {
-      const message = userMessageTextOf(this.#row);
+      const message = userMessageMarkdownOf(this.#row);
       return message === undefined
         ? undefined
         : this.#settledBodyOf(message, () => publishedTextOf(message));

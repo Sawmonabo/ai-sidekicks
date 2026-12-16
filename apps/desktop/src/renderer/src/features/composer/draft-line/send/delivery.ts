@@ -183,7 +183,9 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         return await message.router.dispatch(sending);
       });
       if (result !== undefined) {
-        sentMessages.settle(key, result.queueItemId, request.clientIdempotencyKey);
+        if (request.to === undefined)
+          sentMessages.settle(key, result.queueItemId, request.clientIdempotencyKey);
+        else sentMessages.release(new Set([key]));
         sentHistory(sessionStore).recordSent(request.content);
         message.accepted?.();
       }
@@ -211,7 +213,8 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
             ? sent.queueItemId
             : reportedMessages(transcript, []).get(requestKey);
         if (reported !== undefined) {
-          sentMessages.settle(key, reported, requestKey);
+          if (request.to === undefined) sentMessages.settle(key, reported, requestKey);
+          else sentMessages.release(new Set([key]));
           sentHistory(sessionStore).recordSent(request.content);
           message.accepted?.();
           return;

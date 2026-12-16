@@ -135,10 +135,6 @@ pub(crate) struct UnreadTerminalSessions {
 
 /// How a tool reads a reference to the session calling it.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the session tools' handlers resolve a reference")
-)]
 pub(crate) enum CallerReference {
     /// The tool cannot act on the calling session and refuses it with this text, given the
     /// caller's name (`session_wait`, `session_stop`, `session_ask`).

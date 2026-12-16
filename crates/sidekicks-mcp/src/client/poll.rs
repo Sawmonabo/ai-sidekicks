@@ -393,12 +393,16 @@ fn error_object(error: &ErrorData) -> Map<String, Value> {
 // error, else no answer. rmcp's HTTP error carries our client's error without naming it as its
 // source, so the walk steps into it. A renewal that failed reads as no answer unless the server
 // refused the sign-in, which the authorizer reports as `SignInRequired`.
+fn read_transport_failure(error: &DynamicTransportError) -> PollFailure {
+    classify_failure(&*error.error)
+}
+
 #[expect(
     clippy::wildcard_enum_match_arm,
-    reason = "rmcp's errors are non-exhaustive, so every other kind is named by the wildcard"
+    reason = "rmcp's HTTP errors are non-exhaustive"
 )]
-fn read_transport_failure(error: &DynamicTransportError) -> PollFailure {
-    let mut cause: Option<&(dyn Error + 'static)> = Some(&*error.error);
+pub(super) fn classify_failure(error: &(dyn Error + 'static)) -> PollFailure {
+    let mut cause = Some(error);
     while let Some(current) = cause {
         if matches!(
             current.downcast_ref::<SignInAuthorizationError>(),

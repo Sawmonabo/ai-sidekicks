@@ -85,9 +85,10 @@ fn reply(uuid: &str, parent: &str, message_id: &str, text: &str) -> Value {
     })
 }
 
-fn delivered(message_id: &str) -> SessionMessageReading {
+fn delivered(message_id: &str, turn_record: Option<&str>) -> SessionMessageReading {
     SessionMessageReading::Delivered {
         message_id: message_id.to_owned(),
+        turn_record: turn_record.map(str::to_owned),
     }
 }
 
@@ -178,8 +179,8 @@ async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other
     assert_eq!(
         recording.message_readings(),
         vec![
-            delivered(MESSAGE_M),
-            delivered(MESSAGE_B),
+            delivered(MESSAGE_M, Some(MESSAGE_M)),
+            delivered(MESSAGE_B, None),
             answered(MESSAGE_M, MESSAGE_M, "ours"),
             SessionMessageReading::NotDelivered {
                 message_id: MESSAGE_C.to_owned(),

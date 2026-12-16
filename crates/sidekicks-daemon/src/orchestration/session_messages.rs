@@ -1,61 +1,241 @@
-//! Messages between sessions: one service sends a message, stages the files it names into the
-//! receiver, follows it to its final state from the readings every driver publishes, and hands the
-//! receiving turn's answer back to the sender.
+//! Messages, wait results and reminders use the same queue and provider delivery path.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use sidekicks_artifact::staging::StagedAttachmentStore;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_provider::driver::attachments::AttachmentResolver;
+use sidekicks_provider::driver::session_messages::{SessionMessageKind, SessionWaitEnd};
+use sidekicks_provider::port::run_state_publisher::RunStatePublisher;
 use sidekicks_provider::port::session_message_reading_publisher::{
-    SessionMessageReading, SessionMessageReadingPublisher,
+    DeliveryNotes, SessionMessageReading, SessionMessageReadingPublisher,
 };
+use sidekicks_session::directory::list_feed::SessionListFeed;
+use sidekicks_session::interventions::service::InterventionService;
+use sidekicks_session::messaging::reminders::SessionReminderStore;
+use sidekicks_session::messaging::waits::SessionWaitStore;
+use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::scheduler::Scheduler;
+use sidekicks_std::scheduler::armed_instant::ArmedInstant;
+use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::log_service::EventLogService;
+use sidekicks_store::events::session::appender::SessionEventAppender;
+use tokio::sync::{Mutex, broadcast};
+use tokio_util::sync::CancellationToken;
 
+use crate::daemon::artifact_methods::ArtifactMethods;
+use crate::daemon::process::database::DatabaseFile;
+use crate::daemon::process::session_services::SessionServices;
 use crate::orchestration::session_directory::SessionDirectory;
+use crate::orchestration::session_messages::send::SessionSendError;
 use crate::orchestration::session_messages::states::{SendMove, SendStates};
+use crate::orchestration::session_messages::waits::PendingCalls;
 
+pub(crate) mod composer;
+pub(crate) mod interrupt;
+mod notes;
+pub(crate) mod paused;
+mod recovery;
+mod reminders;
 pub(crate) mod send;
 pub(crate) mod states;
+pub(crate) mod waits;
 
-/// The daemon's one sender of messages between sessions, built once at its start and registered
-/// as the drivers' session message readings publisher.
+/// A shared sender and intake for the providers' asynchronous delivery readings.
 pub(crate) struct SessionMessageService {
-    /// The directory a target is resolved by, and the drivers it is reached through.
-    #[expect(
-        dead_code,
-        reason = "read by a send, which the session_send tool calls"
-    )]
     pub(crate) directory: Arc<SessionDirectory>,
-    /// Each session's staged set, which a message's files stage into.
-    #[expect(
-        dead_code,
-        reason = "read by a send, which the session_send tool calls"
-    )]
-    pub(crate) staging: Arc<StagedAttachmentStore>,
-    /// Every open send.
     pub(crate) states: SendStates,
+    pub(crate) writer: Arc<DatabaseWriter>,
+    pub(crate) log: Arc<EventLogService>,
+    pub(crate) appender: Arc<SessionEventAppender>,
+    pub(crate) list_feed: Arc<SessionListFeed>,
+    pub(crate) deliveries: KeyedLock<SessionId>,
+    pub(crate) interventions: Weak<InterventionService>,
+    pub(crate) run_states: Arc<dyn RunStatePublisher>,
+    pub(crate) stop: CancellationToken,
+    staging: Arc<StagedAttachmentStore>,
+    attachments: Arc<dyn AttachmentResolver>,
+    paths: (sidekicks_platforms::Spawner, std::path::PathBuf),
+    alarm: ArmedInstant,
+    arming: Mutex<()>,
+    reminders: SessionReminderStore,
+    pub(crate) waits: SessionWaitStore,
+    pending: PendingCalls,
+    notes: notes::PendingNotes,
+    incoming: broadcast::Sender<SessionId>,
+    own: Weak<Self>,
+}
+
+impl SessionMessageService {
+    /// Build once for the local clients, tool host, and driver ports.
+    pub(crate) fn new(
+        directory: Arc<SessionDirectory>,
+        artifacts: &ArtifactMethods,
+        paths: (sidekicks_platforms::Spawner, std::path::PathBuf),
+        database: &DatabaseFile,
+        scheduler: Arc<Scheduler>,
+        stop: CancellationToken,
+        session: &SessionServices,
+    ) -> Arc<Self> {
+        let service = Arc::new_cyclic(|own| Self {
+            reminders: SessionReminderStore::new(
+                Arc::clone(&directory.pool),
+                Arc::clone(&database.writer),
+            ),
+            waits: SessionWaitStore::new(Arc::clone(&directory.pool), Arc::clone(&database.writer)),
+            directory,
+            writer: Arc::clone(&database.writer),
+            log: Arc::clone(&database.event_log),
+            stop,
+            paths,
+            staging: Arc::clone(&artifacts.staged_attachments),
+            attachments: artifacts.attachments.clone(),
+            appender: Arc::clone(&session.appender),
+            list_feed: Arc::clone(&session.list_feed),
+            interventions: Arc::downgrade(&session.interventions),
+            run_states: session.run_safety_holds.clone(),
+            deliveries: KeyedLock::new(),
+            states: SendStates::default(),
+            alarm: ArmedInstant::new(scheduler, "session reminders", "session reminders retry"),
+            arming: Mutex::new(()),
+            pending: PendingCalls::default(),
+            notes: notes::PendingNotes::default(),
+            incoming: broadcast::channel(64).0,
+            own: own.clone(),
+        });
+        service.register_controls(session);
+        service
+    }
+
+    /// Restore outstanding work once queue recovery and all driver registrations have finished.
+    pub(crate) async fn recover(
+        self: &Arc<Self>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.recover_notes().await?;
+        self.recover_waits().await?;
+        self.recover_sends().await?;
+        self.recover_deliveries().await?;
+        self.arm_reminders().await;
+        Ok(())
+    }
+
+    /// A new message releases a long-running question's foreground call.
+    pub(crate) async fn incoming(&self, session_id: SessionId) {
+        let mut incoming = self.incoming.subscribe();
+        if self.states.has_incoming(session_id) {
+            return;
+        }
+        loop {
+            match incoming.recv().await {
+                Ok(session) if session != session_id => {}
+                Err(broadcast::error::RecvError::Lagged(_))
+                    if !self.states.has_incoming(session_id) => {}
+                _ => return,
+            }
+        }
+    }
+
+    async fn advance(&self, mut change: SendMove) -> Result<(), SessionSendError> {
+        if let Some(previous) = change.previous.take() {
+            // Dropping the preceding move releases this one, including on a failed write.
+            let _released = previous.await;
+        }
+        let context = &change.context;
+        let receiver_run_id = if context.is_terminal_target {
+            None
+        } else {
+            change
+                .turn_record
+                .as_deref()
+                .and_then(|id| sidekicks_contracts::run::id::RunId::new(id).ok())
+        };
+        if !self.record_state(&change, receiver_run_id).await? {
+            return Ok(());
+        }
+        if context.waiting && change.state == SessionMessageState::Delivered {
+            self.follow_delivery(&change.message_id, context, change.turn_record.clone())
+                .await?;
+        }
+        if self.finish_wait(&change).await?
+            || context.waiting
+            || context.sender_session_id == context.target_session_id
+        {
+            return Ok(());
+        }
+        let body = match change.end {
+            Some(SessionWaitEnd::Finished { answer }) if !answer.is_empty() => answer,
+            Some(SessionWaitEnd::Failed { notice }) => notice,
+            _ => return Ok(()),
+        };
+        self.arrive(
+            context.sender_session_id,
+            context.target_session_id,
+            context.target_name.clone(),
+            SessionMessageKind::Answer { body },
+            sidekicks_contracts::run::queue::QueueItemId::try_from(
+                sidekicks_contracts::wire::id::mint_uuid_v7(),
+            )
+            .expect("a minted reply id"),
+        )
+        .await
+    }
 }
 
 impl SessionMessageReadingPublisher for SessionMessageService {
+    fn has_notes(&self, session_id: SessionId) -> bool {
+        self.notes.has(session_id)
+    }
+
+    fn take_notes(
+        &self,
+        session_id: SessionId,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<Option<DeliveryNotes<'_>>, sidekicks_provider::driver::contract::error::DriverError>,
+    > {
+        Box::pin(self.claim_notes(session_id))
+    }
+
     fn publish(&self, reading: SessionMessageReading) {
-        match self.states.read(reading) {
-            Some(SendMove::Moved {
-                sender_session_id,
-                state,
-            }) => {
-                tracing::debug!(%sender_session_id, ?state, "a session message moved");
+        if let SessionMessageReading::Arrived(arrival) = &reading {
+            if let Some(context) = self.states.context(&arrival.message_id)
+                && context.target_session_id != arrival.session_id
+            {
+                return;
             }
-            Some(SendMove::Answered {
-                sender_session_id,
-                turn_record,
-                answer,
-            }) => {
-                tracing::debug!(
-                    %sender_session_id,
-                    %turn_record,
-                    has_answer = answer.is_some(),
-                    "a session message's turn ended with its answer"
+            crate::daemon::terminal_bridge::verify_arrival(arrival);
+            if let Some(run) = arrival.run_id {
+                self.track_chain(arrival.session_id, run, arrival.hop_chain.clone());
+            }
+            let _subscribers = self.incoming.send(arrival.session_id);
+        }
+        let Some(service) = self.own.upgrade() else {
+            return;
+        };
+        let change = self.states.read(&reading);
+        if change.is_none() {
+            let SessionMessageReading::Arrived(arrival) = &reading else {
+                return;
+            };
+            if self.states.context(&arrival.message_id).is_some() {
+                return;
+            }
+        }
+        tokio::spawn(async move {
+            let result = match (change, reading) {
+                (Some(change), _) => service.advance(change).await,
+                (None, SessionMessageReading::Arrived(arrival)) => {
+                    service.record_arrival(arrival).await
+                }
+                _ => return,
+            };
+            if let Err(error) = result {
+                tracing::error!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "could not record a session message outcome"
                 );
             }
-            None => {}
-        }
+        });
     }
 }

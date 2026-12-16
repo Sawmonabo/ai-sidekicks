@@ -207,7 +207,7 @@ async fn a_tool_boundary_answers_its_caller_while_the_session_lock_is_held() {
     };
 
     let hold = fixture.session_lock.hold_session(fixture.session_id).await;
-    let answered = timeout(WAIT, fixture.delivery.on_tool_boundary(boundary)).await;
+    fixture.delivery.on_tool_boundary(boundary);
     let steers_under_the_lock = steers.load(Ordering::SeqCst);
     drop(hold);
     let tasks = &fixture.delivery.shared.tasks;
@@ -216,9 +216,6 @@ async fn a_tool_boundary_answers_its_caller_while_the_session_lock_is_held() {
         .await
         .expect("the boundary's hand ends");
 
-    answered
-        .expect("the call answers while the lock is held")
-        .expect("the boundary's driver is read");
     assert_eq!(steers_under_the_lock, 0);
     assert_eq!(steers.load(Ordering::SeqCst), 1);
 }
@@ -280,14 +277,10 @@ async fn an_interrupt_hold_waits_out_a_hand_inside_its_driver_call(
     insert_item(&fixture).await;
     match handing.hands_at {
         HandMoment::AtOnce => hand(&fixture).await,
-        HandMoment::AtToolBoundary => fixture
-            .delivery
-            .on_tool_boundary(RunToolBoundary {
-                session_id: fixture.session_id,
-                run_id: fixture.run_id,
-            })
-            .await
-            .expect("the boundary's driver is read"),
+        HandMoment::AtToolBoundary => fixture.delivery.on_tool_boundary(RunToolBoundary {
+            session_id: fixture.session_id,
+            run_id: fixture.run_id,
+        }),
     }
     timeout(WAIT, steered.recv())
         .await

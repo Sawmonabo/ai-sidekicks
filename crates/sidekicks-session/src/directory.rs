@@ -3,6 +3,7 @@
 
 pub mod list_feed;
 pub mod lookups;
+pub mod overview;
 pub mod projection;
 pub mod provider_port;
 pub mod row;

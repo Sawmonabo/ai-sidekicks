@@ -4,7 +4,11 @@
 //! one sender drain into one turn as one frame under the last one's `uuid` and the first one's
 //! `msg_id`, so an arrival is keyed by the frame's `uuid`, never the sender's id.
 
-use std::sync::Arc;
+use sidekicks_provider::driver::session_messages::{SessionMessageDelivery, SessionMessageKind};
+use sidekicks_provider::run::turn_end::TurnOutcome;
+use sidekicks_std::mutex_lock::lock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -49,6 +53,10 @@ pub(crate) struct ClaudeMessageOrigin {
 // One message a merged frame drains.
 #[derive(Deserialize)]
 struct ClaudeOriginMember {
+    #[serde(default, deserialize_with = "read_lenient")]
+    msg_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    uuid: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     body: Option<String>,
 }
@@ -102,17 +110,218 @@ pub(crate) fn read_peer_arrival(
             .and_then(Value::as_u64)
             .and_then(|process_id| u32::try_from(process_id).ok()),
         body,
+        attachments: Vec::new(),
         is_turn_start,
     })
 }
 
-/// Publishes `arrival`, where there is one, to `readings` once registered; one read before then
-/// is dropped.
-pub(crate) fn publish_peer_arrival(
+/// The frames written to each hosted session until its stream takes or refuses them.
+#[derive(Default)]
+pub(crate) struct ClaudeHostedMessages {
+    pending: Mutex<HashMap<String, Sent>>,
+}
+
+struct Sent {
+    session_id: SessionId,
+    run_id: Option<RunId>,
+    delivery: SessionMessageDelivery,
+    held: bool,
+}
+
+/// A turn's arrivals before its run opens, and the answer owed to its opening messages.
+#[derive(Default)]
+pub(crate) struct ClaudePeerTurn {
+    early: Vec<SessionMessageArrival>,
+    opening: Vec<String>,
+    assistant: Option<String>,
+    reply: String,
+}
+
+impl ClaudeHostedMessages {
+    /// Remembers a message before the receiver can echo it, keeping merged members distinct.
+    pub(crate) fn sending(
+        &self,
+        session_id: SessionId,
+        run_id: Option<RunId>,
+        delivery: &SessionMessageDelivery,
+    ) {
+        lock(&self.pending).insert(
+            delivery.message_id.to_string(),
+            Sent {
+                session_id,
+                run_id,
+                delivery: delivery.clone(),
+                held: false,
+            },
+        );
+    }
+
+    /// A held message awaits the person's decision through the end of the current turn.
+    pub(crate) fn hold(&self, id: &str, held: bool) {
+        if let Some(sent) = lock(&self.pending).get_mut(id) {
+            if sent.held && !held {
+                sent.run_id = None;
+            }
+            sent.held = held;
+        }
+    }
+
+    /// Forgets the frame a hand-off or a policy refused.
+    pub(crate) fn forget(&self, id: &str) {
+        lock(&self.pending).remove(id);
+    }
+
+    /// Publishes the messages with no record at the end of the turn or at session close.
+    pub(crate) fn settle(
+        &self,
+        session_id: SessionId,
+        run: Option<RunId>,
+        publisher: Option<&Arc<dyn SessionMessageReadingPublisher>>,
+    ) {
+        let missed: Vec<_> = lock(&self.pending)
+            .extract_if(|_, sent| {
+                sent.session_id == session_id
+                    && (run.is_none()
+                        || (!sent.held && (sent.run_id.is_none() || sent.run_id == run)))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        if let Some(publisher) = publisher {
+            for message_id in missed {
+                publisher.publish(SessionMessageReading::NotDelivered { message_id });
+            }
+        }
+    }
+
+    /// Each frame names the last message by uuid and the first by sender id.
+    pub(crate) fn arrivals(
+        &self,
+        frame: &ClaudeMessageFrame,
+        arrival: SessionMessageArrival,
+        turn: &mut ClaudePeerTurn,
+    ) -> Vec<SessionMessageArrival> {
+        let mut pending = lock(&self.pending);
+        let mut ids = Vec::new();
+        let mut include = |id: &String| {
+            if pending
+                .get(id)
+                .is_some_and(|sent| sent.session_id == arrival.session_id)
+                && !ids.contains(id)
+            {
+                ids.push(id.clone());
+            }
+        };
+        if let Some(first) = &arrival.sender_message_id {
+            include(first);
+        }
+        if let Some(LenientList(merged)) = &frame.merged_send_uuids {
+            for id in merged {
+                include(id);
+            }
+        }
+        if let Some(LenientList(members)) =
+            frame.origin().and_then(|origin| origin.members.as_ref())
+        {
+            for member in members {
+                if let Some(id) = member.uuid.as_ref().or(member.msg_id.as_ref()) {
+                    include(id);
+                }
+            }
+        }
+        if !ids.contains(&arrival.message_id) {
+            ids.push(arrival.message_id.clone());
+        }
+        let mut arrivals = Vec::new();
+        for id in ids {
+            let mut item = arrival.clone();
+            item.message_id.clone_from(&id);
+            if pending
+                .get(&id)
+                .is_some_and(|sent| sent.session_id == arrival.session_id)
+                && let Some(sent) = pending.remove(&id)
+            {
+                item.attachments = sent.delivery.attachments;
+                match sent.delivery.kind {
+                    SessionMessageKind::Message {
+                        body, hop_chain, ..
+                    } => {
+                        item.body = Some(body);
+                        item.hop_chain = hop_chain;
+                        if item.is_turn_start {
+                            turn.opening.push(id);
+                        }
+                    }
+                    SessionMessageKind::Answer { body } => item.body = Some(body),
+                    SessionMessageKind::WakeUp(_) | SessionMessageKind::Reminder { .. } => {}
+                }
+            }
+            if item.run_id.is_some() {
+                arrivals.push(item);
+            } else {
+                turn.early.push(item);
+            }
+        }
+        arrivals
+    }
+}
+
+impl ClaudePeerTurn {
+    /// Attaches peer frames that came before the first system frame to the run it opened.
+    pub(crate) fn open(&mut self, run_id: RunId) -> Vec<SessionMessageArrival> {
+        let mut arrivals = std::mem::take(&mut self.early);
+        for arrival in &mut arrivals {
+            arrival.run_id = Some(run_id);
+        }
+        arrivals
+    }
+
+    /// Joins consecutive blocks of just the last assistant message.
+    pub(crate) fn assistant(&mut self, frame: &ClaudeMessageFrame) {
+        if self.opening.is_empty() {
+            return;
+        }
+        if self.assistant.as_deref() != frame.provider_message_id() {
+            self.assistant = frame.provider_message_id().map(str::to_owned);
+            self.reply.clear();
+        }
+        self.reply.push_str(&frame.prompt_text());
+    }
+
+    /// Sends each opening message the same turn record. A partial answer never survives failure.
+    pub(crate) fn finish(
+        self,
+        run_id: RunId,
+        outcome: &TurnOutcome,
+        frame: &Value,
+        publisher: &dyn SessionMessageReadingPublisher,
+    ) {
+        for message_id in self.opening {
+            let turn_record = run_id.to_string();
+            publisher.publish(match outcome {
+                TurnOutcome::Completed => SessionMessageReading::Answered {
+                    message_id,
+                    turn_record,
+                    answer: (!self.reply.is_empty()).then(|| self.reply.clone()),
+                },
+                TurnOutcome::Failed(_) => SessionMessageReading::Failed {
+                    message_id,
+                    turn_record,
+                    notice: super::turn_end::describe_turn_failure(frame.as_object()),
+                },
+                TurnOutcome::Interrupted(_) => return,
+            });
+        }
+    }
+}
+
+/// Publishes each arrival on the run that received it.
+pub(crate) fn publish_peer_arrivals(
     readings: &PortRegistration<Arc<dyn SessionMessageReadingPublisher>>,
-    arrival: Option<SessionMessageArrival>,
+    arrivals: Vec<SessionMessageArrival>,
 ) {
-    if let (Some(arrival), Some(publisher)) = (arrival, readings.port()) {
-        publisher.publish(SessionMessageReading::Arrived(arrival));
+    if let Some(publisher) = readings.port() {
+        for arrival in arrivals {
+            publisher.publish(SessionMessageReading::Arrived(arrival));
+        }
     }
 }

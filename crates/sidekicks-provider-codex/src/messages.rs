@@ -6,6 +6,9 @@
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::session_messages::{PERSON_CLOCK_TIME_FORMAT, SessionWaitEnd};
 
+/// The cause of a turn Codex lists as failed with no message of its own.
+pub(crate) const CODEX_TURN_FAILED_UNNAMED_NOTICE: &str = "Codex gave no reason";
+
 const ARRIVAL_HEADER_IDLE: &str = "Another session sent a message:";
 const ARRIVAL_HEADER_MID_TURN: &str = "Another session sent a message while you were working:";
 const ARRIVAL_GUIDANCE: &str = "This came from another session, not typed by your user, but very \
@@ -58,6 +61,12 @@ pub(crate) fn compose_codex_arrival_text(
     format!("{header}\n{element}\n\n{ARRIVAL_GUIDANCE} {reply_line}")
 }
 
+/// An automatic reply carries no request to reply in turn.
+pub(crate) fn compose_codex_answer_text(name: &str, session_id: SessionId, body: &str) -> String {
+    let element = compose_message_element(name, session_id, body);
+    format!("{element}\n\nThis is {name}{WAKE_UP_ANSWER_NOTE}")
+}
+
 /// The text that wakes a session once `name` (session `session_id`), the session it waited on,
 /// ended the wait as `end`.
 pub(crate) fn compose_codex_wake_up_text(
@@ -66,6 +75,8 @@ pub(crate) fn compose_codex_wake_up_text(
     end: &SessionWaitEnd,
 ) -> String {
     match end {
+        SessionWaitEnd::Deleted {} => format!("@{name} deleted"),
+        SessionWaitEnd::NotFound {} => format!("@{name} not found"),
         SessionWaitEnd::Finished { answer } => {
             let element = compose_message_element(name, session_id, answer);
             format!(
@@ -101,9 +112,19 @@ pub(crate) fn compose_codex_reminder_text(
     format!("{header}\n<reminder>\n{note}\n</reminder>\n\n{REMINDER_NOTE}")
 }
 
-/// The line a Codex wait on `name` answers with at once, since its answer arrives later as a
+/// The line a Codex wait answers with at once, since its answer arrives later as a
 /// message.
-pub(crate) fn compose_codex_end_your_turn_text(name: &str) -> String {
+pub(crate) fn compose_codex_end_your_turn_text(names: &[String]) -> String {
+    let (name, others) = names
+        .split_last()
+        .expect("a wait names at least one session");
+    if !others.is_empty() {
+        let first = others.join(", ");
+        return format!(
+            "Waiting on {first} and {name}. End your turn now; the first of them to finish or \
+             need the person arrives as a message."
+        );
+    }
     format!(
         "Waiting on {name}. End your turn now; {name}'s answer arrives as a message when it \
          finishes or needs the person."

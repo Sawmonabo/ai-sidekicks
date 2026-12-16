@@ -37,6 +37,7 @@ impl ClaudeDeliveryStream {
                 command_uuid,
                 state,
             }) => {
+                self.dependencies.hosted.forget(command_uuid);
                 session.unmark_now_steer(command_uuid);
                 let written_run_id = session
                     .lock_prompts()

@@ -46,6 +46,11 @@ const DELETE_SQL: &str = "DELETE FROM session_reminders WHERE id = @id";
 pub struct SessionReminderId(Uuid);
 
 impl SessionReminderId {
+    /// Reuse the reminder id when delivery is retried after a restart.
+    pub fn message_id(self) -> sidekicks_contracts::run::queue::QueueItemId {
+        self.0.try_into().expect("a reminder has a minted UUID")
+    }
+
     // A fresh id.
     fn mint() -> Self {
         Self(mint_uuid_v7())

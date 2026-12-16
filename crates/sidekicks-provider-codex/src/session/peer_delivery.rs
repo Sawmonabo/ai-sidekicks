@@ -4,12 +4,12 @@
 //! boundary, or opening the next turn once the session goes idle first; a pause gives the held
 //! messages back for the paused session's queue. Each message the conversation is handed is
 //! tracked until Codex settles it, so the session's task reads its echo, its prompt hook's refusal
-//! or its give-back as the message's own reading. Codex keeps no reply chain, so each session
-//! keeps the chain the latest chained message landed with, for the run it lands in, from just
-//! before its run starts or its steer goes, the chain before it put back should either fail, and a
-//! send that run makes carries it on as received.
+//! or its give-back as the message's own reading.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+mod receipts;
+
+pub(crate) use receipts::CodexPeerMessages;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
@@ -25,7 +25,7 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingResolver, DaemonTurnProcess, RunToolBoundary, SteerTurnEndedError,
 };
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSent,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSent, message_with_files,
 };
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::port::run_host::RunHost;
@@ -40,8 +40,8 @@ use tokio_util::task::TaskTracker;
 use crate::DESCRIPTOR;
 use crate::intervention::{CodexSteerAcknowledgment, CodexSteerRunRequest};
 use crate::messages::{
-    CodexArrivalMoment, compose_codex_arrival_text, compose_codex_reminder_text,
-    compose_codex_wake_up_text,
+    CodexArrivalMoment, compose_codex_answer_text, compose_codex_arrival_text,
+    compose_codex_reminder_text, compose_codex_wake_up_text,
 };
 use crate::run::control::CodexRunControl;
 use crate::run::routes::CodexRunRoutes;
@@ -51,26 +51,6 @@ use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionCall;
 use crate::session::slots::CodexSessionSlots;
-
-/// The text the daemon writes into a Codex conversation, an arrival, a wake-up or a reminder,
-/// with what it carries.
-pub(crate) struct CodexDaemonMessage {
-    /// The id the text goes to Codex under, which its echo carries back; the caller mints it, so
-    /// the send can be paired with the echo.
-    pub(crate) message_id: QueueItemId,
-    /// The framed text.
-    pub(crate) content: MessageContent,
-    /// The reply chain the message carries on, in the order received; empty for a reminder and
-    /// for a message no chain reached.
-    pub(crate) reply_chain: Vec<String>,
-}
-
-/// The daemon's messages each session's conversation was handed and Codex has yet to settle, so
-/// the session's task tells their echoes, refusals and give-backs from the queue's messages.
-#[derive(Default)]
-pub(crate) struct CodexPeerMessages {
-    sent: Mutex<HashMap<SessionId, HashSet<QueueItemId>>>,
-}
 
 /// What the delivery acts through, all shared by every session of the driver.
 pub(crate) struct CodexPeerDeliveryDependencies {
@@ -94,12 +74,9 @@ pub(crate) struct CodexPeerDeliveryDependencies {
     pub(crate) tasks: TaskTracker,
 }
 
-/// Hands the daemon's texts to Codex conversations, holds those for a busy one, and keeps each
-/// session's reply chain.
+/// Hands the daemon's texts to Codex conversations and holds those for a busy one.
 pub(crate) struct CodexPeerDelivery {
     dependencies: CodexPeerDeliveryDependencies,
-    // One entry per session a chained message reached, holding the chain it was handed.
-    reply_chains: Arc<Mutex<HashMap<SessionId, KeptReplyChain>>>,
     // Each busy session's messages, until its turn's next tool boundary or its next idle moment.
     held: Mutex<HashMap<SessionId, CodexHeldMessages>>,
 }
@@ -123,35 +100,13 @@ enum HeldPlace {
     Last,
 }
 
-// A message the daemon holds for a busy session, framed only as it is handed, for the moment it
-// lands at.
-struct CodexHeldMessage {
-    message_id: QueueItemId,
-    sender_session_id: SessionId,
-    sender_name: String,
-    kind: SessionMessageKind,
-}
-
-// The chain the latest chained message arrived with, and the run it landed in.
-#[derive(Clone, PartialEq, Eq)]
-struct KeptReplyChain {
-    run_id: RunId,
-    chain: Vec<String>,
-}
-
-// A chain kept for a landing still under way, and the one it replaced.
-struct ReplacedReplyChain {
-    session_id: SessionId,
-    kept: KeptReplyChain,
-    replaced: Option<KeptReplyChain>,
-}
+type CodexHeldMessage = Arc<SessionMessageDelivery>;
 
 impl CodexPeerDelivery {
-    /// The delivery acting through `dependencies`, keeping no chain and holding nothing yet.
+    /// The delivery acting through `dependencies`, holding nothing yet.
     pub(crate) fn new(dependencies: CodexPeerDeliveryDependencies) -> Self {
         Self {
             dependencies,
-            reply_chains: Arc::new(Mutex::new(HashMap::new())),
             held: Mutex::new(HashMap::new()),
         }
     }
@@ -166,7 +121,7 @@ impl CodexPeerDelivery {
         session_id: SessionId,
         delivery: SessionMessageDelivery,
     ) -> Result<SessionMessageSent, DriverError> {
-        let message = CodexHeldMessage::new(delivery);
+        let message = Arc::new(delivery);
         let is_behind_held = {
             let mut held = lock(&self.held);
             // A delivery comes only once the session's pause is over.
@@ -203,10 +158,8 @@ impl CodexPeerDelivery {
         self.dependencies.tasks.spawn(async move {
             while let Some(message) = held.pop_front() {
                 let sent = &delivery.dependencies.sent;
-                sent.track(session_id, message.message_id);
-                let steered = delivery
-                    .deliver_to_run(run_id, message.compose(CodexArrivalMoment::MidTurn))
-                    .await;
+                sent.track(session_id, run_id, Arc::clone(&message), false);
+                let steered = delivery.deliver_to_run(run_id, &message).await;
                 let Err(error) = steered else {
                     continue;
                 };
@@ -233,10 +186,9 @@ impl CodexPeerDelivery {
         self.give_back(taken);
     }
 
-    /// Drops what is kept for a session that closed: its chain, the messages it was handed, and
+    /// Drops what is kept for a session that closed: the messages it was handed, and
     /// the messages held for it, each of which reads not delivered.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
-        lock(&self.reply_chains).remove(&session_id);
         self.dependencies.sent.forget_session(session_id);
         let held = lock(&self.held)
             .remove(&session_id)
@@ -383,24 +335,6 @@ impl CodexPeerDelivery {
         taken
     }
 
-    // Opens a turn of the session's own with `message` framed for an idle conversation, the
-    // message tracked from before its start goes, since Codex can echo it before it answers.
-    async fn open_turn(
-        &self,
-        session_id: SessionId,
-        message: &CodexHeldMessage,
-    ) -> Result<RunId, CodexError> {
-        let sent = &self.dependencies.sent;
-        sent.track(session_id, message.message_id);
-        let opened = self
-            .deliver_to_idle(session_id, message.compose(CodexArrivalMoment::Idle))
-            .await;
-        if opened.is_err() {
-            sent.settle(session_id, message.message_id);
-        }
-        opened
-    }
-
     // Reads a held message the conversation could not be handed: refused with the provider's
     // words where it refused it, else not delivered.
     fn publish_unhanded(&self, message_id: QueueItemId, error: DriverError) {
@@ -435,43 +369,52 @@ impl CodexPeerDelivery {
     /// run, and once the run's start was refused for a turn a newer lead run took, the run then
     /// ended `stopped`; as the session's slot and reading fail; and as the engine's start fails
     /// otherwise, the run then ended `failed` by the engine.
-    async fn deliver_to_idle(
+    async fn open_turn(
         &self,
         session_id: SessionId,
-        message: CodexDaemonMessage,
+        message: &CodexHeldMessage,
     ) -> Result<RunId, CodexError> {
-        let inbound = self.dependencies.slots.require_live(session_id)?;
-        let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
-            thread_id: None,
-            reply,
-        })
-        .await?;
-        if reading.is_turn_in_flight {
-            return Err(CodexError::SessionTurnInFlight { session_id });
-        }
-        let message = Arc::new(Mutex::new(Some(message)));
+        let (admitted_provider_account_id, execution_posture) =
+            if let Ok(inbound) = self.dependencies.slots.require_live(session_id) {
+                let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+                    thread_id: None,
+                    reply,
+                })
+                .await?;
+                if reading.is_turn_in_flight {
+                    return Err(CodexError::SessionTurnInFlight { session_id });
+                }
+                (reading.provider_account_id, reading.execution_posture)
+            } else {
+                let admission = self
+                    .dependencies
+                    .daemon_turn_bindings
+                    .admit_daemon_turn(session_id)
+                    .await
+                    .map_err(CodexError::from_daemon_turn_binding)?;
+                (
+                    admission.admitted_provider_account_id,
+                    admission.execution_posture,
+                )
+            };
+        let message = Arc::clone(message);
+        let sent = Arc::clone(&self.dependencies.sent);
         let bindings = Arc::clone(&self.dependencies.daemon_turn_bindings);
         let run_start = Arc::clone(&self.dependencies.run_start);
-        let reply_chains = Arc::clone(&self.reply_chains);
         let run_control = Arc::clone(&self.dependencies.run_control);
-        let execution_posture = reading.execution_posture.clone();
         let request = DaemonTurnStartRequest {
             session_id,
             provider: DESCRIPTOR.provider_id(),
-            admitted_provider_account_id: reading.provider_account_id,
-            execution_posture: reading.execution_posture,
+            admitted_provider_account_id,
+            execution_posture: execution_posture.clone(),
             is_provider_started: false,
             start_turn: Box::new(move |run_id| {
                 let bindings = Arc::clone(&bindings);
                 let run_start = Arc::clone(&run_start);
-                let reply_chains = Arc::clone(&reply_chains);
+                let sent = Arc::clone(&sent);
                 let execution_posture = execution_posture.clone();
-                let message = lock(&message).take();
+                let message = Arc::clone(&message);
                 async move {
-                    // The engine starts each run's turn once.
-                    let Some(message) = message else {
-                        return Ok(());
-                    };
                     let binding = bindings
                         .open_daemon_turn_binding(
                             run_id,
@@ -479,8 +422,7 @@ impl CodexPeerDelivery {
                             DaemonTurnProcess::OpenWhenAbsent,
                         )
                         .await?;
-                    let kept =
-                        keep_reply_chain(&reply_chains, session_id, run_id, message.reply_chain);
+                    sent.track(session_id, run_id, Arc::clone(&message), true);
                     run_start
                         .start_run(StartRunParams {
                             run_id,
@@ -490,7 +432,11 @@ impl CodexPeerDelivery {
                                 agent_id: binding.agent_id,
                                 message_id: message.message_id,
                                 item: RunOpeningItem::Message {
-                                    content: message.content.into(),
+                                    content: compose_codex_message(
+                                        &message,
+                                        CodexArrivalMoment::Idle,
+                                    )
+                                    .into(),
                                     attachments: Vec::new(),
                                     skills: Vec::new(),
                                 },
@@ -508,7 +454,9 @@ impl CodexPeerDelivery {
                             step_bound: binding.step_bound,
                         })
                         .await
-                        .inspect_err(|_| put_back_reply_chain(&reply_chains, kept))
+                        .inspect_err(|_| {
+                            sent.settle(session_id, message.message_id);
+                        })
                         .map_err(DriverError::from)?;
                     Ok(())
                 }
@@ -531,142 +479,55 @@ impl CodexPeerDelivery {
             .map_err(|error| CodexError::from_daemon_turn_start(session_id, error))
     }
 
-    /// Steers `message` into `run_id`'s running turn as soon as the steer before it was answered,
-    /// keeping its chain for that run from just before the steer goes. Fails with `SteerTurnEnded`
-    /// when the run has no live turn, and as [`CodexRunControl::steer_run`] fails, the chain kept
-    /// before it then put back.
+    // The turn may already have ended while the previous steer was in flight.
     async fn deliver_to_run(
         &self,
         run_id: RunId,
-        message: CodexDaemonMessage,
+        message: &SessionMessageDelivery,
     ) -> Result<CodexSteerAcknowledgment, DriverError> {
-        let Some(session_id) = self.dependencies.run_routes.session_id_for(run_id) else {
+        if self
+            .dependencies
+            .run_routes
+            .session_id_for(run_id)
+            .is_none()
+        {
             return Err(SteerTurnEndedError { run_id }.into());
-        };
-        let kept = keep_reply_chain(&self.reply_chains, session_id, run_id, message.reply_chain);
+        }
         self.dependencies
             .run_control
             .steer_run(CodexSteerRunRequest {
                 run_id,
-                content: message.content.into(),
+                content: compose_codex_message(message, CodexArrivalMoment::MidTurn).into(),
                 skills: Vec::new(),
                 attachments: Vec::new(),
                 expected_turn_id: None,
                 client_idempotency_key: message.message_id,
             })
             .await
-            .inspect_err(|_| put_back_reply_chain(&self.reply_chains, kept))
     }
 }
 
-impl CodexPeerMessages {
-    /// Tracks `message_id`, about to be handed to `session_id`'s conversation.
-    fn track(&self, session_id: SessionId, message_id: QueueItemId) {
-        lock(&self.sent)
-            .entry(session_id)
-            .or_default()
-            .insert(message_id);
-    }
-
-    /// Takes `message_id` out of the messages `session_id` was handed, answering whether it was
-    /// one of them; a session left with none keeps no entry.
-    pub(crate) fn settle(&self, session_id: SessionId, message_id: QueueItemId) -> bool {
-        let mut sent = lock(&self.sent);
-        let Some(handed) = sent.get_mut(&session_id) else {
-            return false;
-        };
-        let is_handed = handed.remove(&message_id);
-        if handed.is_empty() {
-            sent.remove(&session_id);
-        }
-        is_handed
-    }
-
-    // Forgets every message a closed session was handed.
-    fn forget_session(&self, session_id: SessionId) {
-        lock(&self.sent).remove(&session_id);
-    }
-}
-
-impl CodexHeldMessage {
-    fn new(delivery: SessionMessageDelivery) -> Self {
-        Self {
-            message_id: delivery.message_id,
-            sender_session_id: delivery.sender_session_id,
-            sender_name: delivery.sender_name,
-            kind: delivery.kind,
-        }
-    }
-
-    // The text Codex is handed for the message landing at `moment`, with its chain.
-    fn compose(&self, moment: CodexArrivalMoment) -> CodexDaemonMessage {
-        let (text, reply_chain) = match &self.kind {
-            SessionMessageKind::Message {
-                body, hop_chain, ..
-            } => (
-                compose_codex_arrival_text(&self.sender_name, self.sender_session_id, body, moment),
-                hop_chain.clone(),
-            ),
-            SessionMessageKind::WakeUp(end) => (
-                compose_codex_wake_up_text(&self.sender_name, self.sender_session_id, end),
-                Vec::new(),
-            ),
-            SessionMessageKind::Reminder {
-                set_at,
-                due_at,
-                note,
-            } => (
-                compose_codex_reminder_text(set_at, due_at, note, moment),
-                Vec::new(),
-            ),
-        };
-        CodexDaemonMessage {
-            message_id: self.message_id,
-            content: MessageContent::new(text).expect("a framed text is never blank"),
-            reply_chain,
-        }
-    }
-}
-
-// Keeps `chain` as received for the run it is landing in, answering what
-// `put_back_reply_chain` needs should the landing fail; an empty chain leaves the kept one alone.
-fn keep_reply_chain(
-    reply_chains: &Mutex<HashMap<SessionId, KeptReplyChain>>,
-    session_id: SessionId,
-    run_id: RunId,
-    chain: Vec<String>,
-) -> Option<ReplacedReplyChain> {
-    if chain.is_empty() {
-        return None;
-    }
-    let kept = KeptReplyChain { run_id, chain };
-    let replaced = lock(reply_chains).insert(session_id, kept.clone());
-    Some(ReplacedReplyChain {
-        session_id,
-        kept,
-        replaced,
-    })
-}
-
-// Puts back the chain a landing that failed replaced, unless a later landing replaced its own.
-fn put_back_reply_chain(
-    reply_chains: &Mutex<HashMap<SessionId, KeptReplyChain>>,
-    kept: Option<ReplacedReplyChain>,
-) {
-    let Some(ReplacedReplyChain {
-        session_id,
-        kept,
-        replaced,
-    }) = kept
-    else {
-        return;
+/// Frames a terminal or hosted delivery at the moment it is written.
+pub(crate) fn compose_codex_message(
+    message: &SessionMessageDelivery,
+    moment: CodexArrivalMoment,
+) -> MessageContent {
+    let name = &message.sender_name;
+    let sender = message.sender_session_id;
+    let text = match &message.kind {
+        SessionMessageKind::Message { body, .. } => compose_codex_arrival_text(
+            name,
+            sender,
+            &message_with_files(body, &message.attachments),
+            moment,
+        ),
+        SessionMessageKind::Answer { body } => compose_codex_answer_text(name, sender, body),
+        SessionMessageKind::WakeUp(end) => compose_codex_wake_up_text(name, sender, end),
+        SessionMessageKind::Reminder {
+            set_at,
+            due_at,
+            note,
+        } => compose_codex_reminder_text(set_at, due_at, note, moment),
     };
-    let mut reply_chains = lock(reply_chains);
-    if reply_chains.get(&session_id) != Some(&kept) {
-        return;
-    }
-    match replaced {
-        Some(replaced) => reply_chains.insert(session_id, replaced),
-        None => reply_chains.remove(&session_id),
-    };
+    MessageContent::new(text).expect("a framed text is never blank")
 }

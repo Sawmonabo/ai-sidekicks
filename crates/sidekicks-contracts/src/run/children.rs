@@ -165,6 +165,8 @@ pub enum AgentChildRunPausedUpdateResponse {
 pub struct AgentChildRunStopAllRequest {
     /// The session whose agents to stop.
     pub session_id: SessionId,
+    /// Interrupt the lead and each session directly exchanging messages with it as well.
+    pub interrupt_everything: bool,
 }
 
 /// The run state a stop leaves a child in: `stopped` where the provider's stop is final,
@@ -241,13 +243,31 @@ pub enum ChildStopOutcome {
     },
 }
 
-/// Every child the stop reached, each with its own outcome; nothing is atomic.
+/// A session reached by Interrupt everything, with the reason its stop failed, if any.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionInterruptOutcome {
+    /// The lead or one of its direct exchange peers.
+    pub session_id: SessionId,
+    /// A failure on one session leaves all the others eligible for interruption.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub failure: Option<String>,
+}
+
+/// Every child and session the stop reached, each with its own outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct AgentChildRunStopAllResponse {
     /// One row per child.
     pub children: Vec<ChildStopOutcome>,
+    /// Lead and peer results, empty for a stop limited to children.
+    pub sessions: Vec<SessionInterruptOutcome>,
 }
 
 /// Why a child control was refused.
@@ -293,6 +313,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentChildRunStopAllRequest>(),
         Definition::read::<ChildStoppedState>(),
         Definition::read::<ChildStopOutcome>(),
+        Definition::read::<SessionInterruptOutcome>(),
         Definition::read::<AgentChildRunStopAllResponse>(),
         Definition::read::<AgentChildRunControlRefusedReason>(),
         Definition::read::<AgentChildRunControlRefusedDetails>(),

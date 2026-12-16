@@ -36,7 +36,7 @@ impl CodexCallbackTools {
         let tools: Vec<_> = tools
             .unwrap_or_default()
             .iter()
-            .filter(|tool| caller.is_none_or(|agent| agent.allows_tool(&tool.name)))
+            .filter(|tool| caller.is_none_or(|agent| agent.allows_callback(&tool.name)))
             .cloned()
             .collect();
         let agents = tools

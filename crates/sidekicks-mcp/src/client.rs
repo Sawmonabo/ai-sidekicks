@@ -5,7 +5,7 @@
 //! asks, on the session's questions card.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
@@ -33,6 +33,7 @@ pub(crate) mod http;
 mod idle_window;
 mod poll;
 mod prompts;
+pub mod proxy;
 mod raw_copy;
 mod requests;
 pub mod resources;
@@ -46,14 +47,15 @@ mod test_server;
 const IDLE_CONNECTIONS_PER_HOST: usize = 2;
 
 /// A session's standing connection to one server, by session and server name, with its feed.
-type StandingConnections =
-    HashMap<(SessionId, String), (McpStandingConnection, McpStandingConnectionFeed)>;
+type StandingKey = (SessionId, String, Option<uuid::Uuid>);
+type StandingConnections = HashMap<StandingKey, (McpStandingConnection, McpStandingConnectionFeed)>;
 
 /// The standing connections of the sessions still open, and the sessions closed, of which none
 /// opens again, so nothing made for one after its close is left open.
 #[derive(Default)]
 struct StandingState {
     connections: StandingConnections,
+    fronts: HashMap<StandingKey, Weak<proxy::ConfiguredServer>>,
     /// Each session closed since the daemon started.
     closed_sessions: HashSet<SessionId>,
 }
@@ -72,6 +74,7 @@ pub enum McpClientError {
 /// through.
 pub struct McpClient {
     standing: Mutex<StandingState>,
+    proxy: PortRegistration<Weak<proxy::ProxyServices>>,
     /// Set once the client stops, before any connection closes, so an end the stop caused is
     /// read as the stop.
     stopping: CancellationToken,
@@ -108,6 +111,7 @@ impl McpClient {
             .map_err(McpClientError::HttpClient)?;
         Ok(Self {
             standing: Mutex::new(StandingState::default()),
+            proxy: PortRegistration::new("configured tool servers"),
             stopping: CancellationToken::new(),
             closings: TaskTracker::new(),
             http,
@@ -176,7 +180,7 @@ impl McpClient {
             standing.closed_sessions.insert(session_id);
             standing
                 .connections
-                .extract_if(|(session, _), _| *session == session_id)
+                .extract_if(|(session, _, _), _| *session == session_id)
                 .map(|(_, (_, feed))| feed)
                 .collect()
         };
@@ -219,6 +223,8 @@ impl McpClient {
             server_name,
             binding: None,
             distribution: None,
+            changed: None,
+            retired: None,
             http: self.http.clone(),
             prompt_watchers: Arc::clone(&self.prompt_watchers),
             task_watches: Arc::clone(&self.task_watches),
@@ -231,8 +237,15 @@ impl McpClient {
         lock(&self.standing)
             .connections
             .iter()
-            .filter(|((session, _), _)| *session == session_id)
+            .filter(|((session, _, _), _)| *session == session_id)
             .filter_map(|(_, (_, feed))| feed.current())
+            .filter(|connection| {
+                !connection
+                    .scope
+                    .retired
+                    .as_ref()
+                    .is_some_and(|retired| retired.load(std::sync::atomic::Ordering::Acquire))
+            })
             .collect()
     }
 
@@ -251,7 +264,7 @@ impl McpClient {
         Some(
             standing
                 .connections
-                .entry((session_id, server_name.as_str().to_owned()))
+                .entry((session_id, server_name.as_str().to_owned(), None))
                 .or_insert_with(|| McpStandingConnection::new(self.stopping.clone())),
         )
     }

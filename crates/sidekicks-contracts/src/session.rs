@@ -15,12 +15,14 @@ pub mod groups;
 pub mod id;
 pub mod inspector;
 pub mod links;
+pub mod messaging;
 pub mod methods;
 pub mod name;
 pub mod recovery;
 pub mod restore;
 pub mod search;
 pub mod tags;
+pub mod tool;
 
 /// The topic's TypeScript modules, its folders' among them.
 pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
@@ -36,8 +38,10 @@ pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &id::TYPESCRIPT_MODULE,
     &inspector::TYPESCRIPT_MODULE,
     &links::TYPESCRIPT_MODULE,
+    &messaging::TYPESCRIPT_MODULE,
     &methods::TYPESCRIPT_MODULE,
     &recovery::TYPESCRIPT_MODULE,
     &restore::TYPESCRIPT_MODULE,
     &tags::TYPESCRIPT_MODULE,
+    &tool::TYPESCRIPT_MODULE,
 ];

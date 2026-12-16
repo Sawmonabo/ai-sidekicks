@@ -284,6 +284,8 @@ pub(crate) struct ClaudeStreamSession {
     pub(crate) has_turn_message: bool,
     /// Who sent the open turn's messages from other sessions, which the send hook reads.
     pub(crate) turn_senders: ClaudeTurnSenders,
+    /// The peer frames this turn took and the answer to its opening.
+    pub(crate) peer_turn: super::peer_arrival::ClaudePeerTurn,
     /// The helpers' newest own runs and the `SendMessage` calls read, which a resume goes by.
     pub(crate) helper_resumes: ClaudeHelperResumes,
     /// Each helper call that names a model or an effort, by call id, from its pre-tool hook until
@@ -377,6 +379,7 @@ impl ClaudeStreamSession {
             turn_readings: ClaudeTurnReadings::default(),
             has_turn_message: false,
             turn_senders: ClaudeTurnSenders::default(),
+            peer_turn: Default::default(),
             helper_resumes: ClaudeHelperResumes::default(),
             helper_calls: HashMap::new(),
         }

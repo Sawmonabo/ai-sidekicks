@@ -175,6 +175,23 @@ pub(crate) fn leave_group_statement(session_id: &SessionId) -> WriteStatement {
     }
 }
 
+/// Removes a member of the named group, refusing a move made elsewhere since the read.
+pub(crate) fn remove_member_statement(
+    session_id: &SessionId,
+    group_id: &SessionGroupId,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE sessions SET group_id = NULL WHERE id = @sessionId AND group_id = @groupId",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            text_binding("@groupId", group_id.text().as_str()),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
 /// Removes every group of the session's project that no session sits in, so a move that empties a
 /// group removes it in the same write.
 pub fn remove_empty_groups_of_session_project_statement(session_id: &SessionId) -> WriteStatement {

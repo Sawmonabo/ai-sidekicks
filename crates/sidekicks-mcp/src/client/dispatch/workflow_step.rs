@@ -98,6 +98,7 @@ impl McpStepToolCaller {
         // No workflow surface shows a task's contact, so the call publishes into its own.
         let contact = watch::Sender::new(McpTaskContact::Reached);
         let tool_call = McpToolCall {
+            claimed: None,
             dispatch: McpTaskDispatchIdentity {
                 command_id: command_id.to_string(),
                 tool_name: tool.as_str().to_owned(),

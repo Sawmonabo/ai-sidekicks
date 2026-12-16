@@ -182,18 +182,25 @@ impl CodexDriver {
                 })
                 .await??
             }
-            (Err(_no_live_record), Some(resume)) => {
-                let parts = self.parts()?;
-                parts
-                    .side_questions
-                    .ask_at_rest(
-                        &parts.establishment,
-                        resume,
-                        &params,
-                        Arc::clone(&parts.ports.usage),
-                        Arc::clone(&parts.pricing),
-                    )
-                    .await?
+            (Err(_no_live_record), Some(_)) => {
+                // A canceled call may already have sent turn/start. Finish reading its id so
+                // dropping the answer can interrupt that turn on its own connection.
+                let parts = Arc::clone(self.parts()?);
+                self.tasks
+                    .spawn(async move {
+                        parts
+                            .side_questions
+                            .ask_at_rest(
+                                &parts.establishment,
+                                params.resume.as_ref().expect("a resting session's resume"),
+                                &params,
+                                Arc::clone(&parts.ports.usage),
+                                Arc::clone(&parts.pricing),
+                            )
+                            .await
+                    })
+                    .await
+                    .map_err(super::internal)??
             }
             (Err(refusal), None) => return Err(refusal.into()),
         };

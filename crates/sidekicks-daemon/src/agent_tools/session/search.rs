@@ -58,6 +58,7 @@ pub(crate) async fn search_sessions(
     sources: &SessionSearchSources<'_>,
     caller: &SessionId,
     arguments: SessionSearchArguments,
+    row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
 ) -> Result<String, AgentToolError> {
     let ListedSessions {
         sessions: listed,
@@ -222,6 +223,21 @@ pub(crate) async fn search_sessions(
             })
         })
         .collect();
+    if let Some(row) = row {
+        super::list::show_sessions(
+            row,
+            hits.iter().map(|(_, session)| {
+                (
+                    &session.line,
+                    session
+                        .hit
+                        .as_ref()
+                        .map(|hit| hit.preview.as_str())
+                        .or(session.reason.as_deref()),
+                )
+            }),
+        );
+    }
     if hits.is_empty() && next_cursor.is_none() {
         return Ok(NO_MATCHES.to_owned());
     }

@@ -567,6 +567,15 @@ impl ClaudeSessionTask {
                 let live = Arc::clone(live);
                 tokio::spawn(async move { controls.follow_settings_change(&live).await });
             }
+            ClaudeRequestRoute::DeliveryNotes {
+                request_id,
+                hook_event_name,
+            } => {
+                services
+                    .delivery
+                    .answer_delivery_notes(live, request_id, hook_event_name)
+                    .await;
+            }
             ClaudeRequestRoute::HelperMessages {
                 request_id,
                 answer,

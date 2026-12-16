@@ -22,28 +22,19 @@ import {
   hueStepOf,
 } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { describeRowKind, isFoldableCall } from "./kind.js";
-import type { TranscriptCardProps } from "./card-props.js";
-import { type OutputOpening } from "./bodies/OutputHeightCut.js";
+import type { ToolRowProps } from "./card-props.js";
+import { SessionToolRow } from "./SessionToolRow.js";
 import { ToolOutput } from "./bodies/ToolOutput.js";
 import { ToolKindBadge } from "./tool-kinds/ToolKindBadge.js";
 import { ABSENT_TOOL_NAME_LABEL, toolRowHeadingOf } from "./tool-heading.js";
 
-/** What a mount hands a tool card, beyond the row itself. */
-export interface ToolRowProps extends TranscriptCardProps {
-  /**
-   * Fold or open this call. Optional because density belongs to the list: without it the card
-   * renders a state rather than a control.
-   */
-  readonly onDensityToggle?: (() => void) | undefined;
-  /**
-   * The call's output's opening, held by the list so an opened output stays whole when the row
-   * scrolls out and back; without it the output is drawn whole.
-   */
-  readonly outputOpening?: OutputOpening | undefined;
-}
-
 /** A tool-call row: the row kind's glyph and label around its declared arguments and result. */
 export function ToolRow(props: ToolRowProps): React.JSX.Element {
+  if (props.row.sessionTool !== undefined) return <SessionToolRow {...props} />;
+  return <ProviderToolRow {...props} />;
+}
+
+function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const kind = describeRowKind("tool-call");
   const heading = toolRowHeadingOf(props.row, props.row.content);
   const { toolName, resultChip: chip } = heading;

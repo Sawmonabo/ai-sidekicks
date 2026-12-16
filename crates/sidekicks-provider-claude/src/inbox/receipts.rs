@@ -154,9 +154,8 @@ pub(crate) fn session_message_readings(receipt: ClaudeInboxReceipt) -> Vec<Sessi
             "held" => vec![SessionMessageReading::Held {
                 message_id: orig_msg_id,
             }],
-            "delivered" => vec![SessionMessageReading::Delivered {
-                message_id: orig_msg_id,
-            }],
+            // The receiver's own stream or transcript proves it took the message.
+            "delivered" => Vec::new(),
             "expired" if status_detail.as_deref() == Some("refused") => {
                 vec![SessionMessageReading::Refused {
                     message_id: orig_msg_id,

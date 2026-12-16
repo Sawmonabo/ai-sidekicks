@@ -1,0 +1,469 @@
+//! Agent tool calls use the same receipt and task follow as workflow calls. Their caller
+//! decides whether the result goes back inline or is owed a notification.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use futures::future::BoxFuture;
+use rmcp::ErrorData;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorCode, ProgressNotificationParam};
+use rmcp::service::ServiceError;
+use serde_json::Value;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
+use sidekicks_std::mutex_lock::lock;
+use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::client::McpClient;
+use crate::client::connection::standing::McpStandingConnection;
+use crate::client::dispatch::{McpDispatchedCall, McpToolDispatch, McpToolDispatchError};
+use crate::client::poll::CONTACT_LOST_AFTER;
+use crate::client::requests::McpRequestError;
+use crate::client::tasks::recorder::McpTaskHandleRecordOutcome;
+use crate::client::tasks::{
+    McpTaskContact, McpTaskDispatchIdentity, McpToolCall, McpToolCallEnd, McpToolCallError,
+};
+use crate::command_receipts::{
+    BackgroundCall, CommandOutcome, CommandReceiptId, CommandReceiptStore, InFlightReceipt,
+};
+
+/// A server's full answer, including structured content and protocol errors.
+pub type AgentCallResult = Result<CallToolResult, ErrorData>;
+
+/// A call whose work moves intact from the foreground to the session's background tasks.
+pub struct AgentCall {
+    /// The session to notify.
+    pub session_id: SessionId,
+    /// The run that called, including a helper's own run.
+    pub run_id: RunId,
+    /// The provider's row for this call.
+    pub tool_call_id: ToolCallId,
+    /// Records the handoff and the delivery.
+    pub receipt: AgentCallReceipt,
+    /// Asks the server to cancel the call or its accepted task.
+    pub stop: CancellationToken,
+    /// The only execution of this call, or the follow of its stored task after a restart.
+    pub work: BoxFuture<'static, AgentCallResult>,
+}
+
+/// The session's owner of held calls and their result notifications.
+pub trait AgentCalls: Send + Sync {
+    /// Waits inline or moves the running call to the background and returns its handle.
+    fn hold(&self, call: AgentCall) -> BoxFuture<'_, AgentCallResult>;
+
+    /// Reinstates a background call after a restart and notifies its session when it ends.
+    fn resume(&self, call: AgentCall) -> BoxFuture<'_, ()>;
+}
+
+/// A claimed receipt and the mark set once its remote handle is durably recorded.
+#[derive(Clone, Debug)]
+pub(crate) struct ClaimedAgentCall {
+    pub(super) receipt_id: CommandReceiptId,
+    can_resume: Arc<AtomicBool>,
+}
+
+impl ClaimedAgentCall {
+    pub(super) fn record_handle(&self, remote: bool, outcome: McpTaskHandleRecordOutcome) {
+        if remote
+            && matches!(
+                outcome,
+                McpTaskHandleRecordOutcome::Recorded | McpTaskHandleRecordOutcome::AlreadyRecorded
+            )
+        {
+            self.can_resume.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// The receipt shared by one call, its foreground wait and any later notification.
+#[derive(Clone)]
+pub struct AgentCallReceipt(Arc<Receipt>);
+
+struct Receipt {
+    store: CommandReceiptStore,
+    command_id: String,
+    call: BackgroundCall,
+    claimed: ClaimedAgentCall,
+    outcome: Mutex<Option<CommandOutcome>>,
+    background: AtomicBool,
+}
+
+impl AgentCallReceipt {
+    /// Stable idempotency key for the call and its queued result.
+    pub fn command_id(&self) -> &str {
+        &self.0.command_id
+    }
+
+    /// The tool's own name.
+    pub fn tool_name(&self) -> &str {
+        &self.0.call.tool
+    }
+
+    /// The name the provider gave the server.
+    pub fn server_name(&self) -> &str {
+        &self.0.call.server
+    }
+
+    /// Whether the server is at an address and accepted a task the daemon can still follow.
+    pub fn can_resume(&self) -> bool {
+        self.0.claimed.can_resume.load(Ordering::Acquire)
+    }
+
+    /// Records the handoff before the provider receives a handle.
+    pub async fn background(&self) -> Result<(), ErrorData> {
+        self.0
+            .store
+            .background(self.command_id(), &self.0.call)
+            .await
+            .map_err(write_failed)?;
+        self.0.background.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Records the foreground result unless the dispatch already settled it or the client stopped.
+    pub async fn complete(&self) -> Result<(), ErrorData> {
+        let outcome = *lock(&self.0.outcome);
+        if let Some(outcome) = outcome {
+            self.0
+                .store
+                .complete(self.0.claimed.receipt_id, outcome, None)
+                .await
+                .map_err(write_failed)?;
+        }
+        Ok(())
+    }
+
+    /// Records a background result after the message queue accepted its idempotency key.
+    pub async fn delivered(&self) -> Result<(), ErrorData> {
+        let outcome = *lock(&self.0.outcome);
+        if let Some(outcome) = outcome {
+            self.0
+                .store
+                .delivered(self.0.claimed.receipt_id, outcome)
+                .await
+                .map_err(write_failed)?;
+        }
+        Ok(())
+    }
+
+    fn answer(
+        &self,
+        dispatched: Result<McpDispatchedCall, McpToolDispatchError>,
+    ) -> AgentCallResult {
+        let dispatched = match dispatched {
+            Ok(dispatched) => dispatched,
+            Err(McpToolDispatchError::ClientStopping) => {
+                *lock(&self.0.outcome) = None;
+                return Err(canceled());
+            }
+            Err(McpToolDispatchError::Canceled) => return Err(canceled()),
+            Err(error) => return Err(ErrorData::internal_error(error.to_string(), None)),
+        };
+        if let Some(write) = dispatched.settled_write {
+            *lock(&self.0.outcome) = None;
+            write.map_err(write_failed)?;
+        } else {
+            *lock(&self.0.outcome) = Some(dispatched.outcome);
+        }
+        match dispatched.end {
+            Ok(McpToolCallEnd::Answered { result }) => {
+                serde_json::from_value(Value::Object(result)).map_err(|_| {
+                    ErrorData::internal_error("The server returned an invalid tool result", None)
+                })
+            }
+            Ok(McpToolCallEnd::Canceled) => Err(canceled()),
+            Ok(McpToolCallEnd::Failed { error } | McpToolCallEnd::TaskUnknown { error })
+            | Err(McpToolCallError::Request(McpRequestError::Refused { error, .. })) => Err(
+                serde_json::from_value(Value::Object(error)).unwrap_or_else(|_| {
+                    ErrorData::internal_error("The server returned an invalid tool error", None)
+                }),
+            ),
+            Ok(McpToolCallEnd::ConnectionClosed | McpToolCallEnd::InputLost) => {
+                Err(ErrorData::internal_error(
+                    "The tool's outcome is unknown. The call was not repeated.",
+                    None,
+                ))
+            }
+            Err(
+                McpToolCallError::Service(ServiceError::McpError(error))
+                | McpToolCallError::Request(McpRequestError::Service(ServiceError::McpError(error))),
+            ) => Err(error),
+            Err(error) => Err(ErrorData::internal_error(error.to_string(), None)),
+        }
+    }
+}
+
+fn canceled() -> ErrorData {
+    ErrorData::new(ErrorCode(-32800), "The call was canceled", None)
+}
+
+fn write_failed(error: sidekicks_store::database::writer::WriteError) -> ErrorData {
+    tracing::error!(%error, "the tool call receipt could not be written");
+    ErrorData::internal_error("The tool call receipt could not be written", None)
+}
+
+/// The provider row receiving this call's live progress and contact information.
+#[derive(Clone)]
+pub(crate) struct CallStatus {
+    pub(crate) session_id: SessionId,
+    pub(crate) tool_call_id: ToolCallId,
+    pub(crate) publisher: Option<Arc<dyn ToolCallStatusPublisher>>,
+    pub(crate) progress: Option<watch::Sender<Option<ProgressNotificationParam>>>,
+}
+
+tokio::task_local! {
+    static STATUS: CallStatus;
+}
+
+impl CallStatus {
+    /// Captured at the request's own token registration, before the server replies.
+    pub(crate) fn current() -> Option<Self> {
+        STATUS.try_with(Clone::clone).ok()
+    }
+
+    /// The provider receives its own token, while the session receives the server's message.
+    pub(crate) fn progress(&self, params: ProgressNotificationParam) {
+        if let Some(message) = &params.message {
+            self.report(Some(
+                sidekicks_std::text_cut::cut_to_code_points(
+                    message,
+                    sidekicks_contracts::tool_call_status::TOOL_CALL_STATUS_MAX_LEN,
+                )
+                .to_owned(),
+            ));
+        }
+        if let Some(sender) = &self.progress {
+            sender.send_if_modified(|previous| {
+                *previous = Some(params);
+                true
+            });
+        }
+    }
+
+    fn report(&self, line: Option<String>) {
+        let Some(publisher) = &self.publisher else {
+            return;
+        };
+        if let Some(text) = line.and_then(|text| FreeFormText::new(text).ok()) {
+            publisher.publish_tool_call_status(self.session_id, self.tool_call_id.clone(), text);
+        } else {
+            publisher.clear_tool_call_status(self.session_id, self.tool_call_id.clone());
+        }
+    }
+
+    async fn follow(&self, server: &str, mut contact: watch::Receiver<McpTaskContact>) {
+        let mut lost_at = None;
+        loop {
+            let reading = *contact.borrow_and_update();
+            let mut deadline = None;
+            let line = match reading {
+                McpTaskContact::NeedsSignIn | McpTaskContact::SignInNotAccepted => {
+                    Some(format!("{server} · Needs sign-in"))
+                }
+                McpTaskContact::CancelRefused { is_from_stop: true } => {
+                    Some(format!("Couldn't stop · {server} refused"))
+                }
+                McpTaskContact::Lost | McpTaskContact::ErrorsPersisted => Some(lost_line(server)),
+                McpTaskContact::NotConfigured | McpTaskContact::Reconfigured => {
+                    let lost =
+                        *lost_at.get_or_insert_with(tokio::time::Instant::now) + CONTACT_LOST_AFTER;
+                    if lost <= tokio::time::Instant::now() {
+                        Some(lost_line(server))
+                    } else {
+                        deadline = Some(lost);
+                        None
+                    }
+                }
+                McpTaskContact::Reached
+                | McpTaskContact::AnsweredWithErrors
+                | McpTaskContact::TaskIdRejected
+                | McpTaskContact::DidNotAskAgain { .. }
+                | McpTaskContact::CancelRefused {
+                    is_from_stop: false,
+                } => {
+                    lost_at = None;
+                    None
+                }
+            };
+            self.report(line);
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    result = contact.changed() => if result.is_err() { return; },
+                    () = tokio::time::sleep_until(deadline) => {}
+                }
+            } else if contact.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn lost_line(server: &str) -> String {
+    format!(
+        "{server} not answering · {} min",
+        CONTACT_LOST_AFTER.as_secs() / 60
+    )
+}
+
+pub(crate) struct AgentDispatch {
+    pub(crate) dispatch: Arc<McpToolDispatch>,
+    pub(crate) client: Arc<McpClient>,
+    pub(crate) standing: McpStandingConnection,
+    pub(crate) status: CallStatus,
+    pub(crate) run_id: RunId,
+    pub(crate) server: Option<Arc<crate::client::proxy::ConfiguredServer>>,
+}
+
+impl AgentDispatch {
+    pub(crate) async fn start(
+        self,
+        server: String,
+        request: CallToolRequestParams,
+        calls: &dyn AgentCalls,
+    ) -> AgentCallResult {
+        let stop = CancellationToken::new();
+        let tool_call_id = self.status.tool_call_id.clone();
+        let tool = request.name.into_owned();
+        let identity = serde_json::to_vec(&(self.run_id, &server, &tool_call_id))
+            .expect("tool identities are JSON");
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&blake3::hash(&identity).as_bytes()[..16]);
+        let command_id = uuid::Builder::from_custom_bytes(bytes)
+            .into_uuid()
+            .to_string();
+        let receipt_id = self
+            .dispatch
+            .receipts
+            .accept_and_claim(&command_id, self.run_id, &stop)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let claimed = ClaimedAgentCall {
+            receipt_id,
+            can_resume: Arc::new(AtomicBool::new(false)),
+        };
+        let receipt = AgentCallReceipt(Arc::new(Receipt {
+            store: self.dispatch.receipts.clone(),
+            command_id: command_id.clone(),
+            call: BackgroundCall {
+                server,
+                tool: tool.clone(),
+                tool_call_id,
+            },
+            claimed: claimed.clone(),
+            outcome: Mutex::new(Some(CommandOutcome::Unknown)),
+            background: AtomicBool::new(false),
+        }));
+        let call = McpToolCall {
+            claimed: Some(claimed),
+            dispatch: McpTaskDispatchIdentity {
+                command_id,
+                tool_name: tool,
+            },
+            arguments: request.arguments,
+            run_id: self.run_id,
+        };
+        calls
+            .hold(self.execution(receipt, stop, Execution::Call(call)))
+            .await
+    }
+
+    pub(super) async fn resume(self, mut stored: InFlightReceipt, calls: &dyn AgentCalls) {
+        let receipt = AgentCallReceipt(Arc::new(Receipt {
+            store: self.dispatch.receipts.clone(),
+            command_id: stored.command_id.clone(),
+            call: stored
+                .background
+                .take()
+                .expect("only a background call is resumed here"),
+            claimed: ClaimedAgentCall {
+                receipt_id: stored.id,
+                can_resume: Arc::new(AtomicBool::new(
+                    stored
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.endpoint.is_address()),
+                )),
+            },
+            outcome: Mutex::new(Some(CommandOutcome::Unknown)),
+            background: AtomicBool::new(true),
+        }));
+        calls
+            .resume(self.execution(receipt, CancellationToken::new(), Execution::Resume(stored)))
+            .await;
+    }
+
+    fn execution(
+        self,
+        receipt: AgentCallReceipt,
+        stop: CancellationToken,
+        execution: Execution,
+    ) -> AgentCall {
+        let session_id = self.status.session_id;
+        let tool_call_id = self.status.tool_call_id.clone();
+        let run_id = self.run_id;
+        let result = receipt.clone();
+        let cancel = stop.clone();
+        let guard = ForegroundWait {
+            stop: stop.clone(),
+            receipt: receipt.clone(),
+        };
+        let work = Box::pin(async move {
+            let _guard = guard;
+            let (send, receive) = oneshot::channel();
+            // A provider disconnect drops the wait, but the server's cancel still has to run.
+            self.client.closings.spawn(async move {
+            let _server = self.server;
+            let contact = watch::Sender::new(McpTaskContact::Reached);
+            let response = async {
+                match execution {
+                    Execution::Call(call) => self.dispatch.call(&self.standing, call, &contact, &cancel).await,
+                    Execution::Resume(stored) => self.dispatch.resume(&self.standing, stored, &contact, &cancel).await,
+                }
+            };
+            let dispatched = tokio::select! {
+                biased;
+                dispatched = STATUS.scope(self.status.clone(), response) => dispatched,
+                () = self.status.follow(result.server_name(), contact.subscribe()) => unreachable!("the dispatch holds the sender"),
+            };
+            self.status.report(None);
+            if send.send(result.answer(dispatched)).is_err() && !result.0.background.load(Ordering::Acquire)
+                && let Err(error) = result.complete().await {
+                tracing::error!(%error, "a disconnected call could not be settled");
+            }
+        });
+            receive.await.unwrap_or_else(|_| Err(canceled()))
+        });
+        AgentCall {
+            session_id,
+            run_id,
+            tool_call_id,
+            receipt,
+            stop,
+            work,
+        }
+    }
+}
+
+enum Execution {
+    Call(McpToolCall),
+    Resume(InFlightReceipt),
+}
+
+// A disconnected foreground caller cancels its work. A background worker is dropped during
+// shutdown, when a remote task must instead remain available to the restart sweep.
+struct ForegroundWait {
+    stop: CancellationToken,
+    receipt: AgentCallReceipt,
+}
+
+impl Drop for ForegroundWait {
+    fn drop(&mut self) {
+        if !self.receipt.0.background.load(Ordering::Acquire) {
+            self.stop.cancel();
+        }
+    }
+}

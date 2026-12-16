@@ -171,12 +171,11 @@ pub(crate) fn build_provider_port(
             callback_tools: {
                 let offered = Arc::clone(&offered_session_tools);
                 Arc::new(move |descriptor| {
-                    let own_wake_up_tool = descriptor.and_then(|driver| driver.own_wake_up_tool);
                     let offered = offered
                         .get()
                         .expect("the tool server is registered before the first spawn");
                     // The filter the listing applies, so a spawn offers what its server lists.
-                    AgentToolGroup::session(offered, own_wake_up_tool)
+                    AgentToolGroup::session(offered, descriptor)
                         .tools
                         .iter()
                         .map(AgentTool::callback_tool)

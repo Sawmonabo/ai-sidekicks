@@ -107,6 +107,8 @@ pub(crate) struct DaemonProcess {
     pub(crate) git: Option<GitRunner>,
     /// The serving socket, while it serves.
     pub(crate) gateway: Option<LocalGateway>,
+    /// The private HTTP listener and the guest connections it owns.
+    pub(crate) terminal_bridge: Option<tokio_util::task::AbortOnDropHandle<()>>,
     /// The record of every child of the daemon, closed once the terminals have drained.
     pub(crate) orphan_guard: Option<Arc<OrphanGuard>>,
     /// The crash monitor, ended before the data folder's lock goes.
@@ -239,6 +241,7 @@ impl DaemonProcess {
             spawner,
             git: None,
             gateway: None,
+            terminal_bridge: None,
             orphan_guard: None,
             crash_monitor: None,
             data_folder_lock: None,

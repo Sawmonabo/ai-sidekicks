@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::place::WslPlace;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::True;
 
@@ -58,9 +59,15 @@ pub struct DaemonFlushResponse {
 }
 
 methods! {
-    /// The lifecycle verbs. Every verb takes an empty request; none is ever refused, so the
-    /// service can always be stopped, restarted or flushed.
+    /// The lifecycle verbs for the service and its distribution servers.
     pub const DAEMON_LIFECYCLE_METHOD_DESCRIPTORS = [
+        /// Starts the named distribution's server and waits for its local socket.
+        DaemonDistributionStart = mutation "daemon.distribution.start" {
+            mutating: true,
+            params: WslPlace,
+            result: EmptyPayload,
+            refusals: [],
+        },
         /// A confirmed stop goes ahead at once, with no wait for the other connected clients.
         DaemonStop = mutation "daemon.stop" {
             mutating: true,

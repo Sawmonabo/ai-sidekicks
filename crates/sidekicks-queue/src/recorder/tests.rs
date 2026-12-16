@@ -286,6 +286,7 @@ fn new_item(fixture: &Fixture) -> NewQueueItem {
 /// Sends `item` into the fixture's live run, retrying `retries` when it is given.
 fn live_send(item: NewQueueItem, retries: Option<QueueItemRecord>) -> RecordedSend {
     RecordedSend {
+        mentions: Vec::new(),
         spend_limit: None,
         item,
         route: SendRoute::LiveRun,

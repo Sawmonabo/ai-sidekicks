@@ -1,3 +1,4 @@
+import type { SessionExchangeEndedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import {
   AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
   AGENT_PROVIDER_BINDING_CHANGED_EVENT,
@@ -96,6 +97,7 @@ export type SystemMessageKind =
   | "step-limit"
   | "spend-limit"
   | "token-limit"
+  | "exchange-ended"
   | "spend-interrupted"
   | "voice-started"
   | "voice-ended"
@@ -197,6 +199,19 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
         label: `Spend limit reached · ${formatUsdMicros(spendLimitUsdMicros)}`,
         limit: { kind: "spend", sessionId },
       };
+    },
+  },
+  "exchange-ended": {
+    wireType: "session.exchange.ended",
+    tone: "quiet",
+    read: (row) => {
+      const { peerName, undeliveredMessageCount: count } =
+        row.payload as unknown as SessionExchangeEndedPayload;
+      const lost =
+        count === 0
+          ? ""
+          : ` · ${formatCount(count)} ${count === 1 ? "message" : "messages"} not delivered`;
+      return { label: `Turn interrupted · exchange with ${peerName} ended${lost}` };
     },
   },
   "spend-interrupted": {

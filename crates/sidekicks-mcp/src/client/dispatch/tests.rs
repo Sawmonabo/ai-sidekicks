@@ -114,8 +114,21 @@ impl Fixture {
     /// connection of the test's own: awaiting the writer's thread would let the paused clock jump
     /// to the call's next timer meanwhile.
     pub(super) fn move_to_background(&self, command_id: &str) {
-        let moved = run_statement(&self.database.reader(), &background_statement(command_id))
-            .expect("the call moves to the background");
+        let moved = run_statement(
+            &self.database.reader(),
+            &background_statement(
+                command_id,
+                &crate::command_receipts::BackgroundCall {
+                    server: "tracker".to_owned(),
+                    tool: "track".to_owned(),
+                    tool_call_id: sidekicks_contracts::provider::tool_call::ToolCallId::new(
+                        "call".to_owned(),
+                    )
+                    .unwrap(),
+                },
+            ),
+        )
+        .expect("the call moves to the background");
         assert_eq!(
             moved.row_count, 1,
             "one claimed receipt moves to the background"
@@ -191,7 +204,7 @@ pub(super) async fn left_in_flight(
         command_id: call.dispatch.command_id,
         run_id: call.run_id,
         task,
-        is_backgrounded: false,
+        background: None,
     }
 }
 

@@ -3,7 +3,7 @@
 
 use std::future::poll_fn;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use h2::server;
@@ -13,6 +13,7 @@ use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use tokio::io::{AsyncWriteExt as _, join, stdin, stdout};
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
@@ -21,6 +22,26 @@ use super::{
     READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
 };
 use crate::{LoginEnvironment, Spawner};
+
+// Each guest process runs one connection. A background listener can receive local work
+// without a new foreground request arriving from the host.
+static LOCAL_CLIENTS: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// Keeps the distribution running while a listener serves a local request.
+#[must_use = "the request counts as foreground work only while its hold lives"]
+pub struct GuestRequestHold(());
+
+/// Counts one local request until its hold drops.
+pub fn hold_guest_request() -> GuestRequestHold {
+    LOCAL_CLIENTS.send_modify(|count| *count += 1);
+    GuestRequestHold(())
+}
+
+impl Drop for GuestRequestHold {
+    fn drop(&mut self) {
+        LOCAL_CLIENTS.send_modify(|count| *count -= 1);
+    }
+}
 
 const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
 
@@ -131,11 +152,20 @@ where
     let mut start = Some(start);
     let control = read_control(incoming);
     tokio::pin!(control);
+    let mut clients = LOCAL_CLIENTS.subscribe();
     let idle = sleep(IDLE_EXIT);
     tokio::pin!(idle);
     loop {
         tokio::select! {
-            _ = &mut idle, if foreground == 0 => return Ok(()),
+            _ = &mut idle, if foreground == 0 && *clients.borrow() == 0 => {
+                if !clients.has_changed().expect("the process owns the client count") {
+                    return Ok(());
+                }
+            }
+            changed = clients.changed() => {
+                changed.expect("the process owns the client count");
+                idle.as_mut().reset(tokio::time::Instant::now() + IDLE_EXIT);
+            }
             command = &mut control => {
                 let mut stream = command?;
                 tasks.shutdown().await;

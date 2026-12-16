@@ -22,6 +22,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::{ProviderPlanWord, ProviderVersion};
 use sidekicks_contracts::run::children::ChildStoppedState;
 use sidekicks_contracts::session::controls::events::SessionNotice;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_contracts::web_address::HttpsAddress;
@@ -214,6 +215,9 @@ pub struct ProviderDescriptor {
     /// Whether the driver sets up the daemon's tool server so the provider asks before each call of
     /// the app's own tools itself; where it does not, the daemon raises the call's card.
     pub callback_tools_asked: bool,
+    /// Reads the permission mode of an approved terminal tool call. Absent when this driver
+    /// offers no terminal bridge.
+    pub terminal_tool_level: Option<fn(&str) -> Option<PermissionLevel>>,
     /// How the provider loads the daemon's agent tools up front rather than behind its tool search.
     pub agent_tool_loading: AgentToolLoading,
     /// How a running conversation picks up changes on its tool servers.

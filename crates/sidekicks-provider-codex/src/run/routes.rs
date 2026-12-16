@@ -18,6 +18,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::callback_tools::tasks::BackgroundCalls;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
@@ -91,6 +92,8 @@ pub(crate) enum CodexGoalReplaceEnd {
 #[derive(Default)]
 pub(crate) struct CodexRunRoutes {
     routes: Mutex<Routes>,
+    /// The daemon's handles for tools on these runs.
+    pub(crate) background_tasks: Arc<BackgroundCalls>,
     /// The paused calls and waiting steers that must end with the helper's route.
     pub(crate) helper_holds: Arc<Mutex<PauseState>>,
     /// Told each time a goal's claim on a session's next turn is let go.
@@ -126,6 +129,14 @@ impl Routes {
 }
 
 impl CodexRunRoutes {
+    /// Routes the daemon's background tasks to their original runs.
+    pub(crate) fn new(background_tasks: Arc<BackgroundCalls>) -> Self {
+        Self {
+            background_tasks,
+            ..Self::default()
+        }
+    }
+
     /// Routes a run to the session one of its turns just started on.
     pub(crate) fn bind_run(&self, run_id: RunId, session_id: SessionId) {
         self.lock().sessions.insert(run_id, session_id);
@@ -156,6 +167,7 @@ impl CodexRunRoutes {
 
     /// Forgets a run that ended, so nothing more is delivered for it.
     pub(crate) fn forget_run(&self, run_id: RunId) {
+        self.background_tasks.forget_unclaimed(run_id);
         let mut routes = self.lock();
         routes.bindings.remove(&run_id);
         routes.output_speeds_for_turn.remove(&run_id);
@@ -286,6 +298,7 @@ impl CodexRunRoutes {
     pub(crate) fn retire_helper_run(&self, run_id: RunId) -> Option<CodexHelperRoute> {
         let route = self.lock().helpers.remove(&run_id)?;
         lock(&self.helper_holds).forget_thread(&route.thread_id);
+        self.background_tasks.end_helper(run_id);
         Some(route)
     }
 
@@ -401,7 +414,13 @@ impl CodexRunRoutes {
         self.goal_turn_claims_taken.notify_waiters();
         goal_replaces.remove(&session_id);
         sessions.retain(|_, bound_session_id| *bound_session_id != session_id);
-        helpers.retain(|_, helper| helper.session_id != session_id);
+        helpers.retain(|run, helper| {
+            if helper.session_id == session_id {
+                self.background_tasks.end_helper(*run);
+                return false;
+            }
+            true
+        });
         turn_runs.retain(|_, run| run.session_id != session_id);
         bindings.retain(|run_id, binding| {
             let is_kept = binding.session_id != session_id;

@@ -1,3 +1,6 @@
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
+import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 // The one wire call a resolved send makes, and how its reply settles. The call is supplied by
 // the caller, so this module reaches no bridge and a rejected call propagates.
 
@@ -12,6 +15,7 @@ import type { ComposerMessageOutcome } from "./resolutions.js";
 
 /** The daemon call a send makes, supplied by whoever holds the wire. */
 export interface ComposerSendCalls {
+  directory?(): SessionDirectoryState;
   queueCreate(request: AgentQueueItemCreateRequest): Promise<AgentQueueItemCreateResponse>;
 }
 
@@ -30,6 +34,7 @@ export async function dispatchQueuedMessage(
 /** The send call over the daemon; a refused send rejects with the daemon's refusal. */
 export function sendCallsOver(bridge: PlatformBridge): ComposerSendCalls {
   return {
+    directory: () => sessionDirectoryFeeds.stateOf(sessionDirectoryFeedFor(bridge)),
     queueCreate: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "agent.queueItem.create", request)),
   };

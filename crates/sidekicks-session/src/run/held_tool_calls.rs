@@ -8,13 +8,14 @@ use std::sync::{Arc, LazyLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::event::declared_variants::{
     ToolCallBackgroundedPayload, ToolCallEndCause,
 };
 use sidekicks_contracts::event::envelope::EventOccurredAt;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_provider::port::held_tool_calls::{
@@ -26,6 +27,7 @@ use sidekicks_store::database::stored_column::{
     StoredJsonFault, closed_word, optional_text_column, text_column,
 };
 use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
+use sidekicks_store::events::session::read::readable_event_sql;
 
 use crate::run::read::{NEAREST_LINEAGE_BINDING_ORDER_SQL, provider_lineage_sql};
 
@@ -49,6 +51,40 @@ fn closes_held_call_sql() -> String {
         completed = SessionEventType::AgentToolCallCompleted.as_str(),
         failed = SessionEventType::AgentToolCallFailed.as_str(),
     )
+}
+
+/// Locates the latest readable end of a task so its owner can retrieve the result after delivery.
+pub fn read_task_end(
+    reader: &Connection,
+    session: SessionId,
+    task: &str,
+    read_bound: i64,
+) -> rusqlite::Result<Option<(RunId, i64)>> {
+    static END: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT held.run_id, close.sequence FROM session_events AS held
+         JOIN session_events AS close ON {closing}
+         WHERE held.session_id=@session AND held.type='{backgrounded}'
+           AND json_extract(held.payload, '$.taskId')=@task
+           AND {readable_held} AND {readable_close}
+         ORDER BY close.sequence DESC LIMIT 1",
+            closing = closes_held_call_sql(),
+            backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
+            readable_held = readable_event_sql("held"),
+            readable_close = readable_event_sql("close"),
+        )
+    });
+    reader
+        .prepare(&END)?
+        .query_row(
+            named_params! {
+                "@session": session.text().as_str(),
+                "@task": task,
+                "@read_bound": read_bound,
+            },
+            |row| Ok((text_column(row, 0, |text| RunId::new(&text))?, row.get(1)?)),
+        )
+        .optional()
 }
 
 // Each background row of the session with its call's last close, kept while there is none or it

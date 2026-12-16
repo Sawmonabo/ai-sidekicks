@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 
-use crate::port::tool_server_route::ToolServerSpawn;
+use crate::port::tool_server_route::{FrontedConnection, FrontedServer, ToolServerSpawn};
 
 /// Why a spawn's in-process servers could not be opened: their secret could not be minted.
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +74,16 @@ pub trait InProcessToolServers: Send + Sync {
 pub trait SpawnInProcessToolServers: Send + Sync {
     /// Updates this spawn's tool list between turns if the switch has changed.
     fn refresh_browser_tools(&self);
+
+    /// Registers the servers whose sign-in is held by the daemon, leaving the others
+    /// on the provider's native connection.
+    fn front(
+        &self,
+        servers: Vec<FrontedServer>,
+    ) -> BoxFuture<'_, Result<(), ToolServerSecretError>>;
+
+    /// The real connection where this spawn hosts the named server.
+    fn connection(&self, name: &str) -> Option<Arc<dyn FrontedConnection>>;
 
     /// The names of the spawn's servers, the daemon's own among them.
     fn server_names(&self) -> Vec<String>;

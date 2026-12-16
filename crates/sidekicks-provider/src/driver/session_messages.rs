@@ -2,9 +2,18 @@
 //! time form its texts use, a delivery the daemon hands a driver and what became of it, and the
 //! cases a wait is worded in.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
+pub use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionWaitEnd};
+use sidekicks_contracts::wire::text::FreeFormText;
+
+use crate::driver::contract::error::DriverError;
 
 /// How a session message writes a time: on the person's clock, 12-hour, as `3:42 PM`; a
 /// `jiff` `strftime` format.
@@ -12,7 +21,7 @@ pub const PERSON_CLOCK_TIME_FORMAT: &str = "%-I:%M %p";
 
 /// A text the daemon delivers into a session: another session's message, the wake-up of a wait,
 /// or a reminder coming due.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMessageDelivery {
     /// The receiving session.
     pub target: SessionMessageTarget,
@@ -24,64 +33,19 @@ pub struct SessionMessageDelivery {
     pub sender_session_id: SessionId,
     /// That session's name.
     pub sender_name: String,
+    /// The receiver's readable copies in send order, opened by the model's own file tools.
+    pub attachments: Vec<FilesystemPath>,
     /// What is delivered.
     pub kind: SessionMessageKind,
 }
 
 /// The session a delivery goes to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionMessageTarget {
     /// A session the daemon hosts.
     Hosted(SessionId),
     /// A session a person typed in a terminal, by the provider's own id for it.
     Terminal(String),
-}
-
-/// What a delivery carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SessionMessageKind {
-    /// Another session's message.
-    Message {
-        /// The message's words.
-        body: String,
-        /// The sender's permission level, which tells the receiver whether the sender bypasses
-        /// permission prompts.
-        sender_level: PermissionLevel,
-        /// The reply chain the message carries on, in the order received; empty where no chain
-        /// reached the sender's run.
-        hop_chain: Vec<String>,
-    },
-    /// The end of a wait the receiving session's earlier call answered at once.
-    WakeUp(SessionWaitEnd),
-    /// A reminder the receiving session set coming due.
-    Reminder {
-        /// When it was set, on the person's clock.
-        set_at: jiff::Zoned,
-        /// When it was due.
-        due_at: jiff::Zoned,
-        /// The note the session wrote itself.
-        note: String,
-    },
-}
-
-/// How an awaited session ended the wait on it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SessionWaitEnd {
-    /// It finished the turn the wait was on.
-    Finished {
-        /// Its answer.
-        answer: String,
-    },
-    /// It needs the person.
-    NeedsPerson {
-        /// What it is asking the person.
-        what: String,
-    },
-    /// The turn the wait was on failed, or the read of how it ended was refused.
-    Failed {
-        /// The cause, a plain sentence: the provider's own words where it gave them.
-        notice: String,
-    },
 }
 
 /// What a driver did with a delivery: sent on to the provider, which says nothing yet of its
@@ -91,6 +55,8 @@ pub enum SessionMessageSent {
     /// Written to the provider, or held by the daemon for the receiver's next chance; what becomes
     /// of it comes back as readings keyed by its id.
     Sent,
+    /// The daemon queued the message until its paused receiver continues.
+    Queued,
     /// The provider, or the receiver's reach, refused it.
     Refused {
         /// The refusal in the provider's words.
@@ -101,11 +67,10 @@ pub enum SessionMessageSent {
 /// A case of a session wait that a driver words for the wait tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionWaitWording {
-    /// A wait on `name` was just called; a driver whose provider answers the call at once words
-    /// the line ending the caller's turn.
+    /// A provider answering at once asks its model to end its turn.
     Called {
-        /// The awaited session's name.
-        name: String,
+        /// Every awaited session, in the order the caller gave.
+        names: Vec<String>,
     },
     /// The awaited session `name` ended a call the provider held open.
     Ended {
@@ -123,24 +88,59 @@ pub enum SessionWaitWording {
     },
 }
 
-/// Why the caller waits on a session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaitCause {
-    /// The caller sent it a message.
-    YourMessage,
-    /// The caller started it.
-    StartedByYou,
-}
-
 /// One session the caller still waits on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AwaitedSession {
     /// The awaited session's name.
     pub name: String,
-    /// Why the caller waits on it.
-    pub cause: WaitCause,
     /// When the wait began.
     pub since: jiff::Timestamp,
+}
+
+/// A question on a copy of a terminal conversation and a read of its turn after a restart.
+pub trait TerminalSessionQueries {
+    /// Asks once on a read-only copy. A failure to open the copy or run its turn fails the call.
+    fn ask_terminal_session(
+        &self,
+        session_id: String,
+        question: String,
+    ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>>;
+
+    /// Reads the given terminal turn or the current one, waiting for its end. A daemon stop
+    /// leaves the wait open with no result. A failed provider read fails the call.
+    fn wait_for_terminal_turn(
+        &self,
+        session_id: String,
+        turn_record: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<SessionWaitEnd>, DriverError>>;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TerminalSessionQueries for super::contract::MockProviderDriver {
+    fn ask_terminal_session(
+        &self,
+        _session_id: String,
+        _question: String,
+    ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>> {
+        unreachable!("terminal questions need a terminal session")
+    }
+
+    fn wait_for_terminal_turn(
+        &self,
+        _session_id: String,
+        _turn_record: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<SessionWaitEnd>, DriverError>> {
+        unreachable!("terminal waits need a terminal session")
+    }
+}
+
+/// Appends one path per file inside the message, leaving the original words for the transcript.
+pub fn message_with_files<'a>(body: &'a str, files: &[FilesystemPath]) -> Cow<'a, str> {
+    let mut text = Cow::Borrowed(body);
+    for path in files {
+        write!(text.to_mut(), "\nAttached file: {}", path.as_str()).expect("writing a string");
+    }
+    text
 }
 
 /// The words for a name no session has, which the session tools and a driver's send hook both
@@ -160,7 +160,7 @@ pub fn target_unread_reason(cause: &str) -> String {
 }
 
 /// The line a wait called with no sessions answers at `now`, the one composer of it every
-/// provider and the wait tool use: each session with why it is awaited and how many whole minutes
+/// provider and the wait tool use: each session with how many whole minutes
 /// ago that began (`just now` under a minute), in the order given, or that the caller waits on
 /// none.
 pub fn compose_waiting_on_text(awaited: &[AwaitedSession], now: jiff::Timestamp) -> String {
@@ -170,15 +170,11 @@ pub fn compose_waiting_on_text(awaited: &[AwaitedSession], now: jiff::Timestamp)
     let sessions: Vec<String> = awaited
         .iter()
         .map(|session| {
-            let cause = match session.cause {
-                WaitCause::YourMessage => "your message",
-                WaitCause::StartedByYou => "started by you",
-            };
             let age = match now.duration_since(session.since).as_secs().max(0) / 60 {
                 0 => "just now".to_owned(),
                 minutes => format!("{minutes} min ago"),
             };
-            format!("{} ({cause}, {age})", session.name)
+            format!("@{} (messaged, {age})", session.name)
         })
         .collect();
     format!("Waiting on: {}.", sessions.join(", "))

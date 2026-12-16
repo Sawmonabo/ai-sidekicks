@@ -9,9 +9,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::{ProviderTurnId, TurnUsageUpdate};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -115,10 +114,6 @@ pub(crate) async fn apply_codex_routed_frames(
             }
         }
         for taken in dispatch.taken_messages {
-            // The daemon's own message is delivered once echoed, and never reaches the queue.
-            if settle_echoed(intake, session_id, taken.message_id) {
-                continue;
-            }
             let run_id = record
                 .active_turn_run(&taken.turn_id)
                 .or_else(|| record.interrupted_turn_run(&taken.turn_id));
@@ -126,9 +121,6 @@ pub(crate) async fn apply_codex_routed_frames(
             if let (Some(run_id), Some(listener)) = (run_id, intake.ports.message_taken.port()) {
                 listener.message_taken(session_id, &taken.message_id.to_string(), run_id);
             }
-        }
-        for echoed in dispatch.unsteered_echoes {
-            settle_echoed(intake, session_id, echoed);
         }
         for hook_run in dispatch.prompt_hook_runs {
             remember_codex_prompt_hook_run(record, hook_run);
@@ -240,25 +232,6 @@ pub(super) fn attribute_codex_usage(
         delta,
         provider_account_id,
     })
-}
-
-// Settles an echoed message the daemon handed `session_id` as delivered, answering whether it was
-// one; a message the daemon never handed is left to the queue.
-fn settle_echoed(
-    intake: &CodexRoutedFramesIntake<'_>,
-    session_id: SessionId,
-    message_id: QueueItemId,
-) -> bool {
-    if !intake.peer_messages.settle(session_id, message_id) {
-        return false;
-    }
-    publish_reading(
-        intake,
-        SessionMessageReading::Delivered {
-            message_id: message_id.to_string(),
-        },
-    );
-    true
 }
 
 // Publishes one reading of a message of the daemon's own; one made before the readings are

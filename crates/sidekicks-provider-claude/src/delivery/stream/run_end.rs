@@ -80,7 +80,7 @@ impl ClaudeDeliveryStream {
         let turn_id = opening_uuid
             .clone()
             .and_then(|uuid| ProviderTurnId::new(uuid).ok());
-        let (interrupted, continues, taken) = {
+        let (interrupted, continues, taken, arrivals) = {
             let mut readings = session.lock();
             readings.carried_ends.remove(&lead.run_id);
             // Claude Code started its next turn with the steers it kept, so the interrupt took; a
@@ -123,8 +123,14 @@ impl ClaudeDeliveryStream {
             readings.is_retries_spent = false;
             readings.is_goal_check_capped = false;
             readings.turn_readings.open(lead.run_id, turn_id.clone());
-            (interrupted, continues, taken)
+            let arrivals = readings.peer_turn.open(lead.run_id);
+            readings.has_turn_message = opening.is_some() || !arrivals.is_empty();
+            (interrupted, continues, taken, arrivals)
         };
+        crate::delivery::peer_arrival::publish_peer_arrivals(
+            &self.dependencies.session_message_readings,
+            arrivals,
+        );
         if let Some(interrupted) = interrupted {
             self.deliver_turn_end(session, lead.run_id, interrupted)
                 .await;
@@ -254,6 +260,7 @@ impl ClaudeDeliveryStream {
             let pieces = readings.streamed_blocks.end_turn(lead.run_id);
             // A message replayed before the next turn's start belongs to that turn.
             readings.turn_senders = ClaudeTurnSenders::default();
+            readings.has_turn_message = false;
             let released = readings.buffer.flush_all(Instant::now());
             (
                 open_turn,
@@ -375,6 +382,14 @@ impl ClaudeDeliveryStream {
                 intended_close,
             )
         };
+        let peer_turn = std::mem::take(&mut session.lock().peer_turn);
+        let publisher = self.dependencies.session_message_readings.port();
+        if let Some(publisher) = publisher {
+            peer_turn.finish(lead.run_id, &end.outcome, frame, publisher.as_ref());
+        }
+        self.dependencies
+            .hosted
+            .settle(session.session_id, Some(lead.run_id), publisher);
         // Under another cut or an interrupt of the daemon's no cut of this turn is sent now, so its
         // failure, delivered should that cut not land or that interrupt not reach Claude Code,
         // says the conversation still holds it; an interrupt Claude Code answers has it cut.

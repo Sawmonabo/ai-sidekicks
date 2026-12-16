@@ -14,7 +14,8 @@ use sidekicks_contracts::schema::{ListedSchemaError, ReceivedCheckError, listed_
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::attachment::check_received;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
-use sidekicks_provider::driver::agent_tools::AgentToolChanges;
+use sidekicks_provider::driver::ProviderDescriptor;
+use sidekicks_provider::driver::agent_tools::{AgentToolChanges, AgentToolLongCall};
 
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{ToolDescription, ask, remind, send, start, wait};
@@ -25,6 +26,7 @@ const CANCELABLE_SESSION_TOOLS: &[&str] = &[
     start::DESCRIPTION.name,
     ask::DESCRIPTION.name,
     wait::DESCRIPTION.name,
+    super::tasks::OUTPUT,
     super::bridge::ATTACHED_TOOL.description.name,
 ];
 
@@ -121,16 +123,19 @@ impl AgentTool {
 }
 
 impl AgentToolGroup {
-    /// The session tools among `offered`, the ones the daemon answers, loaded up front.
-    /// `own_wake_up_tool` is the provider's own tool for waking itself later, as its descriptor
-    /// names it; a provider with one is not offered `session_remind`.
-    pub fn session(offered: &[AgentTool], own_wake_up_tool: Option<&str>) -> Self {
+    /// Applies the same provider choices at spawn and listing time. Only a provider that
+    /// receives daemon handles gets the tools for reading and canceling them.
+    pub fn session(offered: &[AgentTool], descriptor: Option<&ProviderDescriptor>) -> Self {
+        let own_wake_up_tool = descriptor.and_then(|driver| driver.own_wake_up_tool);
+        let handles = descriptor
+            .is_some_and(|driver| driver.agent_tool_long_call == AgentToolLongCall::DaemonHandle);
         let tools = offered
             .iter()
             .copied()
             .filter(|tool| {
                 own_wake_up_tool.is_none() || tool.description.name != remind::DESCRIPTION.name
             })
+            .chain(handles.then_some(super::tasks::TOOLS).into_iter().flatten())
             .collect();
         Self {
             tools,

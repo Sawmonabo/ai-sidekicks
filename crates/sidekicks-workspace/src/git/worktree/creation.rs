@@ -3,12 +3,12 @@
 //! events, and its setup card, opened before git runs and finished once the tree is ready; and, at
 //! the daemon's start, the settling of the trees a stop cut off before they were ready.
 //!
-//! - Git decides a name: its branch-name rule, then `worktree add -b` against the branches that
+//! - Git decides a name: its branch-name rule, then `worktree add` against the branches that
 //!   exist. A refusal of the name carries the line refusing it. The tree's `creating` row and
 //!   `worktree.created` are written before git first runs, and the row is moved to each next name
 //!   before git tries it, so a stop never leaves a tree no row names; a refusal before that first
 //!   write writes nothing, and one after it marks the row `failed`.
-//! - The main checkout is never changed: in it git runs only reads, `worktree add -b` and, to undo
+//! - The main checkout is never changed: in it git runs only reads, `worktree add` and, to undo
 //!   a tree this call made, `worktree remove` and `branch -D`; a failed tree's own record is the
 //!   one record removed from the repository's git folder. A rebuild of a deleted tree runs
 //!   `worktree remove` on that tree's stale record and `worktree add` on its own branch.
@@ -48,7 +48,7 @@ use sidekicks_store::events::session::appender::{
 use self::creating_row::CreatingRow;
 use self::free_name::NameWalk;
 use crate::folder::canonical_path::folder_key;
-use crate::git::process::{GitCall, GitRunner, in_folder};
+use crate::git::process::GitRunner;
 use crate::git::worktree::carry::{
     CarriedStash, KeptStash, carry_uncommitted_work, drop_carried_stash, kept_stash_failure,
     require_carry_onto_current_branch,
@@ -58,7 +58,7 @@ use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventE
 use crate::git::worktree::naming::{
     WorktreeName, WorktreeNamePlan, WorktreeNaming, WorktreeNamingError,
 };
-use crate::git::worktree::reads::{read_current_branch, read_linked_tree_record};
+use crate::git::worktree::reads::read_current_branch;
 use crate::git::worktree::rows::{
     AttachedMountRow, MARK_READY_SQL, WorktreeRowChange, WorktreeRowRefusal,
     stamp_git_worktree_id_statement, transition_statement,
@@ -133,6 +133,8 @@ pub trait LiveRunFolderReader: Send + Sync {
 pub enum WorktreeNameRequest {
     /// A whole branch name, kept as spelled when the pattern did not make it.
     BranchName(String),
+    /// Check out this existing local branch without creating or replacing a ref.
+    ExistingBranch(GitRefName),
     /// A tail the pattern fills in.
     Tail(String),
 }
@@ -272,6 +274,7 @@ pub enum WorktreeCreationError {
 #[derive(Debug)]
 struct MadeTree {
     name: WorktreeName,
+    created_branch: bool,
     hook_output: Option<String>,
 }
 
@@ -305,9 +308,12 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             .require_attached_mount(&input.repo_mount_id)
             .await
             .map_err(WorktreeCreationError::Mount)?;
-        let base_ref = self
-            .resolve_base_ref(&mount, input.base_ref.as_ref())
-            .await?;
+        // An existing branch is its own base. This also tells recovery to keep its ref.
+        let base = match &input.name {
+            WorktreeNameRequest::ExistingBranch(branch) => Some(branch),
+            _ => input.base_ref.as_ref(),
+        };
+        let base_ref = self.resolve_base_ref(&mount, base).await?;
         if let Some(carry_from) = &input.carry_uncommitted_from {
             require_carry_onto_current_branch(
                 &self.deps.git,
@@ -338,12 +344,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                     Ok(carried) => carried,
                     Err(failure) => {
                         let undo_failures = self
-                            .record_create_failure(
-                                &mount,
-                                &tree.name.folder_path,
-                                &tree.name.branch_name,
-                                &worktree_id,
-                            )
+                            .record_create_failure(&mount, &tree, &worktree_id)
                             .await;
                         self.deps.setup.forget(&worktree_id);
                         return Err(with_undo_failures(failure, undo_failures));
@@ -532,13 +533,17 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             )
             .await?;
         let plan = match &input.name {
+            WorktreeNameRequest::ExistingBranch(branch) => {
+                WorktreeNamePlan::for_branch_name(base, branch.as_str())
+            }
             WorktreeNameRequest::Tail(tail) => WorktreeNamePlan::for_tail(base, tail.clone()),
             WorktreeNameRequest::BranchName(branch_name) => {
                 WorktreeNamePlan::for_branch_name(base, branch_name)
             }
         };
+        let existing = matches!(input.name, WorktreeNameRequest::ExistingBranch(_));
         self.name_walk(mount)
-            .make_tree_at_first_free_name(&plan, input.on_collision, base_ref, row)
+            .make_tree_at_first_free_name(&plan, input.on_collision, base_ref, row, existing)
             .await
     }
 
@@ -599,14 +604,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         let Err(failure) = stamped else {
             return Ok(());
         };
-        let undo_failures = self
-            .record_create_failure(
-                mount,
-                &tree.name.folder_path,
-                &tree.name.branch_name,
-                worktree_id,
-            )
-            .await;
+        let undo_failures = self.record_create_failure(mount, tree, worktree_id).await;
         Err(with_undo_failures(failure, undo_failures))
     }
 
@@ -643,14 +641,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             return Ok(());
         };
         let original = explain_ready_failure(failure, worktree_id);
-        let undo_failures = self
-            .record_create_failure(
-                mount,
-                &tree.name.folder_path,
-                &tree.name.branch_name,
-                &worktree_id,
-            )
-            .await;
+        let undo_failures = self.record_create_failure(mount, tree, &worktree_id).await;
         Err(with_undo_failures(original, undo_failures))
     }
 
@@ -660,12 +651,10 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
     async fn record_create_failure(
         &self,
         mount: &AttachedMountRow,
-        folder: &Path,
-        branch_name: &str,
+        tree: &MadeTree,
         worktree_id: &WorktreeId,
     ) -> Vec<Box<dyn Error + Send + Sync>> {
         let mut failures: Vec<Box<dyn Error + Send + Sync>> = Vec::new();
-        let place = mount.place.as_ref();
         if let Err(mark_failure) = self
             .deps
             .writer
@@ -674,30 +663,10 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         {
             failures.push(mark_failure.into());
         }
-        // Read while the folder exists: git names the record only from inside the tree.
-        match read_linked_tree_record(&self.deps.git, place, folder).await {
-            Ok(record_folder) => match sidekicks_std::file::remove_tree_awaited(folder).await {
-                Ok(()) => {
-                    if let Err(record_failure) = self
-                        .deps
-                        .worktrees
-                        .remove_worktree_record(place, record_folder.as_deref())
-                        .await
-                    {
-                        failures.push(record_failure.into());
-                    }
-                }
-                // A `failed` row is reached by no sweep, so the folder stays until a removal of the
-                // row retires it.
-                Err(folder_failure) => failures.push(folder_failure.into()),
-            },
-            Err(record_failure) => failures.push(record_failure.into()),
-        }
-        let repository = Path::new(mount.canonical_root.as_str());
-        let delete_branch = GitCall::write(in_folder(repository, &["branch", "-D", branch_name]));
-        if let Err(branch_failure) = self.deps.git.run(place, delete_branch).await {
-            failures.push(branch_failure.into());
-        }
+        failures.extend(
+            undo::undo_unrecorded_tree(&self.deps.git, mount, &tree.name, tree.created_branch)
+                .await,
+        );
         failures
     }
 

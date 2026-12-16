@@ -67,26 +67,26 @@ const GIT_FILE_PREFIX: &[u8] = b"gitdir: ";
     clippy::struct_excessive_bools,
     reason = "each flag is one fact git prints, or the read knows, of a tree"
 )]
-pub(crate) struct ListedWorktree {
+pub struct ListedWorktree {
     /// The tree's folder as git records it, not resolved.
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
     /// Whether git printed the path NUL-ended (`-z`), so it is exact; false from a git that refuses
     /// `-z`, whose newline-ended records split a path holding a newline.
-    pub(crate) is_path_exact: bool,
+    pub is_path_exact: bool,
     /// The branch it has checked out, or `None` while its HEAD is detached.
-    pub(crate) branch_name: Option<String>,
+    pub branch_name: Option<String>,
     /// The commit its HEAD names; `None` on a branch with no commit yet, and on a bare record.
-    pub(crate) head_commit: Option<String>,
+    pub head_commit: Option<String>,
     /// The repository's own checkout: git's first record, when that record has a working folder.
-    pub(crate) is_main_checkout: bool,
+    pub is_main_checkout: bool,
     /// A bare repository's own record, which has no working folder.
-    pub(crate) is_bare: bool,
+    pub is_bare: bool,
     /// git can no longer find the folder, so it would prune the record.
-    pub(crate) is_prunable: bool,
+    pub is_prunable: bool,
     /// Whether the record is locked against pruning and moving.
-    pub(crate) is_locked: bool,
+    pub is_locked: bool,
     /// The reason the lock gives, or `None` for a lock without one and an unlocked record.
-    pub(crate) lock_reason: Option<String>,
+    pub lock_reason: Option<String>,
 }
 
 /// One local branch with the facts the branch list and the switcher draw.
@@ -145,7 +145,7 @@ pub enum LinkedTreeRecordError {
 /// [`GitRunner::run`] does, with `PathText` for a path this system
 /// cannot name and `Read` for a record git printed without its folder or with a quote it never
 /// writes.
-pub(crate) async fn read_listed_worktrees(
+pub async fn read_listed_worktrees(
     git: &GitRunner,
     place: Option<&Place>,
     repository_root: &Path,
@@ -770,7 +770,7 @@ pub(crate) fn commit_count(count: u64) -> SafeInt<0> {
 
 /// A tree's name as the wire carries it: its folder's last part. Fails when that part is no text
 /// the wire carries (absent, blank, or past a path's length).
-pub(crate) fn tree_name_of(folder: &Path) -> Result<FreeFormText<FILE_PATH_MAX_LEN>, TextError> {
+pub fn tree_name_of(folder: &Path) -> Result<FreeFormText<FILE_PATH_MAX_LEN>, TextError> {
     FreeFormText::new(
         folder
             .file_name()

@@ -97,7 +97,7 @@ pub(crate) async fn probe_filesystem_path(
 /// relative path, `~`, or a Windows root with no drive (`\repos\app`). Fails with
 /// [`WorkspaceServiceInvariantKind::NonAbsoluteExecutionRoot`], whose message does not echo the
 /// candidate.
-pub(crate) fn assert_absolute_execution_root(
+pub fn assert_absolute_execution_root(
     candidate: &Path,
     workspace_id: WorkspaceId,
     place: Option<&Place>,

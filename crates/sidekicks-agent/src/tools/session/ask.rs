@@ -51,9 +51,20 @@ pub struct SessionAskResult {
     pub answer: String,
 }
 
+const ANSWER_INTRO: &str = " (copy) answered: ";
+
+impl SessionAskResult {
+    /// The answer alone for a row that already names the session. A task handle stays intact.
+    pub fn visible_answer(result: &str) -> &str {
+        result
+            .split_once(ANSWER_INTRO)
+            .map_or(result, |(_, answer)| answer)
+    }
+}
+
 impl fmt::Display for SessionAskResult {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} (copy) answered: {}", self.name, self.answer)
+        write!(formatter, "{}{ANSWER_INTRO}{}", self.name, self.answer)
     }
 }
 

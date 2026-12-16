@@ -1,0 +1,615 @@
+//! A session started from a tool uses the same creation, fork, workspace and delivery
+//! services as the local client.
+
+use sidekicks_agent::tools::session::start::{
+    LevelOrigin, SessionStartArguments, SessionStartResult,
+};
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::name_fold::fold_name;
+use sidekicks_contracts::project::{ProjectId, ProjectState};
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, VcsType};
+use sidekicks_contracts::session::directory::{
+    ChatBindingKind, ProjectBindingKind, SessionChatBinding, SessionCreateChatRequest,
+    SessionCreateProjectRequest, SessionCreateRequest, SessionForkRequest, SessionForkResponse,
+    SessionLead, SessionProjectBinding, SessionWorkingFolderUpdateRequest,
+};
+use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::links::SessionLinkKind;
+use sidekicks_contracts::session::methods::SessionRenameRequest;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::worktree::lifecycle::WorktreeId;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
+use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
+use sidekicks_session::create::fork::SessionForkSettings;
+use sidekicks_session::create::session_lead;
+use sidekicks_session::run::agent::read_session_lead;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::session::read::session_read_bound;
+use sidekicks_workspace::git::worktree::creation::{
+    CreateWorktreeInput, NameCollision, WorktreeNameRequest,
+};
+use sidekicks_workspace::git::worktree::occupancy::read_standing_in_repository;
+use sidekicks_workspace::git::worktree::reads::{
+    read_current_branch, read_listed_worktrees, tree_name_of,
+};
+use sidekicks_workspace::project::records::{
+    read_project_root_on, read_roots_on, session_project_sql,
+};
+
+use super::send::Prompt;
+use super::{
+    CallerReference, SessionDirectoryListing, SessionToolExecutor, ToolResult, tool_error,
+};
+use crate::agent_tools::AgentToolError;
+
+impl SessionToolExecutor {
+    /// Start or fork at the caller's level or a stricter one, then hand over the first message.
+    pub(in crate::agent_tools) async fn start(
+        &self,
+        call: &CallbackToolInvocation,
+        listing: &SessionDirectoryListing,
+        mut request: SessionStartArguments,
+        links: &mut Vec<CallbackToolSessionLink>,
+    ) -> ToolResult {
+        if let Some(computer) = &request.computer
+            && listing
+                .entries
+                .first()
+                .is_none_or(|entry| fold_name(&entry.computer) != fold_name(computer.as_str()))
+        {
+            return Err(AgentToolError::Refused(format!(
+                "No computer named \"{}\".",
+                computer.as_str()
+            )));
+        }
+        let files = self
+            .message_files(call, request.files.take().unwrap_or_default())
+            .await?;
+        let level = self.level(call).await?;
+        let key = ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted client id");
+        let mut origin = LevelOrigin::Yours;
+        let id = if let Some(reference) = &request.from_session {
+            let source = listing.resolve(call, reference, CallerReference::AnySession)?;
+            let session_id = source.hosted_id()?;
+            if let Some(project) = request.project.as_ref()
+                && source
+                    .project
+                    .as_ref()
+                    .is_none_or(|name| fold_name(name) != fold_name(project.as_str()))
+            {
+                return Err(AgentToolError::Refused(
+                    "A conversation copy stays in its original project.".into(),
+                ));
+            }
+            let lead = if request.provider.is_some()
+                || request.model.is_some()
+                || request.effort.is_some()
+            {
+                Some(self.lead(call, listing, &request, Some(source)).await?)
+            } else {
+                None
+            };
+            let copied = self
+                .actions
+                .forks
+                .fork(
+                    SessionForkRequest {
+                        session_id,
+                        anchor_cursor: self.last_message(session_id).await?,
+                        name: request.name.take(),
+                        client_idempotency_key: key,
+                    },
+                    Some(SessionForkSettings {
+                        caller_level: level,
+                        lead,
+                    }),
+                )
+                .await
+                .map_err(tool_error)?;
+            let id = match copied {
+                SessionForkResponse::Chat { session_id } => session_id,
+                SessionForkResponse::Project {
+                    session_id,
+                    failure,
+                    ..
+                } => {
+                    if let Some(error) = failure {
+                        return Err(AgentToolError::Refused(format!(
+                            "The copy {session_id} could not restore every file: {}",
+                            error.reason.as_str()
+                        )));
+                    }
+                    session_id
+                }
+            };
+            if self.stored_level(id).await? != level {
+                origin = LevelOrigin::CopiedSession {
+                    name: source.label(),
+                };
+            }
+            links.push(CallbackToolSessionLink {
+                source_session_id: id,
+                target_session_id: session_id,
+                kind: SessionLinkKind::CopiedFrom,
+            });
+            id
+        } else {
+            let project = self.project(call, &request).await?;
+            let lead = self.lead(call, listing, &request, None).await?;
+            let create = match project {
+                Some(project_id) => SessionCreateRequest::Project(SessionCreateProjectRequest {
+                    client_idempotency_key: key,
+                    binding: SessionProjectBinding {
+                        kind: ProjectBindingKind::Value,
+                        project_id,
+                        execution_mode: ExecutionMode::BoundRoot,
+                    },
+                    lead,
+                    permission_level: Some(level),
+                    session_mode: None,
+                    group_id: None,
+                }),
+                None => {
+                    if request.group.is_some()
+                        || request.branch.is_some()
+                        || request.worktree.is_some()
+                    {
+                        return Err(AgentToolError::Refused(
+                            "Choose a project for this session.".into(),
+                        ));
+                    }
+                    SessionCreateRequest::Chat(SessionCreateChatRequest {
+                        client_idempotency_key: key,
+                        binding: SessionChatBinding {
+                            kind: ChatBindingKind::Value,
+                        },
+                        lead,
+                        permission_level: Some(level),
+                        session_mode: None,
+                        group_id: None,
+                    })
+                }
+            };
+            let id = self
+                .actions
+                .forks
+                .creation
+                .create(create)
+                .await
+                .map_err(tool_error)?
+                .session_id;
+            if let Some(name) = request.name.take() {
+                self.actions
+                    .changes
+                    .rename(SessionRenameRequest {
+                        session_id: id,
+                        name: Some(name),
+                    })
+                    .await
+                    .map_err(tool_error)?;
+            }
+            id
+        };
+        let branch = self.bind_folder(call, id, &request).await?;
+        if let Some(group) = request.group {
+            self.file_session(id, group).await?;
+        }
+        let updated = self
+            .directory
+            .read_entries()
+            .await
+            .map_err(AgentToolError::failed)?;
+        let target = updated
+            .entries
+            .iter()
+            .find(|entry| entry.id == id.to_string() && !entry.origin.is_typed_in_terminal())
+            .ok_or_else(|| AgentToolError::Refused("The new session was deleted.".to_owned()))?;
+        let result = SessionStartResult {
+            name: target.label(),
+            id: id.to_string(),
+            provider: self
+                .providers
+                .descriptor(&target.provider)
+                .map_err(tool_error)?
+                .name
+                .to_owned(),
+            model: target.model.clone().unwrap_or_default(),
+            project: target.project.clone().unwrap_or_else(|| "Chat".to_owned()),
+            branch,
+            level: self.stored_level(id).await?,
+            level_origin: origin,
+        };
+        self.prompt(
+            call,
+            listing,
+            target,
+            Prompt {
+                body: request.message.into_string(),
+                files,
+                wait: request.wait.unwrap_or(false),
+                started: Some(result.to_string()),
+            },
+            links,
+        )
+        .await
+    }
+
+    async fn last_message(&self, session: SessionId) -> ToolResult<EventCursor> {
+        let bound = session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                let sequence: Option<i64> = reader.query_row(
+                    "SELECT MAX(sent.sequence) FROM session_events AS sent
+                 LEFT JOIN runs ON runs.run_id=sent.run_id WHERE sent.session_id=?1
+                 AND sent.sequence<?2 AND sent.type IN (?3,?4) AND runs.parent_run_id IS NULL",
+                    rusqlite::params![
+                        session.to_string(),
+                        bound,
+                        SessionEventType::UserMessageSent.as_str(),
+                        SessionEventType::AgentMessageSent.as_str()
+                    ],
+                    |row| row.get(0),
+                )?;
+                let sequence = sequence.ok_or_else(|| {
+                    AgentToolError::Refused("The session has no conversation to copy yet.".into())
+                })?;
+                encode_event_cursor(sequence).map_err(AgentToolError::failed)
+            })
+            .await
+    }
+
+    async fn project(
+        &self,
+        call: &CallbackToolInvocation,
+        request: &SessionStartArguments,
+    ) -> ToolResult<Option<ProjectId>> {
+        let session = call.session_id;
+        let folder = call
+            .terminal
+            .as_ref()
+            .map(|terminal| (terminal.folder.clone(), terminal.place.clone()));
+        let requested = request
+            .project
+            .as_ref()
+            .map(|name| fold_name(name.as_str()));
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                if requested.is_none() {
+                    if let Some((folder, place)) = folder {
+                        let mut matches = read_roots_on(reader, None)?.into_iter().filter(|root| {
+                            root.canonical_root == folder
+                                && sidekicks_workspace::wsl::distribution_place(root.place.as_ref())
+                                    == place.as_ref()
+                        });
+                        let first = matches.next();
+                        if matches.next().is_some() {
+                            return Err(AgentToolError::Refused(
+                                "Choose a project by name.".into(),
+                            ));
+                        }
+                        return Ok(first.map(|root| root.project_id));
+                    }
+                    return project_of(reader, session);
+                }
+                let mut query = reader.prepare("SELECT id,name FROM projects WHERE state=?1")?;
+                let mut found = None;
+                let rows =
+                    query.query_map([<&'static str>::from(ProjectState::Active)], |row| {
+                        Ok((
+                            text_column(row, 0, |text| ProjectId::new(&text))?,
+                            row.get::<_, String>(1)?,
+                        ))
+                    })?;
+                for row in rows {
+                    let (id, name) = row?;
+                    if requested
+                        .as_ref()
+                        .is_none_or(|wanted| *wanted == fold_name(&name))
+                        && found.replace(id).is_some()
+                    {
+                        return Err(AgentToolError::Refused(format!(
+                            "More than one project named \"{name}\"."
+                        )));
+                    }
+                }
+                if let (Some(name), None) = (requested, found) {
+                    return Err(AgentToolError::Refused(format!(
+                        "No project named \"{name}\"."
+                    )));
+                }
+                Ok(found)
+            })
+            .await
+    }
+
+    async fn lead(
+        &self,
+        call: &CallbackToolInvocation,
+        listing: &SessionDirectoryListing,
+        request: &SessionStartArguments,
+        source: Option<&super::SessionDirectoryEntry>,
+    ) -> ToolResult<SessionLead> {
+        let caller = match source {
+            Some(source) => source.provider.clone(),
+            None => listing.provider(call)?,
+        };
+        let provider = match &request.provider {
+            None => caller.clone(),
+            Some(name) => self
+                .providers
+                .drivers()
+                .find_map(|(id, _)| {
+                    let descriptor = self.providers.descriptor(id).ok()?;
+                    (id.as_str() == name.as_str()
+                        || fold_name(descriptor.name) == fold_name(name.as_str()))
+                    .then(|| id.clone())
+                })
+                .ok_or_else(|| {
+                    AgentToolError::Refused(format!("No provider named \"{}\".", name.as_str()))
+                })?,
+        };
+        let inherited = if (call.terminal.is_none() || source.is_some()) && provider == caller {
+            let session = match source {
+                Some(source) => source.hosted_id()?,
+                None => call.session_id,
+            };
+            let bound =
+                session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
+            self.pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, AgentToolError>(
+                        read_session_lead(reader, &session, bound)?
+                            .map(|lead| session_lead(&lead.binding)),
+                    )
+                })
+                .await?
+        } else {
+            None
+        };
+        if let Some(mut lead) = inherited.clone()
+            && request.model.is_none()
+        {
+            if let Some(effort) = &request.effort {
+                lead.effort = Some(effort.clone())
+            }
+            return Ok(lead);
+        }
+        let models = self
+            .providers
+            .lookup(&provider)
+            .map_err(tool_error)?
+            .list_models(ListModelsParams {
+                session_id: None,
+                provider_account_id: None,
+            })
+            .await
+            .map_err(tool_error)?;
+        let model_name = request
+            .model
+            .as_ref()
+            .map(|name| name.as_str())
+            .or_else(|| {
+                (provider == caller)
+                    .then(|| listing.caller(call)?.model.as_deref())
+                    .flatten()
+            });
+        let selected = match model_name {
+            Some(name) => models.iter().find(|model| {
+                model.id.as_str() == name || fold_name(model.name.as_str()) == fold_name(name)
+            }),
+            None => models
+                .iter()
+                .find(|model| model.is_default)
+                .or_else(|| models.first()),
+        }
+        .ok_or_else(|| AgentToolError::Refused("Choose a model from session_options.".into()))?;
+        Ok(SessionLead {
+            provider_name: provider,
+            model_id: selected.id.clone(),
+            effort: request
+                .effort
+                .clone()
+                .or_else(|| inherited.and_then(|lead| lead.effort)),
+            output_speed: None,
+            options: None,
+            larger_window: if selected.larger_window {
+                selected.context_window
+            } else {
+                None
+            },
+        })
+    }
+
+    async fn bind_folder(
+        &self,
+        call: &CallbackToolInvocation,
+        session: SessionId,
+        request: &SessionStartArguments,
+    ) -> ToolResult<Option<String>> {
+        let caller = call.session_id;
+        let inherit =
+            request.from_session.is_none() && request.project.is_none() && call.terminal.is_none();
+        let checkout = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let Some(project) = project_of(reader, session)? else {
+                    return Ok::<_, AgentToolError>(None);
+                };
+                let Some(root) = read_project_root_on(reader, &project)?
+                    .filter(|repo| repo.vcs_type == VcsType::Git)
+                else {
+                    return Ok(None);
+                };
+                // Creation binds a checkout before any run has an execution root.
+                let standing = read_standing_in_repository(reader, root.repo_mount_id)?;
+                let folder = |id| {
+                    standing
+                        .iter()
+                        .rev()
+                        .find(|workspace| workspace.session_id == id && !workspace.is_run_owned)
+                        .map(|workspace| workspace.folder.clone())
+                };
+                let current = folder(session).unwrap_or_else(|| root.canonical_root.clone());
+                let inherited = if inherit { folder(caller) } else { None };
+                Ok(Some((root, current, inherited)))
+            })
+            .await?;
+        let branch = request.branch.as_ref().map(|name| name.as_str());
+        let worktree = request.worktree.as_ref().map(|name| name.as_str());
+        let Some((repo, current, parent)) = checkout else {
+            if branch.is_some() || worktree.is_some() {
+                return Err(AgentToolError::Refused(
+                    "Choose a project with a Git repository.".into(),
+                ));
+            }
+            return Ok(None);
+        };
+        let git = &self.actions.forks.git;
+        let place = repo.place.as_ref();
+        let inherited = parent.unwrap_or_else(|| current.clone());
+        let chosen =
+            if branch == Some("new") && request.from_session.is_some() && worktree.is_none() {
+                // Forking already checked out a fresh branch at the copied conversation.
+                current.clone()
+            } else if branch == Some("new") {
+                let base = read_current_branch(git, place, &inherited)
+                    .await
+                    .map_err(AgentToolError::failed)?
+                    .map(GitRefName::new)
+                    .transpose()
+                    .map_err(AgentToolError::failed)?;
+                let name = match worktree {
+                    Some(name) => name.to_owned(),
+                    None => self
+                        .actions
+                        .forks
+                        .creator
+                        .fork_name(&repo.repo_mount_id, &session, request.message.as_str())
+                        .await
+                        .map_err(AgentToolError::failed)?
+                        .as_str()
+                        .to_owned(),
+                };
+                self.make_tree(
+                    session,
+                    repo.repo_mount_id,
+                    WorktreeNameRequest::BranchName(name),
+                    if worktree.is_some() {
+                        NameCollision::Refuse
+                    } else {
+                        NameCollision::Suffix
+                    },
+                    base,
+                )
+                .await?
+            } else if branch.is_some() || worktree.is_some() {
+                let mut found = None;
+                for tree in read_listed_worktrees(git, place, &repo.canonical_root, None)
+                    .await
+                    .map_err(AgentToolError::failed)?
+                {
+                    if tree.is_bare
+                        || tree.is_prunable
+                        || !tree.is_path_exact
+                        || branch.is_some_and(|name| tree.branch_name.as_deref() != Some(name))
+                    {
+                        continue;
+                    }
+                    if let Some(name) = worktree
+                        && tree_name_of(&tree.path)
+                            .map_err(AgentToolError::failed)?
+                            .as_str()
+                            != name
+                    {
+                        continue;
+                    }
+                    if found.replace(tree.path).is_some() {
+                        return Err(AgentToolError::Refused(
+                            "Choose one worktree by its branch.".into(),
+                        ));
+                    }
+                }
+                match (found, branch, worktree) {
+                    (Some(path), _, _) => path,
+                    (None, Some(branch), None) => {
+                        let name =
+                            GitRefName::new(branch.to_owned()).map_err(AgentToolError::failed)?;
+                        self.make_tree(
+                            session,
+                            repo.repo_mount_id,
+                            WorktreeNameRequest::ExistingBranch(name),
+                            NameCollision::Refuse,
+                            None,
+                        )
+                        .await?
+                    }
+                    _ => {
+                        return Err(AgentToolError::Refused(
+                            "No worktree matches that name and branch.".into(),
+                        ));
+                    }
+                }
+            } else {
+                inherited
+            };
+        if current != chosen {
+            self.actions
+                .folders
+                .set(&SessionWorkingFolderUpdateRequest {
+                    session_id: session,
+                    path: FilesystemPath::new(chosen.to_string_lossy().into_owned())
+                        .map_err(AgentToolError::failed)?,
+                })
+                .await
+                .map_err(tool_error)?;
+        }
+        read_current_branch(git, place, &chosen)
+            .await
+            .map_err(AgentToolError::failed)
+    }
+
+    async fn make_tree(
+        &self,
+        session_id: SessionId,
+        repo_mount_id: RepoMountId,
+        name: WorktreeNameRequest,
+        on_collision: NameCollision,
+        base_ref: Option<GitRefName>,
+    ) -> ToolResult<std::path::PathBuf> {
+        Ok(self
+            .actions
+            .forks
+            .creator
+            .create(CreateWorktreeInput {
+                worktree_id: WorktreeId::try_from(mint_uuid_v7()).expect("a minted worktree id"),
+                repo_mount_id,
+                session_id,
+                run_id: None,
+                name,
+                on_collision,
+                base_ref,
+                carry_uncommitted_from: None,
+                actor: None,
+                correlation_id: None,
+            })
+            .await
+            .map_err(|error| AgentToolError::Refused(error.to_string()))?
+            .fs_root)
+    }
+}
+
+fn project_of(reader: &rusqlite::Connection, session: SessionId) -> ToolResult<Option<ProjectId>> {
+    let project: Option<String> = reader.query_row(
+        &format!("SELECT {}", session_project_sql("?1")),
+        [session.to_string()],
+        |row| row.get(0),
+    )?;
+    project
+        .map(|id| ProjectId::new(&id))
+        .transpose()
+        .map_err(AgentToolError::failed)
+}

@@ -36,6 +36,7 @@ import {
 import { type SystemMessageContext } from "../system-messages/kinds.js";
 import { type ViewportRow } from "../viewport/snapshot.js";
 import { PublishedKeyedList } from "./published-keyed-list.js";
+import { SessionToolRows } from "./session-tools.js";
 import { ReplyIndex } from "./reply-rows.js";
 import { appendedStretchOf } from "./row-positions.js";
 import { hasSameMembers } from "./row-retention.js";
@@ -177,6 +178,7 @@ class WindowAccumulation {
     (systemMessage) => systemMessage,
   );
   readonly #childRunIndex = new ChildRunIndex();
+  readonly #sessionTools = new SessionToolRows(this.#rows);
   readonly #questions = new Map<string, number>();
   readonly #queuedAnswers = new Map<string, number>();
   readonly #workflowStarts = new Map<string, number>();
@@ -297,7 +299,7 @@ class WindowAccumulation {
     messageContext: SystemMessageContext,
   ): string | undefined {
     this.#pairQuestion(projected);
-    const row = this.#pairWorkflow(this.#pairCommand(projected));
+    const row = this.#sessionTools.admit(this.#pairWorkflow(this.#pairCommand(projected)));
     const systemMessage = this.#classifier.classify(row, messageContext);
     // The group is decided here, before anything is drawn, so every stage and the window cap read
     // one membership.

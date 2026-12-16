@@ -5,6 +5,7 @@
 //! server runs one copy at a time per binding.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use rmcp::service::ServiceError;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
@@ -57,7 +58,8 @@ pub enum McpResourceReadError {
 // A connection made for one resource call, with the hold on its binding's one program copy,
 // which is released only once the connection, and the copy with it, is closed.
 struct ResourceConnection<'client> {
-    connection: McpServerConnection,
+    connection: Arc<McpServerConnection>,
+    shared: bool,
     _copy: Option<KeyHold<'client, McpBindingKey>>,
 }
 
@@ -79,7 +81,9 @@ impl McpClient {
             .await
             .map_err(McpResourceListError::Reach)?;
         let listed = opened.connection.requests.list_all_resources().await;
-        opened.connection.close().await;
+        if !opened.shared {
+            opened.connection.close().await;
+        }
         let (resources, complete) = listed.map_err(McpResourceListError::List)?;
         Ok(McpServerResources {
             resources: resources
@@ -112,7 +116,9 @@ impl McpClient {
             .await
             .map_err(McpResourceReadError::Reach)?;
         let read = opened.connection.requests.read_resource(uri).await;
-        opened.connection.close().await;
+        if !opened.shared {
+            opened.connection.close().await;
+        }
         read.map_err(McpResourceReadError::Read)?
             .into_iter()
             .map(|content| {
@@ -133,6 +139,13 @@ impl McpClient {
         reach: McpServerReach,
         spawner: &Spawner,
     ) -> Result<ResourceConnection<'_>, Box<dyn Error + Send + Sync>> {
+        if let Some(connection) = self.configured_resource(session_id, binding) {
+            return Ok(ResourceConnection {
+                connection,
+                shared: true,
+                _copy: None,
+            });
+        }
         let copy = if matches!(reach, McpServerReach::Stdio { .. }) {
             Some(
                 self.resource_copies
@@ -145,7 +158,8 @@ impl McpClient {
         let scope = self.connection_scope(session_id, binding.server_name().clone());
         let connection = McpServerConnection::reach(scope, reach, spawner, None).await?;
         Ok(ResourceConnection {
-            connection,
+            connection: Arc::new(connection),
+            shared: false,
             _copy: copy,
         })
     }

@@ -1,3 +1,4 @@
+import { useMentionEntries } from "../hooks/useMentionEntries.js";
 import type {
   SessionCommandChoice,
   SessionServerPrompt,
@@ -85,7 +86,7 @@ export function CommandChoices(
     sendLine,
   } = props;
   const lineChoice = useRef<((event: KeyboardEvent) => boolean) | undefined>(undefined);
-  const { prefix, text, dismiss } = useCommandListTrigger(
+  const { prefix, text, dismiss, mention } = useCommandListTrigger(
     region,
     draftStore,
     draftKey,
@@ -112,8 +113,9 @@ export function CommandChoices(
   );
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(bridge),
-    isOpen && target !== undefined,
+    text.includes("@") || (isOpen && target !== undefined),
   );
+  const matches = useMentionEntries(bridge, directory, target?.sessionId, mention?.query);
   const insert = useCallback(
     (value: string) => {
       if (draftStore.read(draftKey)?.text !== text) return;
@@ -145,6 +147,29 @@ export function CommandChoices(
         }}
       >
         {null}
+      </CommandListPopover>
+    );
+  }
+  if (mention !== undefined && matches !== undefined) {
+    return (
+      <CommandListPopover
+        region={region}
+        lineChoice={lineChoice}
+        text={text}
+        label="Sessions and files"
+        entries={matches.entries}
+        onPick={(entry) => {
+          if (entry.source !== "argument") return;
+          const before = text.slice(0, mention.start) + entry.text + " ";
+          const value = before + text.slice(mention.end);
+          insert(value);
+          queueMicrotask(() => {
+            const line = region.current === null ? null : draftLineIn(region.current);
+            if (line?.value === value) line.setSelectionRange(before.length, before.length);
+          });
+        }}
+      >
+        {matches.refusal === undefined ? null : <InlineRefusal {...matches.refusal} />}
       </CommandListPopover>
     );
   }

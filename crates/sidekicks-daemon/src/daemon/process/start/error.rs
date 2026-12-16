@@ -165,6 +165,9 @@ pub(crate) enum DaemonStartError {
     /// The attention entries a stop left could not be swept, so their decisions did not start.
     #[error(transparent)]
     Attention(#[from] AttentionServiceError),
+    /// Outstanding waits or reminders could not be read and rearmed.
+    #[error("the waiting sessions could not be recovered")]
+    SessionMessages(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The run queues could not be read to deliver what a stop left waiting.
     #[error("the run queues could not be recovered")]
     QueueRecovery(#[source] Box<QueueError>),

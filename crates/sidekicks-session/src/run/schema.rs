@@ -19,6 +19,7 @@ use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 /// The search index's list and the runs' own part.
 pub(crate) fn schema_parts() -> SchemaParts {
     crate::search::index::schema::schema_parts()
+        .with_parts(crate::messaging::schema::schema_parts())
         .with_part(SchemaPart::new("runs", runs_schema_sql()))
 }
 
