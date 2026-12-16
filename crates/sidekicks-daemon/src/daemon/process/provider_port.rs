@@ -199,7 +199,7 @@ impl SessionSpawnContextResolver for SweptSpawnContexts {
     fn resolve_run_folder(
         &self,
         session_id: SessionId,
-    ) -> BoxFuture<'_, Result<PathBuf, Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>> {
         self.port.resolve_run_folder(session_id)
     }
 }

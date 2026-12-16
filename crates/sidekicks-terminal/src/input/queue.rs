@@ -40,7 +40,7 @@ pub const PASTE_END_MARK: &[u8] = b"\x1b[201~";
 
 /// Where a write that carries a paste's text stands in its paste, so an interrupt key can cut the
 /// paste's unwritten rest and write the end mark it then owes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PastePart {
     /// Whether this is the paste's first write, which carries its start mark when it is marked.
     pub is_first: bool,
@@ -53,9 +53,11 @@ pub struct PastePart {
 pub enum PasteCut {
     /// The terminal's settings do not turn the key into a signal, so the paste is kept whole.
     Kept,
-    /// Every paste write not yet begun was dropped; `is_begun` says whether any of the oldest
-    /// paste among them reached the program, so its end mark is owed.
-    Cut { is_begun: bool },
+    /// Every paste write not yet begun was dropped.
+    Cut {
+        /// Whether the oldest paste had started, so a bracketed paste still needs its end mark.
+        is_begun: bool,
+    },
 }
 
 /// The answer a write is waiting for: taken or written, or the error that left it unwritten.

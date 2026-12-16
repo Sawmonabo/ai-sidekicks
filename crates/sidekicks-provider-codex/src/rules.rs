@@ -535,8 +535,6 @@ async fn resolve_lock_key(file_path: &Path) -> Result<PathBuf, CodexRulesError> 
         })
 }
 
-}
-
 fn project_rules_folder(project_folder: &Path) -> PathBuf {
     project_folder
         .join(CODEX_PROJECT_SETTINGS_FOLDER)

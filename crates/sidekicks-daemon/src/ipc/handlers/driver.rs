@@ -42,7 +42,6 @@ use sidekicks_ipc::registry::{
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::hook_command::HookCommandAnswering as _;
 use sidekicks_provider::driver::contract::params_and_results::{
     ListModelsParams, ListModesParams, ListProviderCommandsParams,
 };

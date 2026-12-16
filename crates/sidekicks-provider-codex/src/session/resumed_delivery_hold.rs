@@ -13,7 +13,6 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::reorder_buffer::NormalizedEventReorderBuffer;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
 use tokio::time::Instant;
@@ -212,8 +211,8 @@ impl CodexResumedDeliveryHoldFailure {
     pub(crate) fn resume_result(self) -> DriverResumeResult {
         DriverResumeResult::Failed {
             recovery_condition: RecoveryCondition::RecoveryNeeded,
-            provider_failure_detail: FreeFormText::new(self.to_string())
-                .expect("the hold's failure is non-blank and within the cap"),
+            failure: self.to_string(),
+            provider_failure_detail: None,
         }
     }
 }

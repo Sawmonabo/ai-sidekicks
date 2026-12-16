@@ -344,7 +344,7 @@ fn refuse_unless_regular(
     if metadata.is_dir() {
         return Err(SessionAttachmentRefusalCause::Limit(
             SessionAttachmentLimitRefusal {
-                code: SessionAttachmentRefusedCode,
+                code: SessionAttachmentRefusedCode::Value,
                 reason: SessionAttachmentLimitReason::Folder,
             },
         ));
@@ -365,8 +365,8 @@ fn provider_refusal(
     let sentence = (picture_limit?.refusal)(media_type, size_bytes)?;
     Some(SessionAttachmentRefusalCause::ProviderRefused(
         SessionAttachmentProviderRefusal {
-            code: SessionAttachmentRefusedCode,
-            reason: ProviderRefusedReason,
+            code: SessionAttachmentRefusedCode::Value,
+            reason: ProviderRefusedReason::Value,
             provider_message: NonEmptyText::new(sentence)
                 .expect("a provider's refusal of a file has words"),
         },
@@ -379,7 +379,7 @@ fn admission_refusal(refusal: DomainError) -> Result<SessionAttachmentRefusalCau
     if refusal.code == RefusalCode::ArtifactIngestCapacityExhausted {
         return Ok(SessionAttachmentRefusalCause::IngestBusy(
             SessionAttachmentIngestBusy {
-                code: ArtifactIngestCapacityExhaustedCode,
+                code: ArtifactIngestCapacityExhaustedCode::Value,
             },
         ));
     }
@@ -395,7 +395,7 @@ fn admission_refusal(refusal: DomainError) -> Result<SessionAttachmentRefusalCau
     match available_bytes {
         Some(available_bytes) => Ok(SessionAttachmentRefusalCause::DiskFull(
             SessionAttachmentDiskFull {
-                code: ArtifactTooLargeCode,
+                code: ArtifactTooLargeCode::Value,
                 available_bytes,
             },
         )),
@@ -406,8 +406,8 @@ fn admission_refusal(refusal: DomainError) -> Result<SessionAttachmentRefusalCau
 // A failed copy with the daemon's own cause, a short phrase the strip shows after `·`.
 fn copy_failed(cause: &'static str) -> SessionAttachmentRefusalCause {
     SessionAttachmentRefusalCause::CopyFailed(SessionAttachmentCopyFailure {
-        code: SessionAttachmentRefusedCode,
-        reason: CopyFailedReason,
+        code: SessionAttachmentRefusedCode::Value,
+        reason: CopyFailedReason::Value,
         detail: NonEmptyText::new(cause.to_owned()).expect("a copy failure's cause has words"),
     })
 }
