@@ -42,7 +42,6 @@ use sidekicks_session::idle_sleep::openings::{
     SessionProcessWaker, SessionStartTurn, take_start_turn,
 };
 use sidekicks_session::run::read::RunStateReader;
-use sidekicks_session::run::start_request::DaemonStopRefusal;
 use sidekicks_session::run::stored_leg::{read_lead_leg, read_session_leg};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -170,27 +169,8 @@ impl ProviderSessions {
     /// whose provider no driver answers, or is not installed, posts the `providerMissing` notice
     /// first. Waits first, as an opening does, until no sign-in or reset holds the leg's account.
     pub async fn restart(&self, session_id: SessionId) -> Result<(), ProviderSessionError> {
-        let _account_free = self.hold_start_account_free(session_id, None).await?;
-        let _hold = self.deps.transition_lock.acquire(session_id).await;
-        self.refuse_ended(session_id).await?;
-        let leg = read_session_leg(&self.deps.pool, session_id)
-            .await?
-            .ok_or(ProviderSessionError::NoConversation { session_id })?;
-        if let Err(refusal) = self
-            .deps
-            .providers
-            .check_capability(&leg.provider_name, DriverCapabilityFlag::Resume)
-        {
-            return Err(self
-                .answer_failed_start(session_id, &leg.provider_name, refusal.into())
-                .await);
-        }
-        let (opened, _resumed) = self
-            .relaunch(session_id, leg, Relaunch::Restart, None)
+        self.relaunch_stored_leg(session_id, Relaunch::Restart, None)
             .await?;
-        if let Some(opened) = opened {
-            self.record_opened(session_id, opened);
-        }
         Ok(())
     }
 
@@ -211,21 +191,8 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
     ) -> Result<ResumedSession, ProviderSessionError> {
-        let _account_free = if self.is_opened(session_id) {
-            None
-        } else {
-            self.hold_start_account_free(session_id, None).await?
-        };
-        let _hold = self.deps.transition_lock.acquire(session_id).await;
-        self.refuse_ended(session_id).await?;
-        self.close_held_fork(session_id).await?;
-        if self.is_opened(session_id) {
-            return Ok(ResumedSession::default());
-        }
-        let leg = read_session_leg(&self.deps.pool, session_id)
-            .await?
-            .ok_or(ProviderSessionError::NoConversation { session_id })?;
-        self.resume_leg(session_id, leg).await
+        self.relaunch_stored_leg(session_id, Relaunch::Resume, None)
+            .await
     }
 
     /// Continues `session_id`'s lead with the answers the person gave while the daemon's restart
@@ -238,34 +205,73 @@ impl ProviderSessions {
         session_id: SessionId,
         continued_words: &ContinuedWords<'_>,
     ) -> Result<(), ProviderSessionError> {
-        let _account_free = self.hold_start_account_free(session_id, None).await?;
-        // Resumed under the transition lock even where this process opened the conversation, so
-        // the resume carries the continue: a driver holding the session live lets its record go
-        // and takes it again, one holding nothing brings a process up, and nothing is resumed
-        // while the lead is still held or nothing is owed.
-        let _hold = self.deps.transition_lock.acquire(session_id).await;
-        self.refuse_ended(session_id).await?;
-        // A missing conversation, the provider's refusal or the driver's failure posts the
-        // provider's words as the session's provider warning, and a provider no driver answers
-        // posts the `providerMissing` notice first. The carried runs' messages are delivered once
-        // the provider carried the continue.
-        let Some(leg) = read_session_leg(&self.deps.pool, session_id).await? else {
-            let failed = ProviderSessionError::NoConversation { session_id };
-            return Err(self.answer_failed_continue(session_id, failed).await);
-        };
-        let relaunched = self
-            .relaunch(session_id, leg, Relaunch::Continue, Some(continued_words))
-            .await;
-        let (opened, _resumed) = match relaunched {
-            Ok(relaunched) => relaunched,
-            Err(failed) => return Err(self.answer_failed_continue(session_id, failed).await),
-        };
-        // The opening it replaces holds the provider, the posture and the git folder, each composed
-        // again from the stored leg and level, which every level move stores under this lock.
-        if let Some(opened) = opened {
-            self.record_opened(session_id, opened);
-        }
+        self.relaunch_stored_leg(session_id, Relaunch::Continue, Some(continued_words))
+            .await?;
         Ok(())
+    }
+
+    // A stored leg can move to another account during sign-in. Only relaunch the leg whose
+    // account we hold, and release both holds before waiting for a different account.
+    async fn relaunch_stored_leg(
+        &self,
+        session_id: SessionId,
+        relaunch: Relaunch,
+        continued_words: Option<&ContinuedWords<'_>>,
+    ) -> Result<ResumedSession, ProviderSessionError> {
+        let mut account_hold = None;
+        loop {
+            let hold = self.deps.transition_lock.acquire(session_id).await;
+            self.refuse_ended(session_id).await?;
+            self.refuse_stopping(session_id)?;
+            // A restart or a continue must reach the driver even if this daemon opened it.
+            if matches!(relaunch, Relaunch::Resume) {
+                self.close_held_fork(session_id).await?;
+                if self.is_opened(session_id) {
+                    return Ok(ResumedSession::default());
+                }
+            }
+            let Some(leg) = read_session_leg(&self.deps.pool, session_id).await? else {
+                let failed = ProviderSessionError::NoConversation { session_id };
+                return Err(if matches!(relaunch, Relaunch::Continue) {
+                    self.answer_failed_continue(session_id, failed).await
+                } else {
+                    failed
+                });
+            };
+            let account = &leg.spawn_config.provider_account_id;
+            if account_hold.as_ref().is_none_or(|(id, _)| id != account) {
+                drop(hold);
+                drop(account_hold.take());
+                let guard = self.hold_start_account_free(session_id, account).await?;
+                account_hold = Some((leg.spawn_config.provider_account_id, guard));
+                continue;
+            }
+            if matches!(relaunch, Relaunch::Restart)
+                && let Err(refusal) = self
+                    .deps
+                    .providers
+                    .check_capability(&leg.provider_name, DriverCapabilityFlag::Resume)
+            {
+                return Err(self
+                    .answer_failed_start(session_id, &leg.provider_name, refusal.into())
+                    .await);
+            }
+            let started = self
+                .relaunch(session_id, leg, relaunch, continued_words)
+                .await;
+            return match started {
+                Ok((opened, resumed)) => {
+                    if let Some(opened) = opened {
+                        self.record_opened(session_id, opened);
+                    }
+                    Ok(resumed)
+                }
+                Err(failed) if matches!(relaunch, Relaunch::Continue) => {
+                    Err(self.answer_failed_continue(session_id, failed).await)
+                }
+                Err(failed) => Err(failed),
+            };
+        }
     }
 
     // The session's conversation is resumed in a fresh process from its stored `leg` and recorded
@@ -356,6 +362,10 @@ impl ProviderSessions {
                     .await);
             }
         };
+        if let Err(stopped) = self.refuse_stopping(session_id) {
+            self.deps.binding_cursors.forget_binding(&minted_id);
+            return Err(self.release_marks_after(session_id, claims, stopped).await);
+        }
         // Kept before the driver runs, so a give-back it sends before it answers finds them.
         self.hand_continue(session_id, continued_lead_id, claims);
         // The helpers live before the driver runs, read here because the settle of its answer may
@@ -631,54 +641,78 @@ impl ProviderSessions {
             .map_err(|cause| ProviderSessionError::ResumedRuns { session_id, cause })
     }
 
-    // Brings `session_id`'s process up for the idle sleep under the session's transition lock, once
-    // no sign-in or reset holds the account it starts on, since a driver's wake may start one too,
-    // and `start_turn`, where given, is taken while the account is held; a turn the start is no
-    // longer due for answers `Asleep` with nothing done.
+    // A live driver's wake starts on its process's account. A cold wake resumes the lead's
+    // own conversation on the provider it is bound to now.
+    async fn read_wake_leg(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<RuntimeBinding>, ProviderSessionError> {
+        Ok(if self.is_opened(session_id) {
+            read_session_leg(&self.deps.pool, session_id).await?
+        } else {
+            read_lead_leg(&self.deps.pool, session_id).await?
+        })
+    }
+
+    // Take the account and any start turn before the transition lock. If a move changed the
+    // account meanwhile, give both back before waiting on the new one.
     async fn wake(
         &self,
         session_id: SessionId,
         start_turn: Option<&dyn SessionStartTurn>,
     ) -> Result<SessionSleepState, ProviderSessionError> {
-        let _account_free = match start_turn {
-            None => self.hold_start_account_free(session_id, None).await?,
-            Some(turn) => {
-                let taken = take_start_turn(
-                    turn,
-                    || self.hold_start_account_free(session_id, None),
-                    || ProviderSessionError::DaemonStopping {
-                        session_id,
-                        refusal: DaemonStopRefusal,
-                    },
-                )
-                .await?;
-                let Some(account_free) = taken else {
-                    return Ok(SessionSleepState::Asleep);
-                };
-                account_free
-            }
+        let hold_account = || async {
+            let Some(leg) = self.read_wake_leg(session_id).await? else {
+                return Ok(None);
+            };
+            let account = leg.spawn_config.provider_account_id;
+            let guard = self.hold_start_account_free(session_id, &account).await?;
+            Ok::<_, ProviderSessionError>(Some((account, guard)))
         };
-        let _hold = self.deps.transition_lock.acquire(session_id).await;
-        // Read under the lock, so a close that took it first refuses the wake.
-        self.refuse_ended(session_id).await?;
-        let opened = self
-            .lock_opened()
-            .get(&session_id)
-            .map(|opened| opened.provider.clone());
-        if let Some(provider) = opened {
-            let driver = self.deps.providers.lookup(&provider)?;
-            return Ok(driver.wake_session(session_id).await?);
+        loop {
+            let account_hold = match start_turn {
+                None => hold_account().await?,
+                Some(turn) => {
+                    let taken = take_start_turn(turn, hold_account, || {
+                        ProviderSessionError::daemon_stopping(session_id)
+                    })
+                    .await?;
+                    let Some(account_free) = taken else {
+                        return Ok(SessionSleepState::Asleep);
+                    };
+                    account_free
+                }
+            };
+            let _hold = self.deps.transition_lock.acquire(session_id).await;
+            self.refuse_ended(session_id).await?;
+            let leg = self.read_wake_leg(session_id).await?;
+            self.refuse_stopping(session_id)?;
+            if account_hold.as_ref().map(|(id, _)| id)
+                != leg
+                    .as_ref()
+                    .map(|leg| &leg.spawn_config.provider_account_id)
+            {
+                if let Some(turn) = start_turn {
+                    turn.pass_on();
+                }
+                continue;
+            }
+            let opened = self
+                .lock_opened()
+                .get(&session_id)
+                .map(|opened| opened.provider.clone());
+            if let Some(provider) = opened {
+                let driver = self.deps.providers.lookup(&provider)?;
+                return Ok(driver.wake_session(session_id).await?);
+            }
+            let leg = leg.ok_or(ProviderSessionError::NoConversation { session_id })?;
+            let resumed = self.resume_leg(session_id, leg).await?;
+            return Ok(if resumed.is_deferred {
+                SessionSleepState::Asleep
+            } else {
+                SessionSleepState::Awake
+            });
         }
-        // The wake brings the session up for its next work, so on the lead's provider as it is now.
-        let leg = read_lead_leg(&self.deps.pool, session_id)
-            .await?
-            .ok_or(ProviderSessionError::NoConversation { session_id })?;
-        let resumed = self.resume_leg(session_id, leg).await?;
-        Ok(if resumed.is_deferred {
-            SessionSleepState::Asleep
-        } else {
-            SessionSleepState::Awake
-        })
     }
 }
 

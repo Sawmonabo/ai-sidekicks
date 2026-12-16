@@ -299,54 +299,60 @@ impl ProviderSessions {
         run_id: RunId,
         target_provider: Option<ProviderId>,
     ) -> Result<(), ProviderSessionError> {
-        let _account_free = if self.is_opened(session_id) {
-            None
-        } else {
-            self.hold_start_account_free(session_id, Some(run_id))
-                .await?
-        };
-        let hold = self.deps.transition_lock.acquire(session_id).await;
-        // Read under the lock, so a close that ran first has written `session.closed`, and before
-        // the opened entry, which that event's listener drops only later.
-        self.refuse_ended(session_id).await?;
-        self.close_held_fork(session_id).await?;
-        let run_agent = self.read_run_agent(session_id, run_id).await?;
-        let provider = target_provider.unwrap_or(run_agent.binding.provider_name);
-        let opened_provider = self
-            .lock_opened()
-            .get(&session_id)
-            .map(|opened| opened.provider.clone());
-        match opened_provider {
-            Some(opened_provider) if opened_provider == provider => return Ok(()),
-            Some(opened_provider) => {
-                self.close_moved_process(session_id, &opened_provider)
-                    .await?
+        let mut account_hold = None;
+        loop {
+            let hold = self.deps.transition_lock.acquire(session_id).await;
+            // A close that ran first has written `session.closed` even if its listener has yet to
+            // drop the opened entry.
+            self.refuse_ended(session_id).await?;
+            self.refuse_stopping(session_id)?;
+            self.close_held_fork(session_id).await?;
+            let run_agent = self.read_run_agent(session_id, run_id).await?;
+            let provider = target_provider
+                .clone()
+                .unwrap_or(run_agent.binding.provider_name);
+            let opened_provider = self
+                .lock_opened()
+                .get(&session_id)
+                .map(|opened| opened.provider.clone());
+            if opened_provider.as_ref() == Some(&provider) {
+                return Ok(());
             }
-            None => {}
-        }
-        match read_agent_leg(
-            &self.deps.pool,
-            session_id,
-            run_agent.agent_id,
-            provider.clone(),
-        )
-        .await?
-        {
-            None => {
-                let opened = self.create(session_id, run_id, provider).await?;
+            let leg = read_agent_leg(
+                &self.deps.pool,
+                session_id,
+                run_agent.agent_id,
+                provider.clone(),
+            )
+            .await?;
+            let account = match &leg {
+                Some(leg) => leg.spawn_config.provider_account_id.clone(),
+                None => self.read_admitted_account(session_id, run_id).await?,
+            };
+            // Wait without blocking a close or holding the previous account. A move can change
+            // the target while we wait, so check it again before stopping the old process.
+            if account_hold.as_ref().is_none_or(|(id, _)| id != &account) {
+                drop(hold);
+                drop(account_hold.take());
+                let guard = self.hold_start_account_free(session_id, &account).await?;
+                account_hold = Some((account, guard));
+                continue;
+            }
+            if let Some(opened_provider) = opened_provider {
+                self.close_moved_process(session_id, &opened_provider)
+                    .await?;
+            }
+            if let Some(leg) = leg {
+                // A failed binding fails this run alone. The resumed process stays open, so the
+                // next admission binds to it without resuming it again.
+                self.resume_leg(session_id, leg).await?;
+                self.bind_run(&hold, run_id).await?;
+            } else {
+                let opened = self.create(session_id, run_id, provider, account).await?;
                 self.record_opened(session_id, opened);
             }
-            Some(leg) => {
-                // A run whose start opens the session is left to that start by the resume's settle,
-                // as every run a start is opening is.
-                self.resume_leg(session_id, leg).await?;
-                // The resumed leg sits on the run it was first opened for; this run gets its own.
-                // A failed binding fails this run alone: the resumed process stays opened and
-                // recorded, so the next admission binds to it and resumes none.
-                self.bind_run(&hold, run_id).await?;
-            }
+            return Ok(());
         }
-        Ok(())
     }
 
     /// The binding `run_id` runs on: the session's current leg, its newest binding with a
@@ -360,6 +366,14 @@ impl ProviderSessions {
         let hold = self.deps.transition_lock.acquire(session_id).await;
         self.refuse_ended(session_id).await?;
         self.bind_run(&hold, run_id).await
+    }
+
+    // A start can be waiting for the session lock or a binding when shutdown begins.
+    fn refuse_stopping(&self, session_id: SessionId) -> Result<(), ProviderSessionError> {
+        if self.deps.stop.is_cancelled() {
+            return Err(ProviderSessionError::daemon_stopping(session_id));
+        }
+        Ok(())
     }
 
     // Refuses, under the session's hold, a session that takes no process, binding or level: a
@@ -530,8 +544,8 @@ impl ProviderSessions {
         session_id: SessionId,
         run_id: RunId,
         provider: ProviderId,
+        provider_account_id: ProviderAccountId,
     ) -> Result<OpenedSession, ProviderSessionError> {
-        let provider_account_id = self.read_admitted_account(session_id, run_id).await?;
         let opening = self
             .compose(
                 session_id,
@@ -577,6 +591,10 @@ impl ProviderSessions {
                 create_params.provider_account_id.clone(),
             )
             .await?;
+        if let Err(stopped) = self.refuse_stopping(session_id) {
+            self.deps.binding_cursors.forget_binding(&binding_id);
+            return Err(stopped);
+        }
         let legs = function_legs_for(&binding_id);
         create_params.on_mcp_server_status = legs.on_mcp_server_status;
         let handle = match driver.create_session(create_params).await {

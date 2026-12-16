@@ -7,12 +7,9 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
-use sidekicks_session::run::start_request::DaemonStopRefusal;
-use sidekicks_session::run::stored_leg::read_session_leg;
 
 use super::ProviderSessions;
 use super::errors::ProviderSessionError;
@@ -34,47 +31,25 @@ pub trait SessionAccountStarts: Send + Sync {
 }
 
 impl ProviderSessions {
-    // Holds the account `session_id`'s start runs on free of a sign-in or a reset, waited for
-    // before the caller takes the session's transition lock, so a close never waits behind it:
-    // its stored leg's account, else the one `run_id` was admitted against. `None` where no
-    // switch is registered or there is no account to name. Fails with
-    // `ProviderSessionError::DaemonStopping` once the daemon's stop has begun, the wait cut short
-    // by it, so a start the stop frees calls no driver, and as the reads fail.
+    /// Keeps sign-ins and resets off the target account until the start finishes. The caller
+    /// waits outside the transition lock so a close can proceed even during a long sign-in.
     pub(super) async fn hold_start_account_free(
         &self,
         session_id: SessionId,
-        run_id: Option<RunId>,
+        account: &ProviderAccountId,
     ) -> Result<Option<Arc<InFlightGuard>>, ProviderSessionError> {
-        let held = tokio::select! {
-            held = self.wait_start_account_free(session_id, run_id) => Some(held?),
-            () = self.deps.stop.cancelled() => None,
-        };
-        match held {
-            Some(held) if !self.deps.stop.is_cancelled() => Ok(held),
-            Some(_) | None => Err(ProviderSessionError::DaemonStopping {
-                session_id,
-                refusal: DaemonStopRefusal,
-            }),
-        }
-    }
-
-    // The wait of `hold_start_account_free`.
-    async fn wait_start_account_free(
-        &self,
-        session_id: SessionId,
-        run_id: Option<RunId>,
-    ) -> Result<Option<Arc<InFlightGuard>>, ProviderSessionError> {
+        self.refuse_stopping(session_id)?;
         let Some(starts) = self.account_starts.port() else {
             return Ok(None);
         };
-        let provider_account_id = match read_session_leg(&self.deps.pool, session_id).await? {
-            Some(leg) => leg.spawn_config.provider_account_id,
-            None => match run_id {
-                Some(run_id) => self.read_admitted_account(session_id, run_id).await?,
-                None => return Ok(None),
-            },
+        let held = tokio::select! {
+            guard = starts.hold_account_free(account.clone()) => guard,
+            () = self.deps.stop.cancelled() => None,
         };
-        Ok(starts.hold_account_free(provider_account_id).await)
+        match held {
+            Some(guard) if !self.deps.stop.is_cancelled() => Ok(Some(guard)),
+            _ => Err(ProviderSessionError::daemon_stopping(session_id)),
+        }
     }
 
     // Has the switch follow the current account of `leg`'s provider where the account `leg`

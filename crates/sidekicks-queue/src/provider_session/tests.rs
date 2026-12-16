@@ -41,7 +41,7 @@ use sidekicks_provider::driver::session_control::{
     answer_every_run_gone,
 };
 use sidekicks_provider::driver::test_registry::{
-    first_provider, new_agent_id, new_run_id, registry_of_first_providers, second_provider,
+    first_provider, new_run_id, registry_of_first_providers, second_provider,
 };
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
@@ -62,7 +62,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
-use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
+use sidekicks_store::database::writer::test_file::{TestDatabase, insert_lead, test_session_id};
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_store::events::log_service::{
     EVENT_LOG_STATEMENT_CAPACITY, EventLogService, EventLogServiceDependencies,
@@ -183,15 +183,15 @@ impl Opening {
         );
         insert_run(&database, session_id, earlier_run_id, "running");
         insert_run(&database, session_id, run_id, "running");
-        let lead_id = new_agent_id();
+        let lead_id = insert_lead(&database, session_id, first_provider().as_str());
         insert_test_agent_row(
             &database.reader(),
             &session_id,
             &lead_id,
             first_provider().as_str(),
         );
-        queue_on_test_account(&database, session_id, &lead_id, earlier_run_id, 0);
-        queue_on_test_account(&database, session_id, &lead_id, run_id, 1);
+        queue_on_test_account(&database, session_id, &lead_id, earlier_run_id, 1);
+        queue_on_test_account(&database, session_id, &lead_id, run_id, 2);
         let pool = Arc::new(DatabaseReadPool::new(
             database.path(),
             READ_STATEMENT_CAPACITY,

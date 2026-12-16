@@ -322,6 +322,14 @@ pub enum ProviderSessionError {
 }
 
 impl ProviderSessionError {
+    /// The daemon stopped before the driver could start. The run stays open for recovery.
+    pub(super) fn daemon_stopping(session_id: SessionId) -> Self {
+        Self::DaemonStopping {
+            session_id,
+            refusal: DaemonStopRefusal,
+        }
+    }
+
     /// How a caller is answered for this failure, built by reference so a failure several callers
     /// share answers each alike: no driver for the session's provider answers its refusal, a
     /// driver's failure answers as the driver's own, a closed or purging session answers

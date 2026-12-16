@@ -31,7 +31,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 use tokio::time::timeout;
 
-use super::{Opening, READ_STATEMENT_CAPACITY, WAIT};
+use super::{Opening, READ_STATEMENT_CAPACITY, WAIT, queue_on_test_account};
 
 mod answer;
 mod reattach;
@@ -144,6 +144,13 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
         opening.session_id,
         next_run_id,
         "running",
+    );
+    queue_on_test_account(
+        &opening.database,
+        opening.session_id,
+        &opening.lead_id,
+        next_run_id,
+        3,
     );
     timeout(
         WAIT,

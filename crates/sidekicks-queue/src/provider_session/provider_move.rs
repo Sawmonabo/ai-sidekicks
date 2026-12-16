@@ -29,6 +29,7 @@ impl ProviderSessions {
         session_id: SessionId,
         from: &ProviderId,
     ) -> Result<(), ProviderSessionError> {
+        self.refuse_stopping(session_id)?;
         let read_bound = session_read_bound(
             self.deps.read_damaged_from_sequence.as_ref(),
             &session_id,
@@ -61,6 +62,7 @@ impl ProviderSessions {
                 helpers: failed,
             });
         }
+        self.refuse_stopping(session_id)?;
         self.deps
             .providers
             .lookup(from)?

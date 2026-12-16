@@ -401,7 +401,7 @@ impl RunQueue {
             Err(QueueError::Driver(error)) if is_session_process_unavailable(error) => {
                 let is_gone = matches!(
                     driver.session_process_state(&session_id),
-                    SessionProcessState::Down
+                    SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop
                 );
                 if is_gone && self.provider_sessions.is_opened(session_id) {
                     // A process that went before the queue forgot it is forgotten here, so the
@@ -625,7 +625,9 @@ fn when_process_settles(
     let now = driver.session_process_state(&session_id);
     let state = match before {
         SessionProcessState::Restarting => before,
-        SessionProcessState::Live | SessionProcessState::Down => now,
+        SessionProcessState::Live
+        | SessionProcessState::Down
+        | SessionProcessState::StoppedAfterCrashLoop => now,
     };
     match state {
         SessionProcessState::Restarting => async move {
@@ -639,7 +641,9 @@ fn when_process_settles(
             }
         }
         .boxed(),
-        SessionProcessState::Live | SessionProcessState::Down => futures::future::pending().boxed(),
+        SessionProcessState::Live
+        | SessionProcessState::Down
+        | SessionProcessState::StoppedAfterCrashLoop => futures::future::pending().boxed(),
     }
 }
 
