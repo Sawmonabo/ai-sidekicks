@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex, Weak};
 use futures::future::BoxFuture;
 use sidekicks_artifact::attachment_resolver::ArtifactAttachmentResolver;
 use sidekicks_artifact::chat_file_versions::ChatFileVersions;
-use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_artifact::plans::service::PlansService;
 use sidekicks_artifact::plans::verdict::PlanVerdicts;
 use sidekicks_artifact::publish::ArtifactPublishService;
+use sidekicks_artifact::validation::ArtifactPipeline;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::session::id::SessionId;
@@ -175,14 +175,12 @@ pub(crate) struct SessionServiceStart {
     pub(crate) list_feed: Arc<SessionListFeed>,
     /// The plan store's holds, the same the list feed was built over, which ending a run reads.
     pub(crate) plan_holds: Arc<dyn PlanHolds>,
-    /// The artifact store's payloads, which a chat's versions are stored into.
-    pub(crate) payloads: Arc<PayloadStore>,
+    /// Stores a chat's versions through the same preview worker as uploads.
+    pub(crate) pipeline: Arc<ArtifactPipeline>,
     /// The artifact store's publisher, which a plan's record is stored through.
     pub(crate) publisher: Arc<ArtifactPublishService>,
     /// The artifact store's attachment resolver, which the run queue hands a run's attachments.
     pub(crate) attachments: Arc<ArtifactAttachmentResolver>,
-    /// The artifact store's spool folder, on the store's volume.
-    pub(crate) spool_folder: PathBuf,
     /// The daemon's one occupancy reader, which reads who holds a chat's folder.
     pub(crate) occupancy: MountOccupancyReader,
     /// The chats' writes the managed workspaces' watch reports.
@@ -372,10 +370,9 @@ pub(crate) fn build_session_services(
         packing,
         list_feed,
         plan_holds,
-        payloads,
+        pipeline,
         publisher,
         attachments,
-        spool_folder,
         occupancy,
         workspace_writes,
         managed_writes_watermark,
@@ -644,8 +641,7 @@ pub(crate) fn build_session_services(
         Arc::clone(&appender),
         Arc::clone(&reads),
         occupancy,
-        payloads,
-        spool_folder,
+        pipeline,
         spawner,
         clock,
         managed_writes_watermark,

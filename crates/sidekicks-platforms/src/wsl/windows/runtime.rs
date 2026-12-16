@@ -20,8 +20,8 @@ use crate::{PipeChild, Spawner, check_private_run_folder, real_path};
 
 const PREPARE: &str = include_str!("prepare.sh");
 const MOUNT: &str = include_str!("mount.sh");
-const INSTALL: &str = include_str!("install.sh");
-const SELECT: &str = include_str!("select.sh");
+const INSTALL: &str = concat!(include_str!("paths.sh"), include_str!("install.sh"));
+const SELECT: &str = concat!(include_str!("paths.sh"), include_str!("select.sh"));
 
 struct Archive {
     path: PathBuf,
@@ -79,7 +79,7 @@ where
     let previous = installed.filter(|old| old.home == current.home && old.digest != current.digest);
     let attempt = async {
         let folder = runtime_folder(&current);
-        install(spawner, distro, &archive, &folder).await?;
+        install(spawner, distro, &archive, &folder, &profile.library).await?;
         let (child, executable) = start(spawner, distro, &current).await?;
         let channel = handshake(child, executable).await?;
         select(spawner, distro, &current, previous.as_ref()).await?;
@@ -297,6 +297,7 @@ async fn install(
     distro: &str,
     archive: &Archive,
     folder: &str,
+    library: &str,
 ) -> io::Result<()> {
     let path = archive
         .path
@@ -306,7 +307,7 @@ async fn install(
         spawner,
         distro,
         INSTALL,
-        &[folder, path, archive.digest.as_str()],
+        &[folder, path, archive.digest.as_str(), library],
     )
     .await?;
     if result.is_empty() {
@@ -329,12 +330,31 @@ async fn install(
         linux_path: linux_path.clone(),
     }
     .windows_path();
-    copy_bundle(&archive.path, &output).await?;
+    if let Err(error) = copy_bundle(&archive.path, &output).await {
+        // The distribution reserved the empty directory for this attempt alone.
+        if let Err(cleanup) = fs::remove_file(&output).await
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%cleanup, "the interrupted WSL runtime copy could not be removed");
+        }
+        if let Some(folder) = output.parent()
+            && let Err(cleanup) = fs::remove_dir(folder).await
+        {
+            tracing::warn!(%cleanup, "the WSL runtime staging folder could not be removed");
+        }
+        return Err(error);
+    }
     script(
         spawner,
         distro,
         INSTALL,
-        &[folder, &linux_path, archive.digest.as_str(), temporary],
+        &[
+            folder,
+            &linux_path,
+            archive.digest.as_str(),
+            library,
+            temporary,
+        ],
     )
     .await?;
     Ok(())

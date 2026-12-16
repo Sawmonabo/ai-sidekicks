@@ -11,13 +11,12 @@ pub(super) async fn register(
     builder: &mut MethodRegistryBuilder,
     page_host: Arc<PageHostRole>,
     start: &MethodInputsStart<'_>,
-    physical_memory_bytes: u64,
 ) -> Result<Arc<Browser<PageHostRole>>, MethodInputsError> {
     let browser = Arc::new(Browser::new(
         Arc::clone(&page_host),
         sidekicks_browser::headless::Launch {
             folder: start.data_folder.join("browser"),
-            headroom: sidekicks_queue::memory_gate::headroom_bytes(physical_memory_bytes),
+            headroom: start.artifacts.memory_gate.headroom_bytes(),
             spawner: start.spawner.clone(),
             environment: start.base_environment.clone(),
             settings: start

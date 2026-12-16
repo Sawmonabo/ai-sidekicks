@@ -1,100 +1,81 @@
-//! A PDF's first page read and drawn with `PDFium`, bound from the folder of the running program.
+//! Measures or draws page one in the worker, loading `PDFium` beside the program.
 
-use std::io::{self, Cursor};
-use std::path::PathBuf;
+use std::io::{self, Write};
 
-use image::ImageFormat;
+use image::codecs::png::PngEncoder;
 use pdfium_render::prelude::{PdfRenderConfig, Pdfium, PdfiumError};
 
-use crate::ingest_worker::drawn_pixels;
-
-/// A PDF's page count and page 1's size in points, the answer of the measure step.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FirstPageMeasure {
-    /// How many pages the PDF holds.
-    pub page_count: u32,
-    /// Page 1's width in points.
-    pub width_points: f32,
-    /// Page 1's height in points.
-    pub height_points: f32,
-}
-
-/// A PDF's page count and page 1 drawn as a PNG at twice its point size, the answer of the draw
-/// step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DrawnFirstPage {
-    /// How many pages the PDF holds.
-    pub page_count: u32,
-    /// Page 1's picture as PNG bytes.
-    pub png_bytes: Vec<u8>,
-}
-
-/// Why a PDF's first page could not be read or drawn.
+/// Why the worker could not return a first page.
 #[derive(Debug, thiserror::Error)]
-pub enum FirstPageError {
-    /// The folder of the running program could not be read, so `PDFium` could not be found.
+pub(super) enum FirstPageError {
+    /// The running executable has no readable absolute directory.
     #[error("the program's folder could not be read: {0}")]
     ProgramFolder(#[source] io::Error),
-    /// `PDFium` could not be loaded, or it refused the file or the drawing.
+    /// The PDF library could not load, open or render the document.
     #[error("PDFium failed: {0}")]
     Pdfium(#[from] PdfiumError),
-    /// The PDF holds no page.
+    /// The document has no first page.
     #[error("the PDF holds no page")]
     NoPage,
-    /// The drawn page could not be written as a PNG.
+    /// A dimension would not fit a positive pixel count.
+    #[error("the page cannot be drawn at twice its point size")]
+    InvalidSize,
+    /// The output stream failed.
+    #[error("the page measurement could not be written: {0}")]
+    Output(#[from] io::Error),
+    /// The encoder could not write the picture.
     #[error("the drawn page could not be written as a PNG: {0}")]
     Png(#[from] image::ImageError),
 }
 
-/// Reads the PDF in `file_bytes` and answers its page count and page 1's size in points.
-pub fn measure_first_page(file_bytes: &[u8]) -> Result<FirstPageMeasure, FirstPageError> {
+/// Writes the page count with either dimensions in points or a PNG. A failed step exits the child.
+pub(super) fn render_first_page(
+    bytes: &[u8],
+    draw: bool,
+    output: &mut impl Write,
+) -> Result<(), FirstPageError> {
     let pdfium = bind_pdfium()?;
-    let document = pdfium.load_pdf_from_byte_slice(file_bytes, None)?;
-    let page_count = page_count(document.pages().len())?;
+    let document = pdfium.load_pdf_from_byte_slice(bytes, None)?;
+    let page_count = document.pages().len();
+    if page_count <= 0 {
+        return Err(FirstPageError::NoPage);
+    }
     let page = document.pages().first()?;
-    Ok(FirstPageMeasure {
-        page_count,
-        width_points: page.width().value,
-        height_points: page.height().value,
-    })
-}
-
-/// Reads the PDF in `file_bytes` and answers its page count and page 1 drawn at twice its point
-/// size as PNG bytes.
-pub fn draw_first_page(file_bytes: &[u8]) -> Result<DrawnFirstPage, FirstPageError> {
-    let pdfium = bind_pdfium()?;
-    let document = pdfium.load_pdf_from_byte_slice(file_bytes, None)?;
-    let page_count = page_count(document.pages().len())?;
-    let page = document.pages().first()?;
-    let config = PdfRenderConfig::new().set_fixed_size(
-        pixel_length(page.width().value),
-        pixel_length(page.height().value),
-    );
+    let width = page.width().value;
+    let height = page.height().value;
+    if !draw {
+        writeln!(output, "{page_count} {width} {height}")?;
+        return Ok(());
+    }
+    // PDFium reports the displayed width and height, including the page's own rotation.
+    let config = PdfRenderConfig::new().set_fixed_size(pixel_length(width)?, pixel_length(height)?);
     let picture = page.render_with_config(&config)?.as_image()?;
-    let mut png_bytes = Cursor::new(Vec::new());
-    picture.write_to(&mut png_bytes, ImageFormat::Png)?;
-    Ok(DrawnFirstPage {
-        page_count,
-        png_bytes: png_bytes.into_inner(),
-    })
+    writeln!(output, "{page_count}")?;
+    picture.write_with_encoder(PngEncoder::new(output))?;
+    Ok(())
 }
 
-/// Loads `PDFium` from beside the running program, as the shipped layout places it.
 fn bind_pdfium() -> Result<Pdfium, FirstPageError> {
     let program = std::env::current_exe().map_err(FirstPageError::ProgramFolder)?;
-    let folder = program.parent().map_or_else(PathBuf::new, PathBuf::from);
-    let bindings = Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(&folder))?;
-    Ok(Pdfium::new(bindings))
+    let folder = program
+        .parent()
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            FirstPageError::ProgramFolder(io::Error::other("missing absolute program folder"))
+        })?;
+    let library = Pdfium::pdfium_platform_library_name_at_path(folder);
+    Ok(Pdfium::new(Pdfium::bind_to_library(library)?))
 }
 
-fn page_count(pages: i32) -> Result<u32, FirstPageError> {
-    u32::try_from(pages)
-        .ok()
-        .filter(|count| *count > 0)
-        .ok_or(FirstPageError::NoPage)
-}
-
-/// The drawn length in `PDFium`'s pixel type; a page is far below `i32::MAX` pixels long.
-fn pixel_length(points: f32) -> i32 {
-    i32::try_from(drawn_pixels(points)).unwrap_or(i32::MAX)
+/// Converts points at twice their size, rejecting a dimension the renderer cannot represent.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "rounded and checked against the pixel type"
+)]
+pub(super) fn pixel_length(points: f32) -> Result<i32, FirstPageError> {
+    let pixels = (points * 2.0).round();
+    if !(1.0..=f64::from(i32::MAX)).contains(&f64::from(pixels)) {
+        return Err(FirstPageError::InvalidSize);
+    }
+    Ok(pixels as i32)
 }

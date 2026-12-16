@@ -387,8 +387,7 @@ async fn fixture() -> Fixture {
         Arc::clone(&store.appender),
         Arc::clone(&store.reads),
         MountOccupancyReader::new(Arc::clone(&store.reads)),
-        Arc::clone(&store.payloads),
-        store.spool_folder().to_path_buf(),
+        store.pipeline(Arc::clone(&store.admission)),
         sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("the test starts a process spawner"),
         Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),

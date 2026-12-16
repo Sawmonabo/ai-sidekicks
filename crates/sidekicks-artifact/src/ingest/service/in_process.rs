@@ -10,21 +10,19 @@ use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::ArtifactType;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::BoundedText;
 
 use super::{ArtifactIngestService, SPOOL_FILE_MODE, remove_spool};
+use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
-use crate::manifest_write::{
-    PublishedManifest, check_artifact_owner, manifest_created_at, write_published_manifest,
-};
+use crate::manifest_write::{PublishedManifest, check_artifact_owner, manifest_created_at};
 use crate::payload_store::ContentHash;
+use crate::publish::new_spool_path;
 use crate::refusals::ArtifactError;
 use crate::validation::{
     SpooledPayload, Utf8Check, attachment_metadata, keep_leading_bytes, normalize_file_name,
-    validate_and_store,
 };
 
 /// What the daemon's own ingest came to, short of a fault of the daemon.
@@ -98,14 +96,12 @@ impl ArtifactIngestService {
             normalize_file_name(file_name)
         };
         // Held until the copy is stored or refused, which gives its place and room back.
-        let _upload = self
+        let upload = self
+            .pipeline
             .admission
             .admit(size_bytes, Some(file_name.as_str()))
             .await?;
-        let spool_path = self
-            .admission
-            .spool_folder()
-            .join(mint_uuid_v7().to_string());
+        let spool_path = new_spool_path(self.pipeline.admission.spool_folder());
         let copied_path = spool_path.clone();
         let spooled =
             tokio::task::spawn_blocking(move || spool_source(source, &copied_path, size_bytes))
@@ -130,6 +126,17 @@ impl ArtifactIngestService {
                 return Err(fail_with_spool_discarded(spool_path, interrupted.into()).await);
             }
         };
+        upload.set_remaining_bytes(0);
+        let payload = SpooledPayload {
+            spool_path: spool_path.clone(),
+            format: detect_media_type(&leading_bytes),
+            is_utf8,
+            declared_media_type: None,
+        };
+        let media_type = payload.media_type();
+        if let Some(refusal) = refuse(&media_type, copied_bytes) {
+            return discard_spool(spool_path, InProcessIngest::Refused(refusal)).await;
+        }
         let artifact_id = mint_artifact_id();
         let manifest = PublishedManifest {
             artifact_id,
@@ -138,59 +145,28 @@ impl ArtifactIngestService {
             created_by: None,
             client_idempotency_key: None,
             artifact_type: ArtifactType::File,
-            content_hash: content_hash.clone(),
+            content_hash,
             size_bytes: SafeInt::new(copied_bytes)
                 .expect("an admitted copy is no larger than the free disk, a safe size"),
-            media_type: String::new(),
+            media_type: media_type.clone(),
             natural_size: None,
+            preview: None,
             metadata: attachment_metadata(&file_name, marks),
             workspace_path: None,
             plan_id: None,
             created_at: manifest_created_at(self.clock.as_ref()),
         };
-        let payload = SpooledPayload {
-            spool_path: spool_path.clone(),
-            content_hash: content_hash.clone(),
-            leading_bytes,
-            is_utf8,
-            declared_media_type: None,
-        };
-        let appender = &self.appender;
-        let stored = validate_and_store(&self.payloads, payload, |reading| {
-            let refusal = refuse(&reading.media_type, copied_bytes);
-            async move {
-                if let Some(refusal) = refusal {
-                    return Ok(Err(refusal));
-                }
-                write_published_manifest(
-                    appender,
-                    PublishedManifest {
-                        media_type: reading.media_type,
-                        natural_size: reading.natural_size,
-                        ..manifest
-                    },
-                )
-                .await
-                .map(|_manifest| Ok(()))
-            }
-        })
-        .await;
-        let stored = match stored {
-            Ok(stored) => stored,
-            // A spool the store already took is gone, which its deletion counts as done.
-            Err(failure) => return Err(fail_with_spool_discarded(spool_path, failure).await),
-        };
-        if let Err(refusal) = stored.recorded {
-            // The bytes reached the store with no manifest naming them.
-            self.payloads
-                .reclaim_unreferenced(&self.reads, [content_hash])
-                .await;
-            return Ok(InProcessIngest::Refused(refusal));
+        if let Err(failure) = self
+            .pipeline
+            .validate_and_store(&self.appender, payload, manifest)
+            .await
+        {
+            return Err(fail_with_spool_discarded(spool_path, failure).await);
         }
         Ok(InProcessIngest::Stored(IngestedCopy {
             artifact_id,
             file_name,
-            media_type: stored.derived_media_type,
+            media_type,
             size_bytes: copied_bytes,
         }))
     }

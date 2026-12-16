@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,9 +38,9 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::session::appender::SessionEventAppender;
+use tempfile::TempPath;
 
-use crate::admission::UploadAdmission;
-use crate::detection::DETECTION_PREFIX_BYTES;
+use crate::detection::{DETECTION_PREFIX_BYTES, detect_media_type};
 use crate::id::mint_artifact_id;
 use crate::manifest_write::{
     PublishedManifest, check_artifact_owner, manifest_created_at, read_manifest_by_publish_key,
@@ -48,7 +48,7 @@ use crate::manifest_write::{
 };
 use crate::payload_store::{ContentHash, PayloadStore};
 use crate::refusals::{ArtifactError, file_publish_refused, publish_idempotency_conflict};
-use crate::validation::{SpooledPayload, normalize_metadata_file_name, validate_and_store};
+use crate::validation::{ArtifactPipeline, SpooledPayload, normalize_metadata_file_name};
 
 pub mod workflow;
 
@@ -96,28 +96,24 @@ struct PayloadScan {
 pub struct ArtifactPublishService {
     appender: Arc<SessionEventAppender>,
     reads: Arc<DatabaseReadPool>,
-    payloads: Arc<PayloadStore>,
-    admission: Arc<UploadAdmission>,
+    pipeline: Arc<ArtifactPipeline>,
     clock: Arc<dyn WallClock>,
     /// Held per client key for the whole publish, so a resend waits for the first and answers it.
     publish_key_lock: KeyedLock<(SessionId, ClientUuid)>,
 }
 
 impl ArtifactPublishService {
-    /// A service appending through `appender`, reading through `reads`, storing into `payloads`
-    /// and spooling in `admission`'s folder, which must be on the store's volume.
+    /// Publishes through the same pipeline as uploads and chat file versions.
     pub fn new(
         appender: Arc<SessionEventAppender>,
         reads: Arc<DatabaseReadPool>,
-        payloads: Arc<PayloadStore>,
-        admission: Arc<UploadAdmission>,
+        pipeline: Arc<ArtifactPipeline>,
         clock: Arc<dyn WallClock>,
     ) -> Self {
         Self {
             appender,
             reads,
-            payloads,
-            admission,
+            pipeline,
             clock,
             publish_key_lock: KeyedLock::new(),
         }
@@ -125,7 +121,7 @@ impl ArtifactPublishService {
 
     /// The store the service keeps payloads in, for a read of one stored payload's bytes.
     pub(crate) fn payload_store(&self) -> &PayloadStore {
-        &self.payloads
+        &self.pipeline.payloads
     }
 
     /// Publishes `request`'s payload as a new artifact and answers its manifest, attributed to the
@@ -167,8 +163,19 @@ impl ArtifactPublishService {
             };
         }
         let size_bytes = payload_size(&payload);
-        let _upload = self.admission.admit(size_bytes.get(), None).await?;
+        let upload = self
+            .pipeline
+            .admission
+            .admit(size_bytes.get(), None)
+            .await?;
         let spool_path = self.spool(payload).await?;
+        upload.set_remaining_bytes(0);
+        let spooled = SpooledPayload {
+            spool_path: spool_path.clone(),
+            format: detect_media_type(&reading.leading_bytes),
+            is_utf8: reading.is_utf8,
+            declared_media_type: Some(request.media_type.as_str().to_owned()),
+        };
         let manifest = PublishedManifest {
             artifact_id: mint_artifact_id(),
             session_id: request.session_id,
@@ -176,10 +183,11 @@ impl ArtifactPublishService {
             created_by: Some(device_id),
             client_idempotency_key: Some(request.client_idempotency_key),
             artifact_type: request.artifact_type,
-            content_hash: reading.content_hash.clone(),
+            content_hash: reading.content_hash,
             size_bytes,
-            media_type: String::new(),
+            media_type: spooled.media_type(),
             natural_size: None,
+            preview: None,
             metadata: request
                 .metadata
                 .map_or_else(empty_metadata, normalize_metadata_file_name),
@@ -187,31 +195,12 @@ impl ArtifactPublishService {
             plan_id: None,
             created_at: manifest_created_at(self.clock.as_ref()),
         };
-        let stored = validate_and_store(
-            &self.payloads,
-            SpooledPayload {
-                spool_path: spool_path.clone(),
-                content_hash: reading.content_hash,
-                leading_bytes: reading.leading_bytes,
-                is_utf8: reading.is_utf8,
-                declared_media_type: Some(request.media_type.as_str().to_owned()),
-            },
-            |reading| {
-                write_published_manifest(
-                    &self.appender,
-                    PublishedManifest {
-                        media_type: reading.media_type,
-                        natural_size: reading.natural_size,
-                        ..manifest
-                    },
-                )
-            },
-        )
-        .await;
-        match stored {
-            Ok(admitted) => Ok(ArtifactPublishResponse {
-                manifest: admitted.recorded,
-            }),
+        match self
+            .pipeline
+            .validate_and_store(&self.appender, spooled, manifest)
+            .await
+        {
+            Ok(manifest) => Ok(ArtifactPublishResponse { manifest }),
             Err(failure) => Err(remove_spool(spool_path, failure).await),
         }
     }
@@ -252,13 +241,15 @@ impl ArtifactPublishService {
         Recording: Future<Output = Result<Recorded, ArtifactError>>,
     {
         check_artifact_owner(&self.reads, payload.session_id, payload.run_id).await?;
-        let content_hash = read_payload(payload.payload.clone()).await?.content_hash;
+        let reading = read_payload(payload.payload.clone()).await?;
         let size_bytes = payload_size(&payload.payload);
         let spool_path = self.spool(payload.payload.clone()).await?;
-        let recording = record(self.daemon_manifest(payload, &content_hash, size_bytes));
+        let mut manifest = self.daemon_manifest(payload, &reading.content_hash, size_bytes);
+        let format = detect_media_type(&reading.leading_bytes);
+        manifest.media_type = produced_media_type(format, manifest.media_type);
         match self
-            .payloads
-            .admit(spool_path.clone(), &content_hash, recording)
+            .pipeline
+            .store(Some(spool_path.clone()), manifest, record)
             .await
         {
             Ok(recorded) => Ok(recorded),
@@ -283,6 +274,7 @@ impl ArtifactPublishService {
             size_bytes,
             media_type: payload.media_type,
             natural_size: None,
+            preview: None,
             metadata: payload.metadata,
             workspace_path: None,
             plan_id: None,
@@ -311,7 +303,7 @@ impl ArtifactPublishService {
     // Writes `payload` to a new private spool file on the blocking pool and answers its path; a
     // write that fails deletes what it began.
     async fn spool(&self, payload: ByteBuffer) -> Result<PathBuf, ArtifactError> {
-        let spool_path = new_spool_path(self.admission.spool_folder());
+        let spool_path = new_spool_path(self.pipeline.admission.spool_folder());
         let written_path = spool_path.clone();
         let written = tokio::task::spawn_blocking(move || {
             sidekicks_platforms::create_private_folder(
@@ -328,6 +320,20 @@ impl ArtifactPublishService {
             Ok(Err(failure)) => Err(remove_spool(spool_path, failure.into()).await),
             Err(interrupted) => Err(remove_spool(spool_path, interrupted.into()).await),
         }
+    }
+}
+
+// A producer may supply a more specific type for its own text or binary data. The signature
+// alone routes a file to PDFium, even when a workflow step calls it something else.
+fn produced_media_type(format: Option<file_format::FileFormat>, declared: String) -> String {
+    let pdf = file_format::FileFormat::PortableDocumentFormat;
+    if format == Some(pdf) || declared == pdf.media_type() {
+        format
+            .unwrap_or(file_format::FileFormat::ArbitraryBinaryData)
+            .media_type()
+            .to_owned()
+    } else {
+        declared
     }
 }
 
@@ -353,14 +359,29 @@ fn payload_size(payload: &[u8]) -> SafeInt<0> {
         .expect("an attachment's length is a safe integer")
 }
 
-// The metadata of a publish that sent none.
-fn empty_metadata() -> JsonRecord {
+/// The metadata of an artifact with no producer-supplied fields.
+pub(crate) fn empty_metadata() -> JsonRecord {
     JsonRecord::new(BTreeMap::new()).expect("an empty record holds no __proto__")
 }
 
 /// A new spool file's path in `spool_folder`, under a fresh name.
 pub(crate) fn new_spool_path(spool_folder: &Path) -> PathBuf {
     spool_folder.join(mint_uuid_v7().to_string())
+}
+
+/// Opens a private spool that is removed if the stream fails or the caller is canceled.
+pub(crate) async fn open_spool(folder: &Path) -> io::Result<(TempPath, tokio::fs::File)> {
+    let path = new_spool_path(folder);
+    tokio::task::spawn_blocking(move || {
+        sidekicks_platforms::create_private_folder(path.parent().expect("a spool has a folder"))?;
+        let file = sidekicks_platforms::create_new_file(&path, SPOOL_FILE_MODE)?;
+        Ok((
+            TempPath::try_from_path(path)?,
+            tokio::fs::File::from_std(file),
+        ))
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// Deletes a spool the store did not take, whole or part-written, and answers `failure` with any

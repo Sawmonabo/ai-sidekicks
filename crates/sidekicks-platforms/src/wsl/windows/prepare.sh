@@ -32,7 +32,10 @@ if ! mountpoint -q "$data/$3"; then
     private "$data/$3"
 fi
 library=glibc
-for loader in /lib/ld-musl-*.so.1; do
-    if [ -e "$loader" ]; then library=musl; fi
-done
+# A glibc distribution can also have the musl development tools installed.
+if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+    for loader in /lib/ld-musl-*.so.1; do
+        if [ -e "$loader" ]; then library=musl; fi
+    done
+fi
 printf '%s\0%s\0%s\0%s\0%s\0' "$home" "$uid" "$gid" "$library" "$mounted"

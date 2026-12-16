@@ -13,6 +13,7 @@ use sidekicks_std::mutex_lock::lock;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
 use sidekicks_store::database::writer::repack::VolumeFreeBytesReader;
+use tokio::io::AsyncWriteExt as _;
 
 use crate::ingest::limits::MAX_ACTIVE_INGEST_STREAMS;
 use crate::refusals::{ArtifactError, artifact_too_large_for_volume, ingest_capacity_exhausted};
@@ -88,6 +89,20 @@ impl UploadAdmission {
         let _ledger_hold = self.ledger.acquire(()).await;
         self.check_room(bytes, Some(file_name), false).await?;
         upload.set_remaining_bytes(bytes);
+        Ok(())
+    }
+
+    /// Writes one bounded chunk of generated data without taking a second upload slot or
+    /// spending the space promised to open uploads. Releases the ledger after the write lands.
+    pub(crate) async fn write_preview_chunk(
+        &self,
+        spool: &mut tokio::fs::File,
+        chunk: &[u8],
+    ) -> Result<(), ArtifactError> {
+        let _ledger_hold = self.ledger.acquire(()).await;
+        self.check_room(chunk.len() as u64, None, false).await?;
+        spool.write_all(chunk).await?;
+        spool.flush().await?;
         Ok(())
     }
 

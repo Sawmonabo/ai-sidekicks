@@ -4,7 +4,7 @@
 //! choose a helper mode, `shell <daemon pid>`, `console <pid>`, `console input <pid>`, `environment
 //! <marker>`, `wsl [stop <process>]`, `index`, `minidump <socket>`, `database copy`, `database restore <backup folder>`,
 //! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell`,
-//! `ingest measure|draw` or `hook provider --provider <id> --event <event> [--hooks <file>]`.
+//! `ingest measure|draw <file bytes>` or `hook provider --provider <id> --event <event> [--hooks <file>]`.
 //! With no words it runs in the person's login session. `system-service` runs the Mac's system
 //! service, which runs while the person is logged out, and with `isolated-service` it is the
 //! service on its own private home. Test builds also accept that home for offline erase and
@@ -110,7 +110,7 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [CONSOLE_MODE, rest @ ..] => run_console_mode(rest),
         [ENVIRONMENT_MODE, marker] => run_environment_mode(marker),
         [SEARCH_INDEX_BUILD_MODE, ..] => run_search_index_build(),
-        [INGEST_MODE, step] => run_ingest_worker(step),
+        [INGEST_MODE, step, length] => run_ingest_worker(step, length),
         [CRASH_MONITOR_MODE, ..] => run_crash_monitor(&arguments[1..]),
         [first, second, ..] if [*first, *second] == DATABASE_COPY_MODE => run_database_copy(),
         [first, second, ..] if [*first, *second] == DATABASE_RESTORE_MODE => {

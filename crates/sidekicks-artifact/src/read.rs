@@ -24,7 +24,7 @@ use sidekicks_contracts::wire::attachment::Bytes;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::stored_column::{safe_int_column, text_column};
+use sidekicks_store::database::stored_column::{closed_word, safe_int_column, text_column};
 
 use crate::manifest_write::{MANIFEST_COLUMN_COUNT, MANIFEST_COLUMNS, read_manifest};
 use crate::payload_store::{ContentHash, PayloadStore};
@@ -45,6 +45,14 @@ const VERSION_COUNT_SQL: &str = "SELECT MAX(version_number)
 // A PDF's first-page picture and its page count; no row for any other artifact.
 const PDF_PREVIEW_SQL: &str = "SELECT id, page_count
   FROM artifact_manifests WHERE first_page_of = @artifactId";
+
+// Steps open the original version directly. A generated page is only for the quick look.
+const STEP_ATTACHMENT_SQL: &str =
+    "SELECT manifests.content_hash, manifests.size_bytes, refs.media_type
+  FROM artifact_manifests AS manifests
+  JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
+  WHERE manifests.id = @artifactId AND manifests.session_id = @sessionId
+    AND manifests.first_page_of IS NULL";
 
 // One version of a path's group, with its payload reference and the chat that recorded it.
 static VERSION_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -153,18 +161,25 @@ pub(crate) async fn read_step_attachment(
     reads: &DatabaseReadPool,
     session_id: SessionId,
     artifact_id: ArtifactId,
-) -> Result<(ContentHash, SafeInt<0>), ArtifactError> {
+) -> Result<(ContentHash, SafeInt<0>, NonEmptyText), ArtifactError> {
     reads
         .read(ReadLength::Short, move |connection| {
             connection
-                .prepare_cached(&ARTIFACT_SQL)?
+                .prepare_cached(STEP_ATTACHMENT_SQL)?
                 .query_row(
-                    named_params! { "@artifactId": artifact_id.text().as_str() },
-                    |row| read_stored_version(row, ONLY_VERSION, ONLY_VERSION),
+                    named_params! {
+                        "@artifactId": artifact_id.text().as_str(),
+                        "@sessionId": session_id.text().as_str(),
+                    },
+                    |row| {
+                        Ok((
+                            text_column(row, 0, ContentHash::from_stored)?,
+                            safe_int_column(row, 1)?,
+                            text_column(row, 2, closed_word)?,
+                        ))
+                    },
                 )
                 .optional()?
-                .filter(|version| version.manifest.session_id == session_id)
-                .map(|version| (version.content_hash, version.manifest.size))
                 .ok_or_else(|| ArtifactError::from(artifact_not_found(artifact_id, None)))
         })
         .await

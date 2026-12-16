@@ -1,8 +1,7 @@
 //! Artifacts and plans: publishing, ingesting and storing what a run produces, with each payload's
 //! media type read from its leading bytes and a picture's size from its header, and the record of
 //! each plan an agent finished, and the ingest worker that draws a PDF's first page in a child
-//! process. It sits over std, store, ipc, workspace, provider and session and is taken by recovery
-//! and the program.
+//! process. All producers share the daemon's upload ledger, content store and memory gate.
 
 pub mod admission;
 pub mod attachment_resolver;

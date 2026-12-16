@@ -297,8 +297,7 @@ fn service(store: &ArtifactTestStore) -> Arc<ArtifactIngestService> {
     Arc::new(ArtifactIngestService::new(
         Arc::clone(&store.appender),
         Arc::clone(&store.reads),
-        Arc::clone(&store.payloads),
-        Arc::clone(&store.admission),
+        store.pipeline(Arc::clone(&store.admission)),
         Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
     ))
 }

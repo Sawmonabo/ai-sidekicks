@@ -1,48 +1,41 @@
-//! The ingest worker: the throwaway child process the `ingest` mode runs to draw a file's preview,
-//! reading the file on standard input and writing its answer on standard output. It holds no key,
-//! socket, database handle or session state, so a crafted file that breaks the drawing library
-//! ends only this child. Only numbers and pixels leave it.
+//! A throwaway child reads one file from standard input. Only measurements and pixels leave it.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read as _, Write as _};
 use std::process::ExitCode;
 
 use sidekicks_std::standard_error::write_error_line;
 
-use crate::ingest_worker::first_page::{FirstPageError, draw_first_page, measure_first_page};
+use first_page::{FirstPageError, render_first_page};
 
-pub mod child;
-pub mod first_page;
+mod child;
+mod first_page;
 
-/// The helper mode's word on the program's command line, read by the program's dispatch and by
-/// the daemon that starts the child.
+pub(crate) use child::DrawnFirstPage;
+pub use child::IngestWorker;
+
+/// The daemon's helper mode for an ingest step.
 pub const INGEST_MODE: &str = "ingest";
 
-/// The step word that answers page 1's size in points and the page count, so the memory gate
-/// can admit the draw against the picture's exact pixels before it is drawn.
-pub const INGEST_MEASURE_STEP: &str = "measure";
+const MEASURE_STEP: &str = "measure";
+const DRAW_STEP: &str = "draw";
 
-/// The step word that answers the page count and page 1 drawn as a PNG.
-pub const INGEST_DRAW_STEP: &str = "draw";
-
-/// How many pixels one point of a page becomes in the drawn first page: a US Letter page of
-/// 612 × 792 points is drawn at 1224 × 1584.
-pub const DRAWN_PIXELS_PER_POINT: f32 = 2.0;
-
-/// The drawn picture's pixel length for a page length in points; the worker draws at this size
-/// and the daemon admits the draw against it, so both read it here.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a page's length is a small positive float, and the cast saturates past either end"
-)]
-pub fn drawn_pixels(points: f32) -> u32 {
-    (points * DRAWN_PIXELS_PER_POINT).round() as u32
+#[derive(Debug, thiserror::Error)]
+enum IngestWorkerError {
+    #[error("unknown ingest step")]
+    UnknownStep,
+    #[error("the input length is invalid")]
+    Length(#[from] std::num::ParseIntError),
+    #[error("the input does not fit in memory")]
+    Allocation(#[from] std::collections::TryReserveError),
+    #[error("the standard streams failed: {0}")]
+    Streams(#[from] io::Error),
+    #[error(transparent)]
+    FirstPage(#[from] FirstPageError),
 }
 
-/// Runs the ingest worker's step named by `step`, the file read from standard input; answers
-/// success once the step's answer is written, and failure with why on standard error otherwise.
-pub fn run_ingest_worker(step: &str) -> ExitCode {
-    match run_step(step) {
+/// Runs one step over the admitted number of bytes. Reports any failure on standard error.
+pub fn run_ingest_worker(step: &str, length: &str) -> ExitCode {
+    match run_step(step, length) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             write_error_line(&format!("the ingest worker failed: {error}"));
@@ -51,39 +44,24 @@ pub fn run_ingest_worker(step: &str) -> ExitCode {
     }
 }
 
-/// Why one run of the ingest worker gave no answer.
-#[derive(Debug, thiserror::Error)]
-enum IngestWorkerError {
-    /// The step word is not one the worker knows.
-    #[error("no step {0}")]
-    UnknownStep(String),
-    /// Reading the file or writing the answer failed.
-    #[error("the standard streams failed: {0}")]
-    Streams(#[from] io::Error),
-    /// The first page could not be read or drawn.
-    #[error(transparent)]
-    FirstPage(#[from] FirstPageError),
-}
-
-fn run_step(step: &str) -> Result<(), IngestWorkerError> {
-    if step != INGEST_MEASURE_STEP && step != INGEST_DRAW_STEP {
-        return Err(IngestWorkerError::UnknownStep(step.to_owned()));
+fn run_step(step: &str, length: &str) -> Result<(), IngestWorkerError> {
+    let draw = match step {
+        MEASURE_STEP => false,
+        DRAW_STEP => true,
+        _ => return Err(IngestWorkerError::UnknownStep),
+    };
+    // A growing Vec would briefly hold a second copy outside the reservation.
+    let size = length.parse::<usize>()?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size)?;
+    bytes.resize(size, 0);
+    let mut input = io::stdin().lock();
+    input.read_exact(&mut bytes)?;
+    if input.read(&mut [0])? != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the input grew").into());
     }
-    let mut file_bytes = Vec::new();
-    io::stdin().lock().read_to_end(&mut file_bytes)?;
-    let mut output = io::stdout().lock();
-    if step == INGEST_MEASURE_STEP {
-        let measure = measure_first_page(&file_bytes)?;
-        writeln!(
-            output,
-            "{} {} {}",
-            measure.page_count, measure.width_points, measure.height_points
-        )?;
-    } else {
-        let drawn = draw_first_page(&file_bytes)?;
-        writeln!(output, "{}", drawn.page_count)?;
-        output.write_all(&drawn.png_bytes)?;
-    }
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    render_first_page(&bytes, draw, &mut output)?;
     output.flush()?;
     Ok(())
 }

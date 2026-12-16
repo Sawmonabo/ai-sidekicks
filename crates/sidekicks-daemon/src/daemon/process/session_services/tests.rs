@@ -10,9 +10,12 @@ use futures::future::BoxFuture;
 use futures::FutureExt as _;
 use sidekicks_artifact::admission::UploadAdmission;
 use sidekicks_artifact::attachment_resolver::ArtifactAttachmentResolver;
+use sidekicks_artifact::ingest_worker::IngestWorker;
 use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_artifact::plans::store::StoredPlanHolds;
 use sidekicks_artifact::publish::ArtifactPublishService;
+use sidekicks_artifact::test_store::test_memory_gate;
+use sidekicks_artifact::validation::ArtifactPipeline;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -43,7 +46,6 @@ use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, spawn_config_on, spawned_build, test_provider_account_id,
 };
-use sidekicks_queue::memory_gate::{MemoryGate, MemoryGateFigures};
 use sidekicks_queue::provider_session::test_opening::{
     test_git_folder_reader, test_opening_composer,
 };
@@ -318,14 +320,23 @@ async fn fixture() -> Fixture {
         Arc::clone(&reads),
         Arc::clone(&payloads),
     ));
-    let spool_folder = home.path().join("spool");
+    let memory_gate = test_memory_gate();
+    let pipeline = Arc::new(ArtifactPipeline::new(
+        payloads,
+        Arc::new(UploadAdmission::new(home.path().join("spool"), |_folder| {
+            Ok(1 << 30)
+        })),
+        IngestWorker::new(
+            spawner.clone(),
+            daemon_program.clone(),
+            Arc::clone(&memory_gate),
+            CancellationToken::new(),
+        ),
+    ));
     let publisher = Arc::new(ArtifactPublishService::new(
         appender,
         Arc::clone(&reads),
-        Arc::clone(&payloads),
-        Arc::new(UploadAdmission::new(spool_folder.clone(), |_folder| {
-            Ok(1 << 30)
-        })),
+        Arc::clone(&pipeline),
         Arc::clone(&clock) as Arc<_>,
     ));
     let epochs = Arc::new(Mutex::new(ExecutionEpochs::new(
@@ -375,15 +386,7 @@ async fn fixture() -> Fixture {
         compose_opening: test_opening_composer(reads),
         read_git_folder: test_git_folder_reader(),
         processes: Arc::new(NoProcess),
-        memory_gate: Arc::new(MemoryGate::new(
-            MemoryGateFigures {
-                physical_memory_bytes: 16 << 30,
-                quick_thread_bytes: 0,
-                ingest_worker_bytes: 0,
-            },
-            Arc::new(|| Ok(16 << 30)),
-            Arc::new(|_process_id| Ok(None)),
-        )),
+        memory_gate,
         machine,
         machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
             .expect("the test names a device"),
@@ -401,10 +404,9 @@ async fn fixture() -> Fixture {
         occupancy,
         list_feed,
         plan_holds,
-        payloads,
+        pipeline,
         publisher,
         attachments,
-        spool_folder,
         workspace_writes,
         managed_writes_watermark: Arc::new(ManagedWritesWatermarkFile {
             path: managed_writes_watermark_path(home.path()),

@@ -6,16 +6,16 @@ use crate::daemon::process::database::DatabaseFile;
 use crate::daemon::process::session_services::SessionServices;
 use crate::orchestration::budget_accountant::{BudgetAccountant, limits::LimitChanges};
 use sidekicks_ipc::registry::MethodRegistryBuilder;
-use sidekicks_platforms::{available_memory, read_process_peak_bytes};
+use sidekicks_platforms::{available_memory, physical_memory, read_process_peak_bytes};
 use sidekicks_queue::memory_gate::{INGEST_WORKER_BYTES, MemoryGate, MemoryGateFigures};
 use sidekicks_workflow::packages::QUICK_THREAD_BYTES;
 use std::sync::Arc;
 
 /// The queue and the browser reserve the same headroom on this machine.
-pub(super) fn memory_gate(physical_memory_bytes: u64) -> Arc<MemoryGate> {
+pub(crate) fn memory_gate() -> Arc<MemoryGate> {
     Arc::new(MemoryGate::new(
         MemoryGateFigures {
-            physical_memory_bytes,
+            physical_memory_bytes: physical_memory(),
             quick_thread_bytes: QUICK_THREAD_BYTES,
             ingest_worker_bytes: INGEST_WORKER_BYTES,
         },

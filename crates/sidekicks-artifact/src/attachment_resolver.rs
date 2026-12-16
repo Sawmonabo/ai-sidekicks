@@ -40,6 +40,7 @@ static SELECT_PAYLOAD_SQL: LazyLock<String> = LazyLock::new(|| {
   FROM artifact_manifests AS manifests
   JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
   WHERE manifests.id = @artifactId AND manifests.session_id = @sessionId
+    AND manifests.first_page_of IS NULL
   ORDER BY refs.created_at DESC, refs.id DESC
   LIMIT 1"
     )
@@ -49,7 +50,7 @@ static SELECT_PAYLOAD_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_FILE_NAME_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {MANIFEST_FILE_NAME_SQL} FROM artifact_manifests
-  WHERE id = @artifactId AND session_id = @sessionId"
+  WHERE id = @artifactId AND session_id = @sessionId AND first_page_of IS NULL"
     )
 });
 

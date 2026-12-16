@@ -36,11 +36,6 @@ const MEBIBYTE: u64 = 1024 * 1024;
 /// Kept free of every reservation: a fifth of physical memory, and never less than 1 GiB.
 const HEADROOM_FLOOR_BYTES: u64 = 1024 * MEBIBYTE;
 
-/// Free memory reserved by both admission and the background browser's page release.
-pub fn headroom_bytes(physical_memory_bytes: u64) -> u64 {
-    (physical_memory_bytes / 5).max(HEADROOM_FLOOR_BYTES)
-}
-
 const ESTIMATED_START_SPACING: Duration = Duration::from_millis(1_500);
 
 /// How often the reading is taken again while the head waits for memory: one read of the system's
@@ -101,7 +96,6 @@ pub(crate) enum AdmissionWork {
     /// A workflow script or quick Code step.
     Step(StepAdmissionWork),
     /// An ingest worker.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the ingest worker"))]
     Ingest {
         /// The file it reads.
         file_bytes: u64,
@@ -215,7 +209,7 @@ impl MemoryGate {
         let changed = Arc::new(Notify::new());
         let shared = Arc::new(GateShared {
             figures,
-            headroom_bytes: headroom_bytes(figures.physical_memory_bytes),
+            headroom_bytes: (figures.physical_memory_bytes / 5).max(HEADROOM_FLOOR_BYTES),
             read_available,
             read_peak,
             state: Mutex::new(GateState {
@@ -232,6 +226,38 @@ impl MemoryGate {
         });
         tokio::spawn(weigh_until_gone(Arc::downgrade(&shared), changed));
         Self { shared }
+    }
+
+    /// Memory kept free by both admission and the background browser's page release.
+    pub fn headroom_bytes(&self) -> u64 {
+        self.shared.headroom_bytes
+    }
+
+    /// Waits for space for one ingest step, refusing a reservation larger than the machine.
+    /// Keep the reservation until the child exits.
+    pub async fn admit_ingest(
+        &self,
+        file_bytes: u64,
+        picture_pixels: u64,
+    ) -> Option<impl Drop + Send + use<>> {
+        let work = AdmissionWork::Ingest {
+            file_bytes,
+            picture_pixels,
+        };
+        // The first job can start on a full machine. A malformed page must never use that
+        // exception to ask the renderer for more bytes than the machine can hold.
+        if ingest_bytes(file_bytes, picture_pixels, &self.shared.figures)
+            > self.shared.figures.physical_memory_bytes
+        {
+            return None;
+        }
+        let admission = self.enqueue(work);
+        let outcome = *admission
+            .admitted()
+            .wait_for(Option::is_some)
+            .await
+            .expect("only dropping this admission closes its sender");
+        (outcome == Some(AdmissionOutcome::Admitted)).then_some(admission)
     }
 
     /// Puts `work` at the tail of the line; its `admitted()` answers once the gate admits it.
@@ -477,6 +503,12 @@ fn require(
     }
 }
 
+fn ingest_bytes(file_bytes: u64, picture_pixels: u64, figures: &MemoryGateFigures) -> u64 {
+    file_bytes
+        .saturating_add(picture_pixels.saturating_mul(INGEST_BYTES_PER_PIXEL))
+        .saturating_add(figures.ingest_worker_bytes)
+}
+
 fn keep_peak(entry: &mut AdmissionEntry, peak_bytes: u64) {
     entry.observed_peak_bytes = Some(entry.observed_peak_bytes.unwrap_or(0).max(peak_bytes));
 }
@@ -581,7 +613,7 @@ impl GateState {
             AdmissionWork::Ingest {
                 file_bytes,
                 picture_pixels,
-            } => file_bytes + picture_pixels * INGEST_BYTES_PER_PIXEL + figures.ingest_worker_bytes,
+            } => ingest_bytes(*file_bytes, *picture_pixels, figures),
             AdmissionWork::Provider { start, .. } => node_peak
                 .or_else(|| {
                     self.learned_peak_by_kind

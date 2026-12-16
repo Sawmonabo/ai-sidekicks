@@ -6,6 +6,12 @@ How work lands (branches, squash-merge, what CI and review mean on `develop`, th
 
 Install rustup, which installs the toolchain `rust-toolchain.toml` pins, and a C compiler for the crates `cc` builds (the bundled SQLite and the daemon's SQLite shell among them): Xcode's Command Line Tools on macOS, `gcc` on Linux, and Visual Studio's C++ build tools on Windows. Then run `pnpm install`.
 
+## Local service files
+
+On Linux and Windows, `pnpm build` stages PDFium and its notices beside the development daemon. For a direct Rust build, run `mbx build --locked -p sidekicks-daemon -p sidekicks-cli`, then `pnpm runtime`. Use `--folder` for a profile other than `target/debug` and `--pdfium` for an offline copy of the pinned archive. Both sources use the same SHA-256 check.
+
+For a Windows checkout that opens WSL projects, run `pnpm runtime --wsl-output <windows-bin>` on Linux for each C library. The destination is the folder containing `sidekicks-daemon.exe`. The command uses `readelf` to check the programs before packing the archive and its digest. Cross builds take `--target` with `linux-x64`, `linux-arm64`, `linux-musl-x64`, `linux-musl-arm64`, `win-x64` or `win-arm64`. On musl, build the CLI statically and the daemon with `-C target-feature=-crt-static` and `-C link-arg=-Wl,-rpath,$ORIGIN` (keep the dollar sign literal). Supply the target's `libgcc_s.so.1` with `--libgcc` when cross-compiling.
+
 ## Desktop tests
 
 On Linux or WSL, install `xvfb`, `xauth`, `openbox`, and `util-linux` to run the Electron tiers in the background. From the repository root, `pnpm turbo run test:e2e --filter=@ai-sidekicks/desktop` builds the fixtures and runs the tests. With the fixtures already built, `pnpm --dir apps/desktop exec vitest run --project=e2e` uses the same private display. Smoke, including the GC probe, bundle, and endurance also use a private display.

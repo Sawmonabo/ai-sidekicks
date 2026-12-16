@@ -10,7 +10,7 @@
 //!   of the last chunk is answered without appending it again, any other break in the sequence ends
 //!   the stream, and a resent completion answers the first one's saved result while it is held.
 //! - Each chunk is hashed, checked as UTF-8 and appended on the blocking pool as it lands, so the
-//!   completion rereads nothing of the spool.
+//!   completion needs only a picture's header or the worker's read of a PDF.
 //! - Exclusions are taken in one order: a start's key, then the stream, then the admission ledger,
 //!   then the content store's key. The reaper snapshots under the ledger, lets it go, then takes
 //!   each stream's own.
@@ -51,28 +51,25 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use tokio::task::JoinError;
 
-use crate::admission::{AdmittedUpload, UploadAdmission};
+use crate::admission::AdmittedUpload;
+use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::ingest::limits::{
     ABANDONED_SPOOL_TTL, MAX_HELD_COMPLETIONS, MAX_INGEST_STREAM_LIFETIME,
 };
-use crate::manifest_write::{
-    PublishedManifest, check_artifact_owner, manifest_created_at, write_published_manifest,
-};
-use crate::payload_store::{ContentHash, PayloadStore};
+use crate::manifest_write::{PublishedManifest, check_artifact_owner, manifest_created_at};
+use crate::payload_store::ContentHash;
+use crate::publish::SPOOL_FILE_MODE;
 use crate::refusals::{
     ArtifactError, artifact_too_large_past_declared, ingest_start_idempotency_conflict,
     ingest_stream_invalid,
 };
 use crate::validation::{
-    SpooledPayload, Utf8Check, attachment_metadata, keep_leading_bytes, normalize_file_name,
-    validate_and_store,
+    ArtifactPipeline, SpooledPayload, Utf8Check, attachment_metadata, keep_leading_bytes,
+    normalize_file_name,
 };
 
 pub(crate) mod in_process;
-
-// The mode of a spool file: its owner's alone.
-const SPOOL_FILE_MODE: u32 = 0o600;
 
 /// A start's key within its session.
 type StartKey = (SessionId, ClientUuid);
@@ -168,8 +165,7 @@ enum ChunkOutcome {
 pub struct ArtifactIngestService {
     appender: Arc<SessionEventAppender>,
     reads: Arc<DatabaseReadPool>,
-    payloads: Arc<PayloadStore>,
-    admission: Arc<UploadAdmission>,
+    pipeline: Arc<ArtifactPipeline>,
     clock: Arc<dyn WallClock>,
     registry: Mutex<Registry>,
     stream_lock: KeyedLock<String>,
@@ -180,20 +176,17 @@ pub struct ArtifactIngestService {
 }
 
 impl ArtifactIngestService {
-    /// A service appending through `appender`, reading through `reads`, storing into `payloads`
-    /// and spooling in `admission`'s folder, which must be on the store's volume.
+    /// Uses the shared pipeline to admit, spool and publish completed uploads.
     pub fn new(
         appender: Arc<SessionEventAppender>,
         reads: Arc<DatabaseReadPool>,
-        payloads: Arc<PayloadStore>,
-        admission: Arc<UploadAdmission>,
+        pipeline: Arc<ArtifactPipeline>,
         clock: Arc<dyn WallClock>,
     ) -> Self {
         Self {
             appender,
             reads,
-            payloads,
-            admission,
+            pipeline,
             clock,
             registry: Mutex::default(),
             stream_lock: KeyedLock::new(),
@@ -231,11 +224,12 @@ impl ArtifactIngestService {
         let file_name = normalize_file_name(request.file_name.as_str());
         let declared_size_bytes = request.declared_size_bytes.get();
         let upload = self
+            .pipeline
             .admission
             .admit(declared_size_bytes, Some(file_name.as_str()))
             .await?;
         let ingest_id = mint_uuid_v7().to_string();
-        let spool_path = self.admission.spool_folder().join(&ingest_id);
+        let spool_path = self.pipeline.admission.spool_folder().join(&ingest_id);
         let created_path = spool_path.clone();
         tokio::task::spawn_blocking(move || {
             sidekicks_platforms::create_new_file(&created_path, SPOOL_FILE_MODE).map(drop)
@@ -394,6 +388,12 @@ impl ArtifactIngestService {
                     Some(progress) => {
                         let content_hash =
                             ContentHash::of_sha256(&progress.content_hash.clone().finalize());
+                        let payload = SpooledPayload {
+                            spool_path: stream.spool_path.clone(),
+                            format: detect_media_type(&progress.leading_bytes),
+                            is_utf8: progress.utf8.is_utf8(),
+                            declared_media_type: stream.declared_media_type.clone(),
+                        };
                         Ok(Some((
                             PublishedManifest {
                                 artifact_id: mint_artifact_id(),
@@ -402,23 +402,18 @@ impl ArtifactIngestService {
                                 created_by: Some(created_by),
                                 client_idempotency_key: None,
                                 artifact_type: ArtifactType::File,
-                                content_hash: content_hash.clone(),
+                                content_hash,
                                 size_bytes: SafeInt::new(progress.received_bytes)
                                     .expect("a stream holds no more than its declared safe size"),
-                                media_type: String::new(),
+                                media_type: payload.media_type(),
                                 natural_size: None,
+                                preview: None,
                                 metadata: attachment_metadata(&stream.file_name, None),
                                 workspace_path: None,
                                 plan_id: None,
                                 created_at: manifest_created_at(self.clock.as_ref()),
                             },
-                            SpooledPayload {
-                                spool_path: stream.spool_path.clone(),
-                                content_hash,
-                                leading_bytes: progress.leading_bytes.clone(),
-                                is_utf8: progress.utf8.is_utf8(),
-                                declared_media_type: stream.declared_media_type.clone(),
-                            },
+                            payload,
                             stream.file_name.clone(),
                         )))
                     }
@@ -439,27 +434,20 @@ impl ArtifactIngestService {
         let artifact_id = manifest.artifact_id;
         let content_hash = manifest.content_hash.clone();
         let size_bytes = manifest.size_bytes;
-        let stored = validate_and_store(&self.payloads, payload, |reading| {
-            write_published_manifest(
-                &self.appender,
-                PublishedManifest {
-                    media_type: reading.media_type,
-                    natural_size: reading.natural_size,
-                    ..manifest
-                },
-            )
-        })
-        .await;
-        let admitted = match stored {
-            Ok(admitted) => admitted,
-            Err(failure) => return Err(self.end_with(&ingest_id, failure).await),
-        };
+        let derived_media_type = manifest.media_type.clone();
+        if let Err(failure) = self
+            .pipeline
+            .validate_and_store(&self.appender, payload, manifest)
+            .await
+        {
+            return Err(self.end_with(&ingest_id, failure).await);
+        }
         let response = ArtifactIngestCompleteResponse {
             artifact_id,
             content_hash: NonEmptyText::new(content_hash.to_string())
                 .expect("a content hash is never empty"),
             normalized_name: file_name,
-            derived_media_type: NonEmptyText::new(admitted.derived_media_type)
+            derived_media_type: NonEmptyText::new(derived_media_type)
                 .expect("a derived media type is never empty"),
             derived_size_bytes: size_bytes,
         };
@@ -487,7 +475,7 @@ impl ArtifactIngestService {
     /// spool folder. Fails with the one failure, or every failure together, once the rest are done.
     pub async fn reap(&self) -> Result<u64, SettleFailures<ArtifactError>> {
         let (streams_examined, expired_ids): (usize, Vec<String>) = {
-            let _ledger_hold = self.admission.hold_still().await;
+            let _ledger_hold = self.pipeline.admission.hold_still().await;
             let now = self.clock.now();
             let registry = self.lock_registry();
             let expired_ids = registry
@@ -585,7 +573,7 @@ impl ArtifactIngestService {
     // answers the spool folder's entries it examined and each failure it met.
     async fn reap_abandoned_spools(&self) -> Result<(u64, Vec<io::Error>), JoinError> {
         let held_ids: HashSet<String> = self.lock_registry().streams.keys().cloned().collect();
-        let spool_folder = self.admission.spool_folder().to_owned();
+        let spool_folder = self.pipeline.admission.spool_folder().to_owned();
         let Some(reap_before) = self.clock.now().checked_sub(ABANDONED_SPOOL_TTL) else {
             return Ok((0, Vec::new()));
         };

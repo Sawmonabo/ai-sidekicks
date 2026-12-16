@@ -7,7 +7,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_mcp::client::{McpClient, dispatch::McpToolDispatch};
-use sidekicks_platforms::{TOOL_MEMORY_CAP_ENFORCEABLE, physical_memory};
+use sidekicks_platforms::TOOL_MEMORY_CAP_ENFORCEABLE;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_queue::provider_session::auto_memory::SessionInspector;
@@ -89,7 +89,7 @@ use sidekicks_workspace::managed::watermark::{
 
 mod agent_switches;
 mod attention;
-mod budget;
+pub(crate) mod budget;
 mod clones;
 mod cloud;
 mod data;
@@ -111,8 +111,7 @@ pub(crate) async fn register_method_inputs(
     page_host: Arc<crate::ipc::local_gateway::page_host::PageHostRole>,
     start: MethodInputsStart<'_>,
 ) -> Result<MethodInputs, MethodInputsError> {
-    let physical_memory_bytes = physical_memory();
-    let browser = preview::register(builder, page_host, &start, physical_memory_bytes).await?;
+    let browser = preview::register(builder, page_host, &start).await?;
     let launch_workflows = prepare_workflows(&start, browser.clone());
 
     let cloud = cloud::CloudStart::new(&start)?;
@@ -258,7 +257,7 @@ pub(crate) async fn register_method_inputs(
         compose_opening: port.compose_opening,
         read_git_folder: port.read_git_folder,
         processes: Arc::clone(&providers.processes) as _,
-        memory_gate: budget::memory_gate(physical_memory_bytes),
+        memory_gate: Arc::clone(&artifacts.memory_gate),
         machine: machine.clone(),
         machine_device_id: machine_device_id.clone(),
         shell_lines,
@@ -274,10 +273,9 @@ pub(crate) async fn register_method_inputs(
         packing: Arc::clone(&repo.packing),
         list_feed: Arc::clone(&list_feed),
         plan_holds,
-        payloads: Arc::clone(&artifacts.payloads),
+        pipeline: Arc::clone(&artifacts.pipeline),
         publisher: Arc::clone(&artifacts.publisher),
         attachments: Arc::clone(&artifacts.attachments),
-        spool_folder: artifacts.spool_folder.clone(),
         occupancy: repo.occupancy.clone(),
         workspace_writes: repo
             .workspace_writes

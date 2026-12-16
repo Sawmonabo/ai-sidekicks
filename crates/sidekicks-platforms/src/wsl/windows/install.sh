@@ -1,25 +1,41 @@
-set -eu
-exec 2>&1
-PATH=/usr/bin:/bin
-export PATH
-umask 077
 destination=$1
 archive=$2
 digest=$3
-check_directory() {
-    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(cd -P "$1" && pwd -P)" = "$1" ] || {
-        echo "The WSL runtime path must be a physical directory: $1"
-        exit 1
-    }
+library=$4
+stage=
+cleanup() {
+    # The only removable folder here is the temporary one reserved for this copy.
+    if [ -n "$stage" ]; then
+        rm -rf -- "$stage"
+    fi
 }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+check_files() {
+    check_directory "$1"
+    check_directory "$1/bin"
+    for file in sidekicks sidekicks-daemon; do
+        [ -f "$1/bin/$file" ] && [ -x "$1/bin/$file" ] && [ ! -L "$1/bin/$file" ] || return 1
+    done
+    for file in libpdfium.so pdfium-notices.txt libgcc_s.so.1; do
+        if [ "$file" = libgcc_s.so.1 ] && [ "$library" != musl ]; then continue; fi
+        [ -s "$1/bin/$file" ] && [ ! -L "$1/bin/$file" ] || return 1
+    done
+}
+if [ "$#" -eq 5 ]; then
+    check_directory "$5"
+    prefix=$destination.stage.
+    suffix=${5#"$prefix"}
+    [ "$suffix" != "$5" ] || exit 1
+    case "$suffix" in ''|*[!A-Za-z0-9]*) exit 1 ;; esac
+    stage=$5
+fi
 if [ ! -e "$destination" ] && [ ! -L "$destination" ]; then
-    if [ "$#" -eq 4 ]; then
-        stage=$4
-        check_directory "$stage"
-    else
+    if [ -z "$stage" ]; then
         stage=$(mktemp -d "$destination.stage.XXXXXXXX")
         if ! translated=$(wslpath -u "$archive" 2>/dev/null) || [ ! -r "$translated" ]; then
             printf 'copy:%s' "$stage"
+            stage=
             exit 0
         fi
         cp "$translated" "$stage/bundle.tar.gz"
@@ -29,14 +45,11 @@ if [ ! -e "$destination" ] && [ ! -L "$destination" ]; then
         printf '%s  bundle.tar.gz\n' "$digest" | sha256sum -c - >/dev/null
         tar -xzf bundle.tar.gz
         rm bundle.tar.gz
-        test -x bin/sidekicks-daemon && test -x bin/sidekicks
         printf '%s\n' "$digest" > .bundle-digest
     )
+    check_files "$stage"
     mv -T "$stage" "$destination"
+    stage=
 fi
-check_directory "$destination"
-check_directory "$destination/bin"
+check_files "$destination"
 [ ! -L "$destination/.bundle-digest" ] && [ "$(cat "$destination/.bundle-digest")" = "$digest" ]
-for binary in sidekicks sidekicks-daemon; do
-    [ -x "$destination/bin/$binary" ] && [ ! -L "$destination/bin/$binary" ] || exit 1
-done

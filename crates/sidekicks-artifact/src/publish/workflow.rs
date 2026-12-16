@@ -51,8 +51,8 @@ static SAVED_OUTPUTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Both statements must affect exactly the number of files named in the post. If a concurrent
-// purge removed the originals, the append fails without leaving dangling references.
+// Both statements must copy every original in the post. If a purge won the race, the append
+// fails without leaving dangling references.
 const COPY_MANIFESTS_SQL: &str = "INSERT INTO artifact_manifests
     (id, session_id, artifact_type, content_hash, size_bytes, metadata, created_at)
   SELECT json_extract(alias.value, '$.manifest'), @session, original.artifact_type,
@@ -73,6 +73,26 @@ const COPY_REFERENCES_SQL: &str = "INSERT INTO artifact_payload_refs
     FROM json_each(@aliases) AS alias
     JOIN artifact_payload_refs AS original
       ON original.manifest_id = json_extract(alias.value, '$.source')";
+
+// Only aliases of PDFs with successful previews have matching page rows.
+const COPY_PAGES_SQL: &str = "INSERT INTO artifact_manifests
+    (id, session_id, artifact_type, content_hash, size_bytes, metadata,
+     first_page_of, page_count, created_at)
+  SELECT json_extract(alias.value, '$.page'), @session, page.artifact_type, page.content_hash,
+         page.size_bytes, page.metadata, json_extract(alias.value, '$.manifest'),
+         page.page_count, page.created_at
+    FROM json_each(@aliases) AS alias
+    JOIN artifact_manifests AS page ON page.first_page_of = json_extract(alias.value, '$.source')";
+
+const COPY_PAGE_REFERENCES_SQL: &str = "INSERT INTO artifact_payload_refs
+    (id, manifest_id, storage_path, media_type, size_bytes, pixel_width, pixel_height,
+     created_at)
+  SELECT json_extract(alias.value, '$.pageReference'), json_extract(alias.value, '$.page'),
+         refs.storage_path, refs.media_type, refs.size_bytes, refs.pixel_width,
+         refs.pixel_height, refs.created_at
+    FROM json_each(@aliases) AS alias
+    JOIN artifact_manifests AS page ON page.first_page_of = json_extract(alias.value, '$.source')
+    JOIN artifact_payload_refs AS refs ON refs.manifest_id = page.id";
 
 /// The workflow engine's storage for large step values and its cleanup of uncommitted artifacts.
 pub struct WorkflowPayloads {
@@ -133,6 +153,8 @@ impl StepPayloadArtifacts for WorkflowPayloads {
                     "source": source,
                     "manifest": file.artifact_id,
                     "reference": mint_uuid_v7().to_string(),
+                    "page": mint_artifact_id(),
+                    "pageReference": mint_uuid_v7().to_string(),
                 })
             })
             .collect::<Vec<_>>();
@@ -152,6 +174,19 @@ impl StepPayloadArtifacts for WorkflowPayloads {
                 sql: Cow::Borrowed(COPY_REFERENCES_SQL),
                 bindings: StatementBindings::Named(vec![text_binding("@aliases", &aliases)]),
                 expected_row_count: count,
+            },
+            WriteStatement {
+                sql: Cow::Borrowed(COPY_PAGES_SQL),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@session", session_id.text().as_str()),
+                    text_binding("@aliases", &aliases),
+                ]),
+                expected_row_count: None,
+            },
+            WriteStatement {
+                sql: Cow::Borrowed(COPY_PAGE_REFERENCES_SQL),
+                bindings: StatementBindings::Named(vec![text_binding("@aliases", &aliases)]),
+                expected_row_count: None,
             },
         ]
     }
@@ -225,7 +260,7 @@ impl StepPayloadArtifacts for WorkflowPayloads {
                     )),
                 )?)
             }).await?;
-            let path = self.publisher.payloads.object_path_of(&hash);
+            let path = self.publisher.pipeline.payloads.object_path_of(&hash);
             Ok(tokio::task::spawn_blocking(move || {
                 let mut bytes = Vec::new();
                 std::fs::File::open(path)?
@@ -250,11 +285,18 @@ impl StepPayloadArtifacts for WorkflowPayloads {
         artifact_id: &'call ArtifactId,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         Box::pin(async move {
+            let with_pages = format!(
+                "({STEP_MANIFEST}) OR first_page_of IN
+                 (SELECT id FROM artifact_manifests WHERE {STEP_MANIFEST})"
+            );
             let statements = [
-                format!("DELETE FROM artifact_payload_refs WHERE manifest_id IN
-                    (SELECT id FROM artifact_manifests WHERE {STEP_MANIFEST}) RETURNING storage_path"),
-                format!("DELETE FROM artifact_manifests WHERE {STEP_MANIFEST}"),
-            ].map(|sql| WriteStatement {
+                format!(
+                    "DELETE FROM artifact_payload_refs WHERE manifest_id IN
+                    (SELECT id FROM artifact_manifests WHERE {with_pages}) RETURNING storage_path"
+                ),
+                format!("DELETE FROM artifact_manifests WHERE {with_pages}"),
+            ]
+            .map(|sql| WriteStatement {
                 sql: Cow::Owned(sql),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@id", artifact_id.text().as_str()),
@@ -266,6 +308,7 @@ impl StepPayloadArtifacts for WorkflowPayloads {
             for row in &removed[0].rows {
                 let hash = returned_parsed(row, 0, |key| ContentHash::from_stored(key.to_owned()))?;
                 self.publisher
+                    .pipeline
                     .payloads
                     .reclaim(&self.publisher.reads, hash)
                     .await?;

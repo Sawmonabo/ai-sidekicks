@@ -1,166 +1,313 @@
-//! The daemon's side of one ingest worker run: the `ingest` child started on the spawner, the file
-//! fed on its standard input, its answer read from its standard output, and the run bounded in
-//! time.
+//! The daemon serializes both PDF passes. A canceled call still owns the worker and its memory
+//! until the child has been stopped and reaped.
 
+use std::error::Error;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
-use sidekicks_platforms::Spawner;
-use sidekicks_std::helper_mode::child::start_helper_mode_child;
+use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_platforms::{ChildTree, Spawner, start_child_tree};
+use sidekicks_queue::memory_gate::MemoryGate;
 use sidekicks_std::helper_mode::error_output::read_error_output_tail;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::Command;
+use tempfile::TempPath;
+use tokio::io::AsyncReadExt as _;
+use tokio::process::{ChildStdout, Command};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
-use crate::ingest_worker::first_page::{DrawnFirstPage, FirstPageMeasure};
-use crate::ingest_worker::{INGEST_DRAW_STEP, INGEST_MEASURE_STEP, INGEST_MODE};
+use super::first_page::pixel_length;
+use super::{DRAW_STEP, INGEST_MODE, MEASURE_STEP};
+use crate::admission::UploadAdmission;
+use crate::ingest::limits::COPY_BUFFER_BYTES;
+use crate::payload_store::ContentHash;
+use crate::picture_size::read_generated_png;
+use crate::publish::open_spool;
+use crate::refusals::ArtifactError;
 
-/// How long one worker run may take before the child is ended and its preview refused; a daemon
-/// figure of its own, so a file that stalls `PDFium` cannot hold the one worker.
-pub const INGEST_WORKER_TIME_BOUND: Duration = Duration::from_secs(30);
-
-// The error output kept for a failed run's refusal.
+const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_GRACE: Duration = Duration::from_millis(500);
 const ERROR_OUTPUT_KEPT_BYTES: usize = 4096;
 
-/// Why one worker run gave no answer; each refuses that file's preview only.
 #[derive(Debug, thiserror::Error)]
-pub enum IngestChildError {
-    /// The child could not start, or its streams failed.
-    #[error("the ingest worker could not be run: {0}")]
+enum IngestChildError {
+    #[error("the ingest worker could not be run")]
     Run(#[from] io::Error),
-    /// The run passed [`INGEST_WORKER_TIME_BOUND`]; the child was ended.
+    #[error("the preview could not be spooled")]
+    Spool(#[from] ArtifactError),
+    #[error("the ingest worker task ended")]
+    Interrupted(#[from] tokio::task::JoinError),
     #[error("the ingest worker took longer than its time bound")]
     TimedOut,
-    /// The child's answer does not read as the step's answer.
+    #[error("the PDF does not fit in memory")]
+    TooLarge,
+    #[error("the ingest worker was canceled")]
+    Canceled,
     #[error("the ingest worker's answer could not be read")]
     UnreadableAnswer,
-    /// The child exited with a failure.
     #[error("the ingest worker ended {status}: {error_output}")]
     Failed {
-        /// How the child ended.
         status: ExitStatus,
-        /// The tail of its error output.
         error_output: String,
     },
 }
 
-/// Runs `program`, the daemon's own, in the `ingest` mode's `step` on `spawner`'s thread, feeds it
-/// `file_bytes` and answers what it wrote on standard output. The child is ended when the run
-/// passes [`INGEST_WORKER_TIME_BOUND`] or the returned future drops. Fails as the start, a stream,
-/// the time bound or the child's exit fails.
-pub async fn run_ingest_child(
-    spawner: &Spawner,
-    program: &Path,
-    step: &str,
-    file_bytes: &[u8],
-) -> Result<Vec<u8>, IngestChildError> {
-    let mut command = Command::new(program);
-    command
-        .arg(INGEST_MODE)
-        .arg(step)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = start_helper_mode_child(spawner, command).await?;
-    let mut standard_input = child
-        .stdin
-        .take()
-        .expect("the child's standard input is piped");
-    let mut standard_output = child
-        .stdout
-        .take()
-        .expect("the child's standard output is piped");
-    let standard_error = child
-        .stderr
-        .take()
-        .expect("the child's standard error is piped");
-    let feeding = async {
-        standard_input.write_all(file_bytes).await?;
-        // Closed, so the worker reads the file's end.
-        drop(standard_input);
-        Ok::<_, io::Error>(())
-    };
-    let mut answer = Vec::new();
-    let run = async {
-        let (fed, read, tail, status) = tokio::join!(
-            feeding,
-            standard_output.read_to_end(&mut answer),
-            read_error_output_tail(standard_error, ERROR_OUTPUT_KEPT_BYTES),
-            child.wait()
-        );
-        fed?;
-        read?;
-        Ok::<_, io::Error>((status?, tail?))
-    };
-    // Past the bound the run stops waiting; the child is killed as its handle drops on return.
-    let (status, error_output) = tokio::time::timeout(INGEST_WORKER_TIME_BOUND, run)
-        .await
-        .map_err(|_elapsed| IngestChildError::TimedOut)??;
-    if !status.success() {
-        return Err(IngestChildError::Failed {
-            status,
-            error_output,
-        });
+struct Measure {
+    page_count: u32,
+    size: ArtifactPictureSize,
+}
+
+/// The private spool and the manifest data for one worker-generated PNG.
+pub(crate) struct DrawnFirstPage {
+    /// The spool is unlinked on drop unless the store has already taken it.
+    pub(crate) spool: TempPath,
+    /// The picture's digest.
+    pub(crate) content_hash: ContentHash,
+    /// The length of the PNG alone, excluding the worker's count line.
+    pub(crate) size_bytes: SafeInt<0>,
+    /// Page one at twice the PDF's point size.
+    pub(crate) size: ArtifactPictureSize,
+    /// The number of pages in the source PDF.
+    pub(crate) page_count: u32,
+}
+
+/// Starts one short-lived ingest process at a time through the daemon's spawner and memory gate.
+pub struct IngestWorker {
+    spawner: Spawner,
+    program: PathBuf,
+    memory_gate: Arc<MemoryGate>,
+    available: Arc<Semaphore>,
+    stop: CancellationToken,
+}
+
+impl IngestWorker {
+    /// Shares the daemon program, admission gate and shutdown signal across all ingest paths.
+    pub fn new(
+        spawner: Spawner,
+        program: PathBuf,
+        memory_gate: Arc<MemoryGate>,
+        stop: CancellationToken,
+    ) -> Self {
+        Self {
+            spawner,
+            program,
+            memory_gate,
+            available: Arc::new(Semaphore::new(1)),
+            stop,
+        }
     }
-    Ok(answer)
+
+    /// Returns no preview on a failed step. The caller still stores the original PDF.
+    pub(crate) async fn first_page(
+        self: &Arc<Self>,
+        source: &Path,
+        file_bytes: u64,
+        admission: Arc<UploadAdmission>,
+    ) -> Option<DrawnFirstPage> {
+        let permit = tokio::select! {
+            () = self.stop.cancelled() => return None,
+            permit = Arc::clone(&self.available).acquire_owned() =>
+                permit.expect("the ingest semaphore never closes"),
+        };
+        let worker = Arc::clone(self);
+        let source = source.to_owned();
+        let stop = self.stop.child_token();
+        let _cancel_on_drop = stop.clone().drop_guard();
+        let answer = tokio::spawn(async move {
+            let _permit = permit;
+            worker.draw(&source, file_bytes, &admission, &stop).await
+        })
+        .await
+        .map_err(IngestChildError::from)
+        .and_then(std::convert::identity);
+        match answer {
+            Ok(page) => Some(page),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "could not generate the PDF preview"
+                );
+                None
+            }
+        }
+    }
+
+    async fn draw(
+        &self,
+        source: &Path,
+        file_bytes: u64,
+        admission: &UploadAdmission,
+        stop: &CancellationToken,
+    ) -> Result<DrawnFirstPage, IngestChildError> {
+        let measure = self
+            .run(source, file_bytes, MEASURE_STEP, 0, stop, read_measure)
+            .await?;
+        let pixels = measure.size.width.get() * measure.size.height.get();
+        self.run(source, file_bytes, DRAW_STEP, pixels, stop, |output| {
+            read_draw(output, admission, measure)
+        })
+        .await
+    }
+
+    async fn run<Answer, Reading>(
+        &self,
+        source: &Path,
+        file_bytes: u64,
+        step: &'static str,
+        pixels: u64,
+        stop: &CancellationToken,
+        read: impl FnOnce(ChildStdout) -> Reading,
+    ) -> Result<Answer, IngestChildError>
+    where
+        Reading: Future<Output = Result<Answer, IngestChildError>>,
+    {
+        // The run producing this PDF may hold its own reservation until the write returns.
+        let _reservation = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(IngestChildError::Canceled),
+            admitted = timeout(STEP_TIMEOUT, self.memory_gate.admit_ingest(file_bytes, pixels)) =>
+                admitted.map_err(|_elapsed| IngestChildError::TimedOut)?.ok_or(IngestChildError::TooLarge)?,
+        };
+        // Pass just the read-only spool as stdin. No file name or inherited environment crosses.
+        let input = tokio::fs::File::open(source).await?.into_std().await;
+        let mut command = Command::new(&self.program);
+        command
+            .env_clear()
+            .arg(INGEST_MODE)
+            .arg(step)
+            .arg(file_bytes.to_string())
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = self
+            .spawner
+            .run(move || start_child_tree(command, std::process::id()))
+            .await??;
+        let stdout = child.take_stdout().expect("the worker's output is piped");
+        let stderr = child
+            .take_stderr()
+            .expect("the worker's error stream is piped");
+        // Drain both pipes even on a short answer so a failed bind or render keeps its cause.
+        let run = async {
+            let (answer, error_output, exited) = tokio::join!(
+                read(stdout),
+                read_error_output_tail(stderr, ERROR_OUTPUT_KEPT_BYTES),
+                child.wait_for_exit(),
+            );
+            exited?;
+            Ok::<_, IngestChildError>((answer, error_output?))
+        };
+        let result = tokio::select! {
+            () = stop.cancelled() => Err(IngestChildError::Canceled),
+            finished = timeout(STEP_TIMEOUT, run) =>
+                finished.unwrap_or(Err(IngestChildError::TimedOut)),
+        };
+        if result.is_err() {
+            stop_worker(&mut child).await?;
+        } else {
+            // Keep the leader unreaped until no process in its group can be left running.
+            child.end_tree().await?;
+        }
+        let (answer, error_output) = result?;
+        let status = child.wait().await?;
+        if !status.success() {
+            return Err(IngestChildError::Failed {
+                status,
+                error_output,
+            });
+        }
+        answer
+    }
 }
 
-/// Runs the measure step over the PDF in `file_bytes`, as [`run_ingest_child`] runs a step, and
-/// reads its page count and page 1's size in points. Fails as the run fails, or with
-/// [`IngestChildError::UnreadableAnswer`].
-pub async fn measure_in_child(
-    spawner: &Spawner,
-    program: &Path,
-    file_bytes: &[u8],
-) -> Result<FirstPageMeasure, IngestChildError> {
-    let answer = run_ingest_child(spawner, program, INGEST_MEASURE_STEP, file_bytes).await?;
-    let text =
-        std::str::from_utf8(&answer).map_err(|_not_text| IngestChildError::UnreadableAnswer)?;
-    let mut words = text.split_whitespace();
-    let mut next_word = || words.next().ok_or(IngestChildError::UnreadableAnswer);
-    let page_count = next_word()?
-        .parse()
-        .map_err(|_not_count| IngestChildError::UnreadableAnswer)?;
-    let width_points = next_word()?
-        .parse()
-        .map_err(|_not_size| IngestChildError::UnreadableAnswer)?;
-    let height_points = next_word()?
-        .parse()
-        .map_err(|_not_size| IngestChildError::UnreadableAnswer)?;
-    Ok(FirstPageMeasure {
-        page_count,
-        width_points,
-        height_points,
-    })
+async fn stop_worker(child: &mut ChildTree) -> io::Result<()> {
+    if let Err(error) = child.ask_tree_to_stop().await {
+        child.end_tree().await?;
+        return Err(error);
+    }
+    let stopped = timeout(STOP_GRACE, child.wait_for_exit()).await;
+    let ended = child.end_tree().await;
+    stopped.unwrap_or(Ok(())).and(ended)
 }
 
-/// Runs the draw step over the PDF in `file_bytes`, as [`run_ingest_child`] runs a step, and reads
-/// its page count and page 1's PNG. Fails as the run fails, or with
-/// [`IngestChildError::UnreadableAnswer`] for an answer that is not a count line and a PNG.
-pub async fn draw_in_child(
-    spawner: &Spawner,
-    program: &Path,
-    file_bytes: &[u8],
-) -> Result<DrawnFirstPage, IngestChildError> {
-    let mut answer = run_ingest_child(spawner, program, INGEST_DRAW_STEP, file_bytes).await?;
-    let line_end = answer
-        .iter()
-        .position(|byte| *byte == b'\n')
+async fn read_measure(stdout: ChildStdout) -> Result<Measure, IngestChildError> {
+    let mut line = String::new();
+    stdout.take(129).read_to_string(&mut line).await?;
+    let mut words = line.split_ascii_whitespace();
+    let page_count = words
+        .next()
+        .and_then(|word| word.parse::<u32>().ok())
+        .filter(|count| *count > 0)
         .ok_or(IngestChildError::UnreadableAnswer)?;
-    let page_count = std::str::from_utf8(&answer[..line_end])
-        .ok()
-        .and_then(|count| count.parse().ok())
-        .ok_or(IngestChildError::UnreadableAnswer)?;
-    let png_bytes = answer.split_off(line_end + 1);
-    if !png_bytes.starts_with(PNG_SIGNATURE) {
+    let mut dimension = || {
+        let points = words.next()?.parse().ok()?;
+        SafeInt::new(u64::try_from(pixel_length(points).ok()?).ok()?)
+    };
+    let width = dimension().ok_or(IngestChildError::UnreadableAnswer)?;
+    let height = dimension().ok_or(IngestChildError::UnreadableAnswer)?;
+    if words.next().is_some() || line.len() > 128 || !line.ends_with('\n') {
         return Err(IngestChildError::UnreadableAnswer);
     }
-    Ok(DrawnFirstPage {
+    Ok(Measure {
         page_count,
-        png_bytes,
+        size: ArtifactPictureSize { width, height },
     })
 }
 
-// The eight bytes every PNG starts with.
-const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+async fn read_draw(
+    mut stdout: ChildStdout,
+    admission: &UploadAdmission,
+    measure: Measure,
+) -> Result<DrawnFirstPage, IngestChildError> {
+    let count = format!("{}\n", measure.page_count);
+    let mut line = vec![0; count.len()];
+    stdout.read_exact(&mut line).await?;
+    if line != count.as_bytes() {
+        return Err(IngestChildError::UnreadableAnswer);
+    }
+    let (spool, mut file) = open_spool(admission.spool_folder()).await?;
+    // Four color bytes per pixel, one filter byte per line, plus zlib and chunk framing.
+    let limit = (measure.size.width.get() * measure.size.height.get())
+        .saturating_mul(6)
+        .saturating_add(4096);
+    let mut hash = Sha256::new();
+    let mut size = 0_u64;
+    let mut chunk = Vec::with_capacity(COPY_BUFFER_BYTES);
+    loop {
+        chunk.clear();
+        let read = (&mut stdout)
+            .take(COPY_BUFFER_BYTES as u64)
+            .read_to_end(&mut chunk)
+            .await?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        if size > limit {
+            return Err(IngestChildError::UnreadableAnswer);
+        }
+        hash.update(&chunk);
+        admission.write_preview_chunk(&mut file, &chunk).await?;
+    }
+    drop(file);
+    let size_bytes = SafeInt::new(size).ok_or(IngestChildError::UnreadableAnswer)?;
+    let content_hash = ContentHash::of_sha256(&hash.finalize());
+    tokio::task::spawn_blocking(move || {
+        if read_generated_png(&spool)?.as_ref() != Some(&measure.size) {
+            return Err(IngestChildError::UnreadableAnswer);
+        }
+        Ok(DrawnFirstPage {
+            spool,
+            content_hash,
+            size_bytes,
+            size: measure.size,
+            page_count: measure.page_count,
+        })
+    })
+    .await?
+}

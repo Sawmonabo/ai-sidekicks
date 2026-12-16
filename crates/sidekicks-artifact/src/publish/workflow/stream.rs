@@ -20,13 +20,14 @@ use tempfile::TempPath;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, ReadBuf};
 
+use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
 use crate::manifest_write::{check_artifact_owner, write_published_manifest};
 use crate::payload_store::ContentHash;
-use crate::publish::{ArtifactPublishService, DaemonPayload, SPOOL_FILE_MODE, new_spool_path};
+use crate::publish::{ArtifactPublishService, DaemonPayload, open_spool, produced_media_type};
 use crate::read::read_step_attachment;
-use crate::validation::{FILE_NAME_MEMBER, Utf8Check, normalize_file_name};
+use crate::validation::{FILE_NAME_MEMBER, Utf8Check, keep_leading_bytes, normalize_file_name};
 
 struct CheckedPayload {
     file: File,
@@ -79,8 +80,8 @@ impl ArtifactPublishService {
         session_id: SessionId,
         artifact_id: ArtifactId,
     ) -> Result<ArtifactStream, PortError> {
-        let (hash, size) = read_step_attachment(&self.reads, session_id, artifact_id).await?;
-        let file = File::open(self.payloads.object_path_of(&hash)).await?;
+        let (hash, size, _) = read_step_attachment(&self.reads, session_id, artifact_id).await?;
+        let file = File::open(self.pipeline.payloads.object_path_of(&hash)).await?;
         Ok(ArtifactStream {
             size: size.get(),
             reader: Box::new(CheckedPayload {
@@ -104,10 +105,11 @@ impl ArtifactPublishService {
         let file_name = normalize_file_name(&output.name);
         let mime_type =
             NonEmptyText::new(output.media_type).ok_or("An attachment needs a media type.")?;
-        let (hash, size, spool) = match output.source {
+        let (hash, size, spool, mime_type) = match output.source {
             ArtifactSource::Stored(id) => {
-                let (hash, size) = read_step_attachment(&self.reads, session_id, id).await?;
-                (hash, size, None)
+                let (hash, size, media_type) =
+                    read_step_attachment(&self.reads, session_id, id).await?;
+                (hash, size, None, media_type)
             }
             ArtifactSource::Bytes(bytes) => {
                 let size = Some(bytes.len() as u64);
@@ -139,14 +141,15 @@ impl ArtifactPublishService {
             }))?,
         };
         let manifest = self.daemon_manifest(payload, &hash, size);
-        let record = write_published_manifest(&self.appender, manifest);
+        self.pipeline
+            .store(
+                spool.as_ref().map(|path| path.to_path_buf()),
+                manifest,
+                |manifest| write_published_manifest(&self.appender, manifest),
+            )
+            .await?;
         if let Some(mut path) = spool {
-            self.payloads
-                .admit(path.to_path_buf(), &hash, record)
-                .await?;
             path.disable_cleanup(true);
-        } else {
-            self.payloads.reference(&hash, size.get(), record).await?;
         }
         Ok(WorkflowBinaryRef {
             artifact_id,
@@ -162,23 +165,18 @@ impl ArtifactPublishService {
         expected: Option<u64>,
         name: &str,
         mime_type: &str,
-    ) -> Result<(ContentHash, SafeInt<0>, Option<TempPath>), PortError> {
+    ) -> Result<(ContentHash, SafeInt<0>, Option<TempPath>, NonEmptyText), PortError> {
         let upload = self
+            .pipeline
             .admission
             .admit(expected.unwrap_or_default(), Some(name))
             .await?;
-        let path = new_spool_path(self.admission.spool_folder());
-        // The guard also owns the path when cancellation drops this future mid-copy.
-        let (path, file) = tokio::task::spawn_blocking(move || {
-            let file = sidekicks_platforms::create_new_file(&path, SPOOL_FILE_MODE)?;
-            Ok::<_, io::Error>((TempPath::try_from_path(path)?, file))
-        })
-        .await??;
-        let mut file = File::from_std(file);
+        let (path, mut file) = open_spool(self.pipeline.admission.spool_folder()).await?;
         let mut hash = Sha256::new();
         let mut utf8 = mime_type
             .ends_with("charset=utf-8")
             .then(Utf8Check::default);
+        let mut leading_bytes = Vec::new();
         let mut total = 0_u64;
         let mut chunk = Vec::with_capacity(COPY_BUFFER_BYTES);
         loop {
@@ -199,7 +197,8 @@ impl ArtifactPublishService {
                     .checked_sub(total)
                     .ok_or("The attachment grew while being read.")?
             } else {
-                self.admission
+                self.pipeline
+                    .admission
                     .reserve_chunk(&upload, length as u64, name)
                     .await?;
                 0
@@ -208,6 +207,7 @@ impl ArtifactPublishService {
             file.flush().await?;
             upload.set_remaining_bytes(remaining);
             hash.update(&chunk);
+            keep_leading_bytes(&mut leading_bytes, &chunk);
             if let Some(check) = &mut utf8 {
                 check.feed(&chunk);
             }
@@ -219,6 +219,16 @@ impl ArtifactPublishService {
             return Err(format!("{name} is not UTF-8 text.").into());
         }
         let size = SafeInt::new(total).ok_or("The attachment is too large.")?;
-        Ok((ContentHash::of_sha256(&hash.finalize()), size, Some(path)))
+        let media_type = NonEmptyText::new(produced_media_type(
+            detect_media_type(&leading_bytes),
+            mime_type.to_owned(),
+        ))
+        .expect("a detected format and the supplied type both have a name");
+        Ok((
+            ContentHash::of_sha256(&hash.finalize()),
+            size,
+            Some(path),
+            media_type,
+        ))
     }
 }

@@ -15,11 +15,14 @@ use futures::future::BoxFuture;
 use sidekicks_artifact::admission::UploadAdmission;
 use sidekicks_artifact::attachment_resolver::ArtifactAttachmentResolver;
 use sidekicks_artifact::ingest::service::ArtifactIngestService;
+use sidekicks_artifact::ingest_worker::IngestWorker;
 use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_artifact::publish::ArtifactPublishService;
 use sidekicks_artifact::staging::StagedAttachmentStore;
+use sidekicks_artifact::validation::ArtifactPipeline;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
-use sidekicks_platforms::{WallClock, volume_free_bytes};
+use sidekicks_platforms::{Spawner, WallClock, volume_free_bytes};
+use sidekicks_queue::memory_gate::MemoryGate;
 use sidekicks_std::scheduler::budget::{
     BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, metered_job,
 };
@@ -34,6 +37,7 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
+use crate::daemon::process::method_inputs::budget::memory_gate;
 use crate::ipc::handlers::artifact::ingest::register_artifact_ingest;
 use crate::ipc::handlers::artifact::list::register_artifact_list;
 use crate::ipc::handlers::artifact::publish::register_artifact_publish;
@@ -81,6 +85,12 @@ pub(crate) struct ArtifactMethodsDeps {
     pub(crate) writer: Arc<DatabaseWriter>,
     /// The daemon's data folder; the store lives in its `artifacts` folder.
     pub(crate) data_folder: PathBuf,
+    /// The daemon's child process spawner.
+    pub(crate) spawner: Spawner,
+    /// The executable to start in ingest mode.
+    pub(crate) daemon_program: PathBuf,
+    /// Stops preview work at shutdown.
+    pub(crate) stop: CancellationToken,
     /// The clock a stream's lifetime is read on.
     pub(crate) clock: Arc<dyn WallClock>,
 }
@@ -107,8 +117,10 @@ pub(crate) struct ArtifactMethods {
     pub(crate) publisher: Arc<ArtifactPublishService>,
     /// The stored payloads, which the data export copies each session's files from.
     pub(crate) payloads: Arc<PayloadStore>,
-    /// The spools' folder, on the store's volume, where a chat's versions spool too.
-    pub(crate) spool_folder: PathBuf,
+    /// Shares admission and preview generation with a chat's version recorder.
+    pub(crate) pipeline: Arc<ArtifactPipeline>,
+    /// The one gate for the run queue, workflow steps and ingest.
+    pub(crate) memory_gate: Arc<MemoryGate>,
     /// Each session's staged files, copied in through the same ingest `artifact.ingest.*` runs.
     pub(crate) staged_attachments: Arc<StagedAttachmentStore>,
     ingest: Arc<ArtifactIngestService>,
@@ -167,10 +179,19 @@ pub(crate) async fn register_artifact_methods(
             .map_err(ArtifactMethodsError::Interrupted)?
             .map_err(ArtifactMethodsError::PayloadStore)?,
     );
-    let spool_folder = store_folder.join("spool");
-    let admission = Arc::new(UploadAdmission::new(
-        spool_folder.clone(),
-        volume_free_bytes,
+    let memory_gate = memory_gate();
+    let pipeline = Arc::new(ArtifactPipeline::new(
+        Arc::clone(&payloads),
+        Arc::new(UploadAdmission::new(
+            store_folder.join("spool"),
+            volume_free_bytes,
+        )),
+        IngestWorker::new(
+            deps.spawner,
+            deps.daemon_program,
+            Arc::clone(&memory_gate),
+            deps.stop,
+        ),
     ));
     let appender = Arc::new(SessionEventAppender::new(
         deps.event_log,
@@ -179,16 +200,14 @@ pub(crate) async fn register_artifact_methods(
     let ingest = Arc::new(ArtifactIngestService::new(
         Arc::clone(&appender),
         Arc::clone(&deps.reads),
-        Arc::clone(&payloads),
-        Arc::clone(&admission),
+        Arc::clone(&pipeline),
         Arc::clone(&deps.clock),
     ));
     register_artifact_ingest(registry, Arc::clone(&ingest))?;
     let publisher = Arc::new(ArtifactPublishService::new(
         appender,
         Arc::clone(&deps.reads),
-        Arc::clone(&payloads),
-        admission,
+        Arc::clone(&pipeline),
         deps.clock,
     ));
     register_artifact_publish(registry, Arc::clone(&publisher))?;
@@ -207,7 +226,8 @@ pub(crate) async fn register_artifact_methods(
         )),
         ingest,
         payloads,
-        spool_folder,
+        pipeline,
+        memory_gate,
         staged_attachments,
         reads: deps.reads,
     })
@@ -249,7 +269,7 @@ mod tests {
     use sidekicks_artifact::payload_store::ContentHash;
     use sidekicks_artifact::test_store::{ArtifactTestStore, write_payload_reference};
     use sidekicks_ipc::registry::MethodRegistryBuilder;
-    use sidekicks_platforms::WallClockTimer;
+    use sidekicks_platforms::{Spawner, WallClockTimer};
     use tokio_util::sync::CancellationToken;
 
     use super::{ARTIFACTS_FOLDER_NAME, ArtifactMethodsDeps, register_artifact_methods};
@@ -267,6 +287,10 @@ mod tests {
                 reads: Arc::clone(&store.reads),
                 writer: Arc::clone(&store.writer),
                 data_folder: data_folder.path().to_path_buf(),
+                spawner: Spawner::new(tokio::runtime::Handle::current())
+                    .expect("the spawner starts"),
+                daemon_program: std::env::current_exe().expect("the test's program is named"),
+                stop: CancellationToken::new(),
                 clock: Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
             },
         )

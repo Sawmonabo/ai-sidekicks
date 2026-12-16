@@ -100,7 +100,7 @@ const INTERVENTIONS_SQL: &str = "SELECT intervention.id, intervention.target_run
 static ARTIFACT_FILES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, {MANIFEST_FILE_NAME_SQL}, content_hash, created_at FROM artifact_manifests \
-         WHERE session_id = ?1 \
+         WHERE session_id = ?1 AND first_page_of IS NULL \
          UNION \
          SELECT manifests.id, {MANIFEST_FILE_NAME_SQL}, manifests.content_hash, \
                 manifests.created_at \

@@ -53,7 +53,10 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
 
+use crate::id::mint_artifact_id;
+use crate::ingest_worker::DrawnFirstPage;
 use crate::payload_store::ContentHash;
+use crate::publish::empty_metadata;
 use crate::refusals::ArtifactError;
 
 // One row whatever the group holds: an aggregate with no GROUP BY yields one row, so a path's
@@ -61,10 +64,11 @@ use crate::refusals::ArtifactError;
 // manifest with no path is version 1.
 const INSERT_MANIFEST_SQL: &str = "INSERT INTO artifact_manifests
   (id, session_id, run_id, created_by, client_idempotency_key, artifact_type, content_hash,
-   size_bytes, metadata, workspace_path, repo_mount_id, version_number, plan_id, created_at)
+   size_bytes, metadata, workspace_path, repo_mount_id, version_number, plan_id, created_at,
+   first_page_of, page_count)
   SELECT @id, @sessionId, @runId, @createdBy, @clientIdempotencyKey, @artifactType, @contentHash,
          @sizeBytes, @metadata, @workspacePath, @repoMountId,
-         COALESCE(MAX(version_number), 0) + 1, @planId, @createdAt
+         COALESCE(MAX(version_number), 0) + 1, @planId, @createdAt, @firstPageOf, @pageCount
     FROM artifact_manifests
    WHERE repo_mount_id = @repoMountId AND workspace_path = @workspacePath";
 
@@ -132,6 +136,8 @@ pub(crate) struct PublishedManifest {
     pub(crate) media_type: String,
     /// A picture's size, read from its header; `None` for anything else.
     pub(crate) natural_size: Option<ArtifactPictureSize>,
+    /// A generated preview admitted under its own content hash, committed with this manifest.
+    pub(crate) preview: Option<DrawnFirstPage>,
     /// The manifest's freeform provenance; the media type is recorded in it beside the rest.
     pub(crate) metadata: JsonRecord,
     /// A chat's file or folder: its path in the chat folder, whose group this manifest is the next
@@ -156,7 +162,61 @@ pub(crate) struct PublishedManifestWrite {
 
 /// The write of `manifest`'s row and its payload reference with its `artifact.published`, for a
 /// producer that appends them in its own event's write.
-pub(crate) fn published_manifest_write(manifest: PublishedManifest) -> PublishedManifestWrite {
+pub(crate) fn published_manifest_write(mut manifest: PublishedManifest) -> PublishedManifestWrite {
+    let mut statements = vec![session_exists_statement(&manifest.session_id)];
+    if let Some(run_id) = &manifest.run_id {
+        statements.push(run_in_session_statement(&manifest.session_id, run_id));
+    }
+    let preview = manifest.preview.take();
+    let manifest = append_manifest_rows(&mut statements, manifest, None);
+    if let Some(page) = preview {
+        // The parent is the publication. Its generated picture has no second event, path or key.
+        let picture = PublishedManifest {
+            artifact_id: mint_artifact_id(),
+            session_id: manifest.session_id,
+            run_id: None,
+            created_by: None,
+            client_idempotency_key: None,
+            artifact_type: ArtifactType::Design,
+            content_hash: page.content_hash,
+            size_bytes: page.size_bytes,
+            media_type: "image/png".to_owned(),
+            natural_size: Some(page.size),
+            preview: None,
+            metadata: empty_metadata(),
+            workspace_path: None,
+            plan_id: None,
+            created_at: manifest.created_at.clone(),
+        };
+        append_manifest_rows(
+            &mut statements,
+            picture,
+            Some((manifest.id, page.page_count)),
+        );
+    }
+    let event = SessionEventDraft::of_session(
+        manifest.session_id,
+        &SessionEvent::ArtifactPublished(ArtifactPublicationPayload {
+            session_id: manifest.session_id,
+            artifact_id: Some(manifest.id),
+            run_id: manifest.run_id,
+            diff_artifact_id: None,
+            rest: serde_json::Map::new(),
+        }),
+    )
+    .expect("an artifact.published payload names only checked ids");
+    PublishedManifestWrite {
+        statements,
+        event,
+        manifest,
+    }
+}
+
+fn append_manifest_rows(
+    statements: &mut Vec<WriteStatement>,
+    manifest: PublishedManifest,
+    preview_of: Option<(ArtifactId, u32)>,
+) -> ArtifactManifest {
     let mut metadata = manifest.metadata.into_map();
     metadata.insert(
         MEDIA_TYPE_MEMBER.to_owned(),
@@ -165,10 +225,6 @@ pub(crate) fn published_manifest_write(manifest: PublishedManifest) -> Published
     let metadata = JsonRecord::new(metadata).expect("adding the media type adds no __proto__");
     let metadata_text = serde_json::to_string(&metadata).expect("a JSON record writes as JSON");
     let size_bytes = SqlValue::Integer(i64::from(manifest.size_bytes));
-    let mut statements = vec![session_exists_statement(&manifest.session_id)];
-    if let Some(run_id) = &manifest.run_id {
-        statements.push(run_in_session_statement(&manifest.session_id, run_id));
-    }
     let artifact_id_text = manifest.artifact_id.text();
     let run_id_text = manifest.run_id.map(|run_id| run_id.text());
     let plan_id_text = manifest.plan_id.map(|plan_id| plan_id.text());
@@ -212,6 +268,19 @@ pub(crate) fn published_manifest_write(manifest: PublishedManifest) -> Published
                 repo_mount_id_text.as_ref().map(UuidText::as_str),
             ),
             nullable_text_binding("@planId", plan_id_text.as_ref().map(UuidText::as_str)),
+            nullable_text_binding(
+                "@firstPageOf",
+                preview_of
+                    .map(|(id, _)| id.text())
+                    .as_ref()
+                    .map(UuidText::as_str),
+            ),
+            (
+                Cow::Borrowed("@pageCount"),
+                preview_of.map_or(SqlValue::Null, |(_, count)| {
+                    SqlValue::Integer(i64::from(count))
+                }),
+            ),
             text_binding("@createdAt", manifest.created_at.as_str()),
         ]),
         expected_row_count: Some(1),
@@ -238,33 +307,18 @@ pub(crate) fn published_manifest_write(manifest: PublishedManifest) -> Published
         ]),
         expected_row_count: Some(1),
     });
-    let event = SessionEventDraft::of_session(
-        manifest.session_id,
-        &SessionEvent::ArtifactPublished(ArtifactPublicationPayload {
-            session_id: manifest.session_id,
-            artifact_id: Some(manifest.artifact_id),
-            run_id: manifest.run_id,
-            diff_artifact_id: None,
-            rest: serde_json::Map::new(),
-        }),
-    )
-    .expect("an artifact.published payload names only checked ids");
-    PublishedManifestWrite {
-        statements,
-        event,
-        manifest: ArtifactManifest {
-            id: manifest.artifact_id,
-            session_id: manifest.session_id,
-            run_id: manifest.run_id,
-            created_by: manifest.created_by,
-            artifact_type: Extensible::Known(manifest.artifact_type),
-            digest: NonEmptyText::new(manifest.content_hash.to_string())
-                .expect("a content hash is never empty"),
-            size: manifest.size_bytes,
-            metadata,
-            created_at: manifest.created_at,
-            rest: serde_json::Map::new(),
-        },
+    ArtifactManifest {
+        id: manifest.artifact_id,
+        session_id: manifest.session_id,
+        run_id: manifest.run_id,
+        created_by: manifest.created_by,
+        artifact_type: Extensible::Known(manifest.artifact_type),
+        digest: NonEmptyText::new(manifest.content_hash.to_string())
+            .expect("a content hash is never empty"),
+        size: manifest.size_bytes,
+        metadata,
+        created_at: manifest.created_at,
+        rest: serde_json::Map::new(),
     }
 }
 
@@ -472,6 +526,7 @@ mod tests {
                 size_bytes: SafeInt::ZERO,
                 media_type: "text/plain".to_owned(),
                 natural_size: None,
+                preview: None,
                 metadata: JsonRecord::new(BTreeMap::new()).expect("an empty record"),
                 workspace_path: None,
                 plan_id: None,

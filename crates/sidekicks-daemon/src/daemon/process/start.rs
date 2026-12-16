@@ -316,6 +316,9 @@ impl DaemonProcess {
         let artifacts = register_artifact_methods(
             &mut builder,
             ArtifactMethodsDeps {
+                spawner: self.spawner.clone(),
+                daemon_program: daemon_program.to_path_buf(),
+                stop: self.work_stop.clone(),
                 event_log: Arc::clone(&event_log),
                 reads: Arc::clone(&reads),
                 writer: Arc::clone(&writer),

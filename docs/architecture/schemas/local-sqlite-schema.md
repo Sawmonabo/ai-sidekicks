@@ -11,6 +11,7 @@ Eleven areas keep their tables in files of their own, beside this one:
 - [Session Tables (Plan-001)](local-sqlite-session-tables.md)
 - [Session Search Index Tables (ADR-041)](local-sqlite-session-search-tables.md)
 - [Workspace and Git Tables (Plan-006, Plan-007, Plan-008)](local-sqlite-workspace-and-git-tables.md)
+- [Artifact Tables (Plan-011)](local-sqlite-artifact-tables.md)
 - [Checkpoint and Recovery Tables (Plan-012)](local-sqlite-checkpoint-and-recovery-tables.md)
 - [Orchestration Tables (Plan-013)](local-sqlite-orchestration-tables.md)
 - [Workflow Tables (Plan-014)](local-sqlite-workflow-tables.md)
@@ -563,73 +564,7 @@ CREATE TABLE daemon_configuration (
 
 ## Artifact Tables (Plan-011)
 
-```sql
--- Owner: Plan-011
-CREATE TABLE artifact_manifests (
-  id                 TEXT PRIMARY KEY,             -- UUIDv7, minted by the daemon
-  session_id         TEXT NOT NULL,
-  run_id             TEXT,
-  -- The device the request that made it came from; NULL for an artifact the daemon produced.
-  created_by         TEXT,
-  -- A client's publish's own key, so a resent publish answers this manifest; NULL otherwise.
-  client_idempotency_key TEXT,
-  artifact_type      TEXT NOT NULL
-                     CHECK(artifact_type IN ('file', 'diff', 'summary', 'log', 'design',
-                                             'workflowOutput')),
-  content_hash       TEXT NOT NULL,                -- the payload's SHA-256, 'sha256:<hex>'
-  size_bytes         INTEGER NOT NULL,             -- the payload's length, measured by the daemon
-  metadata           TEXT NOT NULL DEFAULT '{}',   -- JSON: the file name and the media type
-  -- A chat's file or folder: its path in the chat folder; NULL for every other artifact.
-  workspace_path     TEXT,
-  -- The chat folder's managed mount the path lies in, whichever chat holding it wrote the path;
-  -- NULL for every other artifact. No foreign key, as on session_id, so the folder's last purge
-  -- removes its rows in its own order.
-  repo_mount_id      TEXT,
-  -- Counts from 1 within (repo_mount_id, workspace_path); 1 for every other artifact.
-  version_number     INTEGER NOT NULL DEFAULT 1 CHECK(version_number >= 1),
-  plan_id            TEXT,                         -- the plan record whose text this is; NULL otherwise
-  -- A PDF's first page drawn as a picture: the PDF's manifest; NULL for every other artifact.
-  first_page_of      TEXT REFERENCES artifact_manifests(id),
-  page_count         INTEGER CHECK(page_count >= 1), -- the PDF's, set with first_page_of
-  created_at         TEXT NOT NULL,                -- RFC 3339 UTC, ms precision
-  CHECK ((workspace_path IS NULL) = (repo_mount_id IS NULL)),
-  CHECK ((first_page_of IS NULL) = (page_count IS NULL))
-) STRICT;
-
-CREATE INDEX idx_artifact_manifests_session ON artifact_manifests(session_id);
-CREATE INDEX idx_artifact_manifests_run ON artifact_manifests(run_id) WHERE run_id IS NOT NULL;
-CREATE INDEX idx_artifact_manifests_hash ON artifact_manifests(content_hash);
--- SQLite treats each NULL as distinct, so only a client's publishes dedupe.
-CREATE UNIQUE INDEX idx_artifact_manifests_client_idempotency_key
-  ON artifact_manifests(session_id, client_idempotency_key);
--- A chat folder path's versions, and the next version's number counted on a write.
-CREATE UNIQUE INDEX idx_artifact_manifests_path_version
-  ON artifact_manifests(repo_mount_id, workspace_path, version_number)
-  WHERE workspace_path IS NOT NULL;
-CREATE INDEX idx_artifact_manifests_plan ON artifact_manifests(plan_id) WHERE plan_id IS NOT NULL;
--- A PDF's one first-page picture.
-CREATE UNIQUE INDEX idx_artifact_manifests_first_page_of ON artifact_manifests(first_page_of)
-  WHERE first_page_of IS NOT NULL;
-
--- Owner: Plan-011
--- Where a manifest's payload is stored. Written in the manifest's own transaction, after it.
-CREATE TABLE artifact_payload_refs (
-  id              TEXT PRIMARY KEY,
-  manifest_id     TEXT NOT NULL REFERENCES artifact_manifests(id),
-  storage_path    TEXT NOT NULL,                  -- the content store's key
-  media_type      TEXT NOT NULL,                  -- read from the payload's bytes
-  size_bytes      INTEGER NOT NULL,
-  pixel_width     INTEGER,                        -- read from a picture's header at ingest, EXIF
-  pixel_height    INTEGER,                        -- orientation applied; NULL unless the bytes are a picture
-  created_at      TEXT NOT NULL                   -- RFC 3339 UTC, ms precision
-) STRICT;
-
-CREATE INDEX idx_artifact_payload_refs_manifest ON artifact_payload_refs(manifest_id);
--- How many references name a storage key is counted on every reclaim decision.
-CREATE INDEX idx_artifact_payload_refs_storage_path ON artifact_payload_refs(storage_path);
-```
-
-> **The OCI manifest envelope.** `artifact_manifests.size_bytes` (OCI manifest-descriptor `size`) realizes the OCI envelope per D-011-1. An artifact is never changed in place: no manifest or payload-ref row is ever updated. A chat's file or folder is the group of manifests sharing `(session_id, workspace_path)`, each write a new manifest with the group's next `version_number`; a folder is one manifest at its creation, of media type `inode/directory` over the empty payload, so it keeps both `NOT NULL` columns. A plan is one manifest per `plan.proposed`, `plan_id` set, and its word lives on the plan record (`plans`, §Approval Tables), which the list joins; a fresh session's seed plan is a second manifest in that session over the same bytes. **`content_hash`/`size_bytes` are `NOT NULL`:** a content-addressed manifest's `digest` is intrinsic to its identity (I-011-1), and each producer (Plan-011 Task 2 `artifact.ingest.*`, Task 3 ArtifactPublish) computes the SHA-256 + byte length from its own payload and inserts its manifest with both columns set in the same transaction as the payload-ref — the two are independent producers, each writing its own manifest (so the `artifactId` `artifact.ingest.*` returns resolves from the ingest-written manifest, not a later publish), so neither is ever NULL and no payload-less manifest is ever read — this is 1:1 with the **required** `digest`/`size` fields on the `ArtifactManifest` wire shape ([api-payload-contracts.md](../contracts/api-payload-contracts.md)). The file name lives in `metadata`, which the wire carries as `ArtifactManifest.metadata`.
+[Artifact Tables](local-sqlite-artifact-tables.md) defines `artifact_manifests` and `artifact_payload_refs`. A PDF version and its generated PNG commit together. The PNG's manifest carries `first_page_of` and `page_count`, so the version's preview can be read before its payload.
 
 ---
 

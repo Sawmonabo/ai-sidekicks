@@ -101,12 +101,7 @@ fn read_prefix(file: File) -> io::Result<Cursor<Vec<u8>>> {
 // color-profile chunks are skipped unread, and the default limits charge the one decoded row
 // `read_info` counts against 64 MiB, so no small budget caps the width.
 fn read_png_size(prefix: Cursor<Vec<u8>>) -> Option<ArtifactPictureSize> {
-    let mut options = png::DecodeOptions::default();
-    options.set_ignore_text_chunk(true);
-    options.set_ignore_iccp_chunk(true);
-    let reader = png::Decoder::new_with_options(prefix, options)
-        .read_info()
-        .ok()?;
+    let reader = png_decoder(prefix).read_info().ok()?;
     let info = reader.info();
     let orientation = info
         .exif_metadata
@@ -114,6 +109,44 @@ fn read_png_size(prefix: Cursor<Vec<u8>>) -> Option<ArtifactPictureSize> {
         .and_then(Orientation::from_exif_chunk)
         .unwrap_or(Orientation::NoTransforms);
     oriented_size(u64::from(info.width), u64::from(info.height), orientation)
+}
+
+fn png_decoder<Input: io::BufRead + io::Seek>(input: Input) -> png::Decoder<Input> {
+    let mut options = png::DecodeOptions::default();
+    options.set_ignore_text_chunk(true);
+    options.set_ignore_iccp_chunk(true);
+    png::Decoder::new_with_options(input, options)
+}
+
+/// Checks the worker's still PNG through its end chunk without decoding pixels in the daemon.
+/// Returns no size for a malformed answer and fails if the spool cannot be opened.
+pub(crate) fn read_generated_png(path: &Path) -> io::Result<Option<ArtifactPictureSize>> {
+    let mut file = BufReader::new(File::open(path)?);
+    let Ok(mut reader) = png_decoder(&mut file).read_info() else {
+        return Ok(None);
+    };
+    if reader.finish().is_err() {
+        return Ok(None);
+    }
+    let info = reader.info();
+    if info.color_type != png::ColorType::Rgba
+        || info.bit_depth != png::BitDepth::Eight
+        || info.animation_control.is_some()
+        || info.exif_metadata.is_some()
+    {
+        return Ok(None);
+    }
+    let size = oriented_size(
+        u64::from(info.width),
+        u64::from(info.height),
+        Orientation::NoTransforms,
+    );
+    drop(reader);
+    Ok(if file.read(&mut [0])? == 0 {
+        size
+    } else {
+        None
+    })
 }
 
 // A GIF's size from its logical screen, read once its header ends at the first frame.

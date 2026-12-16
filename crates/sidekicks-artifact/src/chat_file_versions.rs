@@ -62,15 +62,14 @@ use sidekicks_workspace::managed::write_watcher::{
 };
 use tokio::sync::mpsc;
 
+use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
-use crate::manifest_write::{
-    ChatFolderPath, PublishedManifest, manifest_created_at, write_published_manifest,
-};
-use crate::payload_store::{ContentHash, PayloadStore};
+use crate::manifest_write::{ChatFolderPath, PublishedManifest, manifest_created_at};
+use crate::payload_store::ContentHash;
 use crate::publish::{SPOOL_FILE_MODE, new_spool_path, remove_spool};
 use crate::refusals::ArtifactError;
 use crate::validation::{
-    SpooledPayload, Utf8Check, file_name_metadata, keep_leading_bytes, validate_and_store,
+    ArtifactPipeline, SpooledPayload, Utf8Check, file_name_metadata, keep_leading_bytes,
 };
 
 use self::folder::ChatFolder;
@@ -148,8 +147,7 @@ pub struct ChatFileVersions {
     appender: Arc<SessionEventAppender>,
     reads: Arc<DatabaseReadPool>,
     folder_usage: RepoFolderUsage,
-    payloads: Arc<PayloadStore>,
-    spool_folder: PathBuf,
+    pipeline: Arc<ArtifactPipeline>,
     spawner: Spawner,
     clock: Arc<dyn WallClock>,
     held_writes: Mutex<HeldWrites>,
@@ -172,7 +170,6 @@ enum ResolvedClaim {
 /// A spooled copy of one write, with its length.
 struct SpooledFile {
     payload: SpooledPayload,
-    spool_path: PathBuf,
     content_hash: ContentHash,
     size_bytes: SafeInt<0>,
 }
@@ -186,20 +183,13 @@ struct SpoolCopy {
 }
 
 impl ChatFileVersions {
-    /// Versions of the writes in the local and distributed chat folders, appended through
-    /// `appender`, read through `reads`, a folder's holders read through the daemon's
-    /// `occupancy` reader, stored into `payloads` and spooled in `spool_folder`, which must be on
-    /// the store's volume; each caught-up instant is stored through `watermark`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each argument is a separate daemon service"
-    )]
+    /// Stores chat writes through the same artifact pipeline as uploads and tracks each
+    /// caught-up instant through `watermark`.
     pub fn new(
         appender: Arc<SessionEventAppender>,
         reads: Arc<DatabaseReadPool>,
         occupancy: MountOccupancyReader,
-        payloads: Arc<PayloadStore>,
-        spool_folder: PathBuf,
+        pipeline: Arc<ArtifactPipeline>,
         spawner: Spawner,
         clock: Arc<dyn WallClock>,
         watermark: Arc<dyn ManagedWritesWatermark>,
@@ -208,8 +198,7 @@ impl ChatFileVersions {
             appender,
             folder_usage: RepoFolderUsage::new(Arc::clone(&reads), occupancy),
             reads,
-            payloads,
-            spool_folder,
+            pipeline,
             spawner,
             clock,
             held_writes: Mutex::default(),
@@ -431,7 +420,7 @@ impl ChatFileVersions {
             .read_newest_content_hash(&base_key)
             .await?
             .map(|base_hash| ResolvedClaim::Patch {
-                base_file: self.payloads.object_path_of(&base_hash),
+                base_file: self.pipeline.payloads.object_path_of(&base_hash),
                 unified_diff,
             }))
     }
@@ -464,7 +453,7 @@ impl ChatFileVersions {
             let Some(file) = self.spool_report(key, distribution).await? else {
                 return Ok(None);
             };
-            let path = file.spool_path.clone();
+            let path = file.payload.spool_path.clone();
             spooled = Some(file);
             path
         } else {
@@ -482,9 +471,9 @@ impl ChatFileVersions {
         }
         if let Some(file) = spooled {
             if let Err(error) = checked {
-                return Err(remove_spool(file.spool_path, error).await);
+                return Err(remove_spool(file.payload.spool_path, error).await);
             }
-            remove_unneeded_spool(file.spool_path).await?;
+            remove_unneeded_spool(file.payload.spool_path).await?;
         }
         match checked? {
             ClaimedVersion::Rebuilt(bytes) => Ok(Some(PathWrite::ToolResult(bytes.into()))),
@@ -523,7 +512,7 @@ impl ChatFileVersions {
             Ok(hash) => hash,
             Err(error) => {
                 return Err(match write {
-                    PathWrite::Spooled(file) => remove_spool(file.spool_path, error).await,
+                    PathWrite::Spooled(file) => remove_spool(file.payload.spool_path, error).await,
                     _ => error,
                 });
             }
@@ -561,9 +550,9 @@ impl ChatFileVersions {
             PathWrite::ToolResult(bytes) => (self.spool(bytes.reader()).await?, None),
         };
         if newest_content_hash.as_ref() == Some(&spooled.content_hash) {
-            return remove_unneeded_spool(spooled.spool_path).await;
+            return remove_unneeded_spool(spooled.payload.spool_path).await;
         }
-        let spool_path = spooled.spool_path.clone();
+        let spool_path = spooled.payload.spool_path.clone();
         let manifest = PublishedManifest {
             artifact_id: mint_artifact_id(),
             session_id,
@@ -571,10 +560,11 @@ impl ChatFileVersions {
             created_by: None,
             client_idempotency_key: None,
             artifact_type: ArtifactType::File,
-            content_hash: spooled.content_hash.clone(),
+            content_hash: spooled.content_hash,
             size_bytes: spooled.size_bytes,
-            media_type: String::new(),
+            media_type: media_type.map_or_else(|| spooled.payload.media_type(), str::to_owned),
             natural_size: None,
+            preview: None,
             metadata: file_name_metadata(key.1.as_str()),
             workspace_path: Some(ChatFolderPath {
                 repo_mount_id: key.0.repo_mount_id,
@@ -583,17 +573,10 @@ impl ChatFileVersions {
             plan_id: None,
             created_at: manifest_created_at(self.clock.as_ref()),
         };
-        let stored = validate_and_store(&self.payloads, spooled.payload, |reading| {
-            write_published_manifest(
-                &self.appender,
-                PublishedManifest {
-                    media_type: media_type.map_or(reading.media_type, str::to_owned),
-                    natural_size: reading.natural_size,
-                    ..manifest
-                },
-            )
-        })
-        .await;
+        let stored = self
+            .pipeline
+            .validate_and_store(&self.appender, spooled.payload, manifest)
+            .await;
         match stored {
             Ok(_admitted) => Ok(()),
             Err(failure) => Err(remove_spool(spool_path, failure).await),
@@ -628,20 +611,18 @@ impl ChatFileVersions {
         &self,
         source: impl Read + Send + 'static,
     ) -> Result<SpooledFile, ArtifactError> {
-        let spool_path = new_spool_path(&self.spool_folder);
+        let spool_path = new_spool_path(self.pipeline.admission.spool_folder());
         let written_path = spool_path.clone();
         let copied =
             tokio::task::spawn_blocking(move || copy_into_spool(source, &written_path)).await;
         match copied {
             Ok(Ok(spooled)) => Ok(SpooledFile {
                 payload: SpooledPayload {
-                    spool_path: spool_path.clone(),
-                    content_hash: spooled.content_hash.clone(),
-                    leading_bytes: spooled.leading_bytes,
+                    spool_path,
+                    format: detect_media_type(&spooled.leading_bytes),
                     is_utf8: spooled.is_utf8,
                     declared_media_type: None,
                 },
-                spool_path,
                 content_hash: spooled.content_hash,
                 size_bytes: spooled.size_bytes,
             }),

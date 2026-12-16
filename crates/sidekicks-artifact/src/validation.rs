@@ -1,7 +1,7 @@
 //! The ordered pipeline every caller-supplied payload runs before anything of it is kept: the type
-//! is read from the payload's own leading bytes, a picture's size from its header, then the payload
-//! is moved into the content-addressed store under its SHA-256, which is the pipeline's last act. A
-//! payload refused on the way never reaches the store and leaves no row. No file is refused for its
+//! is read from the payload's own leading bytes, a picture's size from its header and a PDF's
+//! first page from an isolated worker. The payload moves into the content-addressed store under
+//! its SHA-256. A payload refused on the way leaves no row. No file is refused for its
 //! type and none is rewritten; the type read decides only what the manifest records and whether a
 //! picture goes to a provider as one.
 //!
@@ -12,21 +12,27 @@
 //! - The caller's file name is kept as metadata only, bounded in length and characters; the stored
 //!   payload's path is derived from its digest, so no caller's string is ever part of a path.
 
+use std::error::Error;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use file_format::FileFormat;
-use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
+use sidekicks_contracts::artifacts::manifest::ArtifactManifest;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{BoundedText, is_ecmascript_whitespace};
 use sidekicks_std::text_cut::cut_to_code_points;
+use sidekicks_store::events::session::appender::SessionEventAppender;
 use unicode_normalization::UnicodeNormalization as _;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
 
-use crate::detection::{DETECTION_PREFIX_BYTES, detect_media_type};
-use crate::payload_store::{ContentHash, PayloadStore};
+use crate::admission::UploadAdmission;
+use crate::detection::DETECTION_PREFIX_BYTES;
+use crate::ingest_worker::{DrawnFirstPage, IngestWorker};
+use crate::manifest_write::{PublishedManifest, write_published_manifest};
+use crate::payload_store::PayloadStore;
 use crate::picture_size::{PictureFormat, read_picture_size};
 use crate::refusals::ArtifactError;
 
@@ -85,35 +91,36 @@ pub const MANIFEST_FILE_NAME_SQL: &str = concat!(
     "') END"
 );
 
-/// A payload spooled to a file, with what was counted as it was written.
+/// The shared store, upload ledger and worker for every producer of session artifacts.
+pub struct ArtifactPipeline {
+    /// Content-addressed storage shared with the readers and purge.
+    pub(crate) payloads: Arc<PayloadStore>,
+    /// The spool directory and its disk reservations.
+    pub(crate) admission: Arc<UploadAdmission>,
+    worker: Arc<IngestWorker>,
+}
+
+/// A spooled file with the format and text classification read as it was written.
 pub(crate) struct SpooledPayload {
     /// The spool file, on the store's volume.
     pub(crate) spool_path: PathBuf,
-    /// The SHA-256 of the spooled bytes.
-    pub(crate) content_hash: ContentHash,
-    /// The payload's first bytes, at most [`DETECTION_PREFIX_BYTES`].
-    pub(crate) leading_bytes: Vec<u8>,
+    /// The payload's signature, if recognized.
+    pub(crate) format: Option<FileFormat>,
     /// Whether the whole payload is valid UTF-8.
     pub(crate) is_utf8: bool,
     /// The type the caller declared, kept only for UTF-8 text whose signature names no type.
     pub(crate) declared_media_type: Option<String>,
 }
 
-/// What the pipeline read of a payload before it is stored: the media type the manifest records,
-/// and a picture's size from its header.
-pub(crate) struct PayloadReading {
-    /// The media type the manifest records.
-    pub(crate) media_type: String,
-    /// A picture's size; `None` for anything else, or a picture whose header does not read.
-    pub(crate) natural_size: Option<ArtifactPictureSize>,
-}
-
-/// What the pipeline settled for an admitted payload.
-pub(crate) struct AdmittedPayload<Recorded> {
-    /// The media type the manifest records.
-    pub(crate) derived_media_type: String,
-    /// What the reference recorded inside the store's exclusion answered.
-    pub(crate) recorded: Recorded,
+impl SpooledPayload {
+    /// The type to check against the provider's limits and to record in the manifest.
+    pub(crate) fn media_type(&self) -> String {
+        media_type_of(
+            self.format,
+            self.is_utf8,
+            self.declared_media_type.as_deref(),
+        )
+    }
 }
 
 /// Whether a payload written in chunks is valid UTF-8, checked chunk by chunk: a character cut
@@ -125,45 +132,108 @@ pub(crate) struct Utf8Check {
     is_valid: bool,
 }
 
-/// Runs the pipeline over `payload`: reads its type and a picture's size, then moves it into
-/// `store` and awaits `record_reference` with that reading inside the store's exclusion. Fails as
-/// the size's read of the spool does, with the store's failure or with the record's, as
-/// [`PayloadStore::admit`] does.
-pub(crate) async fn validate_and_store<Recorded, Recording>(
-    store: &PayloadStore,
-    payload: SpooledPayload,
-    record_reference: impl FnOnce(PayloadReading) -> Recording,
-) -> Result<AdmittedPayload<Recorded>, ArtifactError>
-where
-    Recording: Future<Output = Result<Recorded, ArtifactError>>,
-{
-    let format = detect_media_type(&payload.leading_bytes);
-    let derived_media_type = media_type_of(
-        format,
-        payload.is_utf8,
-        payload.declared_media_type.as_deref(),
-    );
-    let natural_size = match format.and_then(PictureFormat::from_file_format) {
-        Some(picture) => {
-            let spool_path = payload.spool_path.clone();
-            tokio::task::spawn_blocking(move || read_picture_size(&spool_path, picture)).await??
+impl ArtifactPipeline {
+    /// Uses one worker across uploads, publications and chat writes. The spools and stored
+    /// objects must share a volume.
+    pub fn new(
+        payloads: Arc<PayloadStore>,
+        admission: Arc<UploadAdmission>,
+        worker: IngestWorker,
+    ) -> Self {
+        Self {
+            payloads,
+            admission,
+            worker: Arc::new(worker),
         }
-        None => None,
-    };
-    let recorded = store
-        .admit(
-            payload.spool_path,
-            &payload.content_hash,
-            record_reference(PayloadReading {
-                media_type: derived_media_type.clone(),
-                natural_size,
-            }),
-        )
-        .await?;
-    Ok(AdmittedPayload {
-        derived_media_type,
-        recorded,
-    })
+    }
+
+    /// Reads the file's type and dimensions, then records it together with any preview.
+    /// Fails on a spool, store or manifest error. A preview failure keeps the original.
+    pub(crate) async fn validate_and_store(
+        &self,
+        appender: &SessionEventAppender,
+        payload: SpooledPayload,
+        mut manifest: PublishedManifest,
+    ) -> Result<ArtifactManifest, ArtifactError> {
+        if let Some(picture) = payload.format.and_then(PictureFormat::from_file_format) {
+            let path = payload.spool_path.clone();
+            manifest.natural_size =
+                tokio::task::spawn_blocking(move || read_picture_size(&path, picture)).await??;
+        }
+        self.store(Some(payload.spool_path), manifest, |manifest| {
+            write_published_manifest(appender, manifest)
+        })
+        .await
+    }
+
+    /// Publishes spooled or already stored bytes. The producer's write runs under the storage
+    /// keys of both the original and its page. Fails on a storage or publication error.
+    pub(crate) async fn store<Recorded, Recording>(
+        &self,
+        spool: Option<PathBuf>,
+        manifest: PublishedManifest,
+        record: impl FnOnce(PublishedManifest) -> Recording,
+    ) -> Result<Recorded, ArtifactError>
+    where
+        Recording: Future<Output = Result<Recorded, ArtifactError>>,
+    {
+        let hash = manifest.content_hash.clone();
+        let bytes = manifest.size_bytes.get();
+        // Never hold a storage key while waiting for admission or running a child.
+        let page = if manifest.media_type == FileFormat::PortableDocumentFormat.media_type() {
+            let source = spool
+                .clone()
+                .unwrap_or_else(|| self.payloads.object_path_of(&hash));
+            self.worker
+                .first_page(&source, bytes, Arc::clone(&self.admission))
+                .await
+        } else {
+            None
+        };
+        let writing = self.record_with_preview(manifest, page, record);
+        match spool {
+            Some(path) => self.payloads.admit(path, &hash, writing).await,
+            None => self.payloads.reference(&hash, bytes, writing).await,
+        }
+    }
+
+    async fn record_with_preview<Recorded, Recording>(
+        &self,
+        manifest: PublishedManifest,
+        page: Option<DrawnFirstPage>,
+        record: impl FnOnce(PublishedManifest) -> Recording,
+    ) -> Result<Recorded, ArtifactError>
+    where
+        Recording: Future<Output = Result<Recorded, ArtifactError>>,
+    {
+        let Some(mut page) = page else {
+            return record(manifest).await;
+        };
+        // The only nested acquisition is PDF then PNG. A generated PNG is never itself a PDF.
+        let hash = page.content_hash.clone();
+        let path = page.spool.to_path_buf();
+        let mut pending = Some((manifest, record));
+        let stored = self
+            .payloads
+            .admit(path, &hash, async {
+                let (mut manifest, record) = pending.take().expect("the store records once");
+                page.spool.disable_cleanup(true);
+                manifest.preview = Some(page);
+                record(manifest).await
+            })
+            .await;
+        match (pending, stored) {
+            // A failure moving the PNG leaves the producer's single write available.
+            (Some((original, record)), Err(error)) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the first-page picture could not be stored"
+                );
+                record(original).await
+            }
+            (_, result) => result,
+        }
+    }
 }
 
 /// The manifest metadata naming the file at `path`, by its name as [`normalize_file_name`] keeps

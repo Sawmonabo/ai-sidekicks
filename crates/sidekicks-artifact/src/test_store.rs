@@ -14,7 +14,8 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_platforms::WallClockTimer;
+use sidekicks_platforms::{Spawner, WallClockTimer};
+use sidekicks_queue::memory_gate::{MemoryGate, MemoryGateFigures};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -25,14 +26,17 @@ use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 use crate::admission::UploadAdmission;
+use crate::ingest_worker::IngestWorker;
 use crate::payload_store::{ContentHash, PayloadStore};
 use crate::plans::schema::schema_parts;
 use crate::publish::ArtifactPublishService;
 #[cfg(test)]
 use crate::refusals::ArtifactError;
 use crate::schema::ARTIFACT_STATEMENT_CAPACITY;
+use crate::validation::ArtifactPipeline;
 
 /// Free room the test volume reports: far more than any test writes.
 const TEST_VOLUME_FREE_BYTES: u64 = 1 << 40;
@@ -105,13 +109,26 @@ impl ArtifactTestStore {
         }
     }
 
+    /// Shares the store's objects with a service using the given upload limits.
+    pub(crate) fn pipeline(&self, admission: Arc<UploadAdmission>) -> Arc<ArtifactPipeline> {
+        Arc::new(ArtifactPipeline::new(
+            Arc::clone(&self.payloads),
+            admission,
+            IngestWorker::new(
+                Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts"),
+                std::env::current_exe().expect("the test's program is named"),
+                test_memory_gate(),
+                CancellationToken::new(),
+            ),
+        ))
+    }
+
     /// The publication service over the store's pieces, on the machine's wall clock.
     pub fn publisher(&self) -> ArtifactPublishService {
         ArtifactPublishService::new(
             Arc::clone(&self.appender),
             Arc::clone(&self.reads),
-            Arc::clone(&self.payloads),
-            Arc::clone(&self.admission),
+            self.pipeline(Arc::clone(&self.admission)),
             Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
         )
     }
@@ -168,6 +185,19 @@ impl ArtifactTestStore {
             Err(error) => panic!("the test reads the spool folder: {error}"),
         }
     }
+}
+
+/// Memory admission for store and daemon fixtures, independent of the host's current load.
+pub fn test_memory_gate() -> Arc<MemoryGate> {
+    Arc::new(MemoryGate::new(
+        MemoryGateFigures {
+            physical_memory_bytes: 16 << 30,
+            quick_thread_bytes: 0,
+            ingest_worker_bytes: 0,
+        },
+        Arc::new(|| Ok(16 << 30)),
+        Arc::new(|_process_id| Ok(None)),
+    ))
 }
 
 /// The refusal code `failure` carries, or `None` for a fault that is no refusal.

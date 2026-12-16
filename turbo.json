@@ -98,6 +98,11 @@
       "dependsOn": ["^build"],
       "inputs": ["$TURBO_DEFAULT$", "!../../crates/sidekicks-contracts/js/**"]
     },
+    // The browser embeds the Playwright bundles from the same package as the grammars.
+    "sidekicks-browser#build": {
+      "dependsOn": ["^build", "@ai-sidekicks/daemon-engines#build"],
+      "inputs": ["$TURBO_DEFAULT$", "!../../crates/*/js/**"]
+    },
     // The daemon embeds the grammars its colorer runs, which its engines' package builds.
     "sidekicks-daemon#build": {
       "dependsOn": ["^build", "@ai-sidekicks/daemon-engines#build"],
