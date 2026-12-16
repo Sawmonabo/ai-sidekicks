@@ -205,13 +205,16 @@ impl Fixture {
         driver
             .expect_session_advisor_pick()
             .returning(|app_values| (!app_values.as_map().is_empty()).then(|| Some(opus())));
-        driver.expect_read_starting_level().returning(|_params| {
-            async {
+        driver.expect_read_starting_level().returning(|params| {
+            async move {
                 Ok(StartingLevel {
                     provider_warning: Some(
                         FreeFormText::new(PROVIDER_WARNING.to_owned()).expect("the words fit"),
                     ),
-                    ..StartingLevel::new(PermissionLevel::Readonly, SessionMode::Plan)
+                    ..StartingLevel::new(
+                        params.requested_level.unwrap_or(PermissionLevel::Readonly),
+                        SessionMode::Plan,
+                    )
                 })
             }
             .boxed()

@@ -119,6 +119,7 @@ impl CodexDriver {
                     ..CodexCompactionSettings::default()
                 }
                 .bound(windows.get(model_id.as_str()), requested_window, measured);
+                let sandbox_unavailable_reason = service.sandbox_unavailable_reason().await?;
                 Ok(LeadReading {
                     top_stop_percent: compaction
                         .as_ref()
@@ -128,15 +129,17 @@ impl CodexDriver {
                         model_id,
                         larger_window,
                         effort,
-                        permission_level: StartingLevel::nearest_allowed(requested, |level| {
-                            modes.contains(&level)
-                        }),
+                        permission_level: StartingLevel::nearest_available(
+                            requested,
+                            &modes,
+                            sandbox_unavailable_reason.is_none(),
+                        ),
                         provider_warning: refused.and_then(|fallback| fallback.provider_warning),
                         session_mode: SessionMode::Build,
                         modes,
                         bound_percent: compaction.map(|bound| bound.reading.bound_percent),
                         additional_writable_folders,
-                        sandbox_unavailable_reason: service.sandbox_unavailable_reason().await?,
+                        sandbox_unavailable_reason,
                         waiting_changes: None,
                     },
                 })

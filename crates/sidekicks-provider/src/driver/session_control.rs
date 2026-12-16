@@ -815,6 +815,17 @@ where
 }
 
 impl StartingLevel {
+    /// Chooses from the menu while keeping an unavailable sandbox visible but disabled.
+    pub fn nearest_available(
+        requested: PermissionLevel,
+        modes: &[PermissionLevel],
+        sandbox_ready: bool,
+    ) -> PermissionLevel {
+        Self::nearest_allowed(requested, |level| {
+            modes.contains(&level) && (level != PermissionLevel::Sandboxed || sandbox_ready)
+        })
+    }
+
     /// The requested level if available, or the nearest more careful one the provider offers.
     pub fn nearest_allowed(
         requested: PermissionLevel,

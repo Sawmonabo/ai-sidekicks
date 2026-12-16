@@ -86,15 +86,22 @@ pub(crate) async fn read_codex_starting_level(
             .unwrap_or(compose_starting_level(&read)?),
         Err(error) => return settle_refusal(error),
     };
-    let levels = registry
+    let level = registry
         .read_on_account_home(&params.provider_account_id, |service| async move {
             let connection = service.connection()?;
-            read_allowed_levels(&connection, folder).await
+            let allowed = read_allowed_levels(&connection, folder).await?;
+            let sandbox_ready = !allowed.contains(&PermissionLevel::Sandboxed)
+                || service.sandbox_unavailable_reason().await?.is_none();
+            Ok(StartingLevel::nearest_available(
+                requested,
+                &allowed,
+                sandbox_ready,
+            ))
         })
         .await;
-    match levels {
-        Ok(levels) => Ok(StartingLevel {
-            level: StartingLevel::nearest_allowed(requested, |level| levels.contains(&level)),
+    match level {
+        Ok(level) => Ok(StartingLevel {
+            level,
             session_mode: SessionMode::Build,
             provider_warning: None,
         }),

@@ -78,11 +78,11 @@ impl ClaudeDriver {
         let level = params
             .requested_level
             .map_or(lead.permission_level, |requested| {
-                StartingLevel::nearest_allowed(requested, |level| {
-                    lead.modes.contains(&level)
-                        && (level != PermissionLevel::Sandboxed
-                            || lead.sandbox_unavailable_reason.is_none())
-                })
+                StartingLevel::nearest_available(
+                    requested,
+                    &lead.modes,
+                    lead.sandbox_unavailable_reason.is_none(),
+                )
             });
         Ok(StartingLevel {
             level,
