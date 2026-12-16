@@ -9,7 +9,7 @@
 // connection, so all three are read: the port throughout the run, the output and the record after.
 
 import { existsSync, readFileSync } from "node:fs";
-import { createConnection, createServer } from "node:net";
+import { createConnection } from "node:net";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -18,6 +18,7 @@ import { isFixtureOnlyModule } from "../../electron.vite.config.js";
 import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
 import { MAIN_DIAGNOSTIC_LOG_FILE_NAME } from "#main/services/diagnostic-log.js";
 import { PROFILE_LOGS_FOLDER_NAME } from "#main/services/install-profile.js";
+import { findFreePort } from "../helpers/free-port.js";
 import { BOOT_TEST_TIMEOUT_MS, spawnElectron } from "../helpers/smoke-probe/harness.js";
 import { readSourceMapsOrFailLoudly, SMOKE_PROBE_FOLDER } from "./built-renderer-tree.js";
 
@@ -29,24 +30,6 @@ const SERVED_PORT_RECORD_FILE_NAME = "DevToolsActivePort";
 
 /** The line Chromium prints when it serves a remote-debugging connection. */
 const SERVED_PORT_ANNOUNCEMENT = "DevTools listening on";
-
-/** A port no process holds now, which the launch is asked to serve on. */
-async function findFreePort(): Promise<number> {
-  return await new Promise<number>((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      server.close(() => {
-        if (address === null || typeof address === "string") {
-          reject(new Error("the free-port probe has no TCP address"));
-        } else {
-          resolve(address.port);
-        }
-      });
-    });
-  });
-}
 
 /** Whether something on this machine accepts a connection to `port` on the loopback address. */
 async function isPortServed(port: number): Promise<boolean> {

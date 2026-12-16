@@ -74,7 +74,7 @@ const TIERS: readonly TestProjectInlineConfiguration[] = [
       // take turns on. The terminal grid's claim is in device pixels, so its file runs again on a
       // dense screen; `--project=browser` names this tier and so runs both instances.
       browser: {
-        ...browserModeOptions(),
+        ...(await browserModeOptions()),
         instances: [
           { browser: "chromium" },
           denseScreenInstance("browser (dense screen)", [
@@ -98,7 +98,7 @@ const TIERS: readonly TestProjectInlineConfiguration[] = [
       include: ["tests/accessibility/**/*.test.{ts,tsx}"],
       globals: true,
       setupFiles: BROWSER_MODE_SETUP_FILES,
-      browser: browserModeOptions(),
+      browser: await browserModeOptions(),
     },
   },
   {

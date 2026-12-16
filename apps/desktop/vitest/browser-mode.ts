@@ -4,6 +4,8 @@
 import { playwright } from "@vitest/browser-playwright";
 import type { BrowserInstanceOption } from "vitest/node";
 
+import { findFreePort } from "#test/helpers/free-port.ts";
+
 /**
  * The module that loads the renderer's global sheets. A browser-mode tier mounts
  * components without the renderer entry that imports it, so each tier loads it first.
@@ -93,7 +95,7 @@ const BROWSER_MODE_LAUNCH_OPTIONS = {
  * `screenshotFailures` is off so a failing test writes no picture into a `__screenshots__` folder
  * beside it in the source tree.
  */
-export function browserModeOptions(): {
+export async function browserModeOptions(): Promise<{
   enabled: true;
   api: { host: string; port: number; strictPort: boolean };
   provider: ReturnType<typeof playwright>;
@@ -101,11 +103,11 @@ export function browserModeOptions(): {
   screenshotFailures: false;
   viewport: { width: number; height: number };
   instances: BrowserInstanceOption[];
-} {
+}> {
   return {
     enabled: true,
-    // A wildcard port check can fail on WSL even when the loopback address is free.
-    api: { host: "127.0.0.1", port: 24690, strictPort: true },
+    // Vitest treats port zero as its fixed default. Wildcard probes can fail on WSL.
+    api: { host: "127.0.0.1", port: await findFreePort(), strictPort: true },
     provider: playwright({ launchOptions: BROWSER_MODE_LAUNCH_OPTIONS }),
     headless: true,
     screenshotFailures: false,
